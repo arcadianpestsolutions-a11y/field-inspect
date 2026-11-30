@@ -3349,12 +3349,12 @@
           // A business on trial gets its feedback button and first-day note.
           if (window.Tester) window.Tester.check();
           // The business's own notices: applications and reports waiting (v166).
-          if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice();
+          if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
           renderJobList();
         });
         Sync.pullAll().then(() => {
           renderJobList();
-          if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice();
+          if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
         });
         // Xero sends the technician back here with ?code= after they grant
         // access. It can only be redeemed while signed in, since the exchange
@@ -3385,11 +3385,11 @@
       if (window.Subcontractor) window.Subcontractor.apply();
       if (window.Org) window.Org.refresh().then(() => {
         if (window.Subcontractor) window.Subcontractor.apply();
-        if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice();
+        if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
       });
       Sync.pullAll().then(() => {
         renderJobList();
-        if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice();
+        if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
       });
     } else {
       showLoginView();

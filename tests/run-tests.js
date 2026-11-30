@@ -17366,6 +17366,120 @@
     assert(sw.includes("'./subcontractor.js'") && sw.includes("'./subcontractors-ui.js'"), 'both new files are cached for a start with no signal');
   });
 
+  // ---------- Partner business (partners-ui.js, migration 052, v197) ----------
+  // Stage 1 of the shared pool: two businesses pair only when both owners
+  // agree. The code is the one secret, so the app and the database must read
+  // it the same way, and the database must keep nothing anyone can reuse.
+
+  test('Partners: a pairing code forgives dashes and case, and the app and the database agree on what one is', async () => {
+    const P = frame.contentWindow.PartnersUI;
+    assertEqual(P.normaliseCode('hrbr 2345-6789'), 'HRBR23456789', 'spaces, dashes and lower case are forgiven');
+    assertEqual(P.formatCode('HRBR23456789'), 'HRBR-2345-6789', 'shown in three groups of four');
+    for (const bad of ['HRBR-2345-678', 'HRBR-2345-67899', 'HRB0-2345-6789', 'HRBO-2345-6789', 'HRBI-2345-6789', 'HRBL-2345-6789', 'HRB1-2345-6789', '', null]) {
+      assertEqual(P.normaliseCode(bad), '', `not a code: ${bad}`);
+    }
+    const sql = await (await fetch('../supabase-migration-052-partnerships.sql', { cache: 'reload' })).text();
+    const ui = await (await fetch('../partners-ui.js', { cache: 'reload' })).text();
+    assert(sql.includes("'^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{12}$'") && sql.includes("alphabet constant text := 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'"),
+      'the database makes and accepts codes from the same alphabet');
+    assert(ui.includes("const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'"), 'and the app checks against that same alphabet');
+  });
+
+  test('Partners: every refusal from the database reads as a sentence, and the history says who did what', async () => {
+    const P = frame.contentWindow.PartnersUI;
+    const sql = await (await fetch('../supabase-migration-052-partnerships.sql', { cache: 'reload' })).text();
+    const reasons = [...new Set([...sql.matchAll(/'reason', '([a-z-]+)'/g)].map((m) => m[1]))];
+    assert(reasons.length >= 7, `the database has its refusals (${reasons.join(', ')})`);
+    for (const r of reasons) {
+      const text = P.reasonText(r);
+      assert(text !== P.reasonText('something-new') && /\.$/.test(text), `${r} has its own sentence: ${text}`);
+    }
+    assert(/try again/i.test(P.reasonText('something-new')), 'an unknown refusal still says something useful');
+    assertEqual(P.eventText({ kind: 'invite_made', byUs: true, byEmail: 'tal@example.test' }), 'tal@example.test made a pairing code.', 'our own steps name the person');
+    assertEqual(P.eventText({ kind: 'accepted', byUs: false, byBusiness: 'Harbour Pest' }), 'Harbour Pest accepted the code. The two businesses are paired.', 'theirs name the business');
+    assert(P.eventText({ kind: 'ended', byUs: false, byBusiness: 'Harbour Pest', note: 'Sold up' }).includes('"Sold up"'), 'an ending carries its note');
+    assertEqual(P.eventText({ kind: 'mystery' }), '', 'and anything unknown is left out rather than guessed at');
+  });
+
+  test('Partners: the migration pairs two businesses and opens nothing else', async () => {
+    const sql = await (await fetch('../supabase-migration-052-partnerships.sql', { cache: 'reload' })).text();
+    const code = sql.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n');
+    const policies = [...code.matchAll(/create policy "[^"]+" on public\.(\w+)/g)].map((m) => m[1]);
+    assert(policies.length === 2 && policies.every((t) => t.startsWith('partnership')), `policies only on its own tables: ${policies.join(', ')}`);
+    assert(!/create or replace function public\.(my_org_id|is_admin|owns_job|media_in_my_org)\(/.test(code), 'the functions every existing policy rests on are untouched');
+    for (const t of ['partnerships', 'partnership_invites', 'partnership_events']) {
+      assert(code.includes(`alter table public.${t} enable row level security`), `${t} is behind row-level security`);
+      assert(code.includes(`revoke all on public.${t} from anon, authenticated`), `${t} starts closed`);
+    }
+    assert(!/grant [^;]*(insert|update|delete|all)[^;]* on public\.partnership\w* to (anon|authenticated)/i.test(code), 'nothing about a partnership is changed through the API');
+    assert(!/grant [^;]* on public\.partnership_invites to authenticated/i.test(code), 'and nobody reads the codes table at all');
+    const invites = code.slice(code.indexOf('create table if not exists public.partnership_invites'), code.indexOf('comment on table public.partnership_invites'));
+    assert(invites.includes('code_hash') && !/\bcode\s+text/.test(invites), 'only a hash of each code is kept, never the code');
+    assert(code.includes("encode(sha256(convert_to(p_clean, 'UTF8')), 'hex')"), 'the hash is SHA-256');
+    const fns = [...code.matchAll(/create or replace function public\.(\w+)\(/g)].map((m) => m[1]);
+    for (const f of fns) assert(new RegExp(`revoke execute on function public\\.${f}\\([^)]*\\) from public, anon`).test(code), `${f} is not left open to the public`);
+    for (const f of ['partner_new_code', 'partner_code_hash', 'partner_in_pair', 'partner_check_code']) {
+      assert(new RegExp(`revoke execute on function public\\.${f}\\([^)]*\\) from public, anon, authenticated`).test(code), `${f} runs only inside the checked functions`);
+    }
+    for (const f of ['partner_invite_create', 'partner_invite_cancel', 'partner_invite_preview', 'partner_accept', 'partner_end']) {
+      const body = code.slice(code.indexOf(`create or replace function public.${f}(`));
+      const end = body.indexOf('$$;', body.indexOf('$$') + 2);
+      assert(body.slice(0, end).includes('not public.is_admin()'), `${f} is for a business owner only`);
+    }
+    assert(code.includes("interval '7 days'") && code.includes('>= 10 then'), 'a code lasts a week, and wrong codes stop at ten an hour');
+    assert(code.includes("pg_advisory_xact_lock(hashtext('scope-partnerships'))"), 'two acceptances at once cannot make a business part of two pairs');
+  });
+
+  test('Partners: the screen makes a code, pairs, shows the partner in its own colour, and ends it (the demo)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    try {
+      win.IS_DEMO = false;
+      win.PartnersUI.refreshMenu();
+      assert(doc.getElementById('open-partners-btn').classList.contains('hidden'), 'not offered until a business owner is signed in');
+      win.IS_DEMO = true;
+      await win.PartnersUI.open();
+      await waitFor(() => doc.getElementById('partners-panel'), 'the screen opens');
+      assert(/changes nothing on either business/.test(doc.getElementById('partners-stage').textContent), 'it says plainly that pairing shares nothing yet');
+
+      doc.getElementById('partners-make').click();
+      await waitFor(() => doc.getElementById('partners-code'), 'a code is shown');
+      const own = doc.getElementById('partners-code').textContent;
+      assert(/^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(own), `shown in groups: ${own}`);
+      assert(/Scope does not send it/.test(doc.getElementById('partners-code-hint').textContent), 'and the owner is told Scope sends nothing');
+
+      doc.getElementById('partners-code-input').value = own.toLowerCase();
+      doc.getElementById('partners-check').click();
+      await waitFor(() => /your own code/.test(doc.getElementById('partners-message').textContent), 'our own code is refused, in words');
+
+      doc.getElementById('partners-code-input').value = 'hrbr 2345 6789';
+      const answer = expectQuestion(win, doc, 'Pair with them', true);
+      doc.getElementById('partners-check').click();
+      await answer();
+      await waitFor(() => doc.getElementById('partners-current'), 'paired');
+      assert(doc.getElementById('partners-current').textContent.includes('Harbour Pest Co (sample)'), 'the partner is named');
+      const swatch = doc.querySelector('#partners-current .partner-swatch');
+      assertEqual(win.getComputedStyle(swatch).backgroundColor, 'rgb(29, 78, 216)', 'in its own brand colour');
+      assert(!doc.getElementById('partners-make'), 'no code can be made while paired');
+
+      const ending = expectQuestion(win, doc, 'End the partnership', true);
+      doc.getElementById('partners-end').click();
+      await ending();
+      await waitFor(() => doc.getElementById('partners-make'), 'ended: a new code can be made again');
+      const history = [...doc.querySelectorAll('#partners-history li')].map((li) => li.textContent);
+      assert(history.length >= 3 && /ended the partnership/.test(history[0]) && history.some((h) => /accepted the code/.test(h)), `every step is in the history: ${history.join(' | ')}`);
+    } finally {
+      const panel = doc.getElementById('partners-panel');
+      if (panel) panel.remove();
+      win.IS_DEMO = wasDemo;
+      win.PartnersUI.refreshMenu();
+    }
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    assert(sw.includes("'./partners-ui.js'") && html.includes('<script src="partners-ui.js"></script>') && html.includes('id="open-partners-btn"'), 'the screen is in the app and cached for a start with no signal');
+  });
+
   // ---------- Client report (report-client.js, v167) ----------
   // The new layout of the inspection report: a cover that answers what was
   // found and what to do, then the findings, then the detail. A preview beside

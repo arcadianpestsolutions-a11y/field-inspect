@@ -1,0 +1,24 @@
+v197: pair with a partner business (stage 1 of the shared pool)
+
+Tal: two separate businesses pool their jobs and technicians while each keeps
+its own clients and branding, and "this is something that has to be opted in
+for both businesses". This is the opt-in. Sharing jobs and technicians is the
+next stage; pairing shares nothing yet, and the screen says so.
+
+- More > Partner business (admin only, partners-ui.js). One owner makes a
+  pairing code (12 characters, no 0/O/1/I/L, shown once, works once for 7
+  days) and gives it to the other owner themselves. Scope sends nothing.
+  The other owner types it in, sees who it is from, and accepts. Either can
+  end it. A history lists every step.
+- Migration 052 (applied after a rollback-only rehearsal of 28 checks):
+  partnerships, partnership_invites (SHA-256 of each code only, unreadable
+  through the API), partnership_events. Every change goes through admin-only
+  functions; the app can read two tables and change none. Wrong codes stop at
+  ten an hour. One partner per business for now. my_partner_org_id() is the
+  helper later stages build their policies on. No existing policy changed.
+- Demo: any code pairs with a made-up business.
+- Tests: four new Partners tests (code rules shared by app and database,
+  every refusal in words, what the migration may and may not open, the whole
+  flow by taps in the demo).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

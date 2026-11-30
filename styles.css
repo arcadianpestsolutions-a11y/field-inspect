@@ -3871,6 +3871,40 @@ body.is-sub #subs-notice { display: none !important; }
 .brand-sample { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: #fff; border-radius: 8px; border: 1px solid var(--border); flex: 1; min-width: 0; }
 .brand-sample-heading { font-weight: 700; font-size: 1rem; overflow-wrap: anywhere; }
 .brand-sample-button { align-self: flex-start; padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 0.9rem; }
+
+/* Partner business (v197, partners-ui.js). */
+.partners-stage { border-left: 4px solid var(--warning); padding-left: 10px; }
+.partners-message:empty { display: none; }
+.partner-code {
+  margin: 8px 0;
+  padding: 14px 10px;
+  text-align: center;
+  font: 700 clamp(1.05rem, 6.2vw, 1.6rem)/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.1em;
+  border: 2px dashed var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  user-select: all;
+  /* One line, always: a code split in two gets read out wrongly. */
+  white-space: nowrap;
+}
+.partner-card {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 12px;
+  margin: 0 0 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.partner-swatch { flex: none; width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--border); }
+.partner-card-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: 0.86rem; line-height: 1.4; }
+.partner-name { font-size: 0.98rem; overflow-wrap: anywhere; }
+.partner-line { color: var(--text-dim); overflow-wrap: anywhere; }
+.partner-history { list-style: none; margin: 0 0 12px; padding: 0; font-size: 0.86rem; line-height: 1.4; }
+.partner-history li { padding: 6px 0; border-bottom: 1px solid var(--border); color: var(--text-dim); }
+#partners-code-input { text-transform: uppercase; letter-spacing: 0.08em; }
 .business-logo-preview {
   display: block;
   max-width: 240px;
