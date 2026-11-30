@@ -76,6 +76,15 @@
     arrange();
   }
 
+  // Opens the fold for this job (v198): a job just made from an enquiry needs
+  // a time, and "book it in the scheduler" with the booking folded away left
+  // the technician hunting for it.
+  function unfold(jobId) {
+    foldedFor = jobId;
+    foldOpen = true;
+    arrange();
+  }
+
   const SETTINGS_ID = 'job-settings';
   const SETTINGS_MEMBERS = ['job-comms-row', 'plan-row'];
 
@@ -147,5 +156,5 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();
 
-  window.JobLayout = { ORDER, arrange, orderOf, fold };
+  window.JobLayout = { ORDER, arrange, orderOf, fold, unfold };
 })();

@@ -191,6 +191,9 @@
   const HOUSE_RECT = [[0.16, 0.24], [0.82, 0.24], [0.82, 0.78], [0.16, 0.78]];
   const SHED_UNIT = [[0.14, 0.18], [0.86, 0.18], [0.86, 0.62], [0.14, 0.62]];
 
+  // The sample subcontractor (subcontractor.js demoState, org.js demo list).
+  const DEMO_SUB_EMAIL = 'jordan@leepest.example';
+
   // ---------- seed jobs ----------
   // Fictional clients at real-looking Macarthur-region addresses. Coordinates
   // are real so the mud map's aerial backdrop resolves for anyone who opens
@@ -211,7 +214,7 @@
       dayOffset: 3, hour: 8, mins: 60,
     },
     {
-      key: 'routeElderslie', name: 'Elderslie Cottage', address: '9 Macarthur Road, Camden NSW 2570',
+      key: 'routeElderslie', name: 'Rachel Tanner', address: '9 Macarthur Road, Camden NSW 2570',
       lat: -34.0547, lng: 150.6967, jobType: 'termite',
       clientPhone: '0455 209 663', clientEmail: 'r.tanner@example.com',
       dayOffset: 3, hour: 9, mins: 90,
@@ -223,20 +226,20 @@
       dayOffset: 3, hour: 11, mins: 60,
     },
     {
-      key: 'routeNarellan', name: 'Narellan Vale Home', address: '18 Sunshine Place, Narellan Vale NSW 2567',
+      key: 'routeNarellan', name: 'Daniel Whitfield', address: '18 Sunshine Place, Narellan Vale NSW 2567',
       lat: -34.0420, lng: 150.7370, jobType: 'termite',
       clientPhone: '0478 330 922', clientEmail: 'd.whitfield@example.com',
       dayOffset: 3, hour: 13, mins: 90,
     },
     {
-      key: 'hartley', name: 'Hartley Residence', address: '14 Wattle Grove, Ingleburn NSW 2565',
+      key: 'hartley', name: 'Jess Hartley', address: '14 Wattle Grove, Ingleburn NSW 2565',
       lat: -33.9989, lng: 150.8671, jobType: 'termite',
       clientPhone: '0412 334 561', clientEmail: 'j.hartley@example.com',
       dayOffset: -6, hour: 8, mins: 90, status: 'completed', report: 'termiteClean',
       invoice: 'sent', dueOffset: 359,
     },
     {
-      key: 'okafor', name: 'Okafor Townhouse', address: '7 Banksia Crescent, Leumeah NSW 2560',
+      key: 'okafor', name: 'Ada Okafor', address: '7 Banksia Crescent, Leumeah NSW 2560',
       lat: -34.0533, lng: 150.8402, jobType: 'termite',
       clientPhone: '0433 887 210', clientEmail: 'a.okafor@example.com',
       dayOffset: -4, hour: 9, mins: 120, status: 'completed', report: 'termiteActive',
@@ -265,34 +268,34 @@
     },
     // Drafted but not signed off — shows the mid-flow review state.
     {
-      key: 'whitmore', name: 'Whitmore Cottage', address: '9 Kendall Place, Glen Alpine NSW 2560',
+      key: 'whitmore', name: 'Sarah Whitmore', address: '9 Kendall Place, Glen Alpine NSW 2560',
       lat: -34.0873, lng: 150.7794, jobType: 'termite',
       clientPhone: '0400 552 913', clientEmail: 's.whitmore@example.com',
       dayOffset: 0, hour: 8, mins: 90, status: 'review', report: 'termiteDraft',
     },
     // Overdue and upcoming re-inspections, for the Due filter.
     {
-      key: 'delaney', name: 'Delaney Property', address: '5 Rosewood Avenue, Ambarvale NSW 2560',
+      key: 'delaney', name: 'Mark Delaney', address: '5 Rosewood Avenue, Ambarvale NSW 2560',
       lat: -34.0891, lng: 150.8006, jobType: 'termite',
       clientPhone: '0421 668 034', clientEmail: 'm.delaney@example.com',
       // Last visited a year before it fell due (v179): it said "overdue 9d" over "last done today".
       unbooked: true, status: 'completed', report: 'termiteClean', dueOffset: -9, dayOffset: -374, hour: 9, mins: 90, invoice: 'paid',
     },
     {
-      key: 'harrington', name: 'Harrington Duplex', address: '22 Fitzgibbon Lane, Woodbine NSW 2560',
+      key: 'harrington', name: 'Paul Harrington', address: '22 Fitzgibbon Lane, Woodbine NSW 2560',
       lat: -34.0796, lng: 150.8177, jobType: 'termite',
       clientPhone: '0407 119 425', clientEmail: 'p.harrington@example.com',
       unbooked: true, status: 'completed', report: 'termiteClean', dueOffset: 11, dayOffset: -354, hour: 10, mins: 90, invoice: 'paid',
     },
     // The week ahead, so the scheduler and calendar aren't empty.
     {
-      key: 'nasser', name: 'Nasser Family Home', address: '3 Sturt Close, Bradbury NSW 2560',
+      key: 'nasser', sub: true, name: 'Rania Nasser', address: '3 Sturt Close, Bradbury NSW 2560',
       lat: -34.0846, lng: 150.8181, jobType: 'pest_treatment',
       clientPhone: '0438 902 776', clientEmail: 'r.nasser@example.com',
       dayOffset: 1, hour: 9, mins: 60,
     },
     {
-      key: 'kellerman', name: 'Kellerman Residence', address: '41 Airds Road, Minto NSW 2566',
+      key: 'kellerman', sub: true, name: 'David Kellerman', address: '41 Airds Road, Minto NSW 2566',
       lat: -34.0332, lng: 150.8489, jobType: 'termite',
       clientPhone: '0410 776 220', clientEmail: 'd.kellerman@example.com',
       dayOffset: 1, hour: 11, mins: 90,
@@ -577,7 +580,27 @@
         weather: 'Windy, 24°C, wind 21 km/h W',
         occupierDetails: 'Warehouse operating; forklift traffic controlled by site supervisor during application.',
       }));
+      // v198: the 14 stations the notes describe, recorded, so the demo's
+      // Station register has a property to show (it was empty).
+      const where = ['North fence', 'North fence', 'Bin compound', 'Bin compound', 'Loading dock', 'Loading dock', 'South fence', 'South fence',
+        'Racking row 1', 'Racking row 2', 'Racking row 3', 'Racking row 4', 'Racking row 5', 'Racking row 6'];
+      const states = ['Untouched', 'Bait partly taken', 'Untouched', 'Droppings present', 'Untouched', 'Bait fully taken', 'Untouched', 'Untouched',
+        'Bait partly taken', 'Untouched', 'Droppings present', 'Untouched', 'Untouched', 'Bait partly taken'];
+      s.rodentStations = Object.assign(s.rodentStations || {}, {
+        stationRecords: where.map((loc, i) => ({
+          id: `demo-stn-row-${i + 1}`,
+          assetId: `demo-stn-${i + 1}`,
+          stationNumber: String(i + 1),
+          location: `${i < 8 ? 'External' : 'Internal'}: ${loc}`,
+          status: states[i],
+          action: states[i] === 'Untouched' ? 'Nothing required' : 'Bait replenished',
+          note: '',
+        })),
+        stationsSecured: 'Yes',
+        rodentPressure: 'High',
+      });
       Object.assign(s.pestIdentification, {
+        rodentStationsInUse: 'Yes — installed this visit',
         pestPhotos: media.pestPhotos,
         targetPests: ['Rodents (Rats/Mice)', 'Cockroaches'],
         pestEvidence: 'Rodent droppings along the northern racking run and gnaw damage to two pallet wraps. No live sightings. Evidence consistent with roof rat activity.',
@@ -748,7 +771,7 @@
   }
 
   async function seedIfEmpty() {
-    const existing = await DB.getJobs();
+    const existing = await (DB.__allJobs ? DB.__allJobs() : DB.getJobs());
     if (existing.length) return;
 
     let invoiceIndex = 0;
@@ -766,6 +789,10 @@
       });
 
       const changes = {};
+      // v198: two sample jobs belong to the sample subcontractor, so the
+      // demo shows both sides: the business sees them labelled as theirs,
+      // and the subcontractor view (&as=sub) shows only these.
+      if (spec.sub) changes.assignedTo = DEMO_SUB_EMAIL;
       if (spec.status && spec.status !== 'new') changes.status = spec.status;
       if (typeof spec.dueOffset === 'number') changes.nextDueAt = atLocal(spec.dueOffset, 9);
       if (spec.status && (!spec.unbooked || typeof spec.dayOffset === 'number')) {
@@ -852,7 +879,7 @@
         { title: 'Reset demo', okLabel: 'Reset' })) return;
       if (DB.clearDemoData) await DB.clearDemoData();
       else {
-        for (const j of await DB.getJobs()) await DB.deleteJob(j.id);
+        for (const j of await (DB.__allJobs ? DB.__allJobs() : DB.getJobs())) await DB.deleteJob(j.id);
         for (const inv of await DB.getAllInvoices()) await DB.deleteInvoice(inv.id);
       }
       location.reload();

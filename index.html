@@ -109,7 +109,7 @@
         <button type="button" class="job-type-chip" data-job-type="termite" data-doc-type="termite_monitoring">📍 Monitoring Station Visit</button>
         <button type="button" class="job-type-chip" data-job-type="pest_treatment" data-doc-type="general_pest">🧪 General Pest Treatment</button>
       </div>
-      <input id="job-name" type="text" maxlength="120" autocapitalize="words" placeholder="Client / site name" autocomplete="off" />
+      <input id="job-name" type="text" maxlength="120" autocapitalize="words" placeholder="Client name (person or business)" aria-label="Client name: who the report and invoice are for" autocomplete="off" />
       <div class="address-field">
         <input id="job-address" type="text" maxlength="200" placeholder="Property address (optional)" autocomplete="off" />
         <ul id="job-address-suggestions" class="address-suggestions hidden"></ul>
@@ -415,7 +415,7 @@
     </div>
   </header>
   <main class="content">
-    <p class="empty-hint referrals-rule">$50 off their next service for every person a client refers, once that person has paid for their first job.</p>
+    <p id="referrals-rule" class="empty-hint referrals-rule"><span id="referrals-rule-amount">$50</span> off their next service for every person a client refers, once that person has paid for their first job.</p>
     <div id="referrals-summary" class="referrals-summary"></div>
     <div id="referral-form" class="card referral-form hidden">
       <label class="field-label" for="referral-referrer">Who made the referral</label>
@@ -786,9 +786,9 @@
       <h1>Diary</h1>
       <span id="scheduler-month-label" class="subtitle"></span>
     </div>
-    <button id="reminders-open" class="icon-btn" aria-label="Tomorrow's reminders" title="Tomorrow's reminders">🔔</button>
-    <button id="calendar-feed-open" class="icon-btn" aria-label="Calendar feed" title="Subscribe from another calendar">🔗</button>
-    <button id="agent-open" class="icon-btn" aria-label="Booking assistant" title="Booking assistant">💬</button>
+    <button id="reminders-open" class="icon-btn labelled" aria-label="Tomorrow's reminders" title="Tomorrow's reminders"><span aria-hidden="true">🔔</span><span class="icon-label" aria-hidden="true">Reminders</span></button>
+    <button id="calendar-feed-open" class="icon-btn labelled" aria-label="Calendar feed" title="Subscribe from another calendar"><span aria-hidden="true">🔗</span><span class="icon-label" aria-hidden="true">Calendar</span></button>
+    <button id="agent-open" class="icon-btn labelled" aria-label="Booking assistant" title="Booking assistant"><span aria-hidden="true">💬</span><span class="icon-label" aria-hidden="true">Assistant</span></button>
   </header>
 
   <!-- Tomorrow's reminders. Checking what a client is about to be sent used
@@ -1053,6 +1053,7 @@
 <script src="geo.js"></script>
 <script src="ai.js"></script>
 <script src="email.js"></script>
+<script src="demo-send.js"></script>
 <script src="comms.js"></script>
 <script src="booking-notice.js"></script>
 <script src="booking-edit.js"></script>

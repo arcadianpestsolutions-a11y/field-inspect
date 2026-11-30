@@ -1,0 +1,55 @@
+v198: fix everything the ten-user walkthrough found
+
+Tal: "fix them all", after a run of the demo by ten kinds of user.
+
+Could put wrong information in front of a client:
+- Walk-through: "Rest are OK" sits in the sticky bar right under an open
+  Issue box; a tap meant for a "What is it?" chip marked every other item OK
+  and lost the tick. The open box now scrolls clear of the bar, the list has
+  room above it, and a sweep shows "N marked OK. Undo" (Undo restores the
+  issue box with what was in it). After a sweep, anything left (the meter
+  box) is scrolled into view so a grey Next always has its reason on screen.
+- Client summary (new layout, not live yet): "Areas we could not inspect"
+  listed only hindered areas, so a sealed roof void was missing from the
+  line a client reads first. It now names the roof void / subfloor from the
+  restricted-access lines (or "areas with restricted access").
+- Sign dialog lists answers that contradict each other (treatment
+  recommended vs system adequate; activity found vs susceptibility Low; live
+  termites vs no treatment) above the tick. Never blocks: same one dialog.
+- "Client / site name" is now "Client name (person or business)"; the demo's
+  residential clients are people, not property nicknames.
+
+Demo dead ends:
+- Send Report and Email invoice show the email the client would get
+  (demo-send.js, the shared email frame, the real email's words).
+- Client link opens a sample of the client page (portal.html?demo=1) in the
+  business's name and colour.
+- The booking assistant answers "what does X look like" and "when am I free"
+  from the sample diary, and says it does not book by message.
+- Station register has 14 sample stations; the subcontractor view (&as=sub)
+  shows only the two jobs assigned to the sample subcontractor; address
+  suggestions say they are the sample jobs' addresses.
+
+Frustrations:
+- Question pages: only a real answer looks chosen; Next when one is chosen.
+- "A photo is required" goes once there is a photo.
+- Signed report: "Send the report to the client" at the top; the progress
+  label says "5 of 11 sections"; preview buttons say the new layout is not
+  sent to clients yet.
+- Diary icons have words. A kept signature is opt-in (shared phones).
+- Referral reward is the business's own (migration 053, applied;
+  Settings > Referral reward; referrals keep the amount they were recorded
+  with; the client page assistant quotes it). portal-chat deployed (v10).
+- An expired or revoked client link names the business and its phone
+  (client-portal v18); a made-up link still gets the bare refusal.
+- Xero button hidden for a business without Xero. Plain-words help under
+  Standard-worded questions (form-render field.help). "property?." fixed.
+  "Confirm: none found" says what it recorded. One-at-a-time says how many
+  were skipped. A blocked roof void/subfloor pre-answers "high risk areas".
+  A ready comment for a roof void not entered. The client can read the
+  terms beside the signature pad. A job made from an enquiry opens on its
+  booking.
+
+Tests: seven new "Ten users" tests; three updated for deliberate changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

@@ -35,6 +35,9 @@
     // Empty means Scope's own green. colourSupported: whether the server
     // has the column, as above.
     colourSupported: false, brandColour: '',
+    // The referral reward in cents (v198, migration 053). $50 until the
+    // business chooses. referralSupported: whether the server has the column.
+    referralSupported: false, referralCreditCents: 5000,
     // Which optional parts of Scope the business has switched off (v174,
     // migration 049, parts.js). partsSupported: whether the server has the
     // column, as above. Empty means everything is on.
@@ -73,7 +76,7 @@
     email: 'office@samplepest.example', address: '1 Example Street, Sampleton NSW 2000', website: '',
     // The demo shows the logo and brand colour settings too (v196): a change
     // there lasts the session (save, above) and never reaches a real row.
-    logoSupported: true, colourSupported: true,
+    logoSupported: true, colourSupported: true, referralSupported: true,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -87,6 +90,9 @@
   // still reads properly with no signal.
   let roster = window.IS_DEMO ? {} : read(ROSTER_KEY, {});
   let subs = [];
+  // v198: the demo's sample subcontractor, so the business's view labels
+  // the two sample jobs assigned to them (demo.js) as a subcontractor's.
+  if (window.IS_DEMO) subs = [{ email: 'jordan@leepest.example', name: 'Jordan Lee', businessName: 'Lee Pest Services' }];
   if (!window.IS_DEMO) {
     try { const raw = JSON.parse(localStorage.getItem(SUBS_KEY) || '[]'); if (Array.isArray(raw)) subs = raw; } catch (e) { /* none cached */ }
   }
@@ -122,6 +128,8 @@
     brand: () => (window.Brand ? window.Brand.brandFrom(org.brandColour) : { colour: '#0a6b37', ink: '#ffffff', text: '#0a6b37', chosen: false }),
     // The same as CSS custom properties, for a document root's style="".
     brandVars: () => (window.Brand ? window.Brand.cssVars(org.brandColour) : ''),
+    // The referral reward in cents (v198): $50 until the business sets one.
+    referralCreditCents: () => (Number.isInteger(org.referralCreditCents) && org.referralCreditCents >= 0 ? org.referralCreditCents : 5000),
 
     // Approved subcontractors of this business (empty for a subcontractor's
     // own login, which cannot see the list).
@@ -217,6 +225,8 @@
             logoDataUrl: orgRow.logo_data_url || '',
             colourSupported: Object.prototype.hasOwnProperty.call(orgRow, 'brand_colour'),
             brandColour: (window.Brand ? window.Brand.normalise(orgRow.brand_colour) : String(orgRow.brand_colour || '')),
+            referralSupported: Object.prototype.hasOwnProperty.call(orgRow, 'referral_credit_cents'),
+            referralCreditCents: Number.isInteger(orgRow.referral_credit_cents) ? orgRow.referral_credit_cents : 5000,
             partsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'parts_off'),
             partsOff: Array.isArray(orgRow.parts_off) ? orgRow.parts_off.filter((x) => typeof x === 'string') : [],
           };
@@ -329,6 +339,10 @@
       }
       if (org.colourSupported && 'brandColour' in changes) {
         row.brand_colour = window.Brand ? window.Brand.normalise(changes.brandColour) : String(changes.brandColour || '');
+      }
+      if (org.referralSupported && 'referralCreditCents' in changes) {
+        const c = Math.round(Number(changes.referralCreditCents));
+        row.referral_credit_cents = Number.isFinite(c) ? Math.max(0, Math.min(100000, c)) : 5000;
       }
       if (org.partsSupported && 'partsOff' in changes) {
         row.parts_off = Array.isArray(changes.partsOff) ? changes.partsOff.filter((x) => typeof x === 'string').slice(0, 40) : [];

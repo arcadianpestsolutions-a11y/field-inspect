@@ -321,6 +321,50 @@
     book_job: 'Proposing a booking…',
   };
 
+  // ---------- the demo's answers (v198) ----------
+  const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  function demoDay(text, now) {
+    const t = String(text || '').toLowerCase();
+    const d = new Date(now || Date.now());
+    d.setHours(0, 0, 0, 0);
+    if (/\btomorrow\b/.test(t)) { d.setDate(d.getDate() + 1); return d; }
+    if (/\btoday\b/.test(t)) return d;
+    const named = WEEKDAYS.findIndex((w) => new RegExp(`\\b${w}\\b`).test(t));
+    if (named !== -1) {
+      let ahead = (named - d.getDay() + 7) % 7;
+      if (/\bnext week\b/.test(t)) ahead += 7;
+      d.setDate(d.getDate() + ahead);
+    } else if (/\bnext week\b/.test(t)) {
+      d.setDate(d.getDate() + ((8 - d.getDay()) % 7 || 7));
+    }
+    return d;
+  }
+  async function demoAnswer(text) {
+    const t = String(text || '').toLowerCase();
+    const day = demoDay(t);
+    const date = toLocalDate(day);
+    const label = day.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' });
+    const lead = 'Demo: answered from the sample diary.\n';
+    if (/\bbook\b/.test(t)) {
+      return lead + 'Here the assistant can show a day and find free times, but it does not book by message. Tap a free slot in the diary to book, or sign in to Scope for the full assistant.';
+    }
+    if (/\b(free|available|gap|fit|room|space)\b/.test(t)) {
+      const m = /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/.exec(t);
+      const mins = m ? Math.round(parseFloat(m[1]) * 60) : 60;
+      const r = await toolFindFreeSlots({ date, durationMins: mins });
+      if (r.error) return lead + r.error;
+      if (r.dayIsPast) return lead + `${label} has already been.`;
+      const len = mins % 60 ? `${mins} minute` : `${mins / 60} hour`;
+      return lead + (r.freeStartTimes.length
+        ? `${label}: a ${len} job fits at ${r.freeStartTimes.slice(0, 8).join(', ')}.`
+        : `${label} has no room for a ${len} job.`);
+    }
+    const s = await toolGetSchedule({ fromDate: date, toDate: date });
+    if (!s.bookings.length) return lead + `${label}: nothing booked.`;
+    return lead + `${label}: ${s.bookings.length} job${s.bookings.length === 1 ? '' : 's'}.\n`
+      + s.bookings.map((b) => `${b.time} ${b.name} (${b.durationMins} min)${b.address ? `, ${b.address}` : ''}`).join('\n');
+  }
+
   async function send() {
     const text = inputEl.value.trim();
     if (!text || busy) return;
@@ -333,6 +377,17 @@
     let status = addThinking('Thinking…');
 
     try {
+      // v198: the demo has no account to call the assistant with, so it used
+      // to answer every question with "Sign in". It now answers the two
+      // everyday questions from the sample diary, with the same tools the
+      // real assistant uses, and says what it cannot do here.
+      if (window.IS_DEMO) {
+        const answer = await demoAnswer(text);
+        if (status) status.remove();
+        status = null;
+        addBubble('assistant', answer);
+        return;
+      }
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         const reply = await callAgent(history);
         const blocks = reply.content || [];
@@ -393,5 +448,7 @@
   window.ScheduleAgent = {
     open: () => openBtn.click(),
     reset: () => { history = []; logEl.innerHTML = ''; },
+    demoDay,
+    demoAnswer,
   };
 })();

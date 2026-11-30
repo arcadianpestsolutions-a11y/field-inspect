@@ -262,14 +262,14 @@ const REPORT_SCHEMA = [
       { id: 'roofVoidObstructions', label: 'Roof Void Obstructions', type: 'multiselect', options: ['Insulation', 'Sarking', 'Low Clearance', 'Air conditioning ducting', 'Stored articles', 'Low clearance at the outside edges', 'Height restrictions', 'No manhole / access blocked', 'Skillion roof (no void)'], showIf: { field: 'hinderedObstructions', equals: 'Yes' }, aiFillable: true },
       { id: 'otherHinderedDetails', label: 'Other hindered area details', type: 'textarea', showIf: { field: 'hinderedObstructions', equals: 'Yes' }, aiFillable: true },
       { id: 'obstructionPhotos', label: 'Obstruction Photos', type: 'photos', photoRequired: { anyTicked: ['exteriorObstructions', 'subfloorObstructions', 'roofVoidObstructions'] }, showIf: { field: 'hinderedObstructions', equals: 'Yes' }, aiFillable: true },
-      { id: 'restrictedAccess', label: 'Were there any normally accessible areas that had restricted access?', type: 'yesno', required: true, aiFillable: true },
+      { id: 'restrictedAccess', help: "In plain words: was anywhere you would normally get into blocked or unsafe on the day? For example a roof manhole sealed shut, or a subfloor too low to enter.", label: 'Were there any normally accessible areas that had restricted access?', type: 'yesno', required: true, aiFillable: true },
       // Label widened in v9 (id unchanged, so saved answers keep their place):
       // AS 3660.2 cl 3.3.2.2 requires recommendations for gaining access
       // wherever safe access was not available, not just a description.
       { id: 'restrictedAccessDetails', label: 'Restricted access: details & recommendations for gaining access', type: 'textarea', required: true, showIf: { field: 'restrictedAccess', equals: 'Yes' }, aiFillable: true },
-      { id: 'highRiskAreas', label: 'Were there any High Risk Area(s) to which access should be gained or fully gained?', type: 'yesno', required: true, aiFillable: true },
+      { id: 'highRiskAreas', help: "In plain words: is there somewhere termites are likely that you could not see properly, and that should be opened up or reached next time? A roof void you could not enter usually is.", label: 'Were there any High Risk Area(s) to which access should be gained or fully gained?', type: 'yesno', required: true, aiFillable: true },
       { id: 'highRiskDetails', label: 'High risk areas: details & recommendations', type: 'textarea', showIf: { field: 'highRiskAreas', equals: 'Yes' }, aiFillable: true },
-      { id: 'invasiveRecommended', label: 'Is an Invasive Inspection recommended to this property?', type: 'yesno', required: true, aiFillable: true },
+      { id: 'invasiveRecommended', help: "In plain words: should someone cut, drill or lift something (a wall lining, floorboards, skirting) to look for hidden termites or damage? Usually yes when you found damage you could not see the end of.", label: 'Is an Invasive Inspection recommended to this property?', type: 'yesno', required: true, aiFillable: true },
       { id: 'invasiveComments', label: 'Invasive Inspection Comments', type: 'textarea', showIf: { field: 'invasiveRecommended', equals: 'Yes' }, aiFillable: true },
       // v9, AS 3660.2 cl 3.3.2.2 (e)(v): invasive work damages linings, so the
       // owner's permission SHALL be obtained BEFORE it starts. Recorded here
@@ -415,7 +415,7 @@ const REPORT_SCHEMA = [
       { id: 'majorSafetyHazardDetails', label: 'Details & location of the safety hazard (must be rectified by a licensed builder)', type: 'textarea', showIf: { field: 'majorSafetyHazard', equals: 'Yes' }, aiFillable: true },
       { id: 'otherTimberPestsObserved', label: 'Evidence of other timber pests observed (e.g. drywood termites) — outside the scope of this Standard but noted as a duty to warn', type: 'textarea', aiFillable: true },
       { id: 'reinspectionInterval', label: 'A full inspection and written report should be conducted at this property every', type: 'select', options: ['3 months', '6 months', '12 months'], default: '12 months' },
-      { id: 'susceptibility', label: 'In our opinion, the susceptibility of this property to termites is considered to be', type: 'select', required: true, options: ['LOW', 'MODERATE', 'HIGH'], aiFillable: true, confirmBeforeUse: true, askWith: ['reinspectionInterval'] },
+      { id: 'susceptibility', help: "In plain words: how likely is this property to be attacked by termites? Think about activity found nearby, moisture, timber against the ground, and gaps in protection. Termite activity found usually means not Low.", label: 'In our opinion, the susceptibility of this property to termites is considered to be', type: 'select', required: true, options: ['LOW', 'MODERATE', 'HIGH'], aiFillable: true, confirmBeforeUse: true, askWith: ['reinspectionInterval'] },
     ],
   },
   {

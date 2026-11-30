@@ -13224,7 +13224,9 @@
     finalizeBtn.parentElement.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
     const said = doc.getElementById('toast').textContent;
     if (!/walk-through/.test(said)) assert(said.includes(`: ${left} question`), `Sign quotes the same count (${left}): ${said}`);
-    assertEqual(doc.getElementById('report-progress-pct').textContent, `${Math.round((greens / items) * 100)}%`, 'the percentage matches the ticks on the list');
+    // v198: the label says sections, so it cannot read as contradicting the
+    // question count above it.
+    assertEqual(doc.getElementById('report-progress-pct').textContent, `${greens} of ${items} sections`, 'the label counts the ticks on the list, as sections');
     assertEqual(doc.getElementById('report-progress-fill').style.width, `${Math.round((greens / items) * 100)}%`, 'and the bar');
     const next = doc.getElementById('report-next-btn');
     assert(!next.classList.contains('hidden') && next.textContent === 'Answer them one at a time', `one button asks them: ${next.textContent}`);
@@ -13238,7 +13240,7 @@
     await win.DB.deleteJob(job.id);
   });
 
-  test('Report: a finalized report shows that, with no "continue" button', async () => {
+  test('Report: a finalized report shows that, and its button sends rather than continues', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const job = await win.DB.addJob({ name: 'Finalized Progress Job', jobType: 'termite' });
@@ -13249,7 +13251,10 @@
     await win.DB.saveReport({ jobId: job.id, sections: {}, documentType: 'timber_pest_inspection', finalizedAt: Date.now() });
     await win.ReportUI.openReview(job.id);
     await waitFor(() => /^✓ Signed and finalized \d/.test(doc.getElementById('report-progress-text').textContent), 'it says finalized');
-    assert(doc.getElementById('report-next-btn').classList.contains('hidden'), 'nothing left to continue');
+    // v198: what comes next is at the top: Send was below all eleven sections.
+    const next = doc.getElementById('report-next-btn');
+    assert(!next.classList.contains('hidden') && /Send the report to the client/.test(next.textContent), `the button sends the report: ${next.textContent}`);
+    assert(!/Continue|Answer/.test(next.textContent), 'nothing left to continue');
     win.hideAllAppViews();
     await win.DB.deleteJob(job.id);
   });
@@ -15799,7 +15804,8 @@
     // A signature already on the report is not this person's to keep.
     openReportSection(doc, 'Inspector Details');
     await waitFor(() => editorOpen(doc) && doc.querySelector('.keep-signature input'), 'the offer to keep a signature is there');
-    assert(doc.querySelector('.keep-signature input').checked, 'ticked, and said in words beside the pad');
+    // v198: not ticked until the technician ticks it (a shared phone).
+    assert(!doc.querySelector('.keep-signature input').checked, 'offered in words beside the pad, and not ticked for them');
     assert(!doc.querySelector('.saved-signature-use'), 'with nothing kept there is no "Sign as"');
     doc.getElementById('section-save-btn').click();
     await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved without signing');
@@ -15809,6 +15815,8 @@
     openReportSection(doc, 'Inspector Details');
     await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields canvas'), 'the pad');
     signPad(win, doc.querySelector('#report-section-fields canvas'));
+    doc.querySelector('.keep-signature input').click();
+    assert(doc.querySelector('.keep-signature input').checked, 'ticked by the technician');
     doc.getElementById('section-save-btn').click();
     await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
     const signed = (await win.DB.getReport(job.id)).sections.inspector.inspectorSignature;
@@ -17366,6 +17374,196 @@
     assert(sw.includes("'./subcontractor.js'") && sw.includes("'./subcontractors-ui.js'"), 'both new files are cached for a start with no signal');
   });
 
+  // ---------- Ten-user walkthrough fixes (v198) ----------
+  // Each of these is something a run of the demo by ten kinds of user found:
+  // a tap that quietly changed a report, a line a client reads that left
+  // something out, or a screen that dead-ended.
+
+  test('Ten users: "Rest are OK" can be undone, brings what it left into view, and a question shows only a real answer as chosen', () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const box = doc.createElement('div');
+    doc.body.appendChild(box);
+    const jobId = 'undo-test-' + Date.now();
+    let saved = null;
+    const walk = win.PhotoWalk.mount({
+      container: box, jobId, items, done: () => new Set(), setZone: () => {},
+      saveNotes: async () => true, saveAnswer: async () => true, saveResults: (st) => { saved = st; },
+    });
+    const row = (id) => box.querySelector(`.walk-check[data-item="${id}"]`);
+    try {
+      walk.start();
+      // The mis-tap: an Issue open, kind not yet ticked, and the bar below it tapped.
+      row('trees').querySelector('[data-result="issue"]').click();
+      box.querySelector('[data-action="all-ok"]').click();
+      assertEqual(saved.results.hotWater.r, 'ok', 'the sweep ticked what was left');
+      const undo = box.querySelector('[data-action="undo-sweep"]');
+      assert(undo && /marked OK/.test(box.querySelector('.walk-undo').textContent), 'it says what it did, with a way back');
+      undo.click();
+      assert(!saved.results.hotWater, 'Undo takes the sweep back out of the report');
+      assertEqual(saved.results.trees.r, 'issue', 'and leaves the issue that was there');
+      assert(box.querySelector('.walk-issue') && box.querySelector('[data-kind]'), 'with its box open again, to tick what kind');
+      assert(!box.querySelector('[data-action="undo-sweep"]'), 'and the Undo is gone once used');
+      box.querySelector('[data-action="close-issue"]').click();
+      box.querySelector('[data-action="all-ok"]').click();
+      row('hotWater').querySelector('[data-result="issue"]').click();
+      assert(!box.querySelector('[data-action="undo-sweep"]'), 'answering anything else ends the chance to undo');
+      const css = Array.from(doc.styleSheets).map((s) => { try { return Array.from(s.cssRules).map((r) => r.cssText).join('\n'); } catch (e) { return ''; } }).join('\n');
+      assert(/\.walk-checks \{[^}]*padding-bottom: 18px/.test(css), 'the list keeps room above the sticky bar');
+
+      // A question page: nothing drawn as chosen until it is.
+      Array.from(box.querySelectorAll('.walk-area')).find((b) => /Subfloor/.test(b.textContent)).click();
+      const choices = Array.from(box.querySelectorAll('[data-answer]'));
+      assert(choices.length >= 3, 'the subfloor question');
+      assert(choices.every((b) => !b.classList.contains('walk-primary') && !b.classList.contains('chosen')), 'no answer looks chosen before one is');
+      assert(!box.querySelector('[data-action="keep-answer"]'), 'and there is no Next to wait on');
+    } finally {
+      walk.destroy();
+      box.remove();
+      try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+    }
+  });
+
+  test('Ten users: the client summary names a roof void that could not be entered', () => {
+    const R = frame.contentWindow.ReportClient;
+    const report = { jobId: 'x', documentType: 'timber_pest_inspection', auditLog: [], sections: {
+      access: { hinderedObstructions: 'Yes', hinderedAreas: ['The Interior'], restrictedAccess: 'Yes',
+        restrictedAccessDetails: 'Roof void: could not be accessed at the time of inspection. Provide safe access (a manhole, or clear what blocks the way in) so it can be inspected.' },
+    } };
+    const line = R.glance(report).find((g) => g.id === 'access');
+    assert(line && /the interior and the roof void/.test(line.text), `the roof void is in the line a client reads first: ${line && line.text}`);
+    const typed = { ...report, sections: { access: { hinderedObstructions: 'No', restrictedAccess: 'Yes', restrictedAccessDetails: 'Garage locked.' } } };
+    assert(/areas with restricted access/.test(R.glance(typed).find((g) => g.id === 'access').text), 'a restriction typed by hand still counts');
+    const sub = { ...report, sections: { access: { hinderedObstructions: 'No', restrictedAccess: 'Yes', restrictedAccessDetails: 'Subfloor: could not be accessed at the time of inspection.' } } };
+    assert(/: the subfloor\./.test(R.glance(sub).find((g) => g.id === 'access').text), 'and so does the subfloor');
+  });
+
+  test('Ten users: answers that contradict each other are listed before signing, never blocking it', async () => {
+    const win = frame.contentWindow;
+    const A = win.ReportAssurance;
+    const rep = (findings, extra) => ({ documentType: 'timber_pest_inspection', sections: { findings: { ...findings }, ...(extra || {}) } });
+    const job = { jobType: 'termite' };
+    const clash = A.disagreements(rep({ workingsFound: 'Yes', treatmentRecommended: 'Yes', managementSystemStatus: 'Adequate — no further works proposed', susceptibility: 'LOW' }), job);
+    assertEqual(clash.length, 2, `treatment vs adequate, and damage vs Low: ${clash.join(' | ')}`);
+    assert(A.disagreements(rep({ liveTermitesFound: 'Yes', treatmentRecommended: 'No' }), job).some((s) => /no termite treatment is recommended/.test(s)), 'live termites with no treatment');
+    assertEqual(A.disagreements(rep({ workingsFound: 'Yes', treatmentRecommended: 'Yes', managementSystemStatus: 'None present — management plan proposed', susceptibility: 'HIGH' }), job).length, 0, 'answers that agree say nothing');
+    assertEqual(A.disagreements(rep({ treatmentRecommended: 'Yes', managementSystemStatus: 'Adequate — no further works proposed' }), { jobType: 'pest_treatment' }).length, 0, 'only an inspection is checked');
+    const src = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(src.includes('They seem to disagree') && src.includes('checkFirst + (asSub'), 'they are shown in the same sign dialog, above the tick, so signing is still one dialog');
+  });
+
+  test('Ten users: the demo shows what a client would get instead of dead-ending', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    // The email, in the business's frame, with the real email's words.
+    const panel = await win.DemoSend.reportEmail({ job: { name: 'Sarah Whitmore', clientEmail: 's@example.test' }, title: 'Termite Inspection Report' });
+    try {
+      assert(panel && panel.id === 'demo-send-panel', 'Send opens the sample');
+      assert(/nothing was sent/i.test(panel.textContent), 'and says nothing was sent');
+      const html = panel.querySelector('iframe').getAttribute('srcdoc');
+      assert(/Please find attached your termite inspection report from/.test(html), 'in the words the real email uses');
+      assert(/Hi Sarah Whitmore,/.test(html), 'to the client by name');
+    } finally { panel.remove(); }
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes('Please find attached your ${escapeHtml(reportLabel.toLowerCase())} from ${bizHtml}.') && fn.includes('If you have any questions about this report, please get in touch.'),
+      'the server sends the same words the demo shows');
+    const report = await (await fetch('../report.js', { cache: 'reload' })).text();
+    const invoice = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+    assert(report.includes('window.DemoSend.reportEmail') && invoice.includes('window.DemoSend.invoiceEmail'), 'Send Report and Email invoice both use it in the demo');
+    // The booking assistant answers from the diary.
+    const SA = win.ScheduleAgent;
+    const tue = SA.demoDay('what does Tuesday look like', new Date(2026, 11, 2, 9));
+    assertEqual(tue.getDay(), 2, 'a weekday is the next one of that name');
+    assertEqual(SA.demoDay('Thursday next week', new Date(2026, 11, 1, 9)).getDate(), 10, 'and next week is the week after');
+    assert(/^Demo: answered from the sample diary\./.test(await SA.demoAnswer('book the Nguyen job Tuesday')) && /does not book by message/.test(await SA.demoAnswer('book it')), 'it says what it cannot do in the demo');
+    // The client page has a sample, and the app opens it from Client link.
+    const portal = await (await fetch('../portal.html', { cache: 'reload' })).text();
+    assert(portal.includes("params.get('demo') === '1'") && portal.includes('function renderDemo('), 'the client page has a sample of itself');
+    const link = await (await fetch('../client-link.js', { cache: 'reload' })).text();
+    assert(link.includes('portal.html?') && link.includes("demo: '1'"), 'Client link opens it in the demo');
+  });
+
+  test('Ten users: the client page sample draws, and an old link says who to call', async () => {
+    const f = document.createElement('iframe');
+    f.style.cssText = 'position:fixed;left:-2000px;width:380px;height:800px';
+    f.src = `../portal.html?demo=1&n=${encodeURIComponent('Harbour Pest')}&c=%23c0392b&cb=${Date.now()}`;
+    document.body.appendChild(f);
+    try {
+      await waitFor(() => f.contentDocument && f.contentDocument.getElementById('portal-demo-note'), 'the sample draws', 8000);
+      const d = f.contentDocument;
+      assert(/Harbour Pest/.test(d.body.textContent) && /INV-2026-0001/.test(d.body.textContent), 'in the business’s name, with a sample invoice');
+      assertEqual(f.contentWindow.getComputedStyle(d.documentElement).getPropertyValue('--accent').trim(), '#c0392b', 'and its colour');
+    } finally { f.remove(); }
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/if \(access\.revoked_at \|\| !access\.expires_at \|\| access\.expires_at < Date\.now\(\)\)/.test(fn) && fn.includes('{ ...REFUSAL, business: who }'),
+      'an expired or revoked link that was really issued carries the business name and phone');
+    assert(fn.includes("if (!access) return refuse(json(REFUSAL, 404));"), 'a made-up link still gets the bare refusal');
+  });
+
+  test('Ten users: the referral reward is the business’s own, and a referral keeps what it was promised', async () => {
+    const win = frame.contentWindow;
+    const R = win.Referrals;
+    const realOrg = win.Org;
+    try {
+      win.Org = Object.assign({}, realOrg, { referralCreditCents: () => 3750 });
+      assertEqual(R.amountCents(), 3750, 'the business’s amount');
+      assertEqual(R.dollars(3750), '$37.50', 'said in dollars');
+      assertEqual(R.creditLine({ id: 'r1', amountCents: 5000 }, { gstRegistered: false }).unitAmountCents, -5000, 'a referral recorded at $50 is still $50 off');
+      assertEqual(R.creditLine({ id: 'r2' }, { gstRegistered: false }).unitAmountCents, -3750, 'one with no amount takes the business’s');
+      assertEqual(R.creditLine({ id: 'r1', amountCents: 5000 }).referralAmountCents, 5000, 'and the line keeps its sum for a later GST change');
+      assertEqual(R.label('earned', { amountCents: 3750 }), '$37.50 owed: goes on their next invoice', 'the register says how much');
+      win.Org = Object.assign({}, realOrg, { referralCreditCents: () => 999999 });
+      assertEqual(R.amountCents(), 5000, 'anything out of range falls back to $50');
+    } finally { win.Org = realOrg; }
+    const mig = await (await fetch('../supabase-migration-053-referral-reward.sql', { cache: 'reload' })).text();
+    assert(/add column if not exists referral_credit_cents integer not null default 5000/.test(mig) && /referral_credit_cents >= 0 and referral_credit_cents <= 100000/.test(mig), 'the column, $50 by default, $0 to $1,000');
+    const B = await import(`../supabase/functions/_shared/business.js?cb=${Date.now()}`);
+    assertEqual(B.businessFrom({ name: 'X', referral_credit_cents: 2500 }, {}).referralCreditCents, 2500, 'the server reads it');
+    assertEqual(B.businessFrom({ name: 'X' }, {}).referralCreditCents, 5000, 'and falls back to $50');
+    const C = await import(`../supabase/functions/_shared/portal-chat.js?cb=${Date.now()}`);
+    assert(/\$25\.00 credit on their next service/.test(C.systemPrompt({ business: { name: 'X', referralCreditCents: 2500 }, client: {} })), 'the client page assistant quotes the business’s amount');
+  });
+
+  test('Ten users: smaller fixes are in place', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(idx.includes('placeholder="Client name (person or business)"') && !idx.includes('Client / site name'), 'the new job box asks for the client’s name, not a site name');
+    assert(/class="icon-label"[^>]*>Reminders</.test(idx) && /class="icon-label"[^>]*>Assistant</.test(idx), 'the diary’s icons have words under them');
+    assert(idx.includes('<script src="demo-send.js"></script>') && sw.includes("'./demo-send.js'"), 'the demo’s send sample is loaded and cached');
+    const schema = win.REPORT_SCHEMA.find((s) => s.id === 'access');
+    for (const id of ['highRiskAreas', 'invasiveRecommended', 'restrictedAccess']) {
+      assert(/^In plain words:/.test((schema.fields.find((f) => f.id === id) || {}).help || ''), `${id} has plain words under it`);
+    }
+    const form = await (await fetch('../form-render.js', { cache: 'reload' })).text();
+    assert(form.includes("help.className = 'field-help'"), 'drawn under the label, which is what prints and is unchanged');
+    const T = win.CommentTemplates || null;
+    const tpl = await (await fetch('../comment-templates.js', { cache: 'reload' })).text();
+    assert(tpl.includes("T('Roof void not entered'"), 'a ready comment for a roof void that could not be entered');
+    const report = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(report.includes("tick.checked = false;"), 'a signature is only kept on the phone when the technician ticks it');
+    assert(report.includes('Recorded as not found:'), '"Confirm: none found" says what it recorded');
+    assert(report.includes("/[?!]$/.test(said) ? ' Or tap Skip.'"), 'no full stop after a question mark');
+    assert(report.includes("fieldId: 'highRiskAreas', to: 'Yes'"), 'a roof void or subfloor that could not be entered pre-answers the high risk question');
+    assert(report.includes("show-agreement-terms"), 'the client can read the terms beside the pad');
+    assert(report.includes('wrap.__syncRequired'), 'the photo-required line goes once there is a photo');
+    const inv = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+    assert(inv.includes("xeroBtn.classList.add('hidden')"), 'no Xero button for a business without Xero');
+    const leads = await (await fetch('../leads-ui.js', { cache: 'reload' })).text();
+    assert(leads.includes('window.JobLayout.unfold(job.id)') && typeof win.JobLayout.unfold === 'function', 'a job made from an enquiry opens on its booking');
+    const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+    assert(app.includes('address-suggestion-demo'), 'the demo says its address suggestions are its own sample addresses');
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(/name: 'Sarah Whitmore'/.test(demo) && !/name: 'Whitmore Cottage'/.test(demo), 'the demo’s clients are people, not property nicknames');
+    assert(demo.includes("stationRecords: where.map(") && demo.includes("rodentStationsInUse: 'Yes — installed this visit'"), 'the demo has a station register to show');
+    assert(demo.includes('changes.assignedTo = DEMO_SUB_EMAIL') && demo.includes('DB.__allJobs ? DB.__allJobs() : DB.getJobs()'), 'two sample jobs are the subcontractor’s, and seeding sees every job');
+    const sub = await (await fetch('../subcontractor.js', { cache: 'reload' })).text();
+    assert(sub.includes('window.DB.__subFiltered = true'), 'the subcontractor demo shows only their jobs');
+    void T; void doc;
+  });
+
   // ---------- Partner business (partners-ui.js, migration 052, v197) ----------
   // Stage 1 of the shared pool: two businesses pair only when both owners
   // agree. The code is the one secret, so the app and the database must read
@@ -17627,7 +17825,7 @@
       await win.ReportUI.openReview(job.id);
       await waitFor(() => doc.getElementById('client-preview-btn'), 'the preview button is on the inspection report');
       assert(doc.getElementById('report-export-btn'), 'and the current export is still there');
-      assert(/new client layout/i.test(doc.getElementById('client-preview-btn').textContent), 'it says what it is');
+      assert(/new report layout \(not sent to clients yet\)/i.test(doc.getElementById('client-preview-btn').textContent), 'it says what it is, and that clients do not get it yet');
       await win.ReportUI.openReview(pest.id);
       await wait(400);
       assert(!doc.getElementById('client-preview-btn'), 'a treatment record does not offer it yet');

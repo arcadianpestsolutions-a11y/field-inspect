@@ -139,8 +139,42 @@
     return { until, chemical: false, grace };
   }
 
+  // Answers that contradict each other (v198, ten-user walkthrough). A
+  // report was signable that recommended a treatment while saying the
+  // termite protection was adequate with no further works, and rated the
+  // risk Low with moderate damage logged. Each is a judgement the
+  // technician may stand by, so this never blocks: the lines are shown in
+  // the sign dialog, to be checked before the tick. Technician-facing only.
+  function disagreements(report, job) {
+    if (!isInspection(report, job)) return [];
+    const s = (report && report.sections) || {};
+    const val = (id) => {
+      for (const sec of Object.values(s)) if (sec && typeof sec === 'object' && id in sec) return sec[id];
+      return undefined;
+    };
+    const out = [];
+    const treat = val('treatmentRecommended');
+    const status = str(val('managementSystemStatus'));
+    const live = val('liveTermitesFound');
+    const damage = val('workingsFound');
+    const risk = str(val('susceptibility')).toUpperCase();
+    if (treat === 'Yes' && /^Adequate/.test(status)) {
+      out.push('A termite treatment is recommended, but the termite management system is marked adequate with no further works proposed.');
+    }
+    if (live === 'Yes' && treat === 'No') {
+      out.push('Live termites were found, but no termite treatment is recommended.');
+    }
+    if ((live === 'Yes' || damage === 'Yes') && risk === 'LOW') {
+      out.push(`${live === 'Yes' ? 'Live termites were' : 'Termite workings or damage was'} found, but the susceptibility to termites is marked Low.`);
+    }
+    if (live === 'Yes' && /^Adequate/.test(status)) {
+      out.push('Live termites were found, but the termite management system is marked adequate.');
+    }
+    return out;
+  }
+
   window.ReportAssurance = {
     limitationsNotice, aiAssisted, aiDisclosure, signOffStatement, isInspection, LIMITS_GENERAL,
-    retention, KEEP_YEARS,
+    retention, KEEP_YEARS, disagreements,
   };
 })();

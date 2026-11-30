@@ -313,6 +313,14 @@
     // are in first. One tap marks that item and files the photo(s) under it,
     // so finding something at the back never means walking the list first.
     let picking = false;
+    // v198 (ten-user walkthrough): "Rest are OK" sits in the sticky bar right
+    // under an open Issue box, and a tap meant for a "What is it?" chip landed
+    // on it, marking every other item OK with nothing on screen to say so.
+    // The last sweep is kept so it can be undone, until the next tap.
+    let lastSweep = null;   // { step, ids, reopen, draft }
+    // After a render, what to bring into view: 'issue' (the open Issue box,
+    // clear of the sticky bar) or 'open' (the first row still to answer).
+    let scrollAfter = null;
 
     function say(text) {
       banner = text;
@@ -490,6 +498,7 @@
     function go(i, { quiet } = {}) {
       // Leaving a tick list with an issue box open keeps what was typed in it.
       commitDraft();
+      lastSweep = null;
       index = Math.max(0, Math.min(steps.length - 1, i));
       noteOpenFor = null;
       draft = null;
@@ -663,14 +672,22 @@
         container.appendChild(el('div', 'walk-hint', 'Your answer goes into the report.'));
         const current = state.answers[step.area];
         const choices = el('div', 'walk-choices');
-        step.answers.forEach((a, k) => {
-          const b = btn((current === a.value ? '✓ ' : '') + a.label,
-            (k === 0 ? 'walk-primary' : 'walk-secondary') + (current === a.value ? ' chosen' : ''),
+        // v198: only the chosen answer looks chosen. The first one used to be
+        // drawn in the bright button colour whatever was picked, so it read as
+        // already answered, and with no Next a technician waited for nothing.
+        step.answers.forEach((a) => {
+          const picked = current === a.value;
+          const b = btn((picked ? '✓ ' : '') + a.label, (picked ? 'walk-primary chosen' : 'walk-secondary'),
             (e) => { e.currentTarget.disabled = true; answer(a.value); });
           b.dataset.answer = a.value;
           choices.appendChild(b);
         });
         container.appendChild(choices);
+        if (current != null && current !== '') {
+          const keep = btn('Next ›', 'walk-primary', next);
+          keep.dataset.action = 'keep-answer';
+          actions.appendChild(keep);
+        }
       } else if (step.kind === 'checks') {
         const inside = step.area === 'inside';
         container.appendChild(el('div', 'walk-title', (inside ? 'Inside' : step.areaTitle) + ': tick each one'));
@@ -709,6 +726,8 @@
           row.appendChild(text);
           const open = (r) => {
             commitDraft();
+            lastSweep = null;
+            if (r === 'issue') scrollAfter = 'issue';
             setResult(item.id, r, result && result.r === r ? result.note : '', result && result.r === r ? result.kinds : null);
             const wantsBox = needsPhoto(item, { r }) || (r === 'issue' && item.photoWhen !== 'ok');
             noteOpenFor = wantsBox ? item.id : null;
@@ -816,13 +835,35 @@
         // "Rest are OK" never answers an item whose OK needs a photo (the
         // durable notice): that one is answered on purpose.
         const sweep = unanswered.filter((i) => i.photoWhen !== 'ok');
+        // The sweep just made, with a way back (v198).
+        if (lastSweep && lastSweep.step === index && lastSweep.ids.length) {
+          const undoRow = el('div', 'walk-undo');
+          undoRow.appendChild(el('span', 'walk-undo-text', `✓ ${lastSweep.ids.length} marked OK.`));
+          const undo = btn('Undo', 'walk-undo-btn', () => {
+            const s = lastSweep;
+            lastSweep = null;
+            for (const id of s.ids) delete state.results[id];
+            persist();
+            noteOpenFor = s.reopen;
+            draft = s.draft;
+            if (s.reopen) scrollAfter = 'issue';
+            render();
+          });
+          undo.dataset.action = 'undo-sweep';
+          undoRow.appendChild(undo);
+          container.insertBefore(undoRow, list);
+        }
         if (sweep.length) {
           const all = btn(sweep.length === step.items.length ? 'All OK' : 'Rest are OK', 'walk-secondary', () => {
             commitDraft();
+            lastSweep = { step: index, ids: sweep.map((i) => i.id), reopen: noteOpenFor, draft: draft ? { ...draft, kinds: (draft.kinds || []).slice() } : null };
             for (const i of sweep) setResult(i.id, 'ok');
             noteOpenFor = null;
             draft = null;
             setZone(zoneFor(step));
+            // Anything the sweep could not answer (the meter box) comes into
+            // view, so a grey Next always has its reason on screen.
+            scrollAfter = 'open';
             render();
           });
           all.dataset.action = 'all-ok';
@@ -889,6 +930,35 @@
         }
       }
       container.appendChild(actions);
+      // v198: bring the right thing into view once the screen is drawn.
+      const want = scrollAfter || (noteOpenFor ? 'issue-if-hidden' : null);
+      scrollAfter = null;
+      if (want) bringIntoView(want);
+    }
+
+    // The sticky bar (Back, Rest are OK, Next) covers the bottom of the list,
+    // so "into view" means above it.
+    function bringIntoView(what) {
+      const bar = container.querySelector('.walk-actions');
+      const barTop = bar ? bar.getBoundingClientRect().top : Infinity;
+      let target = null;
+      if (what === 'open') {
+        const step = steps[index];
+        const first = step && step.items ? step.items.find((i) => !state.results[i.id] && !state.skipped.includes(i.id)) : null;
+        target = first ? container.querySelector(`.walk-check[data-item="${first.id}"]`) : null;
+        if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'center' });
+        return;
+      }
+      target = container.querySelector('.walk-issue');
+      if (!target) return;
+      const r = target.getBoundingClientRect();
+      if (what === 'issue-if-hidden' && r.bottom <= barTop - 8) return;
+      // Scroll the walk's own scroller so the box's bottom clears the bar.
+      let scroller = container;
+      while (scroller && scroller !== document.body && !(scroller.scrollHeight > scroller.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(scroller).overflowY))) scroller = scroller.parentElement;
+      if (!scroller || scroller === document.body) { if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' }); return; }
+      const overlap = r.bottom - (barTop - 12);
+      if (overlap > 0) scroller.scrollTop += Math.min(overlap, Math.max(0, r.top - scroller.getBoundingClientRect().top - 8));
     }
 
     function onShow() {

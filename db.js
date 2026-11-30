@@ -971,7 +971,7 @@ const DB = {
       referredJobId: referredJobId || null,
       referredName: referredName || '',
       status: 'pending',
-      amountCents: window.Referrals ? window.Referrals.AMOUNT_CENTS : 5000,
+      amountCents: window.Referrals ? (window.Referrals.amountCents ? window.Referrals.amountCents() : window.Referrals.AMOUNT_CENTS) : 5000,
       earnedAt: null,
       earnedInvoiceId: null,
       creditedInvoiceId: null,

@@ -174,6 +174,7 @@
     // Xero".
     xeroBtn.textContent = 'Send to Xero as draft';
     xeroBtn.disabled = false;
+    xeroBtn.classList.remove('hidden');
 
     // Whether this invoice reached Xero is a fact about the invoice, not about
     // this device — so it's reported before anything is asked of the local
@@ -187,8 +188,11 @@
       return;
     }
     if (!window.Xero) {
-      xeroStateEl.innerHTML = '<span class="xero-pill xero-off">Xero not configured</span>';
+      // v198: a business that does not use Xero is not shown a Xero button
+      // it can never use. (Not connected yet still shows, with the way in.)
+      xeroStateEl.innerHTML = '';
       xeroBtn.disabled = true;
+      xeroBtn.classList.add('hidden');
       return;
     }
     xeroBtn.disabled = false;
@@ -455,7 +459,12 @@
     if (window.Referrals) {
       for (const line of current.lineItems) {
         if (!line.referralId) continue;
-        line.unitAmountCents = window.Referrals.creditLine({ id: line.referralId, amountCents: window.Referrals.AMOUNT_CENTS },
+        // v198: the referral's own amount, kept on the line; the business's
+        // current reward only for a line made before that was kept.
+        const cents = Number.isFinite(Number(line.referralAmountCents)) && line.referralAmountCents != null
+          ? Number(line.referralAmountCents)
+          : (window.Referrals.amountCents ? window.Referrals.amountCents() : window.Referrals.AMOUNT_CENTS);
+        line.unitAmountCents = window.Referrals.creditLine({ id: line.referralId, amountCents: cents },
           { gstRegistered: current.gstRegistered }).unitAmountCents;
       }
       renderLines();
@@ -580,6 +589,11 @@
   });
 
   emailBtn.addEventListener('click', async () => {
+    // v198: the demo shows the email the client would get, and sends nothing.
+    if (window.IS_DEMO && window.DemoSend) {
+      try { await window.DemoSend.invoiceEmail({ invoice: current, gstRegistered: current.gstRegistered }); } catch (e) { toast('The sample email could not be shown.'); }
+      return;
+    }
     if (!window.EmailService) { toast('Email sending is not set up.'); return; }
     const to = (current.clientEmail || '').trim();
     if (!to) { toast('Add the client email address first.'); return; }

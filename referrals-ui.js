@@ -70,7 +70,7 @@
     const { newlyEarned } = await evaluate();
     if (newlyEarned.length === 1) {
       const r = newlyEarned[0];
-      toast(`${r.referrerName || 'A client'} earned a $50 referral credit: ${r.referredName || 'the person they referred'} has paid.`);
+      toast(`${r.referrerName || 'A client'} earned a ${R.dollars ? R.dollars(r.amountCents) : '$50'} referral credit: ${r.referredName || 'the person they referred'} has paid.`);
     } else if (newlyEarned.length > 1) {
       toast(`${newlyEarned.length} referral credits earned. They go on each referrer's next invoice.`);
     }
@@ -155,7 +155,7 @@
 
   function rowHtml(r, invoicesById) {
     let detail = R.label(r.status);
-    if (r.status === 'earned') detail = `$${(r.amountCents / 100).toFixed(0)} owed. It goes on ${r.referrerName || 'their'}${r.referrerName ? '’s' : ''} next invoice.`;
+    if (r.status === 'earned') detail = `${R.dollars ? R.dollars(r.amountCents) : money(r.amountCents)} owed. It goes on ${r.referrerName || 'their'}${r.referrerName ? '’s' : ''} next invoice.`;
     if (r.status === 'credited') {
       const inv = invoicesById.get(r.creditedInvoiceId);
       detail = `Credited ${money(r.amountCents)}${inv ? ` on ${inv.number}` : ''}${r.creditedAt ? `, ${fmtDate(r.creditedAt)}` : ''}.`;
@@ -182,10 +182,15 @@
       <div class="referral-stat"><span>${escapeHtml(money(s.creditedCents))}</span>credited so far</div>`;
     const order = { earned: 0, pending: 1, credited: 2, void: 3 };
     const sorted = refs.slice().sort((a, b) => (order[a.status] - order[b.status]) || ((b.createdAt || 0) - (a.createdAt || 0)));
+    // v198: the business's own reward, not a fixed $50.
+    const reward = R.dollars ? R.dollars(R.amountCents()) : '$50';
+    const ruleAmount = document.getElementById('referrals-rule-amount');
+    if (ruleAmount) ruleAmount.textContent = reward;
     listEl.innerHTML = sorted.length
       ? sorted.map((r) => rowHtml(r, invoicesById)).join('')
       : '<li class="empty-hint">No referrals yet. When an enquiry comes in as a referral, choose who referred them, or record one here. '
-        + 'A referral earns the person who made it $50 off their next service once the person they referred has paid.</li>';
+        + `A referral earns the person who made it ${escapeHtml(reward)} off their next service once the person they referred has paid. `
+        + 'Change the amount in Settings.</li>';
     for (const btn of listEl.querySelectorAll('.referral-cancel-btn')) {
       btn.addEventListener('click', () => voidReferral(btn.closest('.referral-row').dataset.id));
     }

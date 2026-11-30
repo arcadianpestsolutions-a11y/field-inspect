@@ -829,7 +829,14 @@
         b.textContent = 'Confirm: none found';
         b.addEventListener('click', async () => {
           b.disabled = true;
-          try { await confirmWalkNoneFound(jobId); } catch (e) { b.disabled = false; toast(DB.describeSaveFailure(e, 'That answer')); }
+          // v198: one tap answers several questions, so it says which. It
+          // used to answer four with nothing on screen to show it.
+          const words = open.map(([, , w]) => w);
+          const list = words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}` : words.join('');
+          try {
+            await confirmWalkNoneFound(jobId);
+            toast(`Recorded as not found: ${list}. Change any of them in Findings & Observations.`);
+          } catch (e) { b.disabled = false; toast(DB.describeSaveFailure(e, 'That answer')); }
         });
         card.appendChild(b);
       }
@@ -1717,6 +1724,20 @@
       const details = lines.join('\n');
       if (details !== String(access.restrictedAccessDetails || '')) {
         changes.push({ sectionId: 'access', fieldId: 'restrictedAccessDetails', to: details || undefined });
+      }
+      // v198: a roof void or subfloor that could not be entered is a place
+      // termites could be that nobody saw, so "high risk areas needing
+      // access" is pre-answered Yes when nobody has answered it yet. It is an
+      // answer the technician can change; it was simply never carried over.
+      const walk = report.sections.walkthrough || {};
+      if (answer === 'blocked' && (access.highRiskAreas === undefined || access.highRiskAreas === null || access.highRiskAreas === '')) {
+        changes.push({ sectionId: 'access', fieldId: 'highRiskAreas', to: 'Yes' });
+        report.sections.walkthrough = { ...walk, highRiskFromWalk: true };
+      } else if (answer !== 'blocked' && walk.highRiskFromWalk && !details && access.highRiskAreas === 'Yes' && !String(access.highRiskDetails || '').trim()) {
+        // Taken back only if it was the walk's own answer and nothing else
+        // is still blocked or written about it.
+        changes.push({ sectionId: 'access', fieldId: 'highRiskAreas', to: undefined });
+        report.sections.walkthrough = { ...walk, highRiskFromWalk: false };
       }
       if (answer === 'blocked') {
         changes.push({ sectionId: 'access', fieldId: 'restrictedAccess', to: 'Yes' });
@@ -2622,6 +2643,7 @@
         + '<button type="button" id="report-next-btn" class="btn btn-primary full"></button>';
       reportSectionList.parentNode.insertBefore(card, reportSectionList);
       card.querySelector('#report-next-btn').addEventListener('click', () => {
+        if (card.dataset.send === '1') { emailReport(currentJobId); return; }
         if (card.dataset.finish === '1') { startFinish(); return; }
         const target = card.dataset.nextSection;
         if (target) openSectionEditor(target);
@@ -2637,6 +2659,7 @@
     card.querySelector('.progress-bar').setAttribute('aria-valuenow', String(pct));
     delete card.dataset.nextSection;
     delete card.dataset.finish;
+    delete card.dataset.send;
     next.className = 'btn btn-primary full hidden';
     if (note) note.classList.add('hidden');
 
@@ -2648,6 +2671,14 @@
       card.querySelector('#report-progress-pct').textContent = '';
       card.querySelector('#report-progress-fill').style.width = '100%';
       card.querySelector('.progress-bar').setAttribute('aria-valuenow', '100');
+      // v198: what comes next, at the top. Send was below all eleven
+      // sections, so a technician who had just signed had to hunt for it.
+      // Not for a subcontractor: the business reviews and sends theirs.
+      if (!isSubUser() && reportSendBtn) {
+        card.dataset.send = '1';
+        next.textContent = currentReport.emailedAt ? '📧 Send the report again' : '📧 Send the report to the client';
+        next.classList.remove('hidden');
+      }
       return;
     }
 
@@ -2669,6 +2700,10 @@
     const questions = finishQuestions();
     const must = questions.filter((q) => !q.soft).length;
     const n = questions.length;
+    // v198: the bar measures sections, so it says so. A bare "45%" beside
+    // "14 questions left" read as broken when the questions went down and
+    // the percentage did not.
+    card.querySelector('#report-progress-pct').textContent = `${done} of ${total} sections`;
     if (!n) { text.textContent = 'Every question is answered'; return; }
     card.dataset.finish = '1';
     next.classList.remove('hidden');
@@ -2928,10 +2963,18 @@
     // to the client (report-assurance.js).
     const statement = window.ReportAssurance
       ? window.ReportAssurance.signOffStatement(currentReport, currentJob) : '';
+    // v198: answers that contradict each other are listed in the same
+    // dialog, above the tick, so they are read before signing. Never a
+    // block: each is a judgement the technician may stand by.
+    const clashes = (window.ReportAssurance && window.ReportAssurance.disagreements)
+      ? window.ReportAssurance.disagreements(currentReport, currentJob) : [];
+    const checkFirst = clashes.length
+      ? `Check these answers first. They seem to disagree:\n• ${clashes.join('\n• ')}\nTap Cancel to change them, or sign if they are right.\n\n`
+      : '';
     if (!await askConfirm(
-      asSub
+      checkFirst + (asSub
         ? `This signs the report as yours and gives it to ${subHost} to review and send to the client. You will not be able to change it after this unless they send it back to you.`
-        : 'You can still reopen sections to make corrections afterwards — each correction is recorded in the audit trail with a reason.',
+        : 'You can still reopen sections to make corrections afterwards — each correction is recorded in the audit trail with a reason.'),
       asSub
         ? { title: `Sign and submit to ${subHost}?`, okLabel: 'Sign and submit', requireTick: statement || undefined }
         : { title: 'Sign and finish this report?', okLabel: 'Sign and finish', requireTick: statement || undefined })) return;
@@ -3057,6 +3100,14 @@
   // real client, so it's always an explicit per-report confirmation, never
   // silent/automatic.
   async function emailReport(jobId) {
+    // v198: the demo shows the email the client would get, and sends nothing.
+    if (window.IS_DEMO && window.DemoSend) {
+      try {
+        const job = await DB.getJob(jobId);
+        await window.DemoSend.reportEmail({ job, title: reportTitleFor(job.jobType, currentReport) });
+      } catch (e) { toast('The sample email could not be shown.'); }
+      return;
+    }
     if (!window.EmailService) { toast('Email sending is not set up.'); return; }
     try {
       const job = await DB.getJob(jobId);
@@ -3443,7 +3494,12 @@
       const hereIsOpen = open.some((q) => q.sectionId === section.id && q.fieldId === finishRun.fieldId);
       sectionTitleEl.textContent = !left ? 'All answered'
         : (left === 1 && hereIsOpen ? 'Last question' : `${left} question${left === 1 ? '' : 's'} left`);
-      sectionSubtitleEl.textContent = 'One at a time. Skip any you cannot answer yet.';
+      // v198: a skipped question drops out of this count, so the line under
+      // it says so. Without it, Skip looked like it had answered something.
+      const skippedOpen = finishQuestions().filter((q) => finishRun.skipped.has(q.key)).length;
+      sectionSubtitleEl.textContent = skippedOpen
+        ? `One at a time. ${skippedOpen} skipped: ${skippedOpen === 1 ? 'it stays' : 'they stay'} on the report's list to answer later.`
+        : 'One at a time. Skip any you cannot answer yet.';
       return;
     }
     // The same number the list shows (v163): the list counts the sections on
@@ -3548,8 +3604,11 @@
     const errors = window.FinishStep.screenErrors(section, pendingSectionValues, here.fieldId);
     if (errors.length && !skip) {
       finishRun.busy = false;
-      toast(String(errors[0].message).replace(/[.\s]+$/, '')
-        + (errors.length > 1 ? `, and ${errors.length - 1} more on this screen` : '') + '. Or tap Skip.', { tag: FINISH_WARNING_TAG });
+      // v198: a question already ends in "?", so no full stop after it
+      // ("…this property?. Or tap Skip.").
+      const said = String(errors[0].message).replace(/[.\s]+$/, '')
+        + (errors.length > 1 ? `, and ${errors.length - 1} more on this screen` : '');
+      toast(said + (/[?!]$/.test(said) ? ' Or tap Skip.' : '. Or tap Skip.'), { tag: FINISH_WARNING_TAG });
       return;
     }
     let saved = null;
@@ -3646,13 +3705,17 @@
         box.append(use, or, forget);
         return;
       }
-      const mine = { want: true, drawn: '' };
+      // v198: not ticked until the technician ticks it. On a phone that is
+      // shared, or borrowed for a day, a signature kept by default is
+      // somebody else's one tap away. Once kept it is never asked again, so
+      // on your own phone this is one tick, once.
+      const mine = { want: false, drawn: '' };
       keepSignature = mine;
       const label = document.createElement('label');
       label.className = 'keep-signature';
       const tick = document.createElement('input');
       tick.type = 'checkbox';
-      tick.checked = true;
+      tick.checked = false;
       tick.dataset.action = 'keep-signature';
       tick.addEventListener('change', () => { mine.want = tick.checked; });
       label.append(tick, document.createTextNode('Keep my signature on this phone, so next time is one tap'));
@@ -3757,6 +3820,29 @@
   // that belongs in a generic form renderer, so it arrives through the
   // decorateRow hook instead.
   function decorateRowWithAi(row, field) {
+    // v198: the client signs to the scope, the limitations and clause 6
+    // (photos, records, software), and the screen gave them nothing to read.
+    // The terms, the same text the report prints, are one tap away beside
+    // the pad.
+    if (field.id === 'agreementSignature' && window.ReportPrint) {
+      const show = document.createElement('button');
+      show.type = 'button';
+      show.className = 'link-btn agreement-terms-toggle';
+      show.dataset.action = 'show-agreement-terms';
+      show.textContent = 'Show the client the terms they are agreeing to';
+      const terms = document.createElement('div');
+      terms.className = 'terms-text agreement-terms hidden';
+      show.addEventListener('click', () => {
+        if (!terms.innerHTML) {
+          terms.innerHTML = (currentJob && currentJob.jobType === 'pest_treatment')
+            ? window.ReportPrint.FIXED_TERMS_HTML_PEST : window.ReportPrint.termsHtmlFor(currentReport);
+        }
+        const opening = terms.classList.contains('hidden');
+        terms.classList.toggle('hidden', !opening);
+        show.textContent = opening ? 'Hide the terms' : 'Show the client the terms they are agreeing to';
+      });
+      row.append(show, terms);
+    }
     // What this answer can add to the report, said where the choice is made.
     // See describeGate in report-schema.js for why it has to be here and not
     // only afterwards.
@@ -4233,6 +4319,10 @@
         tile.appendChild(del);
         grid.appendChild(tile);
       });
+      // v198: the "a photo is required" line goes once there is one, and
+      // comes back if it is removed. It used to stay beside the photo, so it
+      // read as though the photo had not taken.
+      if (wrap.__syncRequired) wrap.__syncRequired();
     }
     redrawGrid();
     // The AI status used to live here, because analysis started the moment a
@@ -4343,6 +4433,14 @@
       });
       must.append(note, toggle, reason);
       wrap.appendChild(must);
+      wrap.__syncRequired = () => {
+        const has = photos.length > 0;
+        note.classList.toggle('hidden', has);
+        // The "could not photograph it" way out is for a missing photo.
+        toggle.classList.toggle('hidden', has);
+        if (has && !reason.value) reason.classList.add('hidden');
+      };
+      wrap.__syncRequired();
     }
 
     // A focused species-level read of one field's photos, separate from

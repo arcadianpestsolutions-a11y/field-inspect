@@ -21,6 +21,20 @@
   const STATUSES = ['pending', 'earned', 'credited', 'void'];
   const GST_RATE = 0.10;
 
+  // v198: the reward is the business's own (organisations.referral_credit_cents,
+  // set in Settings), $50 when a business has not chosen one. A referral keeps
+  // the amount it was recorded with, so changing the setting never changes
+  // what an earlier referral was promised.
+  function amountCents() {
+    const v = window.Org && typeof window.Org.referralCreditCents === 'function' ? Number(window.Org.referralCreditCents()) : NaN;
+    return Number.isFinite(v) && v >= 0 && v <= 100000 ? Math.round(v) : AMOUNT_CENTS;
+  }
+  // "$50", "$37.50".
+  function dollars(cents) {
+    const c = Math.max(0, Math.round(Number(cents) || 0));
+    return '$' + (c % 100 ? (c / 100).toFixed(2) : String(c / 100));
+  }
+
   // One rule for "paid", in invoicing.js.
   const isPaid = (inv) => window.Invoicing.isPaid(inv);
 
@@ -57,7 +71,7 @@
   // ex GST, and the GST on it rounds to $4.55, exactly as Xero rounds it
   // (half away from zero; see Invoicing.lineGstCents).
   function creditLine(ref, { gstRegistered = true, uid } = {}) {
-    const amount = Math.max(0, Math.round(Number(ref && ref.amountCents) || AMOUNT_CENTS));
+    const amount = Math.max(0, Math.round(Number(ref && ref.amountCents) || amountCents()));
     const unit = gstRegistered ? -Math.round(amount / (1 + GST_RATE)) : -amount;
     const who = (ref && ref.referredName) ? ref.referredName : 'someone';
     return {
@@ -67,6 +81,8 @@
       unitAmountCents: unit,
       taxExempt: false,
       referralId: ref ? ref.id : null,
+      // Kept on the line so a later GST change re-works it from the right sum.
+      referralAmountCents: amount,
     };
   }
 
@@ -103,13 +119,15 @@
 
   const LABELS = {
     pending: 'Waiting for their first payment',
-    earned: '$50 owed: goes on their next invoice',
+    earned: 'Owed: goes on their next invoice',
     credited: 'Credited',
     void: 'Cancelled',
   };
-  const label = (status) => LABELS[status] || status;
+  // With the referral, an earned one says how much (v198).
+  const label = (status, ref) => (status === 'earned' && ref && Number.isFinite(Number(ref.amountCents))
+    ? `${dollars(ref.amountCents)} owed: goes on their next invoice` : (LABELS[status] || status));
 
   window.Referrals = {
-    AMOUNT_CENTS, STATUSES, isPaid, jobIdsFor, earningInvoice, creditLine, creditedOn, summarise, problemWith, label,
+    AMOUNT_CENTS, amountCents, dollars, STATUSES, isPaid, jobIdsFor, earningInvoice, creditLine, creditedOn, summarise, problemWith, label,
   };
 })();

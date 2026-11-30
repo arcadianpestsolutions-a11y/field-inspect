@@ -307,8 +307,15 @@
       stage: 'won', stageChangedAt: Date.now(), convertedJobId: job.id,
     }));
     if (window.ReferralsUI) await window.ReferralsUI.onLeadConverted(current, job).catch(() => {});
-    toast('Job created — book it a time in the scheduler');
+    toast('Job created. Pick a time below to book it in.');
     if (window.showJobViewById) await window.showJobViewById(job.id);
+    // v198: the booking opens on the new job, instead of a message pointing
+    // somewhere else with the booking folded away.
+    if (window.JobLayout && window.JobLayout.unfold) {
+      window.JobLayout.unfold(job.id);
+      const card = document.getElementById('job-booking-card');
+      if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'center' });
+    }
   }
 
   // ---------- actions ----------

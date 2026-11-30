@@ -117,7 +117,7 @@ async function gate(req: Request): Promise<Gate> {
   // error means off. The assistant is never on by accident.
   const { data: org, error: orgError } = await admin
     .from('organisations')
-    .select('name, trading_name, phone, email, portal_assistant_enabled, portal_assistant_notes')
+    .select('name, trading_name, phone, email, portal_assistant_enabled, portal_assistant_notes, referral_credit_cents')
     .eq('id', job.org_id)
     .maybeSingle();
   if (orgError) console.warn('[portal-chat] organisation (is migration 037 run?)', orgError.message);
@@ -192,7 +192,7 @@ async function contextFor(g: Gate) {
   }
 
   return {
-    business: { name: biz.name, phone: biz.phone, email: biz.email },
+    business: { name: biz.name, phone: biz.phone, email: biz.email, referralCreditCents: biz.referralCreditCents },
     notes: (org && org.portal_assistant_notes) || '',
     client: { name: job.name || '', address: job.address || '' },
     visit: {

@@ -152,16 +152,40 @@
     pest_treatment: 'Pest treatment',
   };
 
-  function fail(message) {
-    wrap.innerHTML = `<div class="msg"><strong>${esc(message)}</strong>
-      If you need a new link, just reply to the message we sent you.</div>`;
+  // who: { name, phone } when the server knows which business issued the
+  // link (v198: an expired or revoked one), so the client knows who to call.
+  function fail(message, who) {
+    const name = who && typeof who.name === 'string' ? who.name.trim().slice(0, 120) : '';
+    const phone = who && typeof who.phone === 'string' ? who.phone.trim().slice(0, 30) : '';
+    const tel = phone.replace(/[^0-9+]/g, '');
+    const contact = name
+      ? `To get a new link, contact ${esc(name)}${phone && tel ? ` on <a href="tel:${esc(tel)}">${esc(phone)}</a>` : ''}, or reply to the message they sent you.`
+      : 'If you need a new link, just reply to the email or text message that brought you here.';
+    wrap.innerHTML = `<div class="msg"><strong>${esc(message)}</strong> ${contact}</div>`;
+  }
+
+  function renderDemo(params) {
+    const day = 86400000;
+    const now = Date.now();
+    const name = String(params.get('n') || '').trim().slice(0, 80) || 'Sample Pest Co';
+    render({
+      business: { name, phone: '02 0000 0000', email: 'office@samplepest.example', colour: String(params.get('c') || '') },
+      client: { name: 'Sarah Whitmore', address: '9 Kendall Place, Glen Alpine NSW 2560' },
+      visit: { jobType: 'termite', prePurchase: false, completedAt: now, nextDueAt: now + 365 * day },
+      report: { url: '', urlMinutes: 0, finalizedAt: now },
+      invoice: { number: 'INV-2026-0001', totalCents: 22000, paid: false, dueDate: now + 14 * day },
+    }, 'demo');
   }
 
   async function load() {
     // The token never leaves this page except in the request below, and the
     // page carries no-referrer so it is not handed on to anywhere the client
     // clicks next.
-    const token = new URLSearchParams(location.search).get('t') || '';
+    const params = new URLSearchParams(location.search);
+    // v198: a sample of this page, opened from the app's demo (Client link).
+    // Made-up data in the business's own name and colour; nothing is fetched.
+    if (params.get('demo') === '1') return renderDemo(params);
+    const token = params.get('t') || '';
     if (!/^[a-f0-9]{64}$/i.test(token)) return fail('This link is not complete.');
 
     const base = window.PORTAL_ENDPOINT;
@@ -177,7 +201,7 @@
         // found" — is nothing a homeowner can act on and nothing they should
         // be reading about somebody else's infrastructure.
         const ours = data && (data.error === 'not-available' || data.error === 'unavailable');
-        return fail(ours ? data.message : 'This link is no longer available.');
+        return fail(ours ? data.message : 'This link is no longer available.', ours ? data.business : null);
       }
       if (!data || !data.business) return fail('This link is no longer available.');
     } catch (e) {
@@ -507,7 +531,9 @@
     if (d.report) {
       parts.push(`<div class="card">
         <h2>Your report</h2>
-        ${d.report.url
+        ${token === 'demo'
+          ? '<p class="note">Demo: the real page has a button here that opens the signed report as a PDF.</p>'
+          : d.report.url
           ? `<a class="btn" href="${esc(d.report.url)}" target="_blank" rel="noopener">Open the report (PDF)</a>
              <p class="note">This button works for the next ${d.report.urlMinutes} minutes.
              Reload the page if it stops working.</p>`
@@ -556,6 +582,14 @@
     parts.push(`<p class="contact">Any questions about this report — ${bits.join(' · ') || 'get in touch'}.</p>`);
 
     wrap.innerHTML = parts.join('');
+    if (token === 'demo') {
+      const note = document.createElement('div');
+      note.className = 'msg demo-note';
+      note.id = 'portal-demo-note';
+      note.textContent = 'Demo: this is a sample of the page your client opens from their link. The client, report and invoice are made up, and nothing here is sent or saved.';
+      wrap.insertBefore(note, wrap.firstChild);
+      return;
+    }
     // After the HTML is in the document, because the signature pad needs a
     // canvas that actually exists to get a drawing context from.
     if (d.acceptance) wireAcceptance(token);

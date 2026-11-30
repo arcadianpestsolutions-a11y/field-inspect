@@ -181,8 +181,23 @@ async function gate(req: Request): Promise<Gate> {
     return refuse(json({ error: 'unavailable', message: 'Something went wrong. Try again shortly.' }, 500));
   }
   if (!access) return refuse(json(REFUSAL, 404));
-  if (access.revoked_at) return refuse(json(REFUSAL, 404));
-  if (!access.expires_at || access.expires_at < Date.now()) return refuse(json(REFUSAL, 404));
+  // A link that was really issued and has since expired or been revoked
+  // (v198): the same refusal, plus who to call. A client holding an old link
+  // was told "Ask us" with no name or number. Only the business's name and
+  // phone are added, never anything about the job; and saying that a
+  // 64-character random token once existed tells a guesser nothing useful.
+  // A made-up token still gets the bare refusal above.
+  if (access.revoked_at || !access.expires_at || access.expires_at < Date.now()) {
+    let who: { name: string; phone: string } | null = null;
+    try {
+      const { data: owner } = await admin.from('jobs').select('org_id').eq('id', access.job_id).maybeSingle();
+      if (owner && owner.org_id) {
+        const b = await loadBusiness(admin, owner.org_id, BUSINESS_ENV);
+        if (b && b.fromRecord) who = { name: b.name, phone: b.phone || '' };
+      }
+    } catch (_e) { who = null; }
+    return refuse(json(who ? { ...REFUSAL, business: who } : REFUSAL, 404));
+  }
 
   // Keyed on the token's own job. There is no path here where a job id comes
   // from the request.

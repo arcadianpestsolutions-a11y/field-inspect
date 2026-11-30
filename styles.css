@@ -130,6 +130,9 @@ body {
 }
 
 .icon-btn:active { background: rgba(255,255,255,0.08); }
+/* v198: an icon with its word under it, where a bare picture was a guess. */
+.icon-btn.labelled { flex-direction: column; width: 50px; gap: 2px; font-size: 1.1rem; padding: 0; }
+.icon-btn.labelled .icon-label { font-size: 0.58rem; line-height: 1; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
 .icon-btn.light { color: #fff; }
 
 /* ---------- Content ---------- */
@@ -1204,6 +1207,11 @@ select {
 
 .field-row { display: flex; flex-direction: column; gap: 6px; }
 .field-label { font-size: 0.85rem; font-weight: 600; color: var(--text-dim); }
+/* v198: the terms beside the client's signature pad. */
+.agreement-terms-toggle { align-self: flex-start; padding-left: 0; margin: 2px 0 6px; }
+.agreement-terms { max-height: 46vh; overflow-y: auto; margin: 0 0 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; font-size: 0.85rem; }
+/* v198: plain words under a question worded by the Standard (form-render.js). */
+.field-help { margin: 2px 0 6px; font-size: 0.8rem; line-height: 1.4; color: var(--text-dim); opacity: 0.9; }
 .ai-badge {
   display: inline-block;
   background: rgba(34,211,238,0.18);
@@ -3431,7 +3439,16 @@ body.undo-open:not(.has-tabbar) .toast { bottom: calc(76px + var(--safe-bottom))
 .walk-area.current { background: rgba(255, 255, 255, 0.22); border-color: #f8fafc; }
 .walk-area.clear { color: #3dff88; }
 .walk-issue { display: flex; flex-direction: column; gap: 8px; }
-.walk-checks { display: flex; flex-direction: column; gap: 2px; }
+/* v198: room under the list so the last row, or an open Issue box, is never
+   flush against the sticky bar where "Rest are OK" sits. */
+.walk-checks { display: flex; flex-direction: column; gap: 2px; padding-bottom: 18px; }
+.walk-undo {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 4px 0 6px; padding: 6px 10px; border-radius: 8px;
+  background: rgba(61, 255, 136, 0.12); border: 1px solid rgba(61, 255, 136, 0.35);
+  font-size: 0.82rem;
+}
+.walk-undo-btn { min-height: 36px; padding: 0 14px; font-weight: 700; }
 .walk-check { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
 .walk-check-text { flex: 1; min-width: 0; }
 .walk-check-label { font-size: 0.88rem; font-weight: 600; line-height: 1.25; }
@@ -3871,6 +3888,10 @@ body.is-sub #subs-notice { display: none !important; }
 .brand-sample { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: #fff; border-radius: 8px; border: 1px solid var(--border); flex: 1; min-width: 0; }
 .brand-sample-heading { font-weight: 700; font-size: 1rem; overflow-wrap: anywhere; }
 .brand-sample-button { align-self: flex-start; padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 0.9rem; }
+
+/* The demo's "what the client would get" (v198, demo-send.js). */
+.demo-send-meta { white-space: pre-wrap; overflow-wrap: anywhere; }
+.demo-send-frame { width: 100%; height: 360px; border: 1px solid var(--border); border-radius: 10px; background: #f4f6f5; margin: 0 0 12px; }
 
 /* Partner business (v197, partners-ui.js). */
 .partners-stage { border-left: 4px solid var(--warning); padding-left: 10px; }

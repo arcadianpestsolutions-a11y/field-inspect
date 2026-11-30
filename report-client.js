@@ -66,6 +66,18 @@
   const list = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
   const lower = (s) => str(s).toLowerCase();
   const joinAnd = (arr) => (arr.length <= 1 ? arr.join('') : `${arr.slice(0, -1).join(', ')} and ${arr[arr.length - 1]}`);
+  // The areas named in "Restricted access" (v198). The walk writes a fixed
+  // line per area ("Roof void: could not be accessed…"); anything typed by
+  // hand that names no area still counts, as "areas with restricted access".
+  function restrictedNames(a) {
+    if (!a || a.restrictedAccess !== 'Yes') return [];
+    const out = [];
+    for (const line of str(a.restrictedAccessDetails).split('\n')) {
+      const m = /^\s*(roof void|roof space|subfloor|sub-floor)\b/i.exec(line);
+      if (m) out.push(/^roof/i.test(m[1]) ? 'the roof void' : 'the subfloor');
+    }
+    return out.length ? [...new Set(out)] : ['areas with restricted access'];
+  }
   const sec = (report, id) => ((report && report.sections && report.sections[id]) || {});
   const where = (v) => { const l = list(v).map(lower); return l.length ? ` Where: ${joinAnd(l)}.` : ''; };
 
@@ -207,7 +219,11 @@
     }
 
     if (a.hinderedObstructions === 'Yes' || a.restrictedAccess === 'Yes') {
-      const areas = list(a.hinderedAreas).map(lower);
+      // v198: an area that could not be entered at all (the walk's roof void
+      // or subfloor line) is named here too. It used to list only the
+      // "hindered" areas, so a sealed roof void was missing from the one
+      // line a client reads while furniture inside was named.
+      const areas = [...new Set([...list(a.hinderedAreas).map(lower), ...restrictedNames(a)])];
       out.push({ id: 'access', tone: 'warn', title: 'Areas we could not inspect',
         text: `Parts of the property could not be fully inspected${areas.length ? `: ${joinAnd(areas)}` : ''}. Timber pests may be present in areas that could not be inspected.` });
     } else if (a.hinderedObstructions === 'No' && a.restrictedAccess === 'No') {
@@ -725,7 +741,7 @@
     btn.type = 'button';
     btn.id = 'client-preview-btn';
     btn.className = 'btn btn-outline full';
-    btn.textContent = 'Preview the new client layout';
+    btn.textContent = 'Preview the new report layout (not sent to clients yet)';
     btn.addEventListener('click', () => { open(job, report, { preview: true }).catch((err) => { if (window.ErrorLog) window.ErrorLog.note(err, 'client report: preview'); toast('The preview could not be opened.'); }); });
     anchor.parentNode.insertBefore(btn, anchor.nextSibling);
 
@@ -737,7 +753,7 @@
     save.type = 'button';
     save.id = 'client-preview-pdf-btn';
     save.className = 'link-btn full';
-    save.textContent = 'Save the new layout as a PDF';
+    save.textContent = 'Save the new layout as a PDF, to compare';
     save.addEventListener('click', async () => {
       if (save.disabled) return;
       save.disabled = true;

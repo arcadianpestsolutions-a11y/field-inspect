@@ -227,7 +227,29 @@
     }
   }
 
+  // v198: the demo has no account to make a real link with, and used to stop
+  // at "Sign in". It now shows a sample of the client's page instead, in the
+  // business's own name and colour, with nothing created or sent.
+  function demoUrl() {
+    const base = location.href.replace(/[^/]*(\?.*)?$/, '');
+    const o = window.Org && window.Org.get ? window.Org.get() : {};
+    const name = (window.Org && window.Org.businessName && window.Org.businessName()) || '';
+    const q = new URLSearchParams({ demo: '1' });
+    if (name) q.set('n', name);
+    if (/^#[0-9a-f]{6}$/i.test(String(o.brandColour || ''))) q.set('c', o.brandColour);
+    return `${base}portal.html?${q.toString()}`;
+  }
+
   async function create() {
+    if (window.IS_DEMO) {
+      const url = demoUrl();
+      urlEl.value = url;
+      show(urlEl, true);
+      hintEl.textContent = 'Demo: no real link is made. This opens a sample of the page your client would see.';
+      const opened = window.open(url, '_blank');
+      if (opened) { try { opened.opener = null; } catch (e) { /* cross-window nicety only */ } } else toast('Allow pop-ups to open the sample, or copy the link above.');
+      return;
+    }
     const c = client();
     if (!c) { toast('Sign in to create a client link.'); return; }
     createBtn.disabled = true;

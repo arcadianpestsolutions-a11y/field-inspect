@@ -213,7 +213,7 @@
     function showForm(current) {
       form.textContent = '';
       const parts = [];
-      parts.push(...field('jd-name', 'Client / site name', str(current.name), { attrs: { type: 'text', maxlength: String(LIMITS.name), autocapitalize: 'words' } }));
+      parts.push(...field('jd-name', 'Client name (who the report and invoice are for)', str(current.name), { attrs: { type: 'text', maxlength: String(LIMITS.name), autocapitalize: 'words' } }));
       parts.push(...field('jd-address', 'Property address', str(current.address), { attrs: { type: 'text', maxlength: String(LIMITS.address) } }));
       parts.push(...field('jd-phone', 'Client phone', str(current.clientPhone), { attrs: { type: 'tel', maxlength: String(LIMITS.phone) } }));
       parts.push(...field('jd-email', 'Client email', str(current.clientEmail), { attrs: { type: 'email', maxlength: String(LIMITS.email), autocapitalize: 'none' } }));

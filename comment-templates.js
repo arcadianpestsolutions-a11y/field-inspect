@@ -75,6 +75,8 @@
       T('Low subfloor clearance', 'Parts of the subfloor are below 400 mm clearance and could not be crawled through.'),
     ],
     highRiskDetails: [
+      // v198: the commonest case, which was missing (ten-user walkthrough).
+      T('Roof void not entered', 'The roof void could not be entered at the time of inspection. Safe access should be provided so it can be inspected.'),
       T('Low clearance subfloor', 'Parts of the subfloor below 400 mm clearance could not be accessed.'),
       T('Wall cavities', 'Wall cavities are a high-risk area as there are many undetectable entrance points for termites.'),
       T('Trees with activity', 'Trees in the yard have had termite activity; there may be nests in the base of the tree roots.'),

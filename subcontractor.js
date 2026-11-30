@@ -424,6 +424,19 @@
   if (s0 && typeof s0.onAuthChange === 'function') s0.onAuthChange(() => apply());
   // The demo has no sign-in to wait for.
   if (DEMO_SUB) {
+    // v198: a real subcontractor's phone only ever holds the jobs assigned to
+    // them (sub_my_jobs). The demo shares one sample list with the business's
+    // view, so here it is narrowed to the sample subcontractor's jobs; it used
+    // to show every job, which said the opposite of how the wall works.
+    if (window.DB && typeof window.DB.getJobs === 'function' && !window.DB.__subFiltered) {
+      const all = window.DB.getJobs.bind(window.DB);
+      const mine = String(demoState().me.email).toLowerCase();
+      window.DB.getJobs = async (...args) => (await all(...args)).filter((j) => String(j.assignedTo || '').toLowerCase() === mine);
+      window.DB.__subFiltered = true;
+      // The demo's own seeding and reset need every job, or an empty-looking
+      // list would seed the samples twice.
+      window.DB.__allJobs = all;
+    }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => apply());
     else setTimeout(apply, 0);
   }

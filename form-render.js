@@ -226,6 +226,15 @@
       labelEl.innerHTML = escapeHtml(field.label)
         + (field.required ? ' <span class="required-dot">*</span>' : '');
       row.appendChild(labelEl);
+      // v198: a plain-words line under a question whose wording is the
+      // Standard's or the trade's (field.help). For the technician only: the
+      // label is what prints, and that is not changed.
+      if (field.help) {
+        const help = document.createElement('p');
+        help.className = 'field-help';
+        help.textContent = String(field.help);
+        row.appendChild(help);
+      }
       if (decorateRow) decorateRow(row, field);
       return row;
     }

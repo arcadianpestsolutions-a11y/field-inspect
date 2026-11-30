@@ -1680,6 +1680,15 @@
     // there landed on the message instead, and the number typed next was lost.
     jobAddressSuggestions.classList.toggle('is-empty', items.length === 0);
 
+    // v198: the demo never sends a typed address anywhere and suggests its
+    // own sample addresses instead, which looked like a search gone wrong.
+    if (window.IS_DEMO) {
+      const note = document.createElement('li');
+      note.className = 'address-suggestion-empty address-suggestion-demo';
+      note.textContent = 'Demo: these are the sample jobs’ addresses. Nothing you type is looked up. Keep typing to use your own.';
+      jobAddressSuggestions.appendChild(note);
+    }
+
     if (items.length === 0) {
       const li = document.createElement('li');
       li.className = 'address-suggestion-empty';
@@ -2881,6 +2890,32 @@
       drawColour();
     }
 
+    // The referral reward (v198, migration 053). It was a fixed $50 in the
+    // code, right for one business and wrong for the next.
+    let referralInput = null;
+    if (current.referralSupported) {
+      const head = document.createElement('h3');
+      head.className = 'business-subhead';
+      head.textContent = 'Referral reward';
+      const about = document.createElement('p');
+      about.className = 'business-hint';
+      about.textContent = 'Taken off a client’s next invoice when someone they referred has paid. Referrals already recorded keep the amount they were recorded with.';
+      const wrap = document.createElement('label');
+      wrap.className = 'business-field';
+      wrap.appendChild(Object.assign(document.createElement('span'), { className: 'business-label', textContent: 'Dollars off, including GST' }));
+      referralInput = document.createElement('input');
+      referralInput.type = 'number';
+      referralInput.id = 'business-referral-credit';
+      referralInput.min = '0';
+      referralInput.max = '1000';
+      referralInput.step = '0.01';
+      referralInput.inputMode = 'decimal';
+      const cents = Number.isInteger(current.referralCreditCents) ? current.referralCreditCents : 5000;
+      referralInput.value = cents % 100 ? (cents / 100).toFixed(2) : String(cents / 100);
+      wrap.appendChild(referralInput);
+      card.append(head, about, wrap);
+    }
+
     // The client page assistant (migration 037, portal-chat). Only offered
     // once the server has somewhere to keep the setting.
     let assistantToggle = null;
@@ -2993,6 +3028,11 @@
       }
       if (current.logoSupported) changes.logoDataUrl = logoValue;
       if (current.colourSupported) changes.brandColour = colourValue;
+      if (referralInput) {
+        const dollars = Number(String(referralInput.value).replace(/[^0-9.]/g, ''));
+        if (!Number.isFinite(dollars) || dollars < 0 || dollars > 1000) { toast('The referral reward must be between $0 and $1,000.'); save.disabled = false; return; }
+        changes.referralCreditCents = Math.round(dollars * 100);
+      }
       if (partsSection) changes.partsOff = partsSection.value();
       if (!changes.name) { toast('A registered business name is required.'); save.disabled = false; return; }
       try {

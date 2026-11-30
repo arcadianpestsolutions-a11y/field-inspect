@@ -84,6 +84,10 @@ export function businessFrom(row, env) {
     // emails draw themselves in; see _shared/brand.js for the colour rules.
     logo: /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(clean(r.logo_data_url)) ? clean(r.logo_data_url) : '',
     colour: /^#[0-9a-f]{6}$/.test(clean(r.brand_colour).toLowerCase()) ? clean(r.brand_colour).toLowerCase() : '',
+    // The referral reward (v198, migration 053), in cents. $50 when the row
+    // does not say: what every business offered before it could choose.
+    referralCreditCents: Number.isInteger(r.referral_credit_cents) && r.referral_credit_cents >= 0 && r.referral_credit_cents <= 100000
+      ? r.referral_credit_cents : 5000,
     // True when the record itself supplied the name, false when it fell back.
     // Lets a caller say so rather than silently signing off as a stranger.
     fromRecord: !!displayName(r),
@@ -109,7 +113,7 @@ export async function loadBusiness(admin, orgId, env) {
   try {
     const { data, error } = await admin
       .from('organisations')
-      .select('name, trading_name, abn, phone, email, address, logo_data_url, brand_colour')
+      .select('name, trading_name, abn, phone, email, address, logo_data_url, brand_colour, referral_credit_cents')
       .eq('id', orgId)
       .maybeSingle();
     if (error) return businessFrom(null, env);
