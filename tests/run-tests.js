@@ -9626,6 +9626,94 @@
     return __biz;
   }
 
+  // ---------- Brand colour (brand.js, supabase/functions/_shared/brand.js, v196) ----------
+  test('Brand: the browser copy and the shared module give the same answers, and a pale colour is darkened for text', async () => {
+    const win = frame.contentWindow;
+    const shared = await import('../supabase/functions/_shared/brand.js');
+    const B = win.Brand;
+    assert(B && typeof B.brandFrom === 'function', 'brand.js is loaded in the app');
+    for (const sample of ['#0a6b37', '#FFEE00', 'abc', '#123456', '', 'not a colour', '#C0392B']) {
+      assertEqual(JSON.stringify(B.brandFrom(sample)), JSON.stringify(shared.brandFrom(sample)), `the two agree on "${sample}"`);
+      assertEqual(B.cssVars(sample), shared.cssVars(sample), `and on the CSS for "${sample}"`);
+    }
+    assertEqual(B.normalise('ABC'), '#aabbcc', 'a short code is expanded');
+    assertEqual(B.normalise('#12345'), '', 'and a wrong one is nothing');
+    const none = B.brandFrom('');
+    assertEqual(none.colour, B.DEFAULT_COLOUR, 'no colour chosen is Scope\'s green');
+    assertEqual(none.chosen, false);
+    const pale = B.brandFrom('#ffee00');
+    assertEqual(pale.ink, '#14201a', 'dark text reads on a pale yellow block');
+    assert(B.contrast(pale.text, '#ffffff') >= 4.5, `the yellow is darkened until it reads as text on white (${pale.text})`);
+    const dark = B.brandFrom('#123456');
+    assertEqual(dark.text, '#123456', 'a dark brand is left as it is for text');
+    assertEqual(dark.ink, '#ffffff', 'and takes white on a block');
+    assert(/^--brand:#0a6b37;--brand-ink:#ffffff;--brand-text:#0a6b37;$/.test(B.cssVars('')), `the CSS variables: ${B.cssVars('')}`);
+  });
+
+  test('Brand: every document a client gets carries the business\'s colour and logo', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.Org;
+    assert(typeof O.brand === 'function' && typeof O.brandVars === 'function', 'the business record offers its brand');
+    assertEqual(O.brand().colour, win.Brand.DEFAULT_COLOUR, 'with no colour set it is Scope\'s green');
+    // The current report layout: the wrapper carries the colour variables.
+    const job = await win.DB.addJob({ name: 'Brand Job', address: '1 Brand St', jobType: 'termite' });
+    try {
+      const body = win.ReportPrint.buildBodyHtml(job, { sections: {}, documentType: 'timber_pest_inspection' }, []);
+      assert(/<div class="report-body" style="--brand:#/.test(body), 'the printed report opens with the brand wrapper');
+      assert(/<\/div>\s*$/.test(body), 'and closes it');
+      assert(/var\(--brand-text/.test(win.ReportPrint.STYLE), 'its headings read the brand colour');
+      // The new client layout: the root carries them, and the head rule uses them.
+      const page = win.ReportClient.pageHtml(job, { sections: {}, documentType: 'timber_pest_inspection' }, { captions: new Map() });
+      assert(/<div class="cr-root" style="--brand:#/.test(page), 'the client layout root carries the colour');
+      assert(/border-bottom:3px solid var\(--brand/.test(win.ReportClient.STYLE), 'and its header rule uses it');
+      // The invoice.
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice is open');
+      const inv = win.InvoiceUI.printableHtml();
+      assert(/<div class="invoice-body" style="--brand:#/.test(inv), 'the invoice carries the colour');
+      const invSrc = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+      assert(/\.brand\{font-weight:bold;font-size:20px;color:var\(--brand-text/.test(invSrc), 'and its heading reads it');
+      doc.getElementById('invoice-back-btn').click();
+      await wait(250);
+    } finally {
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(150);
+      await win.DB.deleteJob(job.id);
+    }
+    // The client page and the server: source checks, since neither runs here.
+    const portal = await (await fetch('../portal.html', { cache: 'reload' })).text();
+    assert(/function applyBrand\(/.test(portal) && /class="logo"/.test(portal) && /setProperty\('--accent'/.test(portal), 'the client page takes the colour and the logo');
+    const cp = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/logo: biz\.logo/.test(cp) && /colour: biz\.colour/.test(cp), 'and the server sends them');
+    const mig = await (await fetch('../supabase-migration-051-brand-colour.sql', { cache: 'reload' })).text();
+    assert(/add column if not exists brand_colour/.test(mig) && /'brandColour', o\.brand_colour/.test(mig), 'migration 051 adds the column and hands it to subcontractors');
+  });
+
+  test('Brand: the emails are framed in the business\'s colour with its name and contact line, and no logo (Gmail strips data: pictures)', async () => {
+    const shell = await import('../supabase/functions/_shared/email-shell.js');
+    const b = await Biz();
+    const biz = b.businessFrom({ name: 'Brand Pest Co', phone: '02 0000 0000', email: 'office@example.com', abn: '11 111 111 111', address: '1 Brand St', logo_data_url: 'data:image/png;base64,iVBORw0KGgo=', brand_colour: '#C0392B' }, {});
+    assertEqual(biz.colour, '#c0392b', 'the colour comes off the row, lower case');
+    assert(biz.logo.startsWith('data:image/png'), 'and the logo');
+    assertEqual(b.businessFrom({ name: 'X', logo_data_url: 'data:image/svg+xml;base64,PHN2Zz4=', brand_colour: 'red' }, {}).logo, '', 'an SVG logo is refused (it can carry script)');
+    assertEqual(b.businessFrom({ name: 'X', brand_colour: 'red' }, {}).colour, '', 'a colour that is not #rrggbb is nothing');
+    const html = shell.emailShell({ business: biz, bodyHtml: '<p>Hi</p>', footerHtml: '<p>unsub</p>' });
+    assert(/background:#c0392b;color:#ffffff/.test(html), 'the bar is the brand colour with readable ink');
+    assert(/Brand Pest Co<\/div>/.test(html), 'with the name on it');
+    assert(/ABN 11 111 111 111/.test(html) && /02 0000 0000/.test(html) && /office@example.com/.test(html), 'the contact line is there');
+    assert(/<p>Hi<\/p>/.test(html) && /<p>unsub<\/p>/.test(html), 'the words and the footer are inside');
+    assert(!/data:image/.test(html), 'and no data: picture, which mail would strip');
+    const plain = shell.emailShell({ business: b.businessFrom(null, {}), bodyHtml: '' });
+    assert(/background:#0a6b37/.test(plain), 'no colour chosen: Scope\'s green');
+    for (const f of ['send-report-email', 'send-client-message']) {
+      const src = await (await fetch(`../supabase/functions/${f}/index.ts`, { cache: 'reload' })).text();
+      assert(/emailShell\(\{/.test(src) && /_shared\/email-shell\.js/.test(src), `${f} sends through the shell`);
+    }
+  });
+
   test('Business details: the trading name wins, matching what the app prints', async () => {
     const b = await Biz();
     // The app's own rule (org.js businessName). If an email and the report
@@ -9735,8 +9823,9 @@
 
     // The thing that was visibly broken: the portal's contact line.
     const portal = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
-    assert(/business:\s*\{\s*name:\s*biz\.name,\s*phone:\s*biz\.phone,\s*email:\s*biz\.email\s*\}/.test(portal),
-      'the portal must hand back exactly the three contact fields from the record');
+    // Three contact fields plus the brand (logo and colour, v196): nothing else.
+    assert(/business:\s*\{\s*name:\s*biz\.name,\s*phone:\s*biz\.phone,\s*email:\s*biz\.email,\s*logo:\s*biz\.logo \|\| '',\s*colour:\s*biz\.colour \|\| ''\s*\}/.test(portal),
+      'the portal must hand back exactly the contact fields and the brand from the record');
     assert(!/abn|address/i.test(portal.match(/business:\s*\{[^}]*\}/)[0]),
       'and not the ABN or address, which it has no reason to publish');
 
@@ -12486,7 +12575,10 @@
     // Only lookups count: a background fetch of the app's own (sync, the
     // test clock) landed in this window once on GitHub and failed it.
     win.fetch = async (...args) => {
-      if (/nominatim|openstreetmap|nsw\.gov|six\.nsw|spatial/i.test(String(args[0]))) calls++;
+      // Only a lookup of THIS test's addresses counts: a footprint fetch left
+      // over from an earlier test landed in the window once and failed it.
+      const url = decodeURIComponent(String(args[0]));
+      if (/nominatim|openstreetmap|nsw\.gov|six\.nsw|spatial/i.test(url) && /wattle|nowhere/i.test(url)) calls++;
       return realFetch.apply(win, args);
     };
     const job = await win.DB.addJob({ name: 'Demo Lookup Job', address: '14 Wattle Grove, Ingleburn NSW 2565', addressLat: -33.9989, addressLng: 150.8671 });

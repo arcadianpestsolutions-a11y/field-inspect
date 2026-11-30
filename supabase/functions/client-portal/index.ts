@@ -301,7 +301,9 @@ async function handleGet(req: Request) {
     // Three fields, picked by name. loadBusiness returns more (ABN, address),
     // and none of it goes out unless it is written here: the portal shows a
     // name and a way to reach somebody, and that is all a homeowner needs.
-    business: { name: biz.name, phone: biz.phone, email: biz.email },
+    // Plus the brand (v196): the page draws itself in the business's colour
+    // with its logo at the top. Both are the business's own, nothing private.
+    business: { name: biz.name, phone: biz.phone, email: biz.email, logo: biz.logo || '', colour: biz.colour || '' },
     client: { name: job.name || '', address: job.address || '' },
     visit: {
       jobType: job.job_type === 'pest_treatment' ? 'pest_treatment' : 'termite',

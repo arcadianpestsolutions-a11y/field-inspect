@@ -17,6 +17,9 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 import { escapeHtml, loadBusiness, orgIdForUser } from '../_shared/business.js';
+// The frame every client email shares (v196): the business's colour bar,
+// its name, its contact details.
+import { emailShell } from '../_shared/email-shell.js';
 // Test mode (v124): when EMAIL_ALLOWED_ADDRESSES is set, only those addresses.
 import { emailAllowed, parseEmailList } from '../_shared/allow-list.js';
 // Signed in is not enough (v166): only a business's own people send a client
@@ -118,19 +121,20 @@ Deno.serve(async (req) => {
       ? `${invoiceWord}${jobName ? ' ' + jobName : ''} — ${biz.name}`
       : `${reportLabel}${jobName ? ' — ' + jobName : ''}`;
 
-    const html = isInvoice
+    const bodyHtml = isInvoice
       ? `
-      <p>Hi${recipientName ? ' ' + recipientName : ''},</p>
+      <p>Hi${recipientName ? ' ' + escapeHtml(String(recipientName)) : ''},</p>
       <p>Please find attached your ${invoiceWord.toLowerCase()} from ${bizHtml}.</p>
       <p>If you have any questions about this invoice, please get in touch.</p>
       <p>Kind regards,<br>${bizHtml}</p>
     `
       : `
-      <p>Hi${recipientName ? ' ' + recipientName : ''},</p>
+      <p>Hi${recipientName ? ' ' + escapeHtml(String(recipientName)) : ''},</p>
       <p>Please find attached your ${escapeHtml(reportLabel.toLowerCase())} from ${bizHtml}.</p>
       <p>If you have any questions about this report, please get in touch.</p>
       <p>Kind regards,<br>${bizHtml}</p>
     `;
+    const html = emailShell({ business: biz, bodyHtml });
 
     const attachmentFilename = isInvoice
       ? `${(jobName || 'invoice').replace(/[^A-Za-z0-9._-]/g, '-')}.pdf`

@@ -3865,6 +3865,12 @@ body.is-sub #subs-notice { display: none !important; }
 .subs-waiting-row { margin-bottom: 8px; text-align: left; }
 
 /* The logo in Business details. On white, because that is what it prints on. */
+/* Brand colour (v196): the picker beside a sample of how it reads. */
+.brand-colour-row { display: flex; align-items: center; gap: 12px; margin: 6px 0 4px; }
+.brand-colour-row input[type="color"] { width: 48px; height: 44px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); }
+.brand-sample { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: #fff; border-radius: 8px; border: 1px solid var(--border); flex: 1; min-width: 0; }
+.brand-sample-heading { font-weight: 700; font-size: 1rem; overflow-wrap: anywhere; }
+.brand-sample-button { align-self: flex-start; padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 0.9rem; }
 .business-logo-preview {
   display: block;
   max-width: 240px;

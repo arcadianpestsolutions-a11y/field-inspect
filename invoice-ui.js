@@ -632,7 +632,9 @@
   // ---------- printable / PDF ----------
   const INVOICE_STYLE = `
     body{font-family:Arial,Helvetica,sans-serif;color:#222;margin:0;padding:28px;}
-    .brand{font-weight:bold;font-size:20px;color:#c0552a;}
+    .brand{font-weight:bold;font-size:20px;color:var(--brand-text,#c0552a);}
+    .brand-logo{display:block;max-height:64px;max-width:240px;margin-bottom:8px;}
+    .grand{border-top-color:var(--brand,#333) !important;}
     h1{font-size:26px;margin:6px 0 2px;}
     .muted{color:#666;font-size:13px;}
     .meta{display:flex;justify-content:space-between;margin:22px 0;gap:24px;}
@@ -666,7 +668,11 @@
         <td class="num">${I.formatMoney(I.lineSubtotalCents(l))}</td>
       </tr>`).join('');
 
-    return `
+    // The business's logo and colour (v196), the same way the reports carry them.
+    const logo = window.Org && window.Org.logo && window.HtmlSafe ? window.HtmlSafe.imageSrc(window.Org.logo()) : '';
+    const brandVars = window.Org && window.Org.brandVars ? window.Org.brandVars() : '';
+    return `<div class="invoice-body" style="${brandVars}">
+      ${logo ? `<img class="brand-logo" src="${logo}" alt="">` : ''}
       <div class="brand">${escapeHtml((window.Org && window.Org.businessName()) || "")}</div>
       ${issuer}
       <h1>${totals.gstRegistered ? 'Tax Invoice' : 'Invoice'}</h1>
@@ -692,7 +698,7 @@
         ${totals.gstRegistered ? `<div><span>GST (10%)</span><span>${I.formatMoney(totals.gstCents)}</span></div>` : ''}
         <div class="grand"><span>${totals.gstRegistered ? 'Total incl GST' : 'Total'}</span><span>${I.formatMoney(totals.totalCents)}</span></div>
       </div>
-    `;
+    </div>`;
   }
 
   printBtn.addEventListener('click', () => {

@@ -30,6 +30,11 @@
     // 048), so a report prints it with no signal. logoSupported is whether
     // the server has the column: see assistantSupported above.
     logoSupported: false, logoDataUrl: '',
+    // The business's brand colour (v196, migration 051, brand.js): one
+    // #rrggbb that every client-facing document, page and email takes.
+    // Empty means Scope's own green. colourSupported: whether the server
+    // has the column, as above.
+    colourSupported: false, brandColour: '',
     // Which optional parts of Scope the business has switched off (v174,
     // migration 049, parts.js). partsSupported: whether the server has the
     // column, as above. Empty means everything is on.
@@ -66,6 +71,9 @@
     ...EMPTY_ORG, id: '', name: 'Sample Pest Co Pty Ltd', tradingName: 'Sample Pest Co',
     abn: '00 000 000 000', licenceNumber: 'DEMO-0000', phone: '02 0000 0000',
     email: 'office@samplepest.example', address: '1 Example Street, Sampleton NSW 2000', website: '',
+    // The demo shows the logo and brand colour settings too (v196): a change
+    // there lasts the session (save, above) and never reaches a real row.
+    logoSupported: true, colourSupported: true,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -108,6 +116,12 @@
 
     // The business's logo for a document header, or '' when there is none.
     logo: () => org.logoDataUrl || '',
+
+    // The brand colour and what follows from it (brand.js): { colour, ink,
+    // text, chosen }. Scope's green when the business has not chosen one.
+    brand: () => (window.Brand ? window.Brand.brandFrom(org.brandColour) : { colour: '#0a6b37', ink: '#ffffff', text: '#0a6b37', chosen: false }),
+    // The same as CSS custom properties, for a document root's style="".
+    brandVars: () => (window.Brand ? window.Brand.cssVars(org.brandColour) : ''),
 
     // Approved subcontractors of this business (empty for a subcontractor's
     // own login, which cannot see the list).
@@ -201,6 +215,8 @@
             tester: orgRow.tester === true,
             logoSupported: Object.prototype.hasOwnProperty.call(orgRow, 'logo_data_url'),
             logoDataUrl: orgRow.logo_data_url || '',
+            colourSupported: Object.prototype.hasOwnProperty.call(orgRow, 'brand_colour'),
+            brandColour: (window.Brand ? window.Brand.normalise(orgRow.brand_colour) : String(orgRow.brand_colour || '')),
             partsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'parts_off'),
             partsOff: Array.isArray(orgRow.parts_off) ? orgRow.parts_off.filter((x) => typeof x === 'string') : [],
           };
@@ -221,6 +237,7 @@
             licenceNumber: b.licenceNumber || '', phone: b.phone || '', email: b.email || '',
             address: b.address || '', website: b.website || '',
             logoDataUrl: b.logoDataUrl || '',
+            brandColour: (window.Brand ? window.Brand.normalise(b.brandColour) : String(b.brandColour || '')),
           };
           write(ORG_KEY, org);
           me = {
@@ -309,6 +326,9 @@
       }
       if (org.logoSupported && 'logoDataUrl' in changes) {
         row.logo_data_url = String(changes.logoDataUrl || '');
+      }
+      if (org.colourSupported && 'brandColour' in changes) {
+        row.brand_colour = window.Brand ? window.Brand.normalise(changes.brandColour) : String(changes.brandColour || '');
       }
       if (org.partsSupported && 'partsOff' in changes) {
         row.parts_off = Array.isArray(changes.partsOff) ? changes.partsOff.filter((x) => typeof x === 'string').slice(0, 40) : [];

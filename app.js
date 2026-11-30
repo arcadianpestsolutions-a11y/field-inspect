@@ -2832,6 +2832,55 @@
       drawLogo();
     }
 
+    // The brand colour (v196, migration 051). One colour; the reports, the
+    // invoice, the client page and the emails all take it. Shown next to
+    // how it will read as a heading and as a button, since a pale brand is
+    // darkened for text (brand.js) and the owner should see that here.
+    let colourValue = current.brandColour || '';
+    if (current.colourSupported && window.Brand) {
+      const head = document.createElement('h3');
+      head.className = 'business-subhead';
+      head.textContent = 'Brand colour';
+      const about = document.createElement('p');
+      about.className = 'business-hint';
+      about.textContent = 'Used on your reports, invoices, the client page and your emails. Leave it to use Scope’s green.';
+      const row = document.createElement('div');
+      row.className = 'brand-colour-row';
+      const picker = document.createElement('input');
+      picker.type = 'color';
+      picker.id = 'business-brand-colour';
+      picker.setAttribute('aria-label', 'Brand colour');
+      const sample = document.createElement('div');
+      sample.className = 'brand-sample';
+      sample.id = 'business-brand-sample';
+      const reset = document.createElement('button');
+      reset.type = 'button';
+      reset.className = 'link-btn';
+      reset.id = 'business-brand-reset';
+      reset.textContent = 'Use Scope’s green';
+      const drawColour = () => {
+        const b = window.Brand.brandFrom(colourValue);
+        picker.value = b.colour;
+        sample.innerHTML = '';
+        const heading = document.createElement('span');
+        heading.className = 'brand-sample-heading';
+        heading.style.color = b.text;
+        heading.textContent = (inputs.tradingName && inputs.tradingName.value.trim()) || (inputs.name && inputs.name.value.trim()) || 'Your business';
+        const button = document.createElement('span');
+        button.className = 'brand-sample-button';
+        button.style.background = b.colour;
+        button.style.color = b.ink;
+        button.textContent = 'Open the report';
+        sample.append(heading, button);
+        reset.classList.toggle('hidden', !b.chosen);
+      };
+      picker.addEventListener('input', () => { colourValue = window.Brand.normalise(picker.value); drawColour(); });
+      reset.addEventListener('click', () => { colourValue = ''; drawColour(); toast('Back to Scope’s green. Tap Save to keep the change.'); });
+      row.append(picker, sample);
+      card.append(head, about, row, reset);
+      drawColour();
+    }
+
     // The client page assistant (migration 037, portal-chat). Only offered
     // once the server has somewhere to keep the setting.
     let assistantToggle = null;
@@ -2943,6 +2992,7 @@
         changes.assistantNotes = assistantNotes.value.trim();
       }
       if (current.logoSupported) changes.logoDataUrl = logoValue;
+      if (current.colourSupported) changes.brandColour = colourValue;
       if (partsSection) changes.partsOff = partsSection.value();
       if (!changes.name) { toast('A registered business name is required.'); save.disabled = false; return; }
       try {

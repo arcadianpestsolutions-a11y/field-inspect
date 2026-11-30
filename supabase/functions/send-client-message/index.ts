@@ -73,6 +73,8 @@ import { isNumberOptedOut } from '../_shared/sms-inbound.js';
 // The timing rules for the annual re-inspection reminder, which used to live
 // in a second function of their own. See _shared/due-reminder.js.
 import { loadBusiness } from '../_shared/business.js';
+// The frame every client email shares (v196): colour bar, name, contact line.
+import { emailShell } from '../_shared/email-shell.js';
 import { dueReminderTiming, needsAPhoneCall as stillNotRebooked } from '../_shared/due-reminder.js';
 // Which jobs start with the inspection agreement (migration 034).
 import { needsAgreement } from '../_shared/agreement.js';
@@ -154,6 +156,7 @@ const BUSINESS_ENV = {
 type Biz = {
   name: string; smsName: string; abn: string; phone: string;
   email: string; replyTo: string; address: string; fromRecord: boolean;
+  logo: string; colour: string;
 };
 
 const CORS_HEADERS = {
@@ -211,19 +214,8 @@ function dateText(epochMs: number | null): string {
   });
 }
 
-// Sender identification. Required on a commercial message and included on
-// every message regardless, so a client always knows who is writing and how
-// to reach a human. Only states what has actually been configured.
-function senderBlock(biz: Biz): string {
-  const bits = [esc(biz.name)];
-  if (biz.abn) bits.push(`ABN ${esc(biz.abn)}`);
-  if (biz.address) bits.push(esc(biz.address));
-  if (biz.phone) bits.push(esc(biz.phone));
-  return `<hr style="border:none;border-top:1px solid #d8dde0;margin:26px 0 12px">
-    <p style="font-size:12px;color:#6b767e;line-height:1.5;margin:0">
-      ${bits.join(' &middot; ')}
-    </p>`;
-}
+// Sender identification (required on a commercial message, carried on every
+// message) is drawn by _shared/email-shell.js from the same business record.
 
 function unsubscribeBlock(unsubMailto: string): string {
   return `<p style="font-size:12px;color:#6b767e;line-height:1.5;margin:8px 0 0">
@@ -784,13 +776,15 @@ async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, bi
     }
     unsubMailto = `mailto:${target}?subject=${encodeURIComponent('Unsubscribe')}`;
   }
-  const html = `<div style="font-family:system-ui,-apple-system,Segoe UI,sans-serif;
-      font-size:15px;line-height:1.6;color:#10161a;max-width:560px">
-      ${body}
-      <p>Kind regards,<br>${esc(biz.name)}</p>
-      ${senderBlock(biz)}
-      ${isCommercial ? unsubscribeBlock(unsubMailto) : ''}
-    </div>`;
+  // The business's colour bar, name and contact details frame the words
+  // (v196, _shared/email-shell.js); the sender line it draws is the one
+  // senderBlock used to draw here.
+  const html = emailShell({
+    business: biz,
+    bodyHtml: `${body}
+      <p>Kind regards,<br>${esc(biz.name)}</p>`,
+    footerHtml: isCommercial ? unsubscribeBlock(unsubMailto) : '',
+  });
 
   const payload: Record<string, unknown> = {
     from: RESEND_FROM_ADDRESS,

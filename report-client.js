@@ -291,9 +291,9 @@
     .cr-root.cr-pdf .sheet{max-width:none;padding:0;}
     .cr-root .bar{max-width:820px;margin:0 auto;padding:10px 32px;background:#fff8e1;border-bottom:1px solid #e6d9a8;font-size:13px;display:flex;gap:12px;align-items:center;justify-content:space-between;}
     .cr-root .bar button{font:inherit;font-weight:600;padding:8px 14px;border-radius:8px;border:1px solid #b9c2bc;background:#fff;cursor:pointer;}
-    .cr-root .cr-head{display:flex;align-items:center;gap:14px;padding-bottom:12px;border-bottom:3px solid #0a6b37;}
+    .cr-root .cr-head{display:flex;align-items:center;gap:14px;padding-bottom:12px;border-bottom:3px solid var(--brand,#0a6b37);}
     .cr-root .cr-logo{max-height:64px;max-width:200px;}
-    .cr-root .cr-biz{font-weight:700;font-size:18px;line-height:1.2;}
+    .cr-root .cr-biz{font-weight:700;font-size:18px;line-height:1.2;color:var(--brand-text,inherit);}
     .cr-root .cr-kind{color:#5d6d63;font-size:13px;}
     .cr-root .cr-cover{display:block;width:100%;max-height:300px;object-fit:cover;border-radius:8px;margin:16px 0 4px;}
     .cr-root h1{font-size:24px;line-height:1.25;margin:14px 0 2px;color:inherit;}
@@ -639,7 +639,7 @@
     return `<!DOCTYPE html><html lang="en-AU"><head><meta charset="utf-8">`
       + `<meta name="viewport" content="width=device-width, initial-scale=1">`
       + `<title>${escapeHtml(titleFor(report))}</title><style>${STYLE}${PAGE_STYLE}${pageRule(addressFor(job, report), fmtDate(client.inspectionDate))}</style></head><body>`
-      + `<div class="cr-root">${bar}<div class="sheet">${buildHtml(job, report, { captions: opts.captions })}</div></div></body></html>`;
+      + `<div class="cr-root" style="${window.Org && window.Org.brandVars ? window.Org.brandVars() : ''}">${bar}<div class="sheet">${buildHtml(job, report, { captions: opts.captions })}</div></div></body></html>`;
   }
 
   // Opens the report in its own window, the way Export does. Opened first,
@@ -673,7 +673,7 @@
     style.textContent = STYLE;
     const root = document.createElement('div');
     root.className = 'cr-root cr-pdf';
-    root.style.cssText = `width:${PDF_WIDTH}px;margin:0;background:#fff;`;
+    root.style.cssText = `width:${PDF_WIDTH}px;margin:0;background:#fff;${window.Org && window.Org.brandVars ? window.Org.brandVars() : ''}`;
     root.innerHTML = `<div class="sheet">${buildHtml(job, report, { captions, trackedUrls })}</div>`;
     overlay.append(style, root);
     document.body.appendChild(overlay);

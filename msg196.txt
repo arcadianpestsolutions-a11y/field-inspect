@@ -1,0 +1,30 @@
+v196: every document and email a client gets carries the business's own brand
+
+Tal: "when businesses are logged in everything they send the client should
+have all their own branding". The logo already lived on the organisations row
+(048); this adds one brand colour per business and draws both everywhere a
+client looks.
+
+- Settings > Business: a Brand colour picker with a live sample (heading and
+  button in the colour) and a "Use Scope's green" reset. Saved to
+  organisations.brand_colour (migration 051, applied; '' = Scope's green;
+  checked as #rrggbb).
+- brand.js / supabase/functions/_shared/brand.js: one rule for the three
+  colours that follow from the brand: the colour, the ink that reads on it
+  (black or white), and the colour darkened to 4.5:1 for text on white.
+  The browser copy and the shared module give the same answers (tested).
+- Report PDFs (report-print.js), the client report and its PDF
+  (report-client.js), the invoice (invoice-ui.js): headings, rules and the
+  logo take the business's brand via CSS variables on the document root.
+- Client page (portal.html, client-portal function): the accent colour and
+  the logo come from the business record over the token link.
+- Emails (send-report-email, send-client-message): a shared frame
+  (_shared/email-shell.js) with a colour bar carrying the business name, the
+  message, and the contact line. No logo in email on purpose: it is a data:
+  URL and Gmail strips those, so it would break for half the clients.
+- sub_my_hosts carries brandColour, so a subcontractor's report for a host is
+  drawn in the host's colour as it already was in the host's logo.
+- Tests: three new Brand tests; the portal-fields test now expects the two
+  brand fields; the demo address test only counts its own geocoder calls.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>

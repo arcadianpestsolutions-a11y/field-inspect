@@ -79,6 +79,11 @@ export function businessFrom(row, env) {
     // inbox nobody reads.
     replyTo: email,
     address: clean(r.address) || clean(e.BUSINESS_ADDRESS),
+    // The brand (v196): the logo as a data: URL and the colour as #rrggbb,
+    // both '' when the business has none. What the client page and the
+    // emails draw themselves in; see _shared/brand.js for the colour rules.
+    logo: /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(clean(r.logo_data_url)) ? clean(r.logo_data_url) : '',
+    colour: /^#[0-9a-f]{6}$/.test(clean(r.brand_colour).toLowerCase()) ? clean(r.brand_colour).toLowerCase() : '',
     // True when the record itself supplied the name, false when it fell back.
     // Lets a caller say so rather than silently signing off as a stranger.
     fromRecord: !!displayName(r),
@@ -104,7 +109,7 @@ export async function loadBusiness(admin, orgId, env) {
   try {
     const { data, error } = await admin
       .from('organisations')
-      .select('name, trading_name, abn, phone, email, address')
+      .select('name, trading_name, abn, phone, email, address, logo_data_url, brand_colour')
       .eq('id', orgId)
       .maybeSingle();
     if (error) return businessFrom(null, env);
