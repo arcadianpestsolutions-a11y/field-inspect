@@ -4279,3 +4279,8 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .welcome-steps .welcome-go { text-align: left; min-height: 40px; padding: 6px 0; }
 .welcome-done { color: var(--text-dim); }
 .welcome-hide { font-size: 0.85rem; min-height: 40px; }
+
+/* v206 (re-audit): a tick-box row is a full-height target. "Every week, at
+   the same time" was a 20 px box on a 24 px line. */
+.business-toggle { min-height: 44px; }
+.business-toggle input[type="checkbox"] { width: 22px; height: 22px; flex: none; }
