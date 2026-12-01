@@ -4243,3 +4243,39 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .team-hint { margin: -8px 0 14px; font-size: 0.8rem; color: var(--text-dim); line-height: 1.4; }
 .team-form-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .team-form-actions .btn { flex: 1 1 auto; min-height: 44px; }
+
+/* v205: a question still needing an answer on the Finish step, marked as
+   well as named in the message. */
+.field-missing { box-shadow: inset 4px 0 0 var(--warning); border-radius: 6px; padding-left: 10px; transition: box-shadow 0.2s; }
+
+/* v205 (usability audit, 1 Dec 2026): nothing a person needs to read is
+   smaller than 12 px. Badges were 10.4 px, tab labels 10.9 px and the
+   diary's day marks 9 px, which is hard going outdoors at arm's length. */
+.status-badge, .status-badge.small, .due-badge, .tab-label, .tab-badge,
+.cal-dow, .cal-load, .cal-off-mark, .icon-btn.labelled .icon-label,
+.capture-tile-zone, .slot-hour, .slot-job-meta, .address-attribution,
+.business-heading, .lead-count, .lead-value, .team-person-role {
+  font-size: max(12px, 0.75rem);
+}
+
+/* v205: the diary's day marks, long form or short. */
+.cal-cell .cal-short { display: none; }
+@media (max-width: 420px) {
+  .cal-cell .cal-long { display: none; }
+  .cal-cell .cal-short { display: inline; }
+}
+
+/* ---------- Help and the welcome card (v205) ---------- */
+.help-list { display: flex; flex-direction: column; gap: 8px; margin: 0 0 14px; }
+.help-topic { border: 1px solid var(--border); border-radius: 10px; padding: 0 12px; background: var(--bg); }
+.help-topic summary { font-weight: 700; padding: 12px 0; cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+.help-topic ul { margin: 0 0 12px; padding-left: 18px; }
+.help-topic li { margin: 0 0 6px; line-height: 1.45; font-size: 0.92rem; }
+.welcome-card { padding: 14px 16px; margin-bottom: 12px; border-left: 4px solid var(--accent, #2bb673); }
+.welcome-title { font-size: 1rem; margin: 0 0 4px; }
+.welcome-hint { margin: 0 0 8px; color: var(--text-dim); font-size: 0.85rem; }
+.welcome-steps { margin: 0 0 6px; padding-left: 20px; }
+.welcome-steps li { margin: 0 0 4px; line-height: 1.4; }
+.welcome-steps .welcome-go { text-align: left; min-height: 40px; padding: 6px 0; }
+.welcome-done { color: var(--text-dim); }
+.welcome-hide { font-size: 0.85rem; min-height: 40px; }

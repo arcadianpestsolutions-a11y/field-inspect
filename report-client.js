@@ -85,6 +85,17 @@
   // One statement for each Yes and each No, from the question the technician
   // answered. Changing any of these changes what a client is told: treat
   // them as wording, not as code.
+  //
+  // v205: approved by Tal on 1 Dec 2026 ("the wording should be based on
+  // Australian Standards and other pest control industry standard advice",
+  // then "make the changes"). Every sentence rests on AS 3660.2-2017,
+  // AS 4349.3-2010 or state government advice (QBCC "Termite management
+  // systems", April 2024; WA Building and Energy "Termites and your home",
+  // October 2025); the basis for each is in the Claude doc "Client report
+  // wording for approval". A "No" says "visible", because both Standards
+  // describe a visual inspection. The live-termite "No" is the protected
+  // sentence and is never changed. Mould has no "No": it is outside the
+  // scope of a timber pest inspection, so its absence is not reported.
   const SAID = {
     live: {
       yes: 'Live termites were found at the time of inspection.',
@@ -95,40 +106,40 @@
       no: 'No termite nest was found at the time of inspection.',
     },
     workings: {
-      yes: 'Evidence of termite workings or damage was found at the time of inspection.',
-      no: 'No evidence of termite workings or damage was found at the time of inspection.',
+      yes: 'Evidence of termite workings or damage was found at the time of inspection. Damage may extend beyond what can be seen.',
+      no: 'No visible evidence of termite workings or damage was found at the time of inspection.',
     },
     borers: {
-      yes: 'Evidence of borers of seasoned timber was found at the time of inspection.',
-      no: 'No evidence of borers of seasoned timber was found at the time of inspection.',
+      yes: 'Evidence of borers of seasoned timber was found at the time of inspection. Damage may extend beyond what can be seen.',
+      no: 'No visible evidence of borers of seasoned timber was found at the time of inspection.',
     },
     decay: {
-      yes: 'Evidence of fungal decay was found at the time of inspection.',
-      no: 'No evidence of fungal decay was found at the time of inspection.',
+      yes: 'Evidence of fungal decay (wood rot) was found at the time of inspection.',
+      no: 'No visible evidence of fungal decay was found at the time of inspection.',
     },
     leaks: {
-      yes: 'Water leaks were found at the time of inspection.',
-      no: 'No water leaks were found at the time of inspection.',
+      yes: 'Water leaks were found at the time of inspection. Damp conditions attract termites, so leaks should be repaired promptly.',
+      no: 'No visible water leaks were found at the time of inspection.',
     },
     moisture: {
-      yes: 'High moisture readings were found at the time of inspection.',
-      no: 'No high moisture readings were found at the time of inspection.',
+      yes: 'High moisture readings were found at the time of inspection. Excess moisture attracts termites and fungal decay; its cause should be found and fixed.',
+      no: 'No high moisture readings were recorded where tested at the time of inspection.',
     },
     mould: {
-      yes: 'Evidence of mould growth was found at the time of inspection.',
-      no: 'No evidence of mould growth was found at the time of inspection.',
+      yes: 'Mould was seen at the time of inspection. Mould is outside the scope of a timber pest inspection; it is noted because it points to excess moisture, which attracts termites.',
+      no: '',
     },
     priorTreatment: {
-      yes: 'Evidence of a previous termite treatment was located.',
-      no: 'No evidence of a previous termite treatment was located.',
+      yes: 'Evidence of a previous termite treatment was found. Chemical treatments have a limited life: the durable notice or the installer\'s records give the expected life and when to inspect next.',
+      no: 'No visible evidence of a previous termite treatment was found.',
     },
     notice: {
-      yes: 'A durable notice was found at the time of this inspection.',
-      no: 'No durable notice was found at the time of this inspection.',
+      yes: 'A durable notice was found at the time of this inspection. It records the termite management system installed, when it was installed, and how often it should be inspected.',
+      no: 'No durable notice was found at the time of this inspection. If a termite management system has been installed, ask the owner or installer for its details.',
     },
     hazard: {
-      yes: 'Timber pest damage was found that presents a major safety hazard. It must be rectified by a licensed builder.',
-      no: 'No timber pest damage presenting a major safety hazard was found at the time of inspection.',
+      yes: 'Timber pest damage was found that may make part of the building unsafe. Keep people away from the affected area and have it assessed by a licensed builder or structural engineer.',
+      no: 'No visible timber pest damage presenting a major safety hazard was found at the time of inspection.',
     },
   };
   const said = (key, answer) => (answer === 'Yes' ? SAID[key].yes : answer === 'No' ? SAID[key].no : '');
@@ -146,39 +157,42 @@
     add(c.waterLeaksFound === 'Yes', 'leaks', 'Water leaks', SAID.leaks.yes,
       [leakAreas.length ? `Where: ${joinAnd(leakAreas)}.` : '', str(c.waterLeakDetails)].filter(Boolean).join(' '), 'waterLeakPhotos');
     add(c.tankDrainageWorkNeeded === 'Yes', 'tank', 'Water tank overflow drainage',
-      'There is a need for work to rectify water tank overflow drainage.', c.tankDetails);
+      'The water tank overflow drains against or near the building. Pipe it away from the walls: damp soil attracts termites.', c.tankDetails);
     add(c.highMoistureFound === 'Yes', 'moisture', 'High moisture readings', SAID.moisture.yes,
       [str(c.moistureDetails), str(c.moistureMeterType) ? `Meter used: ${str(c.moistureMeterType)}.` : ''].filter(Boolean).join(' '), 'moisturePhotos');
     const decayAreas = list(c.fungalDecayAreas).map(lower);
     add(c.fungalDecayFound === 'Yes', 'decay', 'Fungal decay', SAID.decay.yes,
       [decayAreas.length ? `Where: ${joinAnd(decayAreas)}.` : '', str(c.fungalDecayLocation), str(c.fungalDecayComments)].filter(Boolean).join(' '), 'fungalDecayPhotos');
     add(c.mouldFound === 'Yes', 'mould', 'Mould', SAID.mould.yes, c.mouldDetails);
+    // v205: each condition says why it matters and what to do, from AS 3660.2
+    // cl 3.4.4 and 2.5.1, the QBCC advisory notes (75 mm below weep holes,
+    // 75 mm of slab edge, 25 mm gaps, what shields do) and WA Building and
+    // Energy's homeowner checklist. Approved by Tal, 1 Dec 2026.
     add(c.siteDrainage === 'Inadequate', 'siteDrainage', 'Site drainage',
-      'Site drainage appears to be generally inadequate.', c.siteDrainageDetails);
+      'Site drainage appears to be generally inadequate. Water pooling against the building attracts termites; drainage should carry it away.', c.siteDrainageDetails);
     add(c.subfloorDrainage === 'Inadequate', 'subfloorDrainage', 'Subfloor drainage',
-      'Subfloor drainage appears to be generally inadequate.', c.subfloorDrainageDetails);
+      'Subfloor drainage appears to be generally inadequate. A damp subfloor attracts termites and fungal decay.', c.subfloorDrainageDetails);
     add(c.ventilation === 'Inadequate', 'ventilation', 'Subfloor ventilation',
-      'At the time of inspection, ventilation appeared to be inadequate.', c.ventilationDetails);
+      'At the time of inspection, subfloor ventilation appeared to be inadequate. Poor airflow keeps the subfloor damp, which attracts termites and fungal decay: keep vents clear and unblocked.', c.ventilationDetails);
     add(c.antCappingCondition === 'Inadequate', 'antCapping', 'Termite shields (ant capping)',
-      'Termite shields (ant capping) appear to be inadequate.', c.antCappingDetails);
+      'Termite shields (ant capping) appear to be inadequate. Shields do not stop termites; they make them build out in the open where an inspection can see them, so gaps, rust or damage defeat them.', c.antCappingDetails);
     add(c.weepHolesClear === 'No', 'weepHoles', 'Weep holes',
-      'Weep holes are not clear and visible.', c.weepHoleDetails);
+      'Weep holes are not clear and visible. Keep at least 75 mm between the bottom of the weep holes and any garden bed, soil or paving, so termite entry can be seen.', c.weepHoleDetails);
     add(c.externalTimbers === 'Inadequate', 'externalTimbers', 'Structural timber exposed to the weather',
-      'The fitness for purpose of visible structural timber exposed to the weather appears to be inadequate.', c.externalTimberDetails);
+      'The fitness for purpose of visible structural timber exposed to the weather appears to be inadequate. Weathered, damp timber is open to fungal decay and termite attack.', c.externalTimberDetails);
     add(c.slabEdgeComplies === 'No', 'slabEdge', 'Slab edge inspection zone',
-      'The slab edge inspection zone does not fully comply: it is not exposed and clear all round.',
+      'The slab edge inspection zone does not fully comply: it is not exposed and clear all round. Keep at least 75 mm of the slab edge visible and clear of soil, paving, plants and render, so termite entry can be seen.',
       [str(c.slabEdgeDetails), str(c.slabEdgeComments)].filter(Boolean).join(' '));
-    // v177: the conditions AS 3660.2 cl 3.4.4 and 2.5.1 name. Fixed wording,
-    // like the rest of this list, and part of what Tal has still to approve.
+    // v177: the conditions AS 3660.2 cl 3.4.4 and 2.5.1 name.
     add(c.bridgingFound === 'Yes', 'bridging', 'Structures built against the building',
-      'A structure or fitting is built against the building with no clear gap, which can hide a way in for termites.',
+      'A structure or fitting is built against the building with no clear gap, which can hide a way in for termites. Leave a gap of at least 25 mm; where that cannot be done, the area needs inspecting more often, as the inspector advises.',
       [list(c.bridgingItems).length ? `What: ${joinAnd(list(c.bridgingItems).map(lower))}.` : '', str(c.bridgingDetails)].filter(Boolean).join(' '));
     add(c.gardenBedsAgainstWall === 'Yes', 'gardenBeds', 'Garden beds against the walls',
-      'Garden beds, mulch, raised soil or plants are built up against the building.', c.gardenBedsDetails);
+      'Garden beds, mulch, raised soil or plants are built up against the building. Keep them clear of the walls and below the weep holes and vents, so termite entry can be seen.', c.gardenBedsDetails);
     add(c.storedTimberFound === 'Yes', 'storedTimber', 'Timber and goods stored against the building',
-      'Timber, firewood or other goods are stored under or against the building.', c.storedTimberDetails);
+      'Timber, firewood or other goods are stored under or against the building. Keep goods away from the walls, and store firewood and timber off the ground, covered and away from the building.', c.storedTimberDetails);
     add(c.timberInGroundFound === 'Yes', 'timberInGround', 'Timber in the ground',
-      'Stumps, dead wood or timber in contact with the ground is close to the building.', c.timberInGroundDetails);
+      'Stumps, dead wood or timber in contact with the ground is close to the building. These feed termites: remove dead trees and stumps, and use treated timber or metal stirrups for posts in the ground.', c.timberInGroundDetails);
     add(c.otherConduciveFound === 'Yes', 'other', 'Other conditions',
       'Other conducive conditions were found.', c.otherConduciveDetails, 'otherConducivePhotos');
     return out;
@@ -215,7 +229,7 @@
         text: `${conds.length} found: ${joinAnd(conds.map((x) => lower(x.name)))}.` });
     } else if (c.waterLeaksFound === 'No' && c.highMoistureFound === 'No' && c.fungalDecayFound === 'No') {
       out.push({ id: 'conducive', tone: 'good', title: 'Conditions that attract termites',
-        text: 'No water leaks, high moisture readings or fungal decay were found at the time of inspection.' });
+        text: 'No water leaks, high moisture readings or fungal decay were found in the areas inspected.' });
     }
 
     if (a.hinderedObstructions === 'Yes' || a.restrictedAccess === 'Yes') {
@@ -239,7 +253,7 @@
     const risk = str(f.susceptibility).toUpperCase();
     if (risk) {
       out.push({ id: 'risk', tone: risk === 'LOW' ? 'good' : risk === 'HIGH' ? 'bad' : 'warn', title: 'Risk of termite attack',
-        text: `In our opinion, the susceptibility of this property to termites is ${risk.charAt(0)}${risk.slice(1).toLowerCase()}.` });
+        text: `In our opinion, the susceptibility of this property to termite attack is ${risk.charAt(0)}${risk.slice(1).toLowerCase()}.` });
     }
     return out;
   }
@@ -253,17 +267,22 @@
     const c = sec(report, 'clientDetails');
     const out = [];
     const withNote = (sentence, note) => (str(note) ? `${sentence} ${str(note)}` : sentence);
-    if (f.majorSafetyHazard === 'Yes') out.push(withNote('Have the safety hazard made safe by a licensed builder.', f.majorSafetyHazardDetails));
-    if (f.treatmentRecommended === 'Yes') out.push(withNote('A termite treatment is recommended.', f.treatmentComments));
+    // v205 wording, approved 1 Dec 2026 (basis in the wording doc).
+    if (f.majorSafetyHazard === 'Yes') out.push(withNote('Keep people away from the affected area and have it assessed by a licensed builder or structural engineer.', f.majorSafetyHazardDetails));
+    // WA Building and Energy: no household sprays, no removing infested timber.
+    if (f.liveTermitesFound === 'Yes') out.push('Leave the termites and their workings undisturbed: no household sprays and no removing timber, so they can be treated where they are.');
+    if (f.treatmentRecommended === 'Yes') out.push(withNote('A termite treatment carried out to AS 3660.2 is recommended. Ask for a written termite management proposal before any work starts.', f.treatmentComments));
     if (/management plan proposed/.test(str(f.managementSystemStatus))) out.push('A termite management plan is proposed. See "Proposed termite management" in this report.');
-    if (a.invasiveRecommended === 'Yes') out.push(withNote('An invasive inspection is recommended.', a.invasiveComments));
-    if (a.highRiskAreas === 'Yes') out.push(withNote('Access should be gained to the high risk areas that could not be inspected.', a.highRiskDetails));
+    // AS 3660.2 cl 3.3.2.2 (e)(v): the owner's permission first.
+    if (a.invasiveRecommended === 'Yes') out.push(withNote('An invasive inspection is recommended. It means cutting, drilling or removing parts of the building to see inside, and needs the owner\'s written permission first.', a.invasiveComments));
+    if (a.highRiskAreas === 'Yes') out.push(withNote('Arrange safe access to the high-risk areas that could not be inspected, and have them inspected: timber pests can be present there unseen.', a.highRiskDetails));
     const conds = conduciveFound(report);
-    if (conds.length) out.push(`Attend to the ${conds.length === 1 ? 'condition' : `${conds.length} conditions`} listed under "Conditions that attract termites".`);
+    if (conds.length) out.push(`Attend to the ${conds.length === 1 ? 'condition' : `${conds.length} conditions`} listed under "Conditions that attract termites". Fixing them lowers the risk of termite attack.`);
     const every = str(f.reinspectionInterval);
     if (every) {
       const by = dueBy(c.inspectionDate, every);
-      out.push(`A full inspection and written report should be conducted at this property every ${every}.${by ? ` The next is due by ${by}.` : ''}`);
+      // AS 3660.2 cl 3.3.2.2: at least every 12 months.
+      out.push(`AS 3660.2 calls for an inspection at least every 12 months, and more often where the risk is high. We recommend a full inspection and written report every ${every}.${by ? ` The next is due by ${by}.` : ''}`);
     }
     return out;
   }
@@ -283,7 +302,8 @@
       said('leaks', c.waterLeaksFound === 'No' ? 'No' : ''),
       said('moisture', c.highMoistureFound === 'No' ? 'No' : ''),
       said('decay', c.fungalDecayFound === 'No' ? 'No' : ''),
-      said('mould', c.mouldFound === 'No' ? 'No' : ''),
+      // No mould line (v205): mould is outside the scope of a timber pest
+      // inspection (AS 4349.3), so its absence is not reported.
     ].filter(Boolean);
   }
 
@@ -441,6 +461,8 @@
     const todo = actions(report);
     if (todo.length) html += `<div class="cr-keep"><h2>What to do now</h2><ol class="todo">${todo.map((t) => `<li class="said">${e(t)}</li>`).join('')}</ol></div>`;
     html += `<p class="note" style="margin-top:14px">This page is a summary. The full report follows, with its terms and conditions, and should be read with it.</p>`;
+    // v205: the limit of a visual inspection (AS 3660.2 cl 3.3.2.2; AS 4349.3).
+    html += `<p class="note">This was a visual inspection of the areas that could be safely reached on the day. It cannot see inside walls, floors or other hidden spaces.</p>`;
     if (str(insp.inspectorName)) {
       html += `<p class="note">Inspector: ${e(str(insp.inspectorName))}${str(insp.inspectorLicence) ? `, licence ${e(str(insp.inspectorLicence))}` : ''}${org.providerName ? `, for ${e(org.providerName)}` : ''}.</p>`;
     }
@@ -630,13 +652,13 @@
   }
 
   // ---------- Switched on? ----------
-  // LIVE stays false until Tal has read and approved the fixed sentences
-  // above (SAID, actions(), glance(), conduciveFound()). While it is false,
-  // Export, the emailed PDF and the copy on the client's page all use
-  // report-print.js, and this layout is only the preview on the report
-  // screen. Flipping it is the whole switch-over: report-print.js asks
-  // isLive() before printing anything.
-  const LIVE = false;
+  // ON since v205 (1 Dec 2026): Tal approved the fixed sentences above
+  // ("make the changes", after rebasing them on the Standards). Export, the
+  // emailed PDF and the copy on the client's page now use this layout for
+  // the timber pest inspection; the other documents keep report-print.js
+  // (supports()). Setting this back to false is the whole way back:
+  // report-print.js asks isLive() before printing anything.
+  const LIVE = true;
   function isLive(job, report) { return LIVE && supports(job, report); }
 
   const titleFor = (report) => {
@@ -735,6 +757,12 @@
   function renderPreviewButton({ job, report, anchor }) {
     const old = document.getElementById('client-preview-btn');
     if (old) old.remove();
+    const oldPdf = document.getElementById('client-preview-pdf-btn');
+    if (oldPdf) oldPdf.remove();
+    // Live (v205): Export and the emailed PDF already are this layout, so a
+    // "preview" beside them would only be a second way to the same page
+    // (usability audit, 1 Dec 2026: ten buttons on a signed report).
+    if (LIVE) return;
     if (!anchor || !anchor.parentNode || !supports(job, report)) return;
     if (window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub()) return;
     const btn = document.createElement('button');

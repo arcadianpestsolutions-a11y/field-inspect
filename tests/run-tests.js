@@ -2876,7 +2876,8 @@
     assert(cell, 'the chosen day should be in the grid');
     const load = cell.querySelector('.cal-load');
     assert(load, 'a booked day should show its load');
-    assertEqual(load.textContent, '2 jobs', 'two jobs, in words (v165); the hours are in the label');
+    assertEqual(load.querySelector('.cal-long').textContent, '2 jobs', 'two jobs, in words (v165); the hours are in the label');
+    assertEqual(load.querySelector('.cal-short').textContent, '2', 'and the short form a narrow phone shows (v205)');
     assert(cell.querySelector('.cal-bar-fill'), 'a booked day should show a load bar');
     assert(doc.querySelector('.cal-today'), 'today should be marked');
   });
@@ -17407,7 +17408,9 @@
       await win.ReportUI.openReview(job.id);
       await waitFor(() => doc.getElementById('review-return-btn'), 'the business is offered Send back');
       assert(/Signed and submitted by Sam Subbie \(subcontractor\)/.test(doc.getElementById('review-strip').textContent), 'and told whose report it is');
-      assert(!doc.getElementById('finalize-post-actions').classList.contains('hidden'), 'Send to client is there for the business');
+      // v205: Send is the top card's, not a second button lower down.
+      await waitFor(() => /Send the report/.test((doc.getElementById('report-next-btn') || {}).textContent || ''), 'Send to client is there for the business, at the top');
+      assert(doc.getElementById('finalize-post-actions').classList.contains('hidden'), 'and not repeated further down');
 
       win.prompt = () => 'Add a photo of the hatch';
       doc.getElementById('review-return-btn').click();
@@ -17837,6 +17840,185 @@
     const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
     const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
     assert(idx.includes('<script src="team-ui.js"></script>') && sw.includes("'./team-ui.js'"), 'the screen loads and is kept for offline');
+  });
+
+  test('Start inspection (v205): an unsigned agreement is asked for first; Start anyway goes on, Sign it now carries on into the walk once saved', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const modalOpen = () => !doc.getElementById('inspection-modal').classList.contains('hidden');
+    const a = await win.DB.addJob({ name: 'Agreement Later Job', jobType: 'termite', address: '1 Agree St' });
+    const b = await win.DB.addJob({ name: 'Agreement Now Job', jobType: 'termite', address: '2 Agree St' });
+    win.AGREEMENT_PROMPT_IN_TEST = true;
+    try {
+      await win.showJobViewById(a.id);
+      await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the first job');
+      let answer = expectQuestion(win, doc, 'Start anyway', false);
+      doc.getElementById('start-inspection-btn').click();
+      await answer();
+      await waitFor(modalOpen, 'Start anyway: the walk opens as before');
+      await closeInspection(win, doc, a);
+
+      await win.showJobViewById(b.id);
+      await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the second job');
+      answer = expectQuestion(win, doc, 'Sign it now', true);
+      doc.getElementById('start-inspection-btn').click();
+      await answer();
+      await waitFor(() => !doc.getElementById('view-report-section').classList.contains('hidden') && doc.querySelector('[data-field-row="agreementStatus"]'), 'Sign it now: the agreement opens');
+      assert(!modalOpen(), 'and the walk waits for it');
+      // The client is not here after all: recorded on the agreement itself.
+      const row = doc.querySelector('[data-field-row="agreementStatus"]');
+      const select = row.querySelector('select');
+      if (select) { select.value = 'No client agreement'; select.dispatchEvent(new win.Event('change', { bubbles: true })); }
+      else Array.from(row.querySelectorAll('button')).find((x) => x.textContent.trim() === 'No client agreement').click();
+      await wait(100);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(modalOpen, 'saving it carries straight on into the walk', 8000);
+      const rep = await win.DB.getReport(b.id);
+      assertEqual(rep.sections.agreement.agreementStatus, 'No client agreement', 'the answer was kept');
+      await closeInspection(win, doc, b);
+    } finally {
+      win.AGREEMENT_PROMPT_IN_TEST = false;
+      await win.DB.deleteJob(a.id).catch(() => {});
+      await win.DB.deleteJob(b.id).catch(() => {});
+    }
+  });
+
+  test('Finish step (v205): Next with several answers missing names every one and marks each row', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Name Them All Job', jobType: 'termite', address: '3 Agree St' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => /one at a time|Answer it/.test((doc.getElementById('report-next-btn') || {}).textContent || ''), 'questions are left');
+      doc.getElementById('report-next-btn').click();
+      // Only rows drawn on the screen now count: an earlier test's section
+      // can still be in the page until this one draws over it.
+      const onAgreement = () => Array.from(doc.querySelectorAll('#view-report-section [data-field-row="agreementAcceptedBy"]')).some((r) => r.getClientRects().length);
+      await waitFor(() => doc.getElementById('finish-skip-btn') && doc.getElementById('finish-skip-btn').getClientRects().length, 'the first question');
+      await wait(300);
+      for (let i = 0; i < 8 && !onAgreement(); i++) {
+        doc.getElementById('finish-skip-btn').click();
+        await wait(350);
+      }
+      await waitFor(onAgreement, 'the agreement screen, with three things to give');
+      let said = '';
+      try {
+        await waitFor(() => {
+          doc.getElementById('finish-next-btn').click();
+          said = (doc.querySelector('.toast') || {}).textContent || '';
+          return /Still needed on this screen:/.test(said);
+        }, 'Next says what is still needed');
+      } catch (e) {
+        const rows = Array.from(doc.querySelectorAll('#view-report-section [data-field-row]')).filter((r) => r.getClientRects().length).map((r) => r.dataset.fieldRow);
+        throw new Error(`Next said "${said}" on a screen with ${rows.join(', ')}`);
+      }
+      assert(/Agreement accepted by \(client name\)/.test(said) && /Date agreed/.test(said) && /Client signature\. Or tap Skip\./.test(said), `every missing answer is named, short: ${said}`);
+      assert(!/and \d+ more/.test(said), 'never "and 2 more"');
+      assert(doc.querySelectorAll('#view-report-section .field-missing').length >= 3, 'and each row is marked');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Signed report (v205): one Send, at the top; no second Send or "Save Report" below', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'One Send Job', jobType: 'termite' });
+    await win.DB.saveReport({ jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: Date.now(), sections: {}, auditLog: [] });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => /Send the report/.test((doc.getElementById('report-next-btn') || {}).textContent || ''), 'Send is at the top');
+      assert(doc.getElementById('finalize-post-actions').classList.contains('hidden'), 'and not repeated below');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Readable text (v205): badges, tab labels, diary marks and icon labels are at least 12px', () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const probe = (html, sel) => {
+      const box = doc.createElement('div');
+      box.innerHTML = html;
+      doc.body.appendChild(box);
+      const fs = parseFloat(win.getComputedStyle(box.querySelector(sel)).fontSize);
+      box.remove();
+      return fs;
+    };
+    const cases = [
+      ['<span class="status-badge">x</span>', '.status-badge'], ['<span class="status-badge small">x</span>', '.status-badge'],
+      ['<span class="due-badge">x</span>', '.due-badge'], ['<span class="tab-label">x</span>', '.tab-label'], ['<span class="tab-badge">1</span>', '.tab-badge'],
+      ['<div class="cal-cell"><span class="cal-load">x</span></div>', '.cal-load'], ['<div class="cal-cell"><span class="cal-off-mark">x</span></div>', '.cal-off-mark'],
+      ['<div class="cal-dow">Mon</div>', '.cal-dow'], ['<button class="icon-btn labelled"><span class="icon-label">Assistant</span></button>', '.icon-label'],
+      ['<span class="slot-hour">7am</span>', '.slot-hour'], ['<span class="capture-tile-zone">x</span>', '.capture-tile-zone'],
+    ];
+    for (const [html, sel] of cases) {
+      const fs = probe(html, sel);
+      assert(fs >= 12, `${sel} is ${fs}px`);
+    }
+  });
+
+  test('Help (v205): More > Help opens at the topic for the screen you were on, and Back closes it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const H = win.HelpUI;
+    assert(doc.getElementById('open-help-btn'), 'Help is in More');
+    assert(H.TOPICS.length >= 8 && H.TOPICS.every((t) => t.points.length >= 2), 'a short answer for each main screen');
+    await atJobList(win, doc);
+    const rec = historyRecorder();
+    win.NavHistory.setHistory(rec);
+    try {
+      await win.Scheduler.open();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'on the diary');
+      assertEqual(H.topicFor(), 'diary', 'the diary is the diary');
+      H.open();
+      const panel = doc.getElementById('help-panel');
+      assert(panel, 'Help opens');
+      const first = panel.querySelector('.help-topic');
+      assertEqual(first.dataset.topic, 'diary', 'with the diary first');
+      assert(first.open && panel.querySelectorAll('.help-topic[open]').length === 1, 'open, and the rest folded');
+      assert(/Block out time/.test(first.textContent), 'answering what the screen does');
+      assertEqual(win.NavHistory.handleBack(), 'closed help-panel', 'Back closes it');
+      await waitFor(() => !doc.getElementById('help-panel'), 'gone');
+      assertEqual(navView(doc), 'view-scheduler', 'the diary stays');
+    } finally {
+      const left = doc.getElementById('help-panel');
+      if (left) left.remove();
+      doc.getElementById('view-scheduler').classList.add('hidden');
+      await win.showJobListView();
+      win.NavHistory.setHistory(null);
+    }
+  });
+
+  test('Welcome (v205): a new business owner sees five steps that tick themselves off, and can hide them for good', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const H = win.HelpUI;
+    H._reset();
+    win.WELCOME_IN_TEST = true;
+    try {
+      await win.showJobListView();
+      await H.renderWelcome();
+      const card = doc.getElementById('welcome-card');
+      assert(card, 'the card is on the home screen');
+      const steps = await H.welcomeSteps();
+      assertEqual(steps.map((s) => s.id).join(','), 'details,brand,team,job,sample', 'five steps, in order');
+      assertEqual(card.querySelectorAll('.welcome-go').length, steps.filter((s) => !s.done).length, 'each step not yet done is a button');
+      assert(/\d of 5 done/.test(card.textContent), 'and it says how far along');
+      doc.getElementById('welcome-hide').click();
+      assert(!doc.getElementById('welcome-card'), 'Hide this puts it away');
+      await H.renderWelcome();
+      assert(!doc.getElementById('welcome-card'), 'for good on this phone');
+    } finally {
+      win.WELCOME_IN_TEST = false;
+      H._reset();
+      const left = doc.getElementById('welcome-card');
+      if (left) left.remove();
+    }
   });
 
   test('Invoice: a quantity or price the app has to change is explained, never changed silently (v201)', async () => {
@@ -18437,7 +18619,10 @@
     const R = frame.contentWindow.ReportClient;
     assertEqual(R.SAID.live.no, 'No live termites were found at the time of inspection.', 'the protected sentence, exactly');
     for (const [key, pair] of Object.entries(R.SAID)) {
-      assert(/^No /.test(pair.no) && /(found|located)/.test(pair.no), `${key}: a "No" says nothing was found, never that nothing is there: ${pair.no}`);
+      // v205: mould has no "No": it is outside a timber pest inspection's
+      // scope (AS 4349.3), so its absence is never reported.
+      if (key === 'mould') { assertEqual(pair.no, '', 'mould: no "No" sentence'); assert(/outside the scope/.test(pair.yes), 'mould: its "Yes" says it is outside the scope'); continue; }
+      assert(/^No /.test(pair.no) && /(found|located|recorded)/.test(pair.no), `${key}: a "No" says nothing was found, never that nothing is there: ${pair.no}`);
       assert(/(found|located)/.test(pair.yes), `${key}: a "Yes" says what was found: ${pair.yes}`);
       assert(/[.]$/.test(pair.no) && /[.]$/.test(pair.yes), `${key}: both are whole sentences`);
     }
@@ -18467,7 +18652,7 @@
     assert(!by('nest'), 'a nest that was not found does not take a line on the cover');
     assert(/^Adequate — no further works required\. A durable notice was found/.test(by('protection').text), 'the protection line is the answer chosen, word for word, plus the notice');
     assert(/is Low\.$/.test(by('risk').text), 'the risk reads as a word, not capitals');
-    assertEqual(R.actions(clean).join(' | '), 'A full inspection and written report should be conducted at this property every 12 months. The next is due by November 2027.', 'the only thing to do is come back in a year');
+    assertEqual(R.actions(clean).join(' | '), 'AS 3660.2 calls for an inspection at least every 12 months, and more often where the risk is high. We recommend a full inspection and written report every 12 months. The next is due by November 2027.', 'the only thing to do is come back in a year');
     assert(R.cleared(clean).includes('No termite nest was found at the time of inspection.'), 'what was looked for and not found is listed in full');
     assertEqual(R.cleared(clean).length, 7, 'one sentence for each "No" given, and none for questions left alone');
 
@@ -18490,9 +18675,10 @@
     assertEqual(bb('protection').tone, 'warn', 'no protection in place is a caution');
     assertEqual(bb('risk').tone, 'bad', 'high risk is red');
     const todo = R.actions(bad);
-    assert(/^Have the safety hazard made safe by a licensed builder\. Rear deck bearer\.$/.test(todo[0]), 'the hazard comes first, with the inspector’s own words after the fixed sentence');
-    assertEqual(todo[1], 'A termite treatment is recommended. Treat the perimeter.', 'then treatment');
-    assert(todo.some((t) => /management plan is proposed/.test(t)) && todo.some((t) => /invasive inspection is recommended\. Behind the bath\./.test(t)), 'then the plan and the invasive inspection');
+    assert(/^Keep people away from the affected area and have it assessed by a licensed builder or structural engineer\. Rear deck bearer\.$/.test(todo[0]), 'the hazard comes first, with the inspector’s own words after the fixed sentence');
+    assert(/^Leave the termites and their workings undisturbed: no household sprays and no removing timber/.test(todo[1]), 'then, with live termites, leave them be (WA Building and Energy, v205)');
+    assertEqual(todo[2], 'A termite treatment carried out to AS 3660.2 is recommended. Ask for a written termite management proposal before any work starts. Treat the perimeter.', 'then treatment');
+    assert(todo.some((t) => /management plan is proposed/.test(t)) && todo.some((t) => /invasive inspection is recommended\..*owner's written permission first\. Behind the bath\./.test(t)), 'then the plan and the invasive inspection, which needs the owner’s permission');
     assert(/every 3 months\. The next is due by February 2027\.$/.test(todo[todo.length - 1]), 'and the next inspection last');
     assertEqual(R.conduciveFound(bad).map((x) => x.id).join(','), 'leaks,moisture,ventilation,weepHoles', 'each condition found, in the order of the form');
     assert(R.conduciveFound(bad).every((x) => x.said && /[.]$/.test(x.said)), 'each with a plain statement of its own');
@@ -18544,36 +18730,50 @@
     assert(!R.supports(job, { documentType: 'termite_certificate', sections: {} }), 'and so do the other termite documents');
   });
 
-  test('Client report: the preview is offered on an inspection report, beside the current print, and not to a subcontractor', async () => {
+  test('Client report: live for the timber pest inspection since v205; the preview buttons are gone, the other documents keep the current print', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
-    const job = await win.DB.addJob({ name: 'Preview Button Job', jobType: 'termite' });
+    const job = await win.DB.addJob({ name: 'Live Layout Job', jobType: 'termite' });
     await win.DB.saveReport({ jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: null, sections: {}, auditLog: [] });
-    const pest = await win.DB.addJob({ name: 'Preview Button Spray', jobType: 'pest_treatment' });
     try {
       await win.ReportUI.openReview(job.id);
-      await waitFor(() => doc.getElementById('client-preview-btn'), 'the preview button is on the inspection report');
-      assert(doc.getElementById('report-export-btn'), 'and the current export is still there');
-      assert(/new report layout \(not sent to clients yet\)/i.test(doc.getElementById('client-preview-btn').textContent), 'it says what it is, and that clients do not get it yet');
-      await win.ReportUI.openReview(pest.id);
-      await wait(400);
-      assert(!doc.getElementById('client-preview-btn'), 'a treatment record does not offer it yet');
-      await asSubcontractor(win, {}, async () => {
-        await win.DB.updateJob(job.id, { assignedTo: 'sub@example.com' });
-        await win.ReportUI.openReview(job.id);
-        await wait(400);
-        assert(!doc.getElementById('client-preview-btn'), 'a subcontractor is not offered it');
-      });
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'the report is open');
+      await wait(300);
+      assert(doc.getElementById('report-export-btn'), 'Export is there, and is the new layout');
+      assert(!doc.getElementById('client-preview-btn') && !doc.getElementById('client-preview-pdf-btn'), 'no "preview" beside it: a second way to the same page');
     } finally {
       await win.DB.deleteJob(job.id);
-      await win.DB.deleteJob(pest.id);
       await win.showJobListView();
     }
-    // v188: wired, and switched off until Tal approves the wording.
-    assertEqual(win.ReportClient.LIVE, false, 'the new layout is not switched on: the print, email and client page use the current one');
-    assert(!win.ReportClient.isLive({ jobType: 'termite' }, { documentType: 'timber_pest_inspection', sections: {} }), 'so it is never live for an inspection');
+    // Tal approved the wording on 1 Dec 2026 ("make the changes").
+    assertEqual(win.ReportClient.LIVE, true, 'switched on');
+    assert(win.ReportClient.isLive({ jobType: 'termite' }, { documentType: 'timber_pest_inspection', sections: {} }), 'for an inspection');
+    assert(!win.ReportClient.isLive({ jobType: 'pest_treatment' }, { sections: {} }), 'not for a treatment record');
+    assert(!win.ReportClient.isLive({ jobType: 'termite' }, { documentType: 'termite_certificate', sections: {} }), 'nor the other termite documents');
     const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
-    assert(sw.includes("'./report-client.js'"), 'the new file is cached for a start with no signal');
+    assert(sw.includes("'./report-client.js'"), 'the file is cached for a start with no signal');
+  });
+
+  test('Client report wording (v205): based on the Standards and government advice, as approved', () => {
+    const R = frame.contentWindow.ReportClient;
+    const S = R.SAID;
+    assertEqual(S.live.no, 'No live termites were found at the time of inspection.', 'the protected sentence, untouched');
+    for (const key of ['workings', 'borers', 'decay', 'leaks', 'priorTreatment', 'hazard']) {
+      assert(/No visible /.test(S[key].no), `${key}: a "No" claims only what could be seen (visual inspection): ${S[key].no}`);
+    }
+    assert(/Damage may extend beyond what can be seen\.$/.test(S.workings.yes), 'damage found says it may go further (AS 3660.2 cl 3.4.1)');
+    assert(/licensed builder or structural engineer/.test(S.hazard.yes), 'a hazard goes to a builder or engineer');
+    assert(/limited life/.test(S.priorTreatment.yes) && /how often it should be inspected/.test(S.notice.yes), 'treatments and the durable notice explained');
+    const conds = R.conduciveFound(clientReport({ conducive: { weepHolesClear: 'No', slabEdgeComplies: 'No', bridgingFound: 'Yes', antCappingCondition: 'Inadequate', mouldFound: 'Yes' } }));
+    const said = (id) => (conds.find((c) => c.id === id) || {}).said || '';
+    assert(/at least 75 mm between the bottom of the weep holes/.test(said('weepHoles')), 'weep holes: 75 mm (QBCC)');
+    assert(/at least 75 mm of the slab edge visible/.test(said('slabEdge')), 'slab edge: 75 mm (QBCC)');
+    assert(/at least 25 mm/.test(said('bridging')), 'a structure against the building: 25 mm (AS 3660.2 cl 2.5.1)');
+    assert(/do not stop termites/.test(said('antCapping')), 'what shields do (QBCC)');
+    assert(R.cleared(clientReport({ conducive: { mouldFound: 'No' } })).length === 0, 'no mould is never reported: it is outside the scope');
+    const job = { id: 'w205', jobType: 'termite', name: 'Wording House' };
+    const html = R.buildHtml(job, clientReport({ findings: { liveTermitesFound: 'No' } }), {});
+    assert(html.includes('This was a visual inspection of the areas that could be safely reached on the day.'), 'the cover says what a visual inspection cannot see');
   });
 
   test('Client report: once switched on, Export and the emailed PDF use it; until then they do not', async () => {

@@ -2299,6 +2299,30 @@
     }
   }
 
+  // A timber pest inspection whose client agreement is neither signed nor
+  // marked "No client agreement" (v205). Not when coming back to a walk
+  // already started, and not for the other termite documents.
+  const agreementWaived = new Set(); // "Start anyway", this session
+  async function agreementStillToSign(jobId) {
+    // The suite starts inspections in dozens of places; only the tests that
+    // are about this question switch it on.
+    if (window.IS_TEST && !window.AGREEMENT_PROMPT_IN_TEST) return false;
+    if (agreementWaived.has(jobId)) return false;
+    try {
+      const caps = await DB.getCaptures(jobId).catch(() => []);
+      if (caps && caps.length) return false; // the walk has begun: asked then, or not needed
+      const job = await DB.getJob(jobId);
+      if (!job || job.jobType !== 'termite' || job.status === 'review' || job.status === 'completed') return false;
+      const report = await DB.getReport(jobId).catch(() => null);
+      if (report && report.finalizedAt) return false;
+      const type = (report && report.documentType) || 'timber_pest_inspection';
+      if (type !== 'timber_pest_inspection') return false;
+      const a = (report && report.sections && report.sections.agreement) || {};
+      if (a.agreementStatus === 'No client agreement') return false;
+      return !a.agreementSignature;
+    } catch (e) { return false; }
+  }
+
   async function startInspection() {
     // The job this tap was FOR; everything below acts on this job or on nothing.
     const startJobId = currentJobId;
@@ -2319,6 +2343,28 @@
     // report for the business until the date on record is up to date (v166).
     const blocked = window.Subcontractor && window.Subcontractor.blockReason ? window.Subcontractor.blockReason() : '';
     if (blocked) { toast(blocked); resetButton(); return; }
+
+    // v205 (usability audit, 1 Dec 2026): the client's agreement before the
+    // walk, not after it. Scope and access limits are agreed BEFORE a timber
+    // pest inspection starts (AS 3660.2; AS 4349.3), and at the end of the
+    // walk the client may well have gone. Asked once, with a way past: a
+    // client not on site is recorded on the agreement screen itself.
+    if (await agreementStillToSign(startJobId) && window.ReportUI && window.ReportUI.openSectionThen) {
+      const signNow = await askConfirm(
+        'The client has not signed the inspection agreement yet. Scope and access limits are agreed before the inspection starts. Have them sign it now, while they are here?',
+        { title: 'Before you start', okLabel: 'Sign it now', cancelLabel: 'Start anyway' }
+      );
+      if (currentJobId !== startJobId) { resetButton(); return; }
+      if (!signNow) agreementWaived.add(startJobId);
+      if (signNow) {
+        resetButton();
+        await window.ReportUI.openSectionThen(startJobId, 'agreement', async () => {
+          await showJobView(startJobId);
+          if (currentJobId === startJobId) await startInspection();
+        });
+        return;
+      }
+    }
 
     // An inspection is a series of deliberate photographs, not a recording.
     // Each one is taken with the phone's OWN camera app (v129): Take photo

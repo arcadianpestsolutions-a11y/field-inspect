@@ -170,6 +170,19 @@
   }
 
   // ---------- month grid ----------
+  // A day mark in two forms (v205): the words, and a short form for a narrow
+  // phone. Text only, never markup: a name can come from anyone's account.
+  function twoForms(node, long, short) {
+    const l = document.createElement('span');
+    l.className = 'cal-long';
+    l.textContent = long;
+    const s = document.createElement('span');
+    s.className = 'cal-short';
+    s.textContent = short;
+    s.setAttribute('aria-hidden', 'true');
+    node.replaceChildren(l, s);
+  }
+
   function renderGrid() {
     titleEl.textContent = `${MONTHS[cursor.getMonth()]} ${cursor.getFullYear()}`;
     gridEl.innerHTML = '';
@@ -213,7 +226,9 @@
         const load = document.createElement('span');
         load.className = 'cal-load';
         // Words, not "2·2.5h" (v165); the hours are in the cell's label.
-        load.textContent = `${count} job${count === 1 ? '' : 's'}`;
+        // v205: a long and a short form; under 420px only the short one
+        // shows, because 12px words no longer fit a 320px phone's day.
+        twoForms(load, `${count} job${count === 1 ? '' : 's'}`, String(count));
         cell.appendChild(load);
 
         // The bar is the at-a-glance signal: length is how full, colour is
@@ -236,7 +251,7 @@
         const mark = document.createElement('span');
         mark.className = 'cal-off-mark';
         const whole = off.some((o) => !o.block.personEmail);
-        mark.textContent = whole ? 'Closed' : (off.length === 1 ? `${window.Unavailability.whoLabel(off[0].block.personEmail).split(' ')[0]} off` : `${off.length} off`);
+        twoForms(mark, whole ? 'Closed' : (off.length === 1 ? `${window.Unavailability.whoLabel(off[0].block.personEmail).split(' ')[0]} off` : `${off.length} off`), 'Off');
         cell.appendChild(mark);
         cell.setAttribute('aria-label', `${cell.getAttribute('aria-label') || `${day} ${MONTHS[cursor.getMonth()]}`}. Blocked out: `
           + off.map((o) => `${window.Unavailability.whoLabel(o.block.personEmail)}, ${o.block.reason || 'unavailable'}`).join('; '));

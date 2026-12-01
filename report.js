@@ -331,6 +331,10 @@
   // showing one question at a time instead of a whole section.
   // { fieldId, history: [{sectionId, fieldId}], skipped: Set(keys), busy }
   let finishRun = null;
+  // v205: where a saved section goes next, when it was opened on the way to
+  // something else (the client's agreement, asked at Start inspection). Any
+  // other way into a section clears it.
+  let afterSectionSave = null;
   // Beside the signature pad: whether to keep what is signed on this phone,
   // and what was signed by hand while this section was open. { want, drawn }
   let keepSignature = null;
@@ -1369,6 +1373,17 @@
     // read by app.js at Start Inspection to pick which photo checklist to
     // show (photo-checklists.js). Returns null for termite jobs and for any
     // pest job where the technician hasn't picked a category yet.
+    // Opens one section of a job's report, and runs `then` once it is saved
+    // (v205: the client's agreement, asked at Start inspection, carries on
+    // into the inspection). Backing out runs nothing.
+    async openSectionThen(jobId, sectionId, then) {
+      await this.openReview(jobId);
+      if (!currentReport || !findSection(sectionId)) return false;
+      await openSectionEditor(sectionId);
+      afterSectionSave = typeof then === 'function' ? then : null;
+      return true;
+    },
+
     async getJobCategory(jobId) {
       const report = await loadOrCreateReport(jobId);
       return (report.sections.clientDetails || {}).jobCategory || null;
@@ -2793,7 +2808,12 @@
     // Send/Save only make sense once the report is actually finalized —
     // stays visible on reopen too, so a technician can come back and send
     // it later without having to re-finalize.
-    if (finalizePostActions) finalizePostActions.classList.toggle('hidden', !currentReport.finalizedAt);
+    // v205 (usability audit, 1 Dec 2026): a second Send and a "Save Report"
+    // that only said "Report saved" (every answer saves as it is made) sat
+    // under the top card's own Send. They stay only where that card offers
+    // no Send: a subcontractor's submitted report.
+    const topSend = !!currentReport.finalizedAt && !isSubUser() && !!reportSendBtn; // the same test the top card uses
+    if (finalizePostActions) finalizePostActions.classList.toggle('hidden', !currentReport.finalizedAt || topSend);
     // The new client layout, offered beside the current print (report-client.js,
     // v167). A preview: nothing is sent in it yet.
     if (window.ReportClient && window.ReportClient.renderPreviewButton) {
@@ -3429,6 +3449,7 @@
   async function openSectionEditor(sectionId, opts) {
     // Every way in except the Finish step itself is the whole section.
     if (!(opts && opts.finish)) finishRun = null;
+    afterSectionSave = null;
     keepSignature = null;
     currentSectionId = sectionId;
     const section = findSection(sectionId);
@@ -3578,11 +3599,27 @@
   // so it read as a complaint about the new question nobody had touched yet,
   // and after the answer was given it still said it was missing.
   const FINISH_WARNING_TAG = 'finish-needs-answer';
+  // v205: the rows still needing an answer are marked, as well as named.
+  function markMissing(fieldIds) {
+    if (!viewReportSection) return;
+    for (const id of fieldIds || []) {
+      const row = viewReportSection.querySelector(`[data-field-row="${CSS.escape(String(id))}"]`);
+      if (row) row.classList.add('field-missing');
+    }
+  }
   function clearFinishWarning() {
     if (window.hideToast) window.hideToast(FINISH_WARNING_TAG);
+    if (viewReportSection) viewReportSection.querySelectorAll('.field-missing').forEach((r) => r.classList.remove('field-missing'));
   }
   if (viewReportSection) {
-    const onAnswer = () => { if (finishRun) clearFinishWarning(); };
+    // An answer clears the message, and the mark on the row it was given in;
+    // the other rows stay marked until they are answered too.
+    const onAnswer = (ev) => {
+      if (!finishRun) return;
+      if (window.hideToast) window.hideToast(FINISH_WARNING_TAG);
+      const row = ev && ev.target && ev.target.closest ? ev.target.closest('[data-field-row]') : null;
+      if (row) row.classList.remove('field-missing');
+    };
     viewReportSection.addEventListener('input', onAnswer);
     viewReportSection.addEventListener('change', onAnswer);
   }
@@ -3610,8 +3647,18 @@
       finishRun.busy = false;
       // v198: a question already ends in "?", so no full stop after it
       // ("…this property?. Or tap Skip.").
-      const said = String(errors[0].message).replace(/[.\s]+$/, '')
-        + (errors.length > 1 ? `, and ${errors.length - 1} more on this screen` : '');
+      // v205 (usability audit): every missing answer is named, not "and 2
+      // more", and each is marked on the screen so the eye finds it.
+      const names = errors.map((er) => {
+        const f = (section.fields || []).find((x) => x.id === er.fieldId);
+        // The label up to any " — " explanation: "Client signature", not the
+        // whole clause it agrees to.
+        return String((f && f.label) || er.message || '').split(' — ')[0].replace(/\s*\*\s*$/, '').replace(/[.\s]+$/, '');
+      }).filter(Boolean);
+      const said = errors.length > 1
+        ? `Still needed on this screen: ${names.slice(0, -1).join('; ')} and ${names[names.length - 1]}`
+        : String(errors[0].message).replace(/[.\s]+$/, '');
+      markMissing(errors.map((er) => er.fieldId));
       toast(said + (/[?!]$/.test(said) ? ' Or tap Skip.' : '. Or tap Skip.'), { tag: FINISH_WARNING_TAG });
       return;
     }
@@ -3696,7 +3743,21 @@
         use.className = 'btn btn-primary full saved-signature-use';
         use.dataset.action = 'use-kept-signature';
         use.textContent = `Sign as ${who || 'me'}${licence ? `, licence ${licence}` : ''}`;
-        use.addEventListener('click', () => pad.use(kept));
+        use.addEventListener('click', () => {
+          pad.use(kept);
+          // v205 (usability audit): "Sign as" fills the name, licence and
+          // signature, so in the one-at-a-time step it moves on by itself
+          // when that completes the screen, as a one-tap answer does. It
+          // used to need a Next as well.
+          if (!finishRun || finishRun.busy || !window.FinishStep) return;
+          setTimeout(() => {
+            if (!finishRun || finishRun.busy) return;
+            const section = findSection(currentSectionId);
+            if (!section || window.FinishStep.screenErrors(section, pendingSectionValues, finishRun.fieldId).length) return;
+            finishRun.busy = true;
+            setTimeout(() => { if (finishRun && finishRun.busy) finishNext(); }, 220);
+          }, 60);
+        });
         const forget = document.createElement('button');
         forget.type = 'button';
         forget.className = 'link-btn saved-signature-forget';
@@ -4850,6 +4911,14 @@
   sectionSaveBtn.addEventListener('click', async () => {
     const saved = await commitSection();
     if (!saved) return;
+    // Opened on the way to something (v205): carry on there, not to the list.
+    if (afterSectionSave) {
+      const then = afterSectionSave;
+      afterSectionSave = null;
+      hide(viewReportSection);
+      try { await then(); } catch (e) { if (window.ErrorLog) window.ErrorLog.note(e, 'after a section save'); }
+      return;
+    }
     // The list takes the button's place under the finger: a second tap of
     // a double-tap must not open whichever row lands there (explorer 2).
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
@@ -4944,6 +5013,7 @@
     stopAutosave();
     DB.deleteSectionDraft(currentReport.jobId, currentSectionId).catch(() => {});
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+    afterSectionSave = null; // backed out: nothing to carry on to
     hide(viewReportSection);
     show(viewReport);
   });
