@@ -20,6 +20,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 import { ACCESS_REFUSAL, callerAccess, mayUse } from '../_shared/access.js';
+import { takeAiCall } from '../_shared/ai-quota.js';
 
 const ANTHROPIC_API_KEY = Deno.env.get('ANTHROPIC_API_KEY') || '';
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY') || '';
@@ -651,6 +652,8 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
   });
 }
 
+const KNOWN_ACTIONS = ['draft-report', 'trace-building', 'identify-pest', 'identify-tree', 'sort-photos', 'check-shot'];
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
@@ -674,6 +677,12 @@ Deno.serve(async (req) => {
     if (!mayUse(access, 'forms')) return json({ error: ACCESS_REFUSAL.forms }, 403);
 
     const body = await req.json();
+    // The AI allowance (v203, migration 055): asked before every call, and
+    // only for an action this function knows, so a typo costs nothing.
+    if (KNOWN_ACTIONS.includes(body.action)) {
+      const refusal = await takeAiCall(supabaseClient, 'analyze-inspection', body.action);
+      if (refusal) return json({ error: refusal, limited: true }, 429);
+    }
     if (body.action === 'draft-report') return await handleDraftReport(body);
     if (body.action === 'trace-building') return await handleTraceBuilding(body);
     if (body.action === 'identify-pest') return await handleIdentifyPest(body);

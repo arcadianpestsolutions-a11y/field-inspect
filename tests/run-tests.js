@@ -17667,6 +17667,79 @@
     }
   });
 
+  test('Error log: emails, phone numbers, addresses and sign-in tokens are taken out before anything is kept or sent (v203)', async () => {
+    const win = frame.contentWindow;
+    const E = win.ErrorLog;
+    const raw = 'Mail sam@x.com.au or 0412 345 678 or (02) 4655 1234 or +61 412 345 678 at 12 Argyle Street Camden; '
+      + 'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop url https://x.y/a?t=abc123&z=1 '
+      + 'Bearer abcdefghijklmnopqrstu key sk-ant-api03-abcdefghijklmnopqrst 1300 123 456 '
+      + 'epoch 1796093330406 at app.js:1234:56 data:image/jpeg;base64,AAAAAAAAAAAAAAAAAAAAAAAA';
+    const out = E.scrub(raw);
+    for (const gone of ['sam@x.com.au', '0412 345 678', '4655 1234', '412 345 678', '12 Argyle Street', 'eyJhbGci', 'abc123', 'abcdefghijklmnopqrstu', 'sk-ant', '1300 123 456', 'AAAAAAAAAAAAAAAA']) {
+      assert(!out.includes(gone), `"${gone}" is taken out: ${out}`);
+    }
+    for (const kept of ['[email]', '[phone]', '[address]', '[token]', 't=[removed]', '&z=1', '[data]', 'Camden', 'epoch 1796093330406', 'app.js:1234:56']) {
+      assert(out.includes(kept), `"${kept}" is in what is kept: ${out}`);
+    }
+    // Through the real recorder, as a caught failure would arrive.
+    const entry = E.note(new Error('Could not send to jane.citizen@example.com on 0400 111 222'), 'v203 scrub test');
+    assert(entry && /\[email\]/.test(entry.message) && /\[phone\]/.test(entry.message), `the kept entry is scrubbed: ${entry && entry.message}`);
+    assert(!/jane\.citizen|0400 111 222/.test(JSON.stringify(win.localStorage.getItem('scope-error-log-v1') || '')), 'and nothing personal reached the phone’s storage');
+    // The server does the same to every row, for phones on an older build.
+    const mig = await (await fetch('../supabase-migration-055-security-limits.sql', { cache: 'reload' })).text();
+    assert(/create trigger client_errors_scrub\s+before insert on public\.client_errors/.test(mig), 'the database scrubs every row it is sent');
+    for (const word of ['[email]', '[phone]', '[address]', '[token]', '[data]', '[removed]']) {
+      assert(mig.includes(`'${word}'`) || mig.includes(`${word}'`), `and replaces with ${word} as the app does`);
+    }
+    const body = mig.split('create or replace function public.scrub_personal')[1].split('$$;')[0];
+    assert(/\\y/.test(body) && !/\\b/.test(body), 'Postgres word boundaries are \\y, never \\b (backspace there)');
+  });
+
+  test('AI allowance: every AI call asks first, the limits are per person and per business, and the refusal reads as plain words (v203)', async () => {
+    const Q = await import(`../supabase/functions/_shared/ai-quota.js?cb=${Date.now()}`);
+    const fake = (result) => ({ rpc: async (name, args) => { fake.last = { name, args }; if (result instanceof Error) throw result; return result; } });
+    assertEqual(await Q.takeAiCall(fake({ data: { allowed: true, used: 3, limit: 500 } }), 'analyze-inspection', 'check-shot'), '', 'allowed: go ahead');
+    assertEqual(fake.last.name, 'take_ai_call', 'it asks the database');
+    assertEqual(fake.last.args.p_action, 'check-shot', 'naming the action');
+    assert(/daily allowance \(500 checks in 24 hours\)/.test(await Q.takeAiCall(fake({ data: { allowed: false, reason: 'day', limit: 500 } }), 'x', 'y')), 'a full day says so');
+    assert(/in the last hour/.test(Q.limitText('hour', 120)) && /across everyone/.test(Q.limitText('business', 2000)), 'the hour and the business say so too');
+    assert(/could not check its allowance/.test(await Q.takeAiCall(fake({ error: { message: 'boom' } }), 'x', 'y')), 'a failed check is "not now", never a free pass');
+    assert(/could not check its allowance/.test(await Q.takeAiCall(fake(new Error('network')), 'x', 'y')), 'and so is one that throws');
+    // The phone shows the sentence as it is, not "the AI service is busy".
+    const said = Q.limitText('day', 500);
+    assertEqual(frame.contentWindow.AIMessages.humanError(new Error(said)), said, 'the phone passes the words through untouched');
+
+    const strip = (src) => src.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+    const ai = strip(await (await fetch('../supabase/functions/analyze-inspection/index.ts', { cache: 'reload' })).text());
+    const ask = ai.indexOf("takeAiCall(supabaseClient, 'analyze-inspection', body.action)");
+    assert(ask > 0 && ask < ai.indexOf("if (body.action === 'draft-report') return await handleDraftReport(body)"), 'the photo AI asks before any action runs');
+    assert(ai.indexOf('mayUse(access') < ask, 'and only after checking who is asking');
+    assert(/if \(refusal\) return json\(\{ error: refusal, limited: true \}, 429\)/.test(ai), 'a refusal is a 429 with the words');
+    const agent = strip(await (await fetch('../supabase/functions/schedule-agent/index.ts', { cache: 'reload' })).text());
+    assert(agent.indexOf("takeAiCall(supabaseClient, 'schedule-agent'") > 0 && agent.indexOf("takeAiCall(supabaseClient, 'schedule-agent'") < agent.indexOf('await callClaude('), 'the booking assistant asks before each turn');
+
+    const mig = await (await fetch('../supabase-migration-055-security-limits.sql', { cache: 'reload' })).text();
+    assert(/per_hour\s+constant integer := 120;/.test(mig) && /per_day\s+constant integer := 500;/.test(mig) && /org_day\s+constant integer := 2000;/.test(mig), 'the limits: 120 an hour, 500 a day, 2000 a day for the business');
+    assert(/uid\s+uuid := auth\.uid\(\);/.test(mig) && !/take_ai_call\([^)]*p_user/.test(mig), 'it counts the caller, and cannot be pointed at anyone else');
+    assert(/revoke all on function public\.take_ai_call\(text, text\) from public, anon;/.test(mig) && /grant execute on function public\.take_ai_call\(text, text\) to authenticated;/.test(mig), 'signed-in people only');
+    assert(/revoke all on public\.ai_calls from anon, authenticated;/.test(mig), 'and the tally itself is not readable from the app');
+  });
+
+  test('Storage: the bucket takes only the kinds of file the app makes, at most 50 MB, and the upload names the plain type (v203)', async () => {
+    const mig = await (await fetch('../supabase-migration-055-security-limits.sql', { cache: 'reload' })).text();
+    assert(/file_size_limit = 52428800/.test(mig), '50 MB a file');
+    const list = (mig.match(/allowed_mime_types = array\[([\s\S]*?)\]/) || [])[1] || '';
+    for (const ok of ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'audio/*', 'video/*', 'application/pdf']) assert(list.includes(`'${ok}'`), `${ok} is allowed`);
+    for (const bad of ['text/', 'svg', 'javascript', 'octet-stream', 'image/*', 'html']) assert(!list.includes(bad), `${bad} is not`);
+    // media.js only runs with a cloud client: load it into a stand-in window.
+    const src = await (await fetch('../media.js', { cache: 'reload' })).text();
+    const w = { supabaseClient: { storage: {} } };
+    new Function('window', src)(w);
+    assertEqual(w.Media.contentTypeFor(new Blob([''], { type: 'audio/webm;codecs=opus' })), 'audio/webm', 'the recorder’s codec note is left off');
+    assertEqual(w.Media.contentTypeFor(new Blob([''], { type: 'image/jpeg' })), 'image/jpeg', 'a photo is a JPEG');
+    assertEqual(w.Media.contentTypeFor(new Blob([''])), 'application/octet-stream', 'a blob with no type is sent as unknown, which the bucket refuses');
+  });
+
   test('Invoice: a quantity or price the app has to change is explained, never changed silently (v201)', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;

@@ -84,6 +84,32 @@
   // ---- shaping -------------------------------------------------------------
   const clip = (value, max) => String(value == null ? '' : value).slice(0, max);
 
+  // Personal details out, before anything is kept or sent (v203, security
+  // checklist). Only the error itself is ever read, but the value that failed
+  // can be inside its message: a warning that names an email address, a
+  // phone number, an address, or a link carrying a sign-in token. Each is
+  // swapped for a word saying what was there, so the entry still reads.
+  // The server runs the same patterns on every row it receives (migration
+  // 055 scrub_personal), for phones still on an older build.
+  const SCRUBS = [
+    [/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/gi, '[data]'],
+    [/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[token]'],
+    [/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[token]'],
+    [/\b(?:sk|pk|rk|re)[-_][A-Za-z0-9_-]{16,}/g, '[token]'],
+    [/([?&](?:t|token|key|apikey|api_key|access_token|refresh_token|code|sig|signature|password)=)[^&#\s"']+/gi, '$1[removed]'],
+    [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]'],
+    [/(?:\+61[ -]?|\b0)[2-478]\)?(?:[ -]?\d){8}\b/g, '[phone]'],
+    [/\b1[38]00(?:[ -]?\d){6}\b/g, '[phone]'],
+    [/\b\d{1,5}[A-Za-z]?(?:\/\d{1,5})?\s+(?:[A-Z][A-Za-z'’-]+\s+){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Drive|Dr|Court|Ct|Place|Pl|Crescent|Cres|Close|Cl|Parade|Pde|Lane|Ln|Way|Highway|Hwy|Terrace|Tce|Boulevard|Blvd|Circuit|Cct|Grove|Gr)\b/g, '[address]'],
+  ];
+  function scrub(value) {
+    try {
+      let s = String(value == null ? '' : value);
+      for (const [pattern, word] of SCRUBS) s = s.replace(pattern, word);
+      return s;
+    } catch (e) { return ''; } // the logger never throws; nothing is better than something unscrubbed
+  }
+
   function currentScreen() {
     try {
       const el = document.querySelector('section.view:not(.hidden)');
@@ -130,8 +156,8 @@
 
       const now = Date.now();
       const entries = load();
-      const msg = clip(message, MAX_MESSAGE);
-      const src = clip(source, 200);
+      const msg = clip(scrub(message), MAX_MESSAGE);
+      const src = clip(scrub(source), 200);
 
       // Same thing again: bump the count, do not add a row. Within a few seconds
       // for anything, and for a HANDLED failure however long it has been, because
@@ -157,7 +183,7 @@
         source: src,
         line: Number(line) || null,
         col: Number(col) || null,
-        stack: clip(stack, MAX_STACK),
+        stack: clip(scrub(stack), MAX_STACK),
         version: clip(window.APP_VERSION || '', 20),
         screen: currentScreen(),
         online: typeof navigator !== 'undefined' ? navigator.onLine !== false : null,
@@ -297,11 +323,12 @@
         id: e.id,
         occurred_at: e.at,
         kind: e.kind,
-        message: e.message,
-        source: e.source,
+        // Again on the way out: entries kept before v203 were never scrubbed.
+        message: scrub(e.message),
+        source: scrub(e.source),
         line: e.line,
         col: e.col,
-        stack: e.stack,
+        stack: scrub(e.stack),
         app_version: e.version,
         screen: e.screen,
         online: e.online,
@@ -340,10 +367,10 @@
     const lines = ['Scope problem log — ' + (window.APP_VERSION || 'unknown build'), ''];
     for (const e of entries.slice().reverse()) {
       lines.push(new Date(e.at).toISOString() + (e.count > 1 ? '  (x' + e.count + ')' : ''));
-      lines.push('  ' + e.kind + ': ' + e.message);
-      if (e.source || e.line) lines.push('  at ' + (e.source || '?') + ':' + (e.line || '?') + ':' + (e.col || '?'));
+      lines.push('  ' + e.kind + ': ' + scrub(e.message));
+      if (e.source || e.line) lines.push('  at ' + (scrub(e.source) || '?') + ':' + (e.line || '?') + ':' + (e.col || '?'));
       lines.push('  build ' + (e.version || '?') + ' · screen ' + (e.screen || '?') + ' · ' + (e.online === false ? 'offline' : 'online'));
-      if (e.stack) lines.push('  ' + e.stack.split('\n').slice(0, 6).join('\n  '));
+      if (e.stack) lines.push('  ' + scrub(e.stack).split('\n').slice(0, 6).join('\n  '));
       lines.push('');
     }
     return lines.join('\n');
@@ -401,6 +428,8 @@
   } catch (e) { /* swallowed */ }
 
   window.ErrorLog = {
+    // For the suite: the personal-details scrub (v203).
+    scrub,
     // Exposed for a handler that catches an error itself and still wants it on
     // the record — a try/catch that shows "could not save" should say why too.
     note(err, where) {

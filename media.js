@@ -48,6 +48,17 @@
     return `${jobId}/${kind}/${id}.${extFor(blob)}`;
   }
 
+  // The type the bucket is told (v203). Since migration 055 it takes only the
+  // kinds of file the app makes, so the recorder's codec note
+  // ("audio/webm;codecs=opus") is left off: the type is the part before it.
+  // A blob with no type at all is sent as unknown and the bucket refuses it,
+  // which keeps it on the phone, listed as not uploaded, rather than storing
+  // a file nobody can say what it is.
+  function contentTypeFor(blob) {
+    const base = String((blob && blob.type) || '').split(';')[0].trim().toLowerCase();
+    return base || 'application/octet-stream';
+  }
+
   // Returns the stored path, or null if the upload didn't happen. upsert is on
   // so a retry after a partial failure overwrites rather than erroring.
   async function uploadBlob(path, blob) {
@@ -55,7 +66,7 @@
     try {
       const { error } = await supabaseClient.storage
         .from(BUCKET)
-        .upload(path, blob, { upsert: true, contentType: blob.type || 'application/octet-stream' });
+        .upload(path, blob, { upsert: true, contentType: contentTypeFor(blob) });
       if (error) throw error;
       return path;
     } catch (e) {
@@ -103,5 +114,5 @@
     return found;
   }
 
-  window.Media = { BUCKET, pathFor, uploadBlob, downloadBlob, removeBlobs, listJobPaths };
+  window.Media = { BUCKET, pathFor, contentTypeFor, uploadBlob, downloadBlob, removeBlobs, listJobPaths };
 })();

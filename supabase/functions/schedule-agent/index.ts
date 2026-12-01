@@ -21,6 +21,7 @@ import { loadBusiness, orgIdForUser } from '../_shared/business.js';
 // Signed in is not enough (v166): the booking assistant is for a business's
 // own people. See _shared/access.js.
 import { ACCESS_REFUSAL, callerAccess, mayUse } from '../_shared/access.js';
+import { takeAiCall } from '../_shared/ai-quota.js';
 
 // The prompt names the business from the signed-in user's own record rather
 // than from a name typed into this file. See _shared/business.js.
@@ -162,6 +163,11 @@ Deno.serve(async (req) => {
     if (!Array.isArray(messages) || !messages.length) {
       return json({ error: 'messages[] is required' }, 400);
     }
+
+    // The AI allowance (v203, migration 055): every turn of the assistant is
+    // one call, counted against the person asking.
+    const refusal = await takeAiCall(supabaseClient, 'schedule-agent', 'turn');
+    if (refusal) return json({ error: refusal, limited: true }, 429);
 
     const biz = await loadBusiness(admin, await orgIdForUser(admin, user.id), BUSINESS_ENV);
     const reply = await callClaude(messages, today || '', dayName || '', biz.name);
