@@ -377,6 +377,18 @@
   window.showLoginView = showLoginView;
   // demo.js seeds jobs after load and needs the list redrawn.
   window.renderJobListPublic = () => renderJobList();
+
+  // v199: pull the job list down to sync (motion.js). The list moves 35% of
+  // the way the finger does. Signed in, it fetches from the server; the demo
+  // has no server, so it just redraws.
+  if (window.Motion) {
+    window.Motion.pullToRefresh(document.querySelector('#view-joblist .content'), async () => {
+      if (!window.IS_DEMO && window.Sync && typeof window.Sync.pullAll === 'function' && navigator.onLine !== false) {
+        await window.Sync.pullAll();
+      }
+      await renderJobList();
+    });
+  }
   // Every full-screen view, so a new one can be shown without each module
   // having to know the complete list.
   window.hideAllAppViews = function () {

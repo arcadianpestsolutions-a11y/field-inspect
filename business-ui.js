@@ -246,6 +246,8 @@
       </div>`);
 
     bodyEl.innerHTML = parts.join('');
+    // v199: the figures roll into place, a digit at a time (motion.js).
+    if (window.Motion) window.Motion.rollAll(bodyEl, '.stat-value');
     if (reopen) renderList(reopen);
   }
 

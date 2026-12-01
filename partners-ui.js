@@ -326,6 +326,7 @@
           if (!res) return;
           if (!res.ok) { say(reasonText(res.reason)); return; }
           toast(`Paired with ${theirs}`);
+          if (window.Motion) window.Motion.successTick();
           await redraw();
         } finally {
           checkBtn.disabled = false;

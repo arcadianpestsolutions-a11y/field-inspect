@@ -17374,6 +17374,148 @@
     assert(sw.includes("'./subcontractor.js'") && sw.includes("'./subcontractors-ui.js'"), 'both new files are cached for a start with no signal');
   });
 
+  // ---------- Motion (motion.js, v199) ----------
+  // Tal's six, with his numbers: a press sinks to 95% and springs back; a
+  // pull moves the list 35% of the finger; digits roll in 100 ms apart; a
+  // dragged item lifts to 105% while the others slide; a card opens ease-out
+  // in 350 ms; the success tick draws its circle, then the tick, in 470 ms.
+
+  const cssText = (doc) => Array.from(doc.styleSheets).map((s) => { try { return Array.from(s.cssRules).map((r) => r.cssText).join('\n'); } catch (e) { return ''; } }).join('\n');
+
+  test('Motion: the numbers are the ones asked for', async () => {
+    const win = frame.contentWindow;
+    const M = win.Motion;
+    assertEqual(M.PULL_RATIO, 0.35, 'the list moves 35% of the finger');
+    assertEqual(M.ROLL_STAGGER_MS, 100, 'digits 100 ms apart');
+    assertEqual(M.EXPAND_MS, 350, 'a card opens in 350 ms');
+    assertEqual(M.TICK_MS, 470, 'the tick takes 470 ms');
+    assert(/^cubic-bezier\(0\.22, 1,/.test(M.EASE_OUT), 'ease-out: fast first, then slow');
+    const css = cssText(frame.contentDocument);
+    assert(/\.btn:active[^{]*\{[^}]*transform: scale\(0\.95\)/.test(css), 'a button sinks to 95%');
+    assert(/cubic-bezier\(0\.34, 1\.56, 0\.64, 1\)/.test(css), 'and springs back (the curve overshoots, then settles)');
+    assert(/\.success-tick-circle \{[^}]*animation: 270ms ease-out 0s 1 normal forwards running tick-draw|\.success-tick-circle \{[^}]*270ms/.test(css), 'the circle draws in 270 ms');
+    assert(/\.success-tick-check \{[^}]*200ms[^}]*270ms/.test(css), 'then the tick, 200 ms, starting at 270 ms: 470 in all');
+    const src = await (await fetch('../motion.js', { cache: 'reload' })).text();
+    assert(src.includes('scale(1.05)'), 'a dragged item lifts to 105%');
+    assert(/prefers-reduced-motion: reduce\) \{[^]*\.success-tick \{ display: none; \}/.test(css), 'and a phone set to reduce motion gets none of the decoration');
+  });
+
+  test('Motion: a number rolls in a digit at a time, then is plain text again', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const el = doc.createElement('span');
+    doc.body.appendChild(el);
+    try {
+      win.Motion.rollNumber(el, '$3,564.00');
+      const cols = el.querySelectorAll('.roll-digit');
+      assertEqual(cols.length, 6, 'one rolling column per digit');
+      assertEqual(el.getAttribute('aria-label'), '$3,564.00', 'a screen reader hears the number once');
+      const delays = Array.from(cols).map((c) => c.querySelector('.roll-strip').getAnimations()[0].effect.getTiming().delay);
+      assertEqual(delays.join(','), '0,100,200,300,400,500', 'each digit starts 100 ms after the one before');
+      assertEqual(el.querySelectorAll('.roll-char').length, 3, 'the $ , and . stay still');
+      await waitFor(() => el.textContent === '$3,564.00' && !el.querySelector('.roll-digit'), 'the plain number comes back when they have landed', 3000);
+      const realMatch = win.matchMedia;
+      win.matchMedia = (q) => ({ matches: /reduce/.test(q) });
+      try {
+        win.Motion.rollNumber(el, '42');
+        assertEqual(el.textContent, '42', 'reduced motion: the number simply changes');
+        assert(!el.querySelector('.roll-digit'), 'with nothing rolling');
+      } finally { win.matchMedia = realMatch; }
+    } finally { el.remove(); }
+  });
+
+  test('Motion: pulling the list down moves it 35% of the finger, and letting go past the line syncs', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const box = doc.createElement('div');
+    box.style.cssText = 'height:200px;overflow-y:auto';
+    box.innerHTML = '<p style="height:400px">list</p>';
+    doc.body.appendChild(box);
+    let refreshed = 0;
+    try {
+      win.Motion.pullToRefresh(box, async () => { refreshed += 1; });
+      const bar = box.querySelector('.pull-refresh');
+      assert(bar, 'a line sits above the list');
+      const touch = (type, y) => {
+        const t = new win.Touch({ identifier: 1, target: box, clientX: 50, clientY: y });
+        box.dispatchEvent(new win.TouchEvent(type, { touches: type === 'touchend' ? [] : [t], changedTouches: [t], bubbles: true, cancelable: true }));
+      };
+      touch('touchstart', 100);
+      touch('touchmove', 200);
+      assertEqual(bar.style.height, '35px', 'the finger moved 100 px, the list 35');
+      assert(/Pull down to sync/.test(bar.textContent), 'it says what pulling does');
+      touch('touchend', 200);
+      assertEqual(refreshed, 0, 'let go short of the line: nothing happens');
+      await wait(300);
+      touch('touchstart', 100);
+      touch('touchmove', 300);
+      assert(/Let go to sync/.test(bar.textContent) && bar.classList.contains('pull-ready'), 'far enough: it says let go');
+      touch('touchend', 300);
+      await waitFor(() => refreshed === 1, 'letting go syncs');
+      await waitFor(() => /Up to date/.test(bar.textContent), 'and says when it is done');
+    } finally { box.remove(); }
+    const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+    assert(app.includes("window.Motion.pullToRefresh(document.querySelector('#view-joblist .content')"), 'the job list has it');
+  });
+
+  test('Motion: a dragged line lifts to 105%, the others slide, and the order changes; arrow keys do the same', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const box = doc.createElement('div');
+    box.style.cssText = 'position:fixed;left:0;top:0;width:300px';
+    box.innerHTML = ['A', 'B', 'C'].map((n) => `<div class="it" style="height:50px;margin-bottom:10px">${n}<button class="reorder-handle">move</button></div>`).join('');
+    doc.body.appendChild(box);
+    const moves = [];
+    try {
+      win.Motion.reorderable(box, { item: '.it', handle: '.reorder-handle', onMove: (f, t) => moves.push(`${f}>${t}`) });
+      const handles = box.querySelectorAll('.reorder-handle');
+      const items = box.querySelectorAll('.it');
+      const ptr = (target, type, y) => target.dispatchEvent(new win.PointerEvent(type, { pointerId: 7, clientX: 20, clientY: y, bubbles: true, cancelable: true }));
+      ptr(handles[0], 'pointerdown', 25);
+      ptr(handles[0], 'pointermove', 25 + 75);
+      assert(items[0].classList.contains('reorder-lifted') && /scale\(1\.05\)/.test(items[0].style.transform), 'the held line lifts to 105%');
+      assert(/translateY\(-60px\)/.test(items[1].style.transform), 'the next one slides up out of its way');
+      ptr(handles[0], 'pointerup', 100);
+      assertEqual(moves.join(), '0>1', 'letting go moves it one place down');
+      assert(!items[0].classList.contains('reorder-lifted') && !items[1].style.transform, 'and everything settles');
+      handles[2].dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+      assertEqual(moves.join(), '0>1,2>1', 'the arrow keys move a line without dragging');
+    } finally { box.remove(); }
+    const inv = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+    assert(inv.includes("window.Motion.reorderable(linesWrap") && inv.includes("if (!current || isLocked(current)) return;"), 'invoice lines have it, and a paid invoice stays locked');
+  });
+
+  test('Motion: a card opens ease-out in 350 ms, and the tick draws circle then tick', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const card = doc.createElement('div');
+    card.innerHTML = '<p style="height:120px;margin:0">content</p>';
+    doc.body.appendChild(card);
+    try {
+      const a = win.Motion.expand(card);
+      assert(a, 'it animates');
+      const t = a.effect.getTiming();
+      assertEqual(t.duration, 350, '350 ms');
+      assert(/^cubic-bezier\(0\.22, 1/.test(t.easing), 'ease-out');
+      const frames = a.effect.getKeyframes();
+      assertEqual(frames[0].height, '0px', 'from nothing');
+      assertEqual(frames[frames.length - 1].height, '120px', 'to its own height');
+    } finally { card.remove(); }
+    const tick = win.Motion.successTick();
+    try {
+      assert(tick && tick.querySelector('.success-tick-circle') && tick.querySelector('.success-tick-check'), 'the tick is a circle and a check');
+      assertEqual(tick.getAttribute('aria-hidden'), 'true', 'decoration only: the toast beside it is the message');
+      await waitFor(() => !doc.getElementById('success-tick'), 'and it goes by itself', 3000);
+    } finally { if (tick) tick.remove(); }
+    const report = await (await fetch('../report.js', { cache: 'reload' })).text();
+    const jl = await (await fetch('../job-layout.js', { cache: 'reload' })).text();
+    assert(report.includes('window.Motion.expand(reportSectionList)') && jl.includes('window.Motion.expand(node)'), 'the whole-document list and the job’s folded booking open with it');
+    assert(report.includes("toast(asSub ? `Submitted to ${subHost}` : 'Report finalized');\n    // v199") && report.includes('window.Motion.successTick()'), 'signing a report shows the tick');
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(idx.includes('<script src="motion.js"></script>') && sw.includes("'./motion.js'"), 'loaded, and cached for a start with no signal');
+  });
+
   // ---------- Ten-user walkthrough fixes (v198) ----------
   // Each of these is something a run of the demo by ten kinds of user found:
   // a tap that quietly changed a report, a line a client reads that left

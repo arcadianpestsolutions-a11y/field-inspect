@@ -180,6 +180,8 @@
       <div class="referral-stat"><span>${s.pending}</span>waiting for payment</div>
       <div class="referral-stat referral-stat-owed"><span>${escapeHtml(money(s.owedCents))}</span>owed in credits</div>
       <div class="referral-stat"><span>${escapeHtml(money(s.creditedCents))}</span>credited so far</div>`;
+    // v199: the totals roll into place (motion.js).
+    if (window.Motion) window.Motion.rollAll(summaryEl, '.referral-stat > span');
     const order = { earned: 0, pending: 1, credited: 2, void: 3 };
     const sorted = refs.slice().sort((a, b) => (order[a.status] - order[b.status]) || ((b.createdAt || 0) - (a.createdAt || 0)));
     // v198: the business's own reward, not a fixed $50.

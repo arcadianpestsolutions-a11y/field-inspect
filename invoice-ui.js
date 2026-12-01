@@ -77,6 +77,16 @@
       const head = document.createElement('div');
       head.className = 'invoice-line-head';
       head.appendChild(Object.assign(document.createElement('span'), { textContent: line.referralId ? `Line ${idx + 1} · referral credit` : `Line ${idx + 1}` }));
+      // v199: hold and drag to change the order the lines print in
+      // (motion.js), or the arrow keys on the handle.
+      if (current.lineItems.length > 1) {
+        const handle = document.createElement('button');
+        handle.type = 'button';
+        handle.className = 'reorder-handle';
+        handle.textContent = '⠿ Move';
+        handle.setAttribute('aria-label', `Move line ${idx + 1}: drag it, or use the up and down arrow keys`);
+        head.appendChild(handle);
+      }
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'product-card-remove';
@@ -377,10 +387,13 @@
       }
       await save();
       renderPaid();
+      // v199: the success tick when it is marked paid (motion.js).
+      if (current.paidAt && window.Motion) window.Motion.successTick();
       if (window.ReferralsUI) {
         const { newlyEarned } = await window.ReferralsUI.evaluate();
         if (newlyEarned.length) {
-          toast(`Marked paid. ${newlyEarned[0].referrerName || 'The client who referred them'} has earned a $50 referral credit.`);
+          const reward = window.Referrals && window.Referrals.dollars ? window.Referrals.dollars(newlyEarned[0].amountCents) : '$50';
+          toast(`Marked paid. ${newlyEarned[0].referrerName || 'The client who referred them'} has earned a ${reward} referral credit.`);
           return;
         }
       }
@@ -471,6 +484,24 @@
     }
     renderTotals();
   });
+
+  // v199: drag to reorder the lines (motion.js). Not on a paid invoice,
+  // which is locked; the handles are disabled there too.
+  if (window.Motion) {
+    window.Motion.reorderable(linesWrap, {
+      item: '.invoice-line',
+      handle: '.reorder-handle',
+      onMove: (from, to) => {
+        if (!current || isLocked(current)) return;
+        const [moved] = current.lineItems.splice(from, 1);
+        current.lineItems.splice(to, 0, moved);
+        renderLines();
+        renderTotals();
+        const handles = linesWrap.querySelectorAll('.reorder-handle');
+        if (handles[to]) handles[to].focus();
+      },
+    });
+  }
 
   addLineBtn.addEventListener('click', () => {
     current.lineItems.push({ id: DB.uid(), description: '', quantity: 1, unitAmountCents: 0, taxExempt: false });
@@ -776,7 +807,7 @@
             if (applied.length) {
               current = await DB.saveInvoice(current);
               toast(applied.length === 1
-                ? `Referral credit added: $50 off for referring ${applied[0].referredName || 'someone'}.`
+                ? `Referral credit added: ${window.Referrals && window.Referrals.dollars ? window.Referrals.dollars(applied[0].amountCents) : '$50'} off for referring ${applied[0].referredName || 'someone'}.`
                 : `${applied.length} referral credits added.`);
             }
           } catch (e) {

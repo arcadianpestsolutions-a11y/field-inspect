@@ -52,7 +52,17 @@
       toggle.type = 'button';
       toggle.id = MORE_ID;
       toggle.className = 'job-more-toggle';
-      toggle.addEventListener('click', () => { foldOpen = !foldOpen; arrange(); });
+      toggle.addEventListener('click', () => {
+        foldOpen = !foldOpen;
+        arrange();
+        // v199: what was folded opens with an ease-out, 350 ms (motion.js).
+        if (foldOpen && window.Motion) {
+          for (const [id] of FOLDED) {
+            const node = document.getElementById(id);
+            if (showing(node) && node.offsetParent !== null) window.Motion.expand(node);
+          }
+        }
+      });
       host.appendChild(toggle);
     }
     // Something to act on is never folded away: the reminder that booking

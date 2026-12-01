@@ -2829,6 +2829,8 @@
         const opening = reportSectionList.classList.contains('hidden');
         try { localStorage.setItem(SECTIONS_OPEN_KEY, opening ? '1' : '0'); } catch (e) { /* the choice just is not remembered */ }
         renderSectionsToggle(Number(toggle.dataset.done), Number(toggle.dataset.total));
+        // v199: it opens with an ease-out, 350 ms (motion.js).
+        if (opening && window.Motion) window.Motion.expand(reportSectionList);
       });
       reportSectionList.parentNode.insertBefore(toggle, reportSectionList);
     }
@@ -3018,6 +3020,8 @@
     // property twice. The plan recorded above only matters for the case that
     // flow cannot cover: a visit that completes with no report at all.
     toast(asSub ? `Submitted to ${subHost}` : 'Report finalized');
+    // v199: circle, then tick (motion.js). The toast above is the message.
+    if (window.Motion) window.Motion.successTick();
     // A business trialling Scope is asked what it thought of this report
     // (tester.js). Not awaited: nothing about the report waits on it.
     if (window.Tester && window.Tester.active()) {

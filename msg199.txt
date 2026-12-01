@@ -1,0 +1,25 @@
+v199: six small movements, with Tal's numbers (motion.js)
+
+01 Button press: buttons sink to 95% fast, then spring back past 100% and
+   settle (CSS, .btn .fab .walk-btn .choice-button .yesno-btn .icon-btn).
+02 Pull to refresh: the job list follows the finger at 35%; past the line it
+   syncs ("Pull down to sync" / "Let go to sync" / "Syncing…" / "Up to date").
+   The demo just redraws.
+03 Rolling number: Business figures tiles and the Referrals totals roll in a
+   digit at a time, 100 ms apart, then become plain text again.
+04 Drag to reorder: invoice lines have a "Move" handle; the held line lifts
+   to 105%, the others slide, holding near an edge scrolls; arrow keys on the
+   handle do the same. A paid (locked) invoice cannot be reordered.
+05 Card expand: the report's whole-document list and the job's folded
+   booking open ease-out over 350 ms.
+06 Success tick: circle (270 ms) then tick (200 ms), 470 ms, on signing a
+   report, marking an invoice paid and pairing with a partner. Decoration
+   only: the toast is still the message.
+
+A phone set to reduce motion gets none of the decoration.
+Also: the last two fixed "$50" referral messages on invoices now say the
+business's own amount.
+
+Tests: five new "Motion" tests, against the numbers above.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
