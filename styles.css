@@ -4197,3 +4197,46 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
   .reorder-shift, .pull-refresh.pull-settle { transition: none; }
   .success-tick { display: none; }
 }
+
+/* ===================== Blocked-out time (v200, unavailability.js) ===================== */
+.cal-cell.cal-off { background-image: repeating-linear-gradient(135deg, transparent 0 6px, rgba(148, 163, 184, 0.14) 6px 9px); }
+.cal-off-mark { display: block; font-size: 0.58rem; font-weight: 700; color: var(--text-dim); line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scheduler-block-out { min-height: 40px; padding: 6px 12px; font-size: 0.88rem; }
+.day-off {
+  margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; font-size: 0.86rem;
+  border: 1px solid var(--border); border-left: 4px solid var(--text-dim);
+  background-image: repeating-linear-gradient(135deg, transparent 0 8px, rgba(148, 163, 184, 0.1) 8px 12px);
+}
+.day-off-line { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
+.day-off-line + .day-off-line { margin-top: 6px; }
+.day-off-remove { flex: none; }
+.slot-free.slot-blocked {
+  color: var(--text-dim); font-style: italic;
+  background-image: repeating-linear-gradient(135deg, transparent 0 8px, rgba(148, 163, 184, 0.12) 8px 12px);
+}
+.unavailability-quick { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; }
+.unavailability-chip { min-height: 40px; padding: 6px 12px; flex: 1 1 auto; }
+.unavailability-dates { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+.unavailability-dates .business-field { min-width: 0; }
+.unavailability-dates input { width: 100%; min-width: 0; box-sizing: border-box; }
+.unavailability-parts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.unavailability-part { min-height: 46px; text-align: center; }
+.unavailability-custom { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.unavailability-custom input { flex: 1; min-width: 0; }
+.unavailability-list { list-style: none; margin: 0 0 12px; padding: 0; font-size: 0.86rem; }
+.unavailability-item { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.unavailability-message { color: var(--warning); }
+
+/* The assign picker (v200). */
+.assign-list { display: flex; flex-direction: column; gap: 8px; margin: 0 0 12px; }
+.assign-person { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-height: 52px; }
+.assign-off { font-size: 0.78rem; font-weight: 600; color: var(--warning); }
+.assign-person.assign-unavailable { border-style: dashed; }
+
+/* v200: the assign button in the job header never squeezes the job's name.
+   A long name ("Jordan Lee (subcontractor)") is cut with an ellipsis. */
+#view-job .topbar #assigned-to-btn {
+  flex: 0 1 auto; max-width: 34%; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#view-job .topbar .topbar-title { flex: 1 1 auto; min-width: 0; }

@@ -848,6 +848,11 @@
   // business's approved subcontractors (v166), who may not have one yet.
   function assignablePeople(allJobs) {
     const people = Array.from(new Set(allJobs.map((j) => j.assignedTo).filter(Boolean))).sort();
+    // v200: the whole team too, not only people who already have a job.
+    const team = (window.Org && window.Org.team) ? window.Org.team() : [];
+    for (const t of team) {
+      if (t.email && !people.some((p) => String(p).toLowerCase() === t.email)) people.push(t.email);
+    }
     const subs = (window.Org && window.Org.subcontractors) ? window.Org.subcontractors() : [];
     for (const s of subs) {
       if (s.email && !people.some((p) => String(p).toLowerCase() === s.email)) people.push(s.email);
@@ -879,25 +884,116 @@
     if (!job) return;
     const allJobs = await DB.getJobs();
     const technicians = assignablePeople(allJobs);
-    const list = technicians.map((email, i) => `${i + 1}. ${personLabel(email)}`).join('\n');
-    // A prompt rather than a custom picker UI — reassigning a job is rare
-    // enough that a dedicated picker would be more code than the
-    // interaction is worth; typing a number (or a new email nobody's used
-    // yet) is enough.
-    const answer = (await askPrompt(
-      `Reassign "${job.name}" to:\n${list}\n\nType a number above, or type a different email:`,
-      job.assignedTo || '',
-      { title: 'Reassign job', okLabel: 'Reassign' }
-    ) || '').trim();
-    if (!answer) return;
-    const index = parseInt(answer, 10);
-    const email = (Number.isInteger(index) && index >= 1 && index <= technicians.length)
-      ? technicians[index - 1]
-      : answer;
+    // v200: a list to tap instead of a number to type, saying who is blocked
+    // out at the job's time. The person given the job is told by email (and
+    // text) through TechAlert.
+    const email = await pickAssignee(job, technicians);
+    if (email === null) return;
+    const U = window.Unavailability;
+    if (email && U && job.scheduledAt) {
+      const hits = U.conflictsFor(email, job.scheduledAt, job.scheduledAt + (job.scheduledDurationMins || 60) * 60000);
+      if (hits.length && !(await askConfirm(
+        `${personLabel(email)} is blocked out then: ${U.describe(hits[0].block)}.\n\nGive them the job anyway?`,
+        { title: 'Unavailable at that time', okLabel: 'Assign anyway' }))) return;
+    }
+    const before = String(job.assignedTo || '').toLowerCase();
     await DB.updateJob(jobId, { assignedTo: email });
-    toast(`Assigned to ${personLabel(email)}`);
+    toast(email ? `Assigned to ${personLabel(email)}` : 'Nobody is assigned now');
+    if (email && email.toLowerCase() !== before && window.TechAlert) window.TechAlert.queue(jobId, email);
     if (currentJobId === jobId) await renderAssignedToButton(await DB.getJob(jobId));
   });
+
+  // The picker: resolves the chosen email, '' for nobody, or null for no change.
+  function pickAssignee(job, people) {
+    return new Promise((resolve) => {
+      const old = document.getElementById('assign-panel');
+      if (old) old.remove();
+      const U = window.Unavailability;
+      const start = job.scheduledAt;
+      const end = start ? start + (job.scheduledDurationMins || 60) * 60000 : 0;
+      const me = U ? U.currentEmail() : '';
+      const panel = document.createElement('section');
+      panel.id = 'assign-panel';
+      panel.className = 'modal';
+      const card = document.createElement('div');
+      card.className = 'business-card assign-card';
+      panel.appendChild(card);
+      const finish = (v) => { panel.remove(); resolve(v); };
+      const h = document.createElement('h2');
+      h.textContent = 'Who is doing this job?';
+      const hint = document.createElement('p');
+      hint.className = 'business-hint';
+      hint.textContent = start
+        ? `${job.name}. Whoever you choose is sent an email (and a text, once texting is set up) about it.`
+        : `${job.name}. It is not booked yet. Whoever you choose is sent an email (and a text, once texting is set up).`;
+      card.append(h, hint);
+      const list = document.createElement('div');
+      list.className = 'assign-list';
+      const current = String(job.assignedTo || '').toLowerCase();
+      for (const email of people) {
+        const e = String(email).toLowerCase();
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'choice-button assign-person' + (e === current ? ' active' : '');
+        b.dataset.email = e;
+        const name = document.createElement('span');
+        name.className = 'assign-name';
+        name.textContent = personLabel(e) + (e === me ? ' (you)' : '');
+        b.appendChild(name);
+        const hits = U && start ? U.conflictsFor(e, start, end) : [];
+        if (hits.length) {
+          const off = document.createElement('span');
+          off.className = 'assign-off';
+          off.textContent = `Blocked out then · ${hits[0].block.reason || U.describe(hits[0].block)}`;
+          b.appendChild(off);
+          b.classList.add('assign-unavailable');
+        }
+        b.addEventListener('click', () => finish(e));
+        list.appendChild(b);
+      }
+      card.appendChild(list);
+      // Someone not on the list yet.
+      const other = document.createElement('input');
+      other.type = 'email';
+      other.id = 'assign-other';
+      other.placeholder = 'Someone else: their email';
+      other.setAttribute('aria-label', 'Someone else: their email');
+      const otherBtn = document.createElement('button');
+      otherBtn.type = 'button';
+      otherBtn.id = 'assign-other-btn';
+      otherBtn.className = 'btn btn-secondary';
+      otherBtn.textContent = 'Assign';
+      otherBtn.addEventListener('click', () => {
+        const v = other.value.trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) { toast('Type their email address.'); return; }
+        finish(v);
+      });
+      const row = document.createElement('div');
+      row.className = 'calendar-feed-url-row';
+      row.append(other, otherBtn);
+      card.appendChild(row);
+      const actions = document.createElement('div');
+      actions.className = 'row gap';
+      if (current) {
+        const none = document.createElement('button');
+        none.type = 'button';
+        none.id = 'assign-nobody';
+        none.className = 'btn btn-outline flex1';
+        none.textContent = 'Nobody';
+        none.addEventListener('click', () => finish(''));
+        actions.appendChild(none);
+      }
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.id = 'assign-cancel';
+      cancel.className = 'btn btn-secondary flex1';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', () => finish(null));
+      actions.appendChild(cancel);
+      card.appendChild(actions);
+      document.body.appendChild(panel);
+    });
+  }
 
   // Shows the rebooking prompt on a completed job once its property is due
   // (or nearly due) again — turning "this job is finished" into "this client

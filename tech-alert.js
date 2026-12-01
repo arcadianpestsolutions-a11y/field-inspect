@@ -1,0 +1,112 @@
+// ---------------------------------------------------------------------------
+// tech-alert.js - telling a technician a job is theirs (v200).
+//
+// PURPOSE   When a job is assigned to someone other than the person doing it,
+//           ask the notify-technician Edge Function to email them (and text
+//           them, once texting is set up). The function finds their address
+//           and phone itself; this only says which job.
+// EXPOSES   window.TechAlert = { queue, flush, pending, sayResult }
+// DEPENDS   supabaseClient (functions.invoke), Sync (pushJob, currentUser),
+//           DB, Org (names), Common (toast).
+// TESTS     tests/run-tests.js - "Job alerts" group.
+//
+// OFFLINE. The job is assigned on the phone straight away; the alert waits
+// in a small queue on the phone and goes when there is signal, after the job
+// itself has reached the server (the function reads the job from there). The
+// server keeps a record of every alert sent, so asking twice sends once.
+// ---------------------------------------------------------------------------
+(() => {
+  'use strict';
+
+  const KEY = 'scope.techalert.v1' + (window.IS_TEST ? ':test' : (window.IS_DEMO ? ':demo' : ''));
+  const GIVE_UP_MS = 24 * 60 * 60 * 1000;
+  const lower = (s) => String(s == null ? '' : s).trim().toLowerCase();
+  const toast = (m) => (window.Common ? window.Common.toast(m) : null);
+  const nameOf = (email) => (window.Org && window.Org.nameFor ? window.Org.nameFor(email) : email);
+
+  function load() { try { const v = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } }
+  function save(list) { try { localStorage.setItem(KEY, JSON.stringify(list)); } catch (e) { /* tried again next time */ } }
+
+  function me() {
+    const u = window.Sync && window.Sync.currentUser ? window.Sync.currentUser() : null;
+    return lower(u && u.email);
+  }
+
+  // The app's own address, for the link in the message.
+  function appUrl() {
+    try { return location.href.replace(/[?#].*$/, '').replace(/[^/]*$/, ''); } catch (e) { return ''; }
+  }
+
+  // What to say once the server answers. Plain words, never a code.
+  function sayResult(name, res) {
+    const r = res || {};
+    if (r.sent) {
+      const how = r.channels.includes('email') && r.channels.includes('sms') ? 'an email and a text'
+        : (r.channels.includes('sms') ? 'a text' : 'an email');
+      return `${name} has been sent ${how} about the job.`;
+    }
+    if (r.reason === 'not-on-team') return `${name} is not on your team in Scope, so they were not sent anything.`;
+    if ((r.skipped || []).includes('email-not-set-up')) return `${name} was not told: email sending is not set up yet.`;
+    if ((r.skipped || []).includes('email-not-on-test-list')) return `${name} was not told: test mode is on and they are not on the test list.`;
+    return '';
+  }
+
+  // Assigned to `email`: tell them, unless it is you.
+  function queue(jobId, email) {
+    const who = lower(email);
+    if (!jobId || !who) return;
+    if (window.IS_DEMO) {
+      if (who !== 'sam@samplepest.example') toast(`Demo: ${nameOf(who)} would now get an email (and a text, once texting is set up) about this job.`);
+      return;
+    }
+    if (who === me()) return;
+    const list = load().filter((x) => x.jobId !== jobId);
+    list.push({ jobId, email: who, at: Date.now(), tries: 0 });
+    save(list);
+    flush({ soon: true });
+  }
+
+  let busy = false;
+  let timer = null;
+  async function flush(opts) {
+    clearTimeout(timer);
+    if (opts && opts.soon) { timer = setTimeout(() => flush(), 1500); return; }
+    if (busy) return;
+    const c = window.supabaseClient;
+    if (!c || navigator.onLine === false) return;
+    busy = true;
+    try {
+      const list = load();
+      const keep = [];
+      for (const item of list) {
+        if (Date.now() - item.at > GIVE_UP_MS) continue;
+        const job = window.DB ? await window.DB.getJob(item.jobId).catch(() => null) : null;
+        // Reassigned again since, or deleted: the newer queue entry (if any) speaks.
+        if (!job || lower(job.assignedTo) !== item.email) continue;
+        try {
+          // The function reads the job from the server, so it has to be there.
+          if (window.Sync && window.Sync.pushJob) await window.Sync.pushJob(job);
+          const { data, error } = await c.functions.invoke('notify-technician', { body: { jobId: item.jobId, expected: item.email, appUrl: appUrl() } });
+          if (error) throw error;
+          if (data && data.reason === 'mismatch') { item.tries += 1; if (item.tries < 20) keep.push(item); continue; }
+          const said = sayResult(data && data.name ? data.name : nameOf(item.email), data);
+          if (said) toast(said);
+        } catch (e) {
+          item.tries += 1;
+          if (item.tries < 20) keep.push(item);
+          if (window.ErrorLog && item.tries === 1) window.ErrorLog.note(e, 'tech alert: send');
+        }
+      }
+      save(keep);
+      if (keep.length) timer = setTimeout(() => flush(), 60000);
+    } finally {
+      busy = false;
+    }
+  }
+
+  window.addEventListener('online', () => flush());
+  // A queue left from last time, on opening the app.
+  if (!window.IS_TEST) setTimeout(() => { if (load().length) flush(); }, 8000);
+
+  window.TechAlert = { queue, flush, pending: load, sayResult };
+})();

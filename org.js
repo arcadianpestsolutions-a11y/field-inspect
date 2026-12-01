@@ -88,7 +88,9 @@
   // email -> display name, for turning a job's assignedTo into something a
   // person recognises on a job list. Cached with the rest so a shared job list
   // still reads properly with no signal.
-  let roster = window.IS_DEMO ? {} : read(ROSTER_KEY, {});
+  // The demo has a made-up team of two (v200), so assigning a job and
+  // blocking out someone's time can be tried.
+  let roster = window.IS_DEMO ? { 'sam@samplepest.example': 'Sam Rivera', 'alex@samplepest.example': 'Alex Chen' } : read(ROSTER_KEY, {});
   let subs = [];
   // v198: the demo's sample subcontractor, so the business's view labels
   // the two sample jobs assigned to them (demo.js) as a subcontractor's.
@@ -119,6 +121,10 @@
       const sub = subs.find((s) => lower(s.email) === key);
       return (sub && sub.name) || email;
     },
+
+    // Everyone on the team (v200): [{ email, name }], named people first.
+    team: () => Object.entries(roster).map(([email, name]) => ({ email, name: name || email }))
+      .sort((a, b) => (a.name === a.email) - (b.name === b.email) || a.name.localeCompare(b.name)),
 
     // The business's logo for a document header, or '' when there is none.
     logo: () => org.logoDataUrl || '',
@@ -266,8 +272,11 @@
           .from('user_roles').select('email, display_name');
         if (Array.isArray(people)) {
           const next = {};
+          // v200: everyone on the team, named or not, so the assign picker
+          // and Block out time can list the whole team. A blank name falls
+          // through to the email in nameFor.
           for (const p of people) {
-            if (p.email && p.display_name) next[String(p.email).toLowerCase()] = p.display_name;
+            if (p.email) next[String(p.email).toLowerCase()] = p.display_name || '';
           }
           roster = next;
           write(ROSTER_KEY, roster);

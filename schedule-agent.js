@@ -132,10 +132,17 @@
       policy: 'advisory',
       config: AVAIL_CONFIG,
       limit: 40,
+      // v200: not into time the person (or the business) has blocked out.
+      blocked: window.Unavailability ? window.Unavailability.blockedIntervals(window.Unavailability.currentEmail(), dayStart, dayEnd) : [],
     });
+    const offToday = window.Unavailability
+      ? window.Unavailability.conflictsFor(window.Unavailability.currentEmail(), dayStart, dayEnd)
+        .map((o) => `${window.Unavailability.whoLabel(o.block.personEmail)}: ${window.Unavailability.describe(o.block)}`) : [];
 
     return {
       date,
+      // So the model can say why a day has no room.
+      blockedOut: offToday,
       workingHours: `${DAY_START_HOUR > 12 ? DAY_START_HOUR - 12 : DAY_START_HOUR}am-${DAY_END_HOUR - 12}pm`,
       freeStartTimes: result.slots.map((s) => fmtTime(s.startAt)),
       alreadyBookedJobs: onDay.length,

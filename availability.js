@@ -210,7 +210,9 @@
     const limit = typeof o.limit === 'number' ? Math.max(1, o.limit) : 60;
     const at = coordsOf(o.at);
 
-    const excluded = { closed: 0, clash: 0, travel: 0, capacity: 0, outsideWindow: 0 };
+    const excluded = { closed: 0, clash: 0, travel: 0, capacity: 0, outsideWindow: 0, blocked: 0 };
+    // Blocked-out time (v200): [{ from, to }] in epoch ms.
+    const blocked = Array.isArray(o.blocked) ? o.blocked.filter((b) => b && b.to > b.from) : [];
     const fail = (code, extra) => Object.assign({
       ok: false,
       refusal: { code, message: REFUSALS[code] || 'Those times cannot be worked out.' },
@@ -315,6 +317,9 @@
           if (jStart >= endAt && (!next || jStart < next.scheduledAt)) next = j;
         }
         if (clash) { excluded.clash++; continue; }
+        // v200: time the person (or the business) has blocked out
+        // (unavailability.js). Not a job, so it has no travel either side.
+        if (blocked.some((b) => b.from < endAt && b.to > t)) { excluded.blocked++; continue; }
 
         // Travel. A gap on the clock is not a gap in the day if the drive
         // does not fit inside it — two jobs half an hour apart and forty

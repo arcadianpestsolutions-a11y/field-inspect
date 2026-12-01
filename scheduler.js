@@ -229,6 +229,19 @@
         cell.appendChild(bar);
       }
 
+      // v200: someone (or the business) has time blocked out that day.
+      const off = window.Unavailability ? window.Unavailability.forDay(date) : [];
+      if (off.length) {
+        cell.classList.add('cal-off');
+        const mark = document.createElement('span');
+        mark.className = 'cal-off-mark';
+        const whole = off.some((o) => !o.block.personEmail);
+        mark.textContent = whole ? 'Closed' : (off.length === 1 ? `${window.Unavailability.whoLabel(off[0].block.personEmail).split(' ')[0]} off` : `${off.length} off`);
+        cell.appendChild(mark);
+        cell.setAttribute('aria-label', `${cell.getAttribute('aria-label') || `${day} ${MONTHS[cursor.getMonth()]}`}. Blocked out: `
+          + off.map((o) => `${window.Unavailability.whoLabel(o.block.personEmail)}, ${o.block.reason || 'unavailable'}`).join('; '));
+      }
+
       cell.addEventListener('click', () => { selected = date; renderGrid(); renderDay(); renderTidyButton(); });
       gridEl.appendChild(cell);
     }
@@ -254,6 +267,46 @@
       (minutes > CAPACITY_MINS ? ' day-load-over' : minutes >= CAPACITY_MINS * 0.75 ? ' day-load-tight' : '');
 
     slotsEl.innerHTML = '';
+
+    // v200: who is blocked out today, above the day's slots, each with a way
+    // to take it back. The half hours blocked for the person using the diary
+    // (or the whole business) are marked in the grid below as well.
+    const U = window.Unavailability;
+    const offToday = U ? U.forDay(selected) : [];
+    if (offToday.length) {
+      const box = document.createElement('div');
+      box.className = 'day-off';
+      box.id = 'scheduler-day-off';
+      for (const o of offToday) {
+        const line = document.createElement('div');
+        line.className = 'day-off-line';
+        const text = document.createElement('span');
+        text.textContent = `🚫 ${U.whoLabel(o.block.personEmail)}: ${U.describe(o.block)}`;
+        line.appendChild(text);
+        if (U.canEdit(o.block)) {
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.className = 'link-btn day-off-remove';
+          rm.textContent = 'Remove';
+          rm.addEventListener('click', async () => {
+            if (!(await askConfirm(`${U.whoLabel(o.block.personEmail)}: ${U.describe(o.block)}.${o.block.repeatWeekly ? ' This removes every week of it.' : ''}`,
+              { title: 'Remove this block?', okLabel: 'Remove' }))) return;
+            try { await U.remove(o.block.id); toast('Removed. That time can be booked again.'); } catch (e) { toast(e.message); }
+            renderGrid(); renderDay();
+          });
+          line.appendChild(rm);
+        }
+        box.appendChild(line);
+      }
+      slotsEl.appendChild(box);
+    }
+    const me = U ? U.currentEmail() : '';
+    const blockedFor = (slot) => {
+      if (!U) return null;
+      const at = new Date(selected).setHours(0, slot, 0, 0);
+      const hit = U.conflictsFor(me, at, at + SLOT_MINS * 60000, U.all());
+      return hit.length ? hit[0].block : null;
+    };
 
     // Which half hours a job occupies, so a 2-hour job fills the rows after
     // it instead of looking like that time is free.
@@ -385,8 +438,16 @@
       } else {
         const free = document.createElement('button');
         free.type = 'button';
-        free.className = 'slot-free';
-        free.textContent = onHour ? '+ Book this slot' : `+ ${fmtSlot(slot)}`;
+        const block = blockedFor(slot);
+        if (block) {
+          // Still tappable: booking into it asks first (confirmNoOverlap).
+          free.className = 'slot-free slot-blocked';
+          free.textContent = onHour ? `Blocked out${block.reason ? ` · ${block.reason}` : ''}` : '';
+          free.setAttribute('aria-label', `${fmtSlot(slot)}: blocked out${block.reason ? `, ${block.reason}` : ''}`);
+        } else {
+          free.className = 'slot-free';
+          free.textContent = onHour ? '+ Book this slot' : `+ ${fmtSlot(slot)}`;
+        }
         free.addEventListener('click', () => openPicker(slot));
         row.appendChild(free);
       }
@@ -776,6 +837,8 @@
         excludeJobId: job.id,
         from: dayStart,
         to: dayEnd,
+        // v200: never into time the person has blocked out.
+        blocked: window.Unavailability ? window.Unavailability.blockedIntervals(window.Unavailability.personFor(job), dayStart, dayEnd) : [],
         // The technician picked this day by tapping it. If the day has already
         // been, they are back-filling work that is done, so the clock is read
         // as that morning rather than every hour being refused for having
@@ -817,6 +880,9 @@
     // time gets it: the new-job form, the booking sheet, a drag in the
     // diary, the assistant's proposal. It was on two of the seven.
     if (window.BookingEdit && window.BookingEdit.confirmWhen && !(await window.BookingEdit.confirmWhen(scheduledAt))) return false;
+    // v200: time the person doing it has blocked out (unavailability.js).
+    // Asked, not refused: a block can be wrong, and an emergency is real.
+    if (!(await confirmAvailable(jobId, scheduledAt, durationMins))) return false;
     const clashes = await DB.getOverlappingJobs(scheduledAt, durationMins, jobId);
     if (clashes.length) {
       const names = clashes.map((j) => `${j.name} at ${fmtTime(j.scheduledAt)}`).join(', ');
@@ -831,6 +897,29 @@
     // the road is not a clash by any check this file had before — it is
     // simply a promise that cannot be kept, discovered on the drive.
     return confirmEnoughTravelTime(jobId, scheduledAt, durationMins);
+  }
+
+  // Whose time the job needs (the assignee, or the person booking it when it
+  // is nobody's yet) and whether any of it is blocked out.
+  async function confirmAvailable(jobId, scheduledAt, durationMins, personEmail) {
+    const U = window.Unavailability;
+    if (!U || !scheduledAt) return true;
+    let person = personEmail;
+    if (person === undefined) {
+      let job = null;
+      try { job = jobId ? await DB.getJob(jobId) : null; } catch (e) { job = null; }
+      person = U.personFor(job);
+    }
+    const hits = U.conflictsFor(person, scheduledAt, scheduledAt + (durationMins || 60) * 60000);
+    if (!hits.length) return true;
+    const seen = new Set();
+    const lines = hits.filter((h) => !seen.has(h.block.id) && seen.add(h.block.id))
+      .map((h) => `${U.whoLabel(h.block.personEmail)}: ${U.describe(h.block)}`);
+    const who = U.whoLabel(person);
+    return askConfirm(
+      `${hits.some((h) => !h.block.personEmail) ? 'The business is' : `${who === 'You' ? 'You are' : `${who} is`}`} blocked out then.\n• ${lines.join('\n• ')}\n\nBook it anyway?`,
+      { title: 'Unavailable at that time', okLabel: 'Book anyway' }
+    );
   }
 
   async function confirmEnoughTravelTime(jobId, scheduledAt, durationMins) {
@@ -935,6 +1024,9 @@
 
   async function refresh() {
     jobs = await DB.getJobs();
+    // v200: fetch the team's blocked-out time in the background; the
+    // 'scope-unavailability' event redraws when it arrives.
+    if (window.Unavailability) window.Unavailability.refresh().catch(() => {});
     renderGrid();
     renderDay();
     renderTidyButton();
@@ -962,6 +1054,19 @@
   });
   pickerCancel.addEventListener('click', closePicker);
   pickerModal.addEventListener('click', (e) => { if (e.target === pickerModal) closePicker(); });
+
+  // v200: Block out time, for the day being looked at (unavailability.js).
+  const blockOutBtn = document.getElementById('scheduler-block-out');
+  if (blockOutBtn) {
+    blockOutBtn.addEventListener('click', () => {
+      if (!window.Unavailability) { toast('Reload the app to block out time.'); return; }
+      window.Unavailability.open({ date: selected, onDone: () => { renderGrid(); renderDay(); } });
+    });
+  }
+  // Someone else's block arriving, or one made elsewhere: redraw if open.
+  document.addEventListener('scope-unavailability', () => {
+    if (!view.classList.contains('hidden')) { renderGrid(); renderDay(); }
+  });
 
   window.Scheduler = {
     async open() {

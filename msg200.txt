@@ -1,0 +1,41 @@
+v200: block out unavailable time; tell a technician when a job is theirs
+
+Tal: "It should be very easy to block out unavailability so things are not
+scheduled when a person can't commit to the job. Also there should be an
+email or a text sent to the phone of the assigned technician when a new job
+is added to his list."
+
+Block-outs (unavailability.js, migration 054 applied after a 15-check
+rollback-only rehearsal):
+- Diary > "Block out time": who (me; an admin can pick anyone or Everyone),
+  Today / Tomorrow / This week or dates, All day / Morning / Afternoon / Set
+  hours, every week, a reason. A list of what is coming up, to remove one.
+- The diary marks blocked days in the month ("Alex off", "Closed"), lists
+  who is out above the day, and greys the blocked half hours.
+- Booking into blocked time asks "Book anyway?" on every path (one place:
+  Scheduler.confirmNoOverlap). The free-slot finder and the booking
+  assistant skip blocked time; "book first free slot" does too.
+- Whose time a job needs: the assignee; an unassigned job, the person
+  booking it; Everyone blocks apply to all. Kept on the phone first, synced
+  when there is signal; never deleted, only marked.
+
+Job alerts (tech-alert.js, notify-technician Edge Function v1):
+- Assigning a job to someone else queues an alert; the app pushes the job,
+  then asks the function, retrying offline for up to a day.
+- The function reads the assignee from the job (never the request), only
+  sends to the business's logins and approved subcontractors, never to the
+  assigner, once per job/person/channel (technician_notifications), and
+  respects the test-mode allow lists. Email via Resend; a text via ClickSend
+  once those keys are set and the person has a mobile on file.
+- The message: client, suburb, when (Sydney time), link to Scope. No client
+  phone, email or notes. Texts stay GSM-7 and two parts at most.
+
+Also: the assign control is a list to tap (team, subcontractors, someone
+else by email, Nobody), showing who is blocked out at the job's time and
+asking before giving it to them; the team list keeps everyone, named or not;
+the demo has a team of two and a sample leave; the job header no longer
+squeezes the job's name behind a long assignee.
+
+Tests: seven new; the reassign test now taps the picker.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

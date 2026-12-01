@@ -518,17 +518,21 @@
     assert(btn.textContent.includes('dave@example.com') || /dave/i.test(btn.textContent),
       `should show who it is currently assigned to, got: ${btn.textContent}`);
 
-    const origPrompt = win.prompt;
-    win.prompt = () => 'carol@example.com';
-    try {
-      btn.click();
-      await wait(200);
-    } finally {
-      win.prompt = origPrompt;
-    }
+    // v200: a list to tap, not a number to type.
+    btn.click();
+    await waitFor(() => doc.querySelector('#assign-panel [data-email="carol@example.com"]'), 'the picker lists the team');
+    doc.querySelector('#assign-panel [data-email="carol@example.com"]').click();
+    await waitFor(async () => (await win.DB.getJob(job.id)).assignedTo === 'carol@example.com', 'tapping a person reassigns the job');
+    assert(!doc.getElementById('assign-panel'), 'and the picker closes');
+    assert(win.TechAlert.pending().some((p) => p.jobId === job.id && p.email === 'carol@example.com'), 'and the person given the job is queued to be told');
 
-    const updated = await win.DB.getJob(job.id);
-    assertEqual(updated.assignedTo, 'carol@example.com', 'typing a different email must actually reassign the job');
+    // Someone not on the list yet, by email.
+    btn.click();
+    await waitFor(() => doc.getElementById('assign-other'), 'the picker opens again');
+    doc.getElementById('assign-other').value = 'Erin@Example.com';
+    doc.getElementById('assign-other-btn').click();
+    await waitFor(async () => (await win.DB.getJob(job.id)).assignedTo === 'erin@example.com', 'typing a different email still reassigns it');
+    try { win.localStorage.removeItem('scope.techalert.v1:test'); } catch (e) { /* nothing queued */ }
   });
 
   // =====================================================================
@@ -17372,6 +17376,183 @@
     assert(typeof win.Org.prepareLogo === 'function' && typeof win.Org.logo === 'function', 'the business profile holds the logo');
     const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
     assert(sw.includes("'./subcontractor.js'") && sw.includes("'./subcontractors-ui.js'"), 'both new files are cached for a start with no signal');
+  });
+
+  // ---------- Unavailability and job alerts (v200) ----------
+  // Tal: block out time easily so nothing is booked when a person can't do
+  // it; and tell a technician by email or text when a job is given to them.
+
+  const blockAt = (y, m, d, h, mins) => new Date(y, m, d, h, mins || 0).getTime();
+
+  test('Unavailability: blocks cover the right times, weekly ones repeat across the clocks changing, and the business-wide ones apply to everyone', () => {
+    const U = frame.contentWindow.Unavailability;
+    const list = [
+      { id: 'a', personEmail: 'sam@x.test', startsAt: blockAt(2026, 11, 3, 0), endsAt: blockAt(2026, 11, 5, 0), allDay: true, reason: 'Leave' },
+      { id: 'b', personEmail: '', startsAt: blockAt(2026, 11, 25, 0), endsAt: blockAt(2026, 11, 26, 0), allDay: true, reason: 'Christmas' },
+      // Every Saturday morning from 26 Sep 2026: the clocks go forward on 4 Oct.
+      { id: 'c', personEmail: 'alex@x.test', startsAt: blockAt(2026, 8, 26, 8), endsAt: blockAt(2026, 8, 26, 12), repeatWeekly: true, reason: 'Day off' },
+      { id: 'd', personEmail: 'sam@x.test', startsAt: blockAt(2026, 11, 10, 9), endsAt: blockAt(2026, 11, 10, 10), deletedAt: 1 },
+    ];
+    assertEqual(U.conflictsFor('sam@x.test', blockAt(2026, 11, 4, 9), blockAt(2026, 11, 4, 10), list).length, 1, 'Sam is on leave on the 4th');
+    assertEqual(U.conflictsFor('alex@x.test', blockAt(2026, 11, 4, 9), blockAt(2026, 11, 4, 10), list).length, 0, 'Alex is not');
+    assertEqual(U.conflictsFor('alex@x.test', blockAt(2026, 11, 25, 9), blockAt(2026, 11, 25, 10), list).length, 1, 'a block for everyone stops Alex too');
+    assertEqual(U.conflictsFor('sam@x.test', blockAt(2026, 11, 10, 9), blockAt(2026, 11, 10, 10), list).length, 0, 'a removed block stops nobody');
+    const sats = U.occurrences([list[2]], blockAt(2026, 9, 1, 0), blockAt(2026, 10, 1, 0));
+    assertEqual(sats.length, 5, 'every Saturday in October');
+    assert(sats.every((o) => new Date(o.from).getDay() === 6 && new Date(o.from).getHours() === 8 && new Date(o.to).getHours() === 12), 'always 8 to 12 on a Saturday, before and after the clocks change');
+    assertEqual(U.conflictsFor('alex@x.test', blockAt(2026, 9, 10, 11), blockAt(2026, 9, 10, 13), list).length, 1, 'a job overlapping the end of it clashes');
+    assertEqual(U.conflictsFor('alex@x.test', blockAt(2026, 9, 10, 12), blockAt(2026, 9, 10, 13), list).length, 0, 'one starting as it ends does not');
+    assert(/^Leave · .* to .*/.test(U.describe(list[0])), `two whole days read as a range: ${U.describe(list[0])}`);
+    assert(/every Saturday, 8am to 12pm/i.test(U.describe(list[2])), `a weekly block says so: ${U.describe(list[2])}`);
+    assertEqual(U.personFor({ assignedTo: 'Sam@X.test' }), 'sam@x.test', 'a job needs its assignee');
+  });
+
+  test('Unavailability: the sheet turns all day, morning, afternoon and set hours into times, and says what is wrong', () => {
+    const U = frame.contentWindow.Unavailability;
+    const all = U.timesFrom({ fromDate: '2026-12-03', toDate: '2026-12-04', part: 'allDay' });
+    assertEqual(all.startsAt, blockAt(2026, 11, 3, 0), 'from the start of the first day');
+    assertEqual(all.endsAt, blockAt(2026, 11, 5, 0), 'to the end of the last');
+    assert(all.allDay, 'marked all day');
+    const am = U.timesFrom({ fromDate: '2026-12-03', part: 'morning' });
+    assertEqual([new Date(am.startsAt).getHours(), new Date(am.endsAt).getHours()].join('-'), '7-12', 'a morning is 7 to 12');
+    const pm = U.timesFrom({ fromDate: '2026-12-03', part: 'afternoon' });
+    assertEqual([new Date(pm.startsAt).getHours(), new Date(pm.endsAt).getHours()].join('-'), '12-17', 'an afternoon is 12 to 5');
+    const set = U.timesFrom({ fromDate: '2026-12-03', part: 'custom', startTime: '13:30', endTime: '15:00' });
+    assertEqual(set.endsAt - set.startsAt, 90 * 60000, 'set hours are what was typed');
+    assertEqual(U.timesFrom({ fromDate: '2026-12-01', toDate: '2026-12-03', part: 'morning' }).many.length, 3, 'mornings across three days are three blocks, not one long one');
+    assert(/before the start/.test(U.timesFrom({ fromDate: '2026-12-03', part: 'custom', startTime: '15:00', endTime: '13:00' }).error), 'a finish before the start is refused, in words');
+    assert(/one day/.test(U.timesFrom({ fromDate: '2026-12-01', toDate: '2026-12-02', part: 'allDay', repeatWeekly: true }).error), 'a weekly block is one day');
+  });
+
+  test('Unavailability: free times skip blocked-out time, and booking into it asks first', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.Unavailability;
+    // A working weekday a week or so ahead, so the finder has hours to offer.
+    const day = new Date(Date.now() + 9 * 86400000);
+    while (day.getDay() === 0 || day.getDay() === 6) day.setDate(day.getDate() + 1);
+    const y = day.getFullYear(); const m = day.getMonth(); const d = day.getDate();
+    const res = win.Availability.freeSlots({
+      jobs: [], durationMins: 60, from: blockAt(y, m, d, 0), to: blockAt(y, m, d, 23, 59), policy: 'advisory',
+      blocked: [{ from: blockAt(y, m, d, 7), to: blockAt(y, m, d, 12) }],
+    });
+    assert(res.slots.length > 0 && res.slots.every((s) => new Date(s.startAt).getHours() >= 12), 'nothing offered in the blocked morning');
+    assert(res.excluded.blocked > 0, 'and the finder counts what it skipped');
+    U._reset();
+    try {
+      await U.add({ personEmail: '', startsAt: blockAt(y, m, d, 0), endsAt: blockAt(y, m, d + 1, 0), allDay: true, reason: 'Closed for stocktake' });
+      let answer = expectQuestion(win, doc, 'Book anyway', false);
+      const refused = await Promise.all([win.Scheduler.confirmNoOverlap(null, blockAt(y, m, d, 10), 60), answer()]);
+      assertEqual(refused[0], false, 'booking into a blocked day asks, and No means not booked');
+      answer = expectQuestion(win, doc, 'Book anyway', true);
+      const allowed = await Promise.all([win.Scheduler.confirmNoOverlap(null, blockAt(y, m, d, 10), 60), answer()]);
+      assertEqual(allowed[0], true, 'and Book anyway books it');
+      assertEqual(await win.Scheduler.confirmNoOverlap(null, blockAt(y, m, d + 1, 10), 60), true, 'the next day asks nothing');
+    } finally { U._reset(); }
+  });
+
+  test('Unavailability: Block out time is one sheet from the diary, and the diary shows it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.Unavailability;
+    U._reset();
+    try {
+      await win.Scheduler.open();
+      assert(doc.getElementById('scheduler-block-out'), 'the button is in the diary');
+      doc.getElementById('scheduler-block-out').click();
+      await waitFor(() => doc.getElementById('unavailability-panel'), 'the sheet opens');
+      doc.getElementById('unavailability-today').click();
+      doc.querySelector('.unavailability-part[data-part="afternoon"]').click();
+      doc.getElementById('unavailability-reason').value = 'Appointment';
+      doc.getElementById('unavailability-save').click();
+      await waitFor(() => !doc.getElementById('unavailability-panel'), 'saving closes it');
+      const mine = U.all();
+      assertEqual(mine.length, 1, 'one block');
+      assertEqual(new Date(mine[0].startsAt).getHours(), 12, 'this afternoon');
+      assertEqual(mine[0].reason, 'Appointment', 'with its reason');
+      await waitFor(() => doc.getElementById('scheduler-day-off'), 'the day says who is blocked out');
+      assert(/Appointment/.test(doc.getElementById('scheduler-day-off').textContent), 'and why');
+      assert(doc.querySelector('.slot-free.slot-blocked'), 'the afternoon half hours are marked blocked');
+      assert(doc.querySelector('.cal-cell.cal-off'), 'and the day is marked in the month');
+    } finally {
+      U._reset();
+      doc.getElementById('view-scheduler').classList.add('hidden');
+      await win.showJobListView();
+    }
+  });
+
+  test('Job alerts: the message names the job, the suburb and the time, fits two texts, and carries no client contact details', async () => {
+    const T = await import(`../supabase/functions/_shared/tech-alert.js?cb=${Date.now()}`);
+    const R = await import(`../supabase/functions/_shared/reminder-sms.js?cb=${Date.now()}`);
+    const job = { name: 'Sarah O’Brien', address: '12 Argyle Street, Camden NSW 2570', scheduled_at: Date.UTC(2026, 11, 1, 22, 0), job_type: 'termite',
+      client_phone: '0412 345 678', client_email: 'sarah@example.com' };
+    const m = T.composeTechAlert({ job, businessName: 'Arcadian Pest Solutions', smsName: 'Arcadian Pest', recipientName: 'Alex Chen', assignedBy: 'Tal', appUrl: 'https://example.github.io/field-inspect/' });
+    assertEqual(T.suburbOf(job.address), 'Camden', 'the suburb, without the state and postcode');
+    assert(/^Arcadian Pest: new job for you - Sarah O'Brien, Camden, Wed 2 Dec, 9am\. Open Scope to see it\./.test(m.sms), `the text: ${m.sms}`);
+    assertEqual(m.encoding, 'gsm7', 'the curly apostrophe is straightened, so the text stays cheap');
+    assert(m.segments <= R.MAX_SEGMENTS, `two texts at most (${m.segments})`);
+    assert(!/0412|sarah@example/.test(m.sms + m.html), 'the client’s phone and email are not sent');
+    assert(/Hi Alex,/.test(m.html) && /Tal has given you a job/.test(m.html) && /12 Argyle Street/.test(m.html), 'the email greets them and says who gave it');
+    const unbooked = T.composeTechAlert({ job: { ...job, scheduled_at: null }, smsName: 'Arcadian Pest' });
+    assert(/not booked yet/.test(unbooked.sms) && /Not booked yet/.test(unbooked.html), 'an unbooked job says so');
+    assertEqual(T.safeAppUrl('javascript:alert(1)'), '', 'only an https link to the app goes in the message');
+    assertEqual(T.safeAppUrl('http://evil.example/'), '', 'not plain http');
+    const long = T.composeTechAlert({ job: { ...job, name: 'X'.repeat(200), address: 'Y'.repeat(200) }, smsName: 'Arcadian Pest' });
+    assert(long.segments <= R.MAX_SEGMENTS, 'a very long name is cut to fit');
+    assertEqual(T.mobileFor('02 4655 1234'), '', 'a landline gets no text');
+  });
+
+  test('Job alerts: the server finds the person itself, only on the team, sends each assignment once, and never to yourself', async () => {
+    const fn = await (await fetch('../supabase/functions/notify-technician/index.ts', { cache: 'reload' })).text();
+    const code = fn.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+    assert(code.includes("const assignee = lower(job.assigned_to)") && !/body\.(email|to|recipient|phone)\b/.test(code), 'the recipient comes from the job, never the request');
+    assert(code.includes("if (!job || job.org_id !== orgId) return json({ sent: false, reason: 'not-found' }, 404)"), 'another business’s job is not found');
+    assert(code.includes("mayUse(access, 'business')"), 'only a business’s own people assign work');
+    assert(code.includes("reason: 'not-on-team'") && code.includes("from('user_roles')") && code.includes("eq('status', 'active')"), 'only the team and approved subcontractors are sent anything');
+    assert(!/\.ilike\(/.test(code), 'emails are compared exactly, never as a pattern');
+    assert(code.includes("reason: 'self'"), 'assigning yourself sends nothing');
+    assert(code.includes("alreadySent(jobId, assignee)") && code.includes("'23505'"), 'each assignment is sent once');
+    assert(code.includes('emailAllowed(assignee, EMAIL_ALLOWED)') && code.includes('numberAllowed(mobile, SMS_ALLOWED)'), 'test mode is respected for both');
+    const mig = await (await fetch('../supabase-migration-054-unavailability.sql', { cache: 'reload' })).text();
+    assert(/constraint technician_notifications_once unique \(job_id, assignee_email, channel\)/.test(mig), 'the database holds the once-only rule');
+    assert(/grant select, insert, update on public\.unavailability to authenticated/.test(mig) && !/grant[^;]*delete[^;]*unavailability to authenticated/i.test(mig), 'blocks are never deleted through the app, only marked');
+    assert(/public\.is_admin\(\) or person_email = lower\(coalesce\(auth\.jwt\(\) ->> 'email', ''\)\)/.test(mig), 'your own time, or anyone’s if you run the business');
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(['unavailability.js', 'tech-alert.js'].every((f) => idx.includes(`<script src="${f}"></script>`) && sw.includes(`'./${f}'`)), 'both scripts load and are cached');
+  });
+
+  test('Job alerts: the picker says who is blocked out at the job’s time, and asks before giving it to them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.Unavailability;
+    U._reset();
+    const when = new Date(Date.now() + 5 * 86400000);
+    when.setHours(10, 0, 0, 0);
+    const other = await win.DB.addJob({ name: 'Picker Other Job' });
+    await win.DB.updateJob(other.id, { assignedTo: 'pat@example.com' });
+    const job = await win.DB.addJob({ name: 'Picker Target Job' });
+    await win.DB.updateJob(job.id, { assignedTo: 'quinn@example.com', scheduledAt: when.getTime(), scheduledDurationMins: 60 });
+    try {
+      await U.add({ personEmail: 'pat@example.com', startsAt: when.getTime() - 3600000, endsAt: when.getTime() + 4 * 3600000, reason: 'Sick' });
+      win.showJobViewById(job.id);
+      await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'the assign button');
+      doc.getElementById('assigned-to-btn').click();
+      await waitFor(() => doc.querySelector('#assign-panel [data-email="pat@example.com"]'), 'the picker');
+      const pat = doc.querySelector('#assign-panel [data-email="pat@example.com"]');
+      assert(/Blocked out then · Sick/.test(pat.textContent), `Pat shows as blocked out: ${pat.textContent}`);
+      const answer = expectQuestion(win, doc, 'Assign anyway', false);
+      pat.click();
+      await answer();
+      await wait(150);
+      assertEqual((await win.DB.getJob(job.id)).assignedTo, 'quinn@example.com', 'saying no leaves the job with whoever had it');
+    } finally {
+      U._reset();
+      try { win.localStorage.removeItem('scope.techalert.v1:test'); } catch (e) { /* nothing */ }
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(other.id);
+      await win.showJobListView();
+    }
   });
 
   // ---------- Motion (motion.js, v199) ----------
