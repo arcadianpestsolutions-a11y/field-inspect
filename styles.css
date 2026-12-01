@@ -4227,3 +4227,19 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 #view-job .topbar .topbar-title { flex: 1 1 auto; min-width: 0; }
+
+/* ---------- Team (v204): each person's name, mobile and licence ---------- */
+.team-list { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.team-person { padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.team-person-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; min-width: 0; }
+.team-person-name { min-width: 0; overflow-wrap: anywhere; }
+.team-person-role { flex-shrink: 0; font-size: 0.74rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.04em; }
+.team-person-email { font-size: 0.8rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.team-person-line { font-size: 0.86rem; overflow-wrap: anywhere; }
+.team-person-warn { color: var(--warning, #f59e0b); }
+.team-person .team-edit { align-self: flex-start; margin-top: 6px; min-height: 40px; }
+.team-form { margin-top: 10px; }
+.team-form .business-field input { width: 100%; box-sizing: border-box; min-width: 0; }
+.team-hint { margin: -8px 0 14px; font-size: 0.8rem; color: var(--text-dim); line-height: 1.4; }
+.team-form-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.team-form-actions .btn { flex: 1 1 auto; min-height: 44px; }

@@ -17740,6 +17740,105 @@
     assertEqual(w.Media.contentTypeFor(new Blob([''])), 'application/octet-stream', 'a blob with no type is sent as unknown, which the bucket refuses');
   });
 
+  test('Team: a mobile counts as a mobile exactly when the server would text it, and the checks match the server’s (v204)', async () => {
+    const T = frame.contentWindow.TeamUI;
+    const R = await import(`../supabase/functions/_shared/reminder-sms.js?cb=${Date.now()}`);
+    for (const n of ['0412 345 678', '+61 412 345 678', '61412345678', '(04) 1234 5678', '0011 61 412 345 678', '02 4655 1234', '1300 123 456', '0412 345 67', '', 'call me']) {
+      assertEqual(T.isMobile(n), R.normaliseAuMobile(n).ok, `"${n}": the screen and the text sender agree`);
+    }
+    assertEqual(T.check({ displayName: 'x'.repeat(81) }), 'A name can be at most 80 characters.');
+    assertEqual(T.check({ licenceNumber: 'x'.repeat(41) }), 'A licence number can be at most 40 characters.');
+    assert(/only have digits/.test(T.check({ phone: 'call me' })), 'words are not a phone number');
+    assert(/has 4 digits/.test(T.check({ phone: '1234' })), 'nor is four digits');
+    assertEqual(T.check({ displayName: 'Alex Chen', phone: '02 4655 1234', licenceNumber: 'L-1' }), '', 'a landline is kept, it just gets no texts');
+    const mig = await (await fetch('../supabase-migration-056-team-details.sql', { cache: 'reload' })).text();
+    for (const said of ['A name can be at most 80 characters.', 'A licence number can be at most 40 characters.', 'A phone number can only have digits, spaces, brackets, dashes and a + at the front.']) {
+      assert(mig.includes(said.replace(/'/g, "''")), `the server says the same: ${said}`);
+    }
+  });
+
+  test('Team: the owner sets a teammate’s mobile in the app; bad numbers are refused in words; Back closes it; a subcontractor never sees it (v204)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const toastSays = () => (doc.querySelector('.toast') || {}).textContent || '';
+    const set = (id, v) => setTextInput(win, doc.getElementById(id), v);
+    T._demoReset();
+    await atJobList(win, doc);
+    const rec = historyRecorder();
+    win.NavHistory.setHistory(rec);
+    try {
+      assert(doc.getElementById('open-team-btn'), 'Team is in More');
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'the team is listed');
+      const names = Array.from(doc.querySelectorAll('.team-person-name')).map((e) => e.textContent);
+      assertEqual(names[0], 'Sam Rivera (you)', 'you first');
+      assert(/No mobile: job alerts go by email only/.test(doc.querySelectorAll('.team-person')[1].textContent), 'a teammate with no mobile is called out');
+
+      doc.getElementById('team-edit-1').click();
+      await waitFor(() => doc.getElementById('team-phone-1'), 'the owner can edit a teammate');
+      set('team-phone-1', '02 4655 1234');
+      assert(/looks like a landline/.test(doc.getElementById('team-hint-1').textContent), 'a landline is pointed out as you type');
+      set('team-phone-1', 'call me');
+      doc.getElementById('team-save-1').click();
+      await waitFor(() => /only have digits/.test(toastSays()), 'words are refused in words');
+      assert(doc.getElementById('team-phone-1'), 'and the form stays, with what was typed');
+      set('team-phone-1', '0412 345 678');
+      set('team-licence-1', 'LIC-77');
+      const save = doc.getElementById('team-save-1');
+      save.click(); save.click(); save.click();
+      await waitFor(() => /Saved Alex Chen's details/.test(toastSays()), 'saved, once');
+      await waitFor(() => /Mobile 0412 345 678/.test(doc.querySelectorAll('.team-person')[1].textContent), 'the list shows the new mobile');
+      assert(/Licence LIC-77/.test(doc.querySelectorAll('.team-person')[1].textContent), 'and licence');
+
+      assert(win.NavHistory.needsSentinel(), 'Back has the panel to close');
+      assertEqual(win.NavHistory.handleBack(), 'closed team-panel', 'Back closes it with its own Close');
+      await waitFor(() => !doc.getElementById('team-panel'), 'gone');
+      assertEqual(navView(doc), 'view-joblist', 'and the job list is where it was');
+    } finally {
+      const left = doc.getElementById('team-panel');
+      if (left) left.remove();
+      win.NavHistory.setHistory(null);
+      T._demoReset();
+    }
+
+    // A subcontractor's details are their own, not the business's.
+    const S = win.Subcontractor;
+    const realIsSub = S.isSub;
+    const realMine = S.openMyDetails;
+    let mine = 0;
+    S.isSub = () => true;
+    S.openMyDetails = () => { mine++; };
+    try {
+      T.refreshMenu();
+      assert(doc.getElementById('open-team-btn').classList.contains('hidden'), 'Team is not in a subcontractor’s More');
+      await T.open();
+      assert(!doc.getElementById('team-panel'), 'a forced open shows them no team');
+      assertEqual(mine, 1, 'it opens their own details instead');
+    } finally {
+      S.isSub = realIsSub;
+      S.openMyDetails = realMine;
+      T.refreshMenu();
+    }
+    assert(!doc.getElementById('open-team-btn').classList.contains('hidden'), 'and it is back for the business’s own people');
+  });
+
+  test('Team: the server changes only name, mobile and licence, for yourself or, as the owner, your own team (v204)', async () => {
+    const mig = await (await fetch('../supabase-migration-056-team-details.sql', { cache: 'reload' })).text();
+    const code = mig.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n');
+    assert(/security definer/.test(code) && /set search_path = public, pg_temp/.test(code), 'runs as the owner, with a fixed search path');
+    assert(/target\.org_id is distinct from my_org or my_org is null/.test(code) && /That person is not on your team\./.test(code), 'another business’s person is "not on your team"');
+    assert(/if p_user <> me and not public\.is_admin\(\) then/.test(code), 'someone else’s details only as the owner');
+    const update = (code.match(/update public\.user_roles\s+set([\s\S]*?)where user_id = p_user;/) || [])[1] || '';
+    assert(update && !/\b(role|org_id|email|user_id)\s*=/.test(update), `the update never touches role, business or email: ${update.trim()}`);
+    assert(/display_name\s+= name_in/.test(update) && /phone\s+= phone_in/.test(update) && /licence_number = lic_in/.test(update), 'only name, mobile and licence');
+    assert(/revoke all on function public\.team_member_save\(uuid, text, text, text\) from public, anon;/.test(code), 'not for anyone signed out');
+    assert(/grant execute on function public\.team_member_save\(uuid, text, text, text\) to authenticated;/.test(code), 'for signed-in people');
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(idx.includes('<script src="team-ui.js"></script>') && sw.includes("'./team-ui.js'"), 'the screen loads and is kept for offline');
+  });
+
   test('Invoice: a quantity or price the app has to change is explained, never changed silently (v201)', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
