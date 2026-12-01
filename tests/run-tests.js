@@ -11730,6 +11730,51 @@
     }
   });
 
+  test('Back button: a panel laid over the screen is closed by Back, and the screen under it stays (v201)', async () => {
+    // Twenty-tester run: Block out time, Settings, Partner business and the
+    // other panels built on the fly were not on Back's list. Over the job list
+    // Back left the app; over the diary it went back a screen and left the
+    // panel floating on the next one.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const rec = historyRecorder();
+    win.NavHistory.setHistory(rec);
+    win.Unavailability._reset();
+    try {
+      assert(!win.NavHistory.needsSentinel(), 'nothing open at the job list to begin with');
+      win.Unavailability.open();
+      await waitFor(() => doc.getElementById('unavailability-panel'), 'the Block out sheet opens over the job list');
+      assert(win.NavHistory.needsSentinel(), 'so Back has something to close, rather than leaving the app');
+      assertEqual(win.NavHistory.handleBack(), 'closed unavailability-panel');
+      await waitFor(() => !doc.getElementById('unavailability-panel'), 'Back closed it with its own Close button');
+      assertEqual(navView(doc), 'view-joblist', 'and the job list is where it was');
+
+      await win.Scheduler.open();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'on the diary');
+      // The booking assistant open in the diary, and Block out time over it:
+      // Back closes the one on top first, then the one under it.
+      const agent = doc.getElementById('agent-panel');
+      if (agent.classList.contains('hidden')) doc.getElementById('agent-open').click();
+      await waitFor(() => !agent.classList.contains('hidden'), 'the assistant is open in the diary');
+      doc.getElementById('scheduler-block-out').click();
+      await waitFor(() => doc.getElementById('unavailability-panel'), 'the sheet opens over the diary');
+      assertEqual(win.NavHistory.handleBack(), 'closed unavailability-panel', 'the panel on top goes first');
+      await waitFor(() => !doc.getElementById('unavailability-panel'), 'it is gone');
+      assert(!agent.classList.contains('hidden'), 'the assistant under it is still open');
+      assertEqual(win.NavHistory.handleBack(), 'closed agent-close', 'the next press closes the assistant');
+      await waitFor(() => agent.classList.contains('hidden'), 'the assistant is closed');
+      assertEqual(navView(doc), 'view-scheduler', 'the diary stays under both; a third press would leave the diary');
+      assertEqual(win.Unavailability.all().length, 0, 'and closing it saved nothing');
+    } finally {
+      win.Unavailability._reset();
+      const left = doc.getElementById('unavailability-panel');
+      if (left) left.remove();
+      await atJobList(win, doc);
+      win.NavHistory.setHistory(null);
+    }
+  });
+
   test('Back button: a press at the job list does nothing and traps nothing', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
@@ -17478,6 +17523,86 @@
       U._reset();
       doc.getElementById('view-scheduler').classList.add('hidden');
       await win.showJobListView();
+    }
+  });
+
+  test('Diary: on a narrow phone the whole week fits, Saturday and Sunday included (v201)', async () => {
+    // Twenty-tester run at 320px: "Closed" and "2 jobs" held each day at its
+    // words' width, the week came to 372px, and the weekend was cut off.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.Unavailability;
+    U._reset();
+    const now = new Date();
+    const y = now.getFullYear(); const m = now.getMonth();
+    const grid = doc.querySelector('#view-scheduler .cal-grid');
+    try {
+      // The whole month closed, so the widest mark is in every column.
+      await U.add({ personEmail: '', startsAt: blockAt(y, m, 1, 0), endsAt: blockAt(y, m + 1, 1, 0), allDay: true, reason: 'Closed for the test' });
+      await win.Scheduler.open();
+      await waitFor(() => grid && grid.querySelectorAll('.cal-off-mark').length >= 28, 'every day says Closed');
+      grid.style.width = '260px'; // a 320px phone less the screen's own edges
+      await wait(50);
+      const edge = grid.getBoundingClientRect().right;
+      const cells = Array.from(grid.querySelectorAll('.cal-cell:not(.cal-blank)'));
+      const over = cells.filter((c) => c.getBoundingClientRect().right > edge + 1);
+      assertEqual(over.length, 0, `no day hangs off the edge (${over.length} did, the week was ${grid.scrollWidth}px in 260px)`);
+      assert(grid.scrollWidth <= grid.clientWidth + 1, `the week is no wider than its space: ${grid.scrollWidth}px`);
+      const widths = Array.from(grid.querySelectorAll('.cal-dow')).map((d) => Math.round(d.getBoundingClientRect().width));
+      assert(Math.max(...widths) - Math.min(...widths) <= 1, `the seven days are equally wide: ${widths.join(', ')}`);
+    } finally {
+      if (grid) grid.style.width = '';
+      U._reset();
+      doc.getElementById('view-scheduler').classList.add('hidden');
+      await win.showJobListView();
+    }
+  });
+
+  test('Invoice: a quantity or price the app has to change is explained, never changed silently (v201)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const I = win.Invoicing;
+    const job = await win.DB.addJob({ name: 'Explained Invoice Job', jobType: 'termite' });
+    await win.DB.updateJob(job.id, { status: 'review' });
+    try {
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden') && doc.querySelector('#invoice-lines .invoice-line'), 'the invoice opens');
+      const view = doc.getElementById('view-invoice');
+      const qty = () => Array.from(view.querySelectorAll('input[type=number]')).find((e) => e.offsetParent);
+      const price = () => Array.from(view.querySelectorAll('input[placeholder="0.00"]')).find((e) => e.offsetParent);
+      const toastSays = () => (doc.querySelector('.toast') || {}).textContent || '';
+      // Types, then leaves the box, and waits for words: the address lookup's
+      // own toast can replace one on a slow machine, so leave-and-read repeats.
+      const leaveWith = async (box, value, words, label) => {
+        await waitFor(() => {
+          setTextInput(win, box(), value);
+          box().dispatchEvent(new win.Event('blur'));
+          return words.test(toastSays());
+        }, label);
+      };
+      await leaveWith(qty, '-3', /cannot be below 0\. For money off, use a negative price/, 'a quantity below 0 says why it became 0');
+      assertEqual(qty().value, '0', 'and the box shows what was kept');
+      await leaveWith(qty, String(I.MAX_QUANTITY * 10), new RegExp(`The most a quantity can be is ${I.MAX_QUANTITY}`), 'a huge quantity says the limit');
+      assertEqual(qty().value, String(I.MAX_QUANTITY), 'and shows it');
+      await leaveWith(price, 'ninety', /"ninety" is not a price, so the line is \$0\.00/, 'words in the price box are called out');
+      assertEqual(price().value, '', 'and the box is empty, as the line is $0.00');
+      await leaveWith(price, '99999999', /more than the most a line can be/, 'a price over the limit says so');
+      assertEqual(price().value, (I.MAX_UNIT_CENTS / 100).toFixed(2), 'and shows the limit it was held at');
+
+      // A price that reads fine says nothing.
+      setTextInput(win, qty(), '1');
+      qty().dispatchEvent(new win.Event('blur'));
+      const before = toastSays();
+      const toastEl = doc.querySelector('.toast');
+      if (toastEl) toastEl.textContent = '';
+      setTextInput(win, price(), '$1,200.50');
+      price().dispatchEvent(new win.Event('blur'));
+      await wait(100);
+      assert(!/price|quantity/.test((doc.querySelector('.toast') || {}).textContent || ''), `an ordinary price is not remarked on (before: ${before})`);
+      assertEqual(price().value, '1200.50', 'it is tidied to dollars and cents');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
     }
   });
 

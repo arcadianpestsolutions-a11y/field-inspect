@@ -1588,7 +1588,10 @@ select {
 
 .cal-grid {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  /* minmax(0, 1fr), not 1fr (v201): a plain 1fr cannot shrink below its
+     content, so "2 jobs" and "Alex off" pushed the week to 372px on a
+     320px phone and Saturday and Sunday were cut off. */
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 4px;
   margin-bottom: 22px;
 }
@@ -1617,7 +1620,10 @@ select {
   gap: 3px;
   padding: 2px;
   font-family: inherit;
+  min-width: 0;
+  overflow: hidden;
 }
+.cal-cell > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cal-blank { background: transparent; border-color: transparent; }
 .cal-daynum { font-size: 0.85rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 

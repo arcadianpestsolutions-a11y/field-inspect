@@ -128,7 +128,14 @@
         renderTotals();
       });
       // The box shows what was kept: "-5" was held at 0 while the box still read -5.
-      qty.addEventListener('blur', () => { if (String(qty.value) !== String(line.quantity)) qty.value = line.quantity; });
+      // v201: and says why, so a changed number is never a silent surprise.
+      qty.addEventListener('blur', () => {
+        if (String(qty.value) === String(line.quantity)) return;
+        const typed = Number(qty.value);
+        qty.value = line.quantity;
+        toast(!Number.isFinite(typed) || qty.value === '' ? 'The quantity has to be a number.'
+          : (typed < 0 ? 'A quantity cannot be below 0. For money off, use a negative price.' : `The most a quantity can be is ${I.MAX_QUANTITY}.`));
+      });
       qtyWrap.appendChild(qty);
       numRow.appendChild(qtyWrap);
 
@@ -148,7 +155,18 @@
         renderTotals();
       });
       amt.addEventListener('blur', () => {
-        amt.value = line.unitAmountCents ? (line.unitAmountCents / 100).toFixed(2) : '';
+        const typed = amt.value.trim();
+        const shown = line.unitAmountCents ? (line.unitAmountCents / 100).toFixed(2) : '';
+        // v201: a price that could not be read, or was held at the limit,
+        // is said in words rather than quietly changed.
+        const plain = typed.replace(/[$,\s]/g, '');
+        // The same test centsFromInput uses for what a price is.
+        const readable = /^-?(\d+\.?\d*|\.\d+)$/.test(plain);
+        if (typed && (!readable || Math.round(Number(plain) * 100) !== line.unitAmountCents)) {
+          toast(!readable ? `"${typed.slice(0, 20)}" is not a price, so the line is $0.00.`
+            : `That price is more than the most a line can be, so it is ${I.formatMoney(line.unitAmountCents)}.`);
+        }
+        amt.value = shown;
       });
       amtWrap.appendChild(amt);
       numRow.appendChild(amtWrap);

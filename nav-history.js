@@ -85,12 +85,42 @@
   // Back cancels the sheet, not the page under it (break-it test, v186: Back
   // took the job page away and left "Change the booking" floating on Today).
   const openSheet = () => document.querySelector('body > .tester-feedback');
+  // Any other panel laid over the screen (v201, twenty-tester run): Settings,
+  // Block out time, Partner business, the assign picker, the demo's email,
+  // Subcontractors and the rest are built on the fly as <section class="modal">
+  // on the body, and none was on the list above. With one open on the job
+  // list Back left the app; on any other screen Back went back a screen and
+  // left the panel floating over the next one. The topmost open one.
+  const openPanel = () => Array.from(document.querySelectorAll('body > .modal'))
+    .filter((m) => !m.classList.contains('hidden') && !GUARDED_MODALS.includes(m.id) && shown(m))
+    .pop();
+
+  // When a panel and one of the listed overlays are both open, Back closes the
+  // one drawn on top, as a finger would reach it. The booking assistant sits
+  // inside the diary; open Block out time over it and Back closed the
+  // assistant underneath first (v201). Drawn on top means the higher stacking
+  // level, and for a tie the one later on the page.
+  function layerOf(el) {
+    for (let n = el; n && n !== document.body; n = n.parentElement) {
+      const style = getComputedStyle(n);
+      if (style.position === 'fixed') return { root: n, z: parseInt(style.zIndex, 10) || 0 };
+    }
+    return { root: null, z: -Infinity }; // part of a screen, under any overlay
+  }
+  function panelOnTop(panel, closer) {
+    if (panel.contains(closer)) return false;
+    const p = layerOf(panel);
+    const c = layerOf(closer);
+    if (!c.root) return true;
+    if (p.z !== c.z) return p.z > c.z;
+    return !!(c.root.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
 
   // Is there something open that a Back press should close?
   function needsSentinel() {
     const view = currentView();
     if (!view) return false;
-    return !ROOT_VIEWS.has(view) || !!openDialog() || !!openSheet() || !!guardedOpen() || !!openCloser();
+    return !ROOT_VIEWS.has(view) || !!openDialog() || !!openSheet() || !!guardedOpen() || !!openCloser() || !!openPanel();
   }
 
   // Brings the sentinel in line with what is on screen. Cheap, and safe to call
@@ -149,7 +179,19 @@
         return 'ignored: inspection in progress';
       }
       const closer = openCloser();
-      if (closer) { closer.click(); return 'closed ' + closer.id; }
+      const panel = openPanel();
+      if (closer && !(panel && panelOnTop(panel, closer))) { closer.click(); return 'closed ' + closer.id; }
+
+      if (panel) {
+        // Its own way out, as a person would tap it: Close or Cancel (the last
+        // one, which is the panel's own rather than a row's), never a guess.
+        const buttons = Array.from(panel.querySelectorAll('button')).filter(shown);
+        const own = buttons.filter((b) => /-(close|cancel)$/.test(b.id || ''));
+        const byText = buttons.filter((b) => /^(close|cancel|not now)$/i.test((b.textContent || '').trim()));
+        const way = own.pop() || byText.pop();
+        if (way) way.click(); else panel.remove();
+        return 'closed ' + (panel.id || 'a panel');
+      }
 
       const view = currentView();
       if (!view || ROOT_VIEWS.has(view)) return 'nothing to go back to';
