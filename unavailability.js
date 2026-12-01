@@ -44,13 +44,21 @@
   let memory = null;
   const blocks = () => (memory || (memory = load()));
 
+  const asSub = () => !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
   function currentEmail() {
     const u = window.Sync && window.Sync.currentUser ? window.Sync.currentUser() : null;
     if (u && u.email) return lower(u.email);
-    if (window.IS_DEMO) return 'sam@samplepest.example';
+    if (window.IS_DEMO) {
+      // The demo seen as a subcontractor is Jordan, not Sam (v202).
+      const st = asSub() && window.Subcontractor.state ? window.Subcontractor.state() : null;
+      return lower((st && st.me && st.me.email) || 'sam@samplepest.example');
+    }
     return '';
   }
   const isAdmin = () => {
+    // A subcontractor blocks out their own time only, the demo included: the
+    // demo let one block out somebody else's (twenty-tester run, v202).
+    if (asSub()) return false;
     if (window.IS_DEMO || window.IS_TEST) return true;
     return !!(window.Sync && window.Sync.isAdmin && window.Sync.isAdmin());
   };

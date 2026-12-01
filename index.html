@@ -784,7 +784,6 @@
     <button id="scheduler-back-btn" class="icon-btn" aria-label="Back">←</button>
     <div class="topbar-title">
       <h1>Diary</h1>
-      <span id="scheduler-month-label" class="subtitle"></span>
     </div>
     <button id="reminders-open" class="icon-btn labelled" aria-label="Tomorrow's reminders" title="Tomorrow's reminders"><span aria-hidden="true">🔔</span><span class="icon-label" aria-hidden="true">Reminders</span></button>
     <button id="calendar-feed-open" class="icon-btn labelled" aria-label="Calendar feed" title="Subscribe from another calendar"><span aria-hidden="true">🔗</span><span class="icon-label" aria-hidden="true">Calendar</span></button>
@@ -853,7 +852,13 @@
            in the topbar. It was crowding the month label off a phone screen,
            and "jump back to today" was never a title-bar action to begin
            with — it belongs beside the arrows it undoes. -->
-      <button id="scheduler-today" class="link-btn">Today</button>
+      <!-- The month sits here, between the arrows that change it (v202): in
+           the top bar beside three labelled buttons it had 54px on a 320px
+           phone and read "Dece…". -->
+      <div class="cal-month-wrap">
+        <span id="scheduler-month-label" class="cal-month" aria-live="polite"></span>
+        <button id="scheduler-today" class="link-btn">Today</button>
+      </div>
       <button id="scheduler-next" class="icon-btn" aria-label="Next month">›</button>
     </div>
 

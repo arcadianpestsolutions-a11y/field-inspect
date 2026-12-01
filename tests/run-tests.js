@@ -11775,6 +11775,57 @@
     }
   });
 
+  test('Esc key: closes the panel on top, one at a time, and never leaves a screen or answers a question for you (v202)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const rec = historyRecorder();
+    win.NavHistory.setHistory(rec);
+    win.Unavailability._reset();
+    const press = () => {
+      const ev = new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      doc.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    try {
+      assertEqual(win.NavHistory.escape(), '', 'nothing open: Esc does nothing');
+      win.Unavailability.open();
+      await waitFor(() => doc.getElementById('unavailability-panel'), 'the Block out sheet is open');
+      assert(press(), 'a real Esc press is taken');
+      await waitFor(() => !doc.getElementById('unavailability-panel'), 'and closes the sheet');
+      assertEqual(navView(doc), 'view-joblist', 'the job list stays');
+
+      await win.Scheduler.open();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'on the diary');
+      const agent = doc.getElementById('agent-panel');
+      if (agent.classList.contains('hidden')) doc.getElementById('agent-open').click();
+      await waitFor(() => !agent.classList.contains('hidden'), 'the assistant is open');
+      doc.getElementById('scheduler-block-out').click();
+      await waitFor(() => doc.getElementById('unavailability-panel'), 'Block out time over it');
+      assertEqual(win.NavHistory.escape(), 'closed unavailability-panel', 'Esc closes the one on top first');
+      await waitFor(() => !doc.getElementById('unavailability-panel'), 'it is gone');
+      assert(!agent.classList.contains('hidden'), 'the assistant is still open');
+      assertEqual(win.NavHistory.escape(), 'closed agent-close', 'the next Esc closes the assistant');
+      await waitFor(() => agent.classList.contains('hidden'), 'closed');
+      assertEqual(win.NavHistory.escape(), '', 'with nothing over it, Esc does not leave the diary');
+      assert(!press(), 'and a real press is left alone');
+      assertEqual(navView(doc), 'view-scheduler', 'still on the diary');
+
+      // A question answers its own Esc (dialog.js); this never presses a button on it.
+      const answer = win.__realDialog.confirm('Delete this?', { okLabel: 'Delete', danger: true });
+      assert(doc.querySelector('body > .app-dialog'), 'a question is showing');
+      assertEqual(win.NavHistory.escape(), '', 'Esc is left to the question');
+      doc.querySelector('body > .app-dialog .btn-secondary').click();
+      assertEqual(await answer, false, 'and it was not answered Yes');
+    } finally {
+      win.Unavailability._reset();
+      const left = doc.getElementById('unavailability-panel');
+      if (left) left.remove();
+      await atJobList(win, doc);
+      win.NavHistory.setHistory(null);
+    }
+  });
+
   test('Back button: a press at the job list does nothing and traps nothing', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
@@ -17554,6 +17605,64 @@
       if (grid) grid.style.width = '';
       U._reset();
       doc.getElementById('view-scheduler').classList.add('hidden');
+      await win.showJobListView();
+    }
+  });
+
+  test('Diary: the month sits between its arrows and the top bar keeps the word Diary, nothing cut short (v202)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      await win.Scheduler.open();
+      const label = doc.getElementById('scheduler-month-label');
+      await waitFor(() => /\d{4}$/.test(label.textContent), 'the month is named');
+      assert(label.closest('.cal-nav'), 'the month is in the row with the arrows');
+      assert(!label.closest('.topbar'), 'and no longer squeezed into the top bar');
+      const h1 = doc.querySelector('#view-scheduler .topbar-title h1');
+      assert(h1.getBoundingClientRect().width > 20 && h1.scrollWidth <= h1.clientWidth + 1, `"Diary" shows in full: ${Math.round(h1.getBoundingClientRect().width)}px`);
+      // The longest month name, at a 320px phone's width.
+      const nav = doc.querySelector('#view-scheduler .cal-nav');
+      nav.style.width = '288px';
+      label.textContent = 'September 2026';
+      await wait(30);
+      assert(label.scrollWidth <= label.clientWidth + 1, `"September 2026" fits: ${label.scrollWidth} in ${label.clientWidth}`);
+      const next = doc.getElementById('scheduler-next').getBoundingClientRect();
+      assert(next.right <= nav.getBoundingClientRect().right + 1, 'and the next-month arrow is still on screen');
+      nav.style.width = '';
+    } finally {
+      doc.getElementById('view-scheduler').classList.add('hidden');
+      await win.showJobListView();
+    }
+  });
+
+  test('Subcontractor: the owner’s screens refuse a forced tap, and their own time is the only time they can block (v202)', async () => {
+    // Twenty-tester run: Sneaky Sub Sid forced clicks on the hidden buttons
+    // and the phone's copy of Business figures and Referrals opened. The
+    // server never gave a subcontractor the business's records (migration
+    // 048); this keeps the screens shut too.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Subcontractor;
+    const realIsSub = S.isSub;
+    const toastSays = () => (doc.querySelector('.toast') || {}).textContent || '';
+    win.showJobListView();
+    S.isSub = () => true;
+    try {
+      await win.BusinessUI.open();
+      assert(doc.getElementById('view-business').classList.contains('hidden'), 'Business figures stay shut');
+      await waitFor(() => /Business figures are for the business owner/.test(toastSays()), 'and it says why');
+      await win.ReferralsUI.open();
+      assert(doc.getElementById('view-referrals').classList.contains('hidden'), 'Referrals stay shut');
+      await waitFor(() => /Referrals are for the business owner/.test(toastSays()), 'and it says why');
+      const U = win.Unavailability;
+      assertEqual(U.peopleOptions().map((p) => p.label).join(','), 'Me', 'Block out time offers only themselves');
+      assertEqual(U.canEdit({ personEmail: 'someone.else@example.com' }), false, 'not somebody else');
+      let refused = '';
+      try { await U.add({ personEmail: 'someone.else@example.com', startsAt: Date.now() + 86400000, endsAt: Date.now() + 90000000 }); } catch (e) { refused = e.message; }
+      assert(/Only the business owner/.test(refused), `blocking somebody else is refused: ${refused}`);
+    } finally {
+      S.isSub = realIsSub;
+      win.Unavailability._reset();
       await win.showJobListView();
     }
   });

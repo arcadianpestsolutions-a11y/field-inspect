@@ -1585,6 +1585,9 @@ select {
 
 /* ---------- Scheduler ---------- */
 .cal-nav { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+/* The month between the arrows (v202), with Today beside it. */
+.cal-month-wrap { flex: 1; min-width: 0; display: flex; align-items: baseline; justify-content: center; gap: 12px; flex-wrap: wrap; }
+.cal-month { font-size: 1rem; font-weight: 700; color: var(--text); white-space: nowrap; }
 
 .cal-grid {
   display: grid;
@@ -2556,35 +2559,13 @@ body:has(.demo-banner) .view { height: auto; flex: 1; min-height: 0; }
    nobody reads. */
 #reminders-panel { max-height: 72vh; }
 
-/* The scheduler topbar carries four controls beside the title now, and on a
-   phone that squeezed "Scheduler" down to "Sch…" while the month wrapped
-   onto two lines — the useful half losing to the decorative half. Below
-   420px the word is hidden from sight but left for screen readers, and the
-   month becomes the heading, which is what you actually need to see on this
-   screen. */
+/* The scheduler topbar carries four controls beside the title. The month
+   used to be up here too and was squeezed to "Dece…" on a 320px phone; since
+   v202 it sits between the month arrows below, so the top bar keeps only
+   the word "Diary", which fits. */
 @media (max-width: 420px) {
-  #view-scheduler .topbar-title h1 {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  #view-scheduler .topbar-title .subtitle {
-    font-size: 0.95rem;
-    font-weight: 600;
-    color: var(--text);
-    /* A span is inline, so overflow and text-overflow do nothing to it —
-       the month ran straight underneath the icons instead of clipping. */
-    display: block;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  /* Four icons and a Today link were still crowding the month out. Tighter
-     icons buy back the ~30px that "September 2026" needs, and the tap
-     targets stay above 40px because the topbar itself is tall. */
+  /* Tighter icons leave the title its room, and the tap targets stay above
+     40px because the topbar itself is tall. */
   #view-scheduler .topbar .icon-btn {
     padding: 4px 5px;
     font-size: 1.05rem;

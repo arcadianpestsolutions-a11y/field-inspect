@@ -199,6 +199,12 @@
   }
 
   async function open() {
+    // The business's referrals are the owner's (v202): a forced tap on the
+    // hidden button opened them for a subcontractor.
+    if (window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub()) {
+      toast('Referrals are for the business owner.');
+      return;
+    }
     showView();
     formEl.classList.add('hidden');
     listEl.innerHTML = '<li class="empty-hint">Loading…</li>';

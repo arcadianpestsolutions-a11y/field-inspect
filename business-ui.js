@@ -261,6 +261,13 @@
   }
 
   async function open() {
+    // The business's money is the owner's to see. A subcontractor never has
+    // the button, but a forced tap opened the figures from the phone's copy
+    // (twenty-tester run, v202). The server holds the real line (migration 048).
+    if (window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub()) {
+      window.Common.toast('Business figures are for the business owner.');
+      return;
+    }
     if (!periodEl.options.length) {
       for (const p of window.Reporting.PERIODS) {
         const o = document.createElement('option');

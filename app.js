@@ -1868,6 +1868,10 @@
       hideAddressSuggestions();
       return;
     } else if (e.key === 'Escape') {
+      // Handled: the same Esc must not also close the New Job form (v202,
+      // nav-history.js closes what is on top on Esc).
+      e.preventDefault();
+      e.stopPropagation();
       hideAddressSuggestions();
       return;
     } else {

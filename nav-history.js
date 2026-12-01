@@ -107,13 +107,75 @@
     }
     return { root: null, z: -Infinity }; // part of a screen, under any overlay
   }
-  function panelOnTop(panel, closer) {
-    if (panel.contains(closer)) return false;
-    const p = layerOf(panel);
-    const c = layerOf(closer);
-    if (!c.root) return true;
-    if (p.z !== c.z) return p.z > c.z;
-    return !!(c.root.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING);
+  function drawnAbove(a, b) {
+    if (a.contains(b)) return false;
+    if (b.contains(a)) return true; // something open inside it
+    const la = layerOf(a);
+    const lb = layerOf(b);
+    if (!lb.root) return !!la.root;
+    if (!la.root) return false;
+    if (la.z !== lb.z) return la.z > lb.z;
+    return !!(lb.root.compareDocumentPosition(la.root) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
+  // The topmost of the listed overlays and the panels, or nothing.
+  function topOverlay() {
+    const closer = openCloser();
+    const panel = openPanel();
+    if (closer && panel) return drawnAbove(panel, closer) ? panel : closer;
+    return closer || panel || null;
+  }
+
+  // A sheet's own way out, never a guess at a button: on the paid-by sheet the
+  // first .btn-secondary was "Cash" (overnight run, 29 Nov 2026), so Back would
+  // have marked the invoice paid.
+  function closeSheet(sheetOpen) {
+    const byText = Array.from(sheetOpen.querySelectorAll('button')).find((b) => /^(cancel|close|not now|stay)$/i.test((b.textContent || '').trim()));
+    const cancel = sheetOpen.querySelector('[data-cancel]') || sheetOpen.querySelector('[data-action$="-cancel"]') || byText;
+    if (cancel) cancel.click(); else sheetOpen.remove();
+    return 'closed a sheet';
+  }
+
+  // A panel's own way out, as a person would tap it: Close or Cancel (the last
+  // one, which is the panel's own rather than a row's), never a guess.
+  function closePanel(panel) {
+    const buttons = Array.from(panel.querySelectorAll('button')).filter(shown);
+    const own = buttons.filter((b) => /-(close|cancel)$/.test(b.id || ''));
+    const byText = buttons.filter((b) => /^(close|cancel|not now)$/i.test((b.textContent || '').trim()));
+    const way = own.pop() || byText.pop();
+    if (way) way.click(); else panel.remove();
+    return 'closed ' + (panel.id || 'a panel');
+  }
+
+  // Closes the listed overlay or panel on top (the listed ones by their own
+  // button), and says what it closed.
+  function closeOverlay(top) {
+    if (OVERLAY_CLOSERS.includes(top.id)) { top.click(); return 'closed ' + top.id; }
+    return closePanel(top);
+  }
+
+  // Esc on a keyboard closes what is on top, the way Back does, but never
+  // leaves a screen or the inspection: Esc means "put that away", not "go
+  // back" (v202: in the twenty-tester run Esc did nothing on Block out time,
+  // Settings or any other panel). Says what it closed, or '' for nothing.
+  function escape() {
+    try {
+      if (openDialog()) return ''; // a question answers its own Esc (dialog.js)
+      const sheetOpen = openSheet();
+      if (sheetOpen) return closeSheet(sheetOpen);
+      const top = topOverlay();
+      if (!top) return '';
+      const guarded = guardedOpen();
+      if (guarded && !drawnAbove(top, guarded)) return ''; // under the inspection
+      return closeOverlay(top);
+    } catch (e) {
+      if (window.ErrorLog) window.ErrorLog.note(e, 'handling the Esc key');
+      return '';
+    }
+  }
+  function onKey(e) {
+    if ((e.key !== 'Escape' && e.key !== 'Esc') || e.defaultPrevented) return;
+    if (escape()) e.preventDefault();
   }
 
   // Is there something open that a Back press should close?
@@ -159,15 +221,7 @@
         return 'closed a dialog';
       }
       const sheetOpen = openSheet();
-      if (sheetOpen) {
-        // The sheet's own way out, never a guess at a button: on the paid-by
-        // sheet the first .btn-secondary was "Cash" (overnight run, 29 Nov
-        // 2026), so Back would have marked the invoice paid.
-        const byText = Array.from(sheetOpen.querySelectorAll('button')).find((b) => /^(cancel|close|not now|stay)$/i.test((b.textContent || '').trim()));
-        const cancel = sheetOpen.querySelector('[data-cancel]') || sheetOpen.querySelector('[data-action$="-cancel"]') || byText;
-        if (cancel) cancel.click(); else sheetOpen.remove();
-        return 'closed a sheet';
-      }
+      if (sheetOpen) return closeSheet(sheetOpen);
       if (guardedOpen()) {
         // Asks before leaving (app.js leaveInspection, v186): a stray Back
         // must not drop the walk, and a deliberate one must have a way out.
@@ -178,20 +232,8 @@
         if (typeof window.appToast === 'function') window.appToast('Finish or leave the inspection first.');
         return 'ignored: inspection in progress';
       }
-      const closer = openCloser();
-      const panel = openPanel();
-      if (closer && !(panel && panelOnTop(panel, closer))) { closer.click(); return 'closed ' + closer.id; }
-
-      if (panel) {
-        // Its own way out, as a person would tap it: Close or Cancel (the last
-        // one, which is the panel's own rather than a row's), never a guess.
-        const buttons = Array.from(panel.querySelectorAll('button')).filter(shown);
-        const own = buttons.filter((b) => /-(close|cancel)$/.test(b.id || ''));
-        const byText = buttons.filter((b) => /^(close|cancel|not now)$/i.test((b.textContent || '').trim()));
-        const way = own.pop() || byText.pop();
-        if (way) way.click(); else panel.remove();
-        return 'closed ' + (panel.id || 'a panel');
-      }
+      const top = topOverlay();
+      if (top) return closeOverlay(top);
 
       const view = currentView();
       if (!view || ROOT_VIEWS.has(view)) return 'nothing to go back to';
@@ -256,12 +298,13 @@
       subtree: true, childList: true, attributes: true, attributeFilter: ['class'],
     });
     window.addEventListener('popstate', onPop);
+    document.addEventListener('keydown', onKey);
     schedule();
   }
 
   window.NavHistory = {
     // For the suite and the chaos harness.
-    handleBack, onPop, sync, needsSentinel,
+    handleBack, onPop, sync, needsSentinel, escape,
     hasSentinel: () => hasSentinel,
     isConsuming: () => Date.now() < ignoreUntil,
     // Passing nothing restores the default, which under test is a no-op: never
