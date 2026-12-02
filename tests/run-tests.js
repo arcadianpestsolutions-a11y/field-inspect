@@ -17659,6 +17659,8 @@
         looked++;
         return new win.Response(JSON.stringify({ current_weather: { temperature: 19.6, windspeed: 7.4, winddirection: 92, weathercode: 3 } }), { status: 200 });
       }
+      // The report's own site auto-fill (slope, facade) stays off the internet.
+      if (/api\.open-meteo\.com|overpass/.test(String(url))) return new win.Response('{}', { status: 200 });
       return realFetch.call(win, url, ...rest);
     };
     // The phone's own location is never asked for.
@@ -17751,9 +17753,18 @@
     const quiet = await win.DB.addJob({ name: 'Breeze Quiet Job', address: '7 Breeze St', jobType: 'pest_treatment' });
     let reached = 0;
     const whence = [];
-    win.Geo.ensureJobCoords = async (j) => { reached++; whence.push(`coords for ${j && j.name}: ${String(new Error().stack).split('\n').slice(2, 6).join(' < ')}`); return { lat: -34.05, lng: 150.7 }; };
+    // Only this job's lookups count. The report opened above starts its own
+    // site auto-fill (slope and facade) when it shows, and that can finish
+    // after this point on a slow runner: it is the earlier job's, not Start's
+    // (v208 CI). Strays get nothing back and never reach the internet.
+    win.Geo.ensureJobCoords = async (j) => {
+      if (!(j && j.id === quiet.id)) return null;
+      reached++; whence.push(`coords for ${j && j.name}: ${String(new Error().stack).split('\n').slice(2, 6).join(' < ')}`);
+      return { lat: -34.05, lng: 150.7 };
+    };
     win.fetch = async (url, ...rest) => {
-      if (/api\.open-meteo\.com/.test(String(url))) { reached++; whence.push(`weather: ${String(new Error().stack).split('\n').slice(2, 6).join(' < ')}`); return new win.Response('{}', { status: 200 }); }
+      if (/api\.open-meteo\.com\/v1\/forecast/.test(String(url))) { reached++; whence.push(`weather: ${String(new Error().stack).split('\n').slice(2, 6).join(' < ')}`); return new win.Response('{}', { status: 200 }); }
+      if (/api\.open-meteo\.com|overpass/.test(String(url))) return new win.Response('{}', { status: 200 });
       return realFetch.call(win, url, ...rest);
     };
     try {
