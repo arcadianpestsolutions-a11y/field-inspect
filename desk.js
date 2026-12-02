@@ -538,7 +538,12 @@
         name.textContent = row.name;
         b.appendChild(name);
         let meta = row.meta || '';
-        if (row.type === 'job' && window.Today && window.Today.dateLine) meta = [row.job.address, window.Today.dateLine(row.job)].filter(Boolean).join(' · ');
+        // v210 review: the service too, so a search for "flea" shows why each
+        // job matched.
+        if (row.type === 'job' && window.Today && window.Today.dateLine) {
+          const service = window.Services && window.Services.labelFor ? window.Services.labelFor(row.job) : '';
+          meta = [service, row.job.address, window.Today.dateLine(row.job)].filter(Boolean).join(' · ');
+        }
         if (row.type === 'invoice') {
           try { meta = [window.Common.money(window.Invoicing.computeTotals(row.invoice).totalCents), row.meta].join(' · '); } catch (e) { /* the state alone */ }
         }

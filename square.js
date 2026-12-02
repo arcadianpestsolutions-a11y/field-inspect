@@ -543,7 +543,9 @@
       }
       if (st === 'CANCELED') {
         if (paid) return { text: `In Square${as}: cancelled, as it was paid here`, link: false, copy: '', tone: '' };
-        return { text: `In Square${as}: cancelled${plus}`, link: false, copy: canCopy ? 'Add to Square again' : '', tone: '' };
+        // v210 (v209 check R2): a copy cancelled because a later step failed
+        // says why in the warning colour, not in grey.
+        return { text: `In Square${as}: cancelled${plus}`, link: false, copy: canCopy ? 'Add to Square again' : '', tone: err ? 'warn' : '' };
       }
       if (st === 'REFUNDED') return { text: `In Square${as}: money given back`, link: false, copy: '', tone: '' };
       if (st === 'PARTIALLY_REFUNDED') return { text: `In Square${as}: some money given back`, link: false, copy: '', tone: '' };

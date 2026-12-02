@@ -7593,7 +7593,7 @@
     const app = await (await fetch('../app.js', { cache: 'reload' })).text();
     assert(app.includes("backBtn.addEventListener('click', leaveJob);"), 'Back on a job uses the remembered screen');
     assert(app.includes("'view-scheduler': () =>") && app.includes("'view-leads': () =>"), 'Diary and Enquiries are remembered');
-    assert(app.includes("type === 'pest_treatment' ? '▶ Start treatment'"), 'a spray says Start treatment');
+    assert(app.includes("if (type === 'pest_treatment') return '▶ Start treatment';"), 'a spray says Start treatment');
     const sched = await (await fetch('../scheduler.js', { cache: 'reload' })).text();
     assert(sched.includes('async reopen()'), 'the diary reopens where it was');
 
@@ -11094,6 +11094,8 @@
     assertEqual(twice.tone, 'warn', 'paid here and in Square: a warning too');
     const cancelled = d({ squareInvoiceId: 'S', squareStatus: 'CANCELED' });
     assertEqual(`${cancelled.text}|${cancelled.copy}`, 'In Square: cancelled|Add to Square again', 'cancelled - add it again');
+    assertEqual(cancelled.tone, '', 'quietly, when nothing went wrong');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'CANCELED', squareError: 'Square would not take the new copy.' }).tone, 'warn', 'v210 (R2): cancelled because something failed: a warning');
     assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'CANCELED', paidAt: 1 }).copy, '', 'paid here: not offered again');
     assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'CANCELED', paidAt: 1 }).text, 'In Square: cancelled, as it was paid here', 'and says why it was cancelled');
     assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'REFUNDED' }).text, 'In Square: money given back', 'refunded');
@@ -12180,6 +12182,14 @@
       assert(pushes.includes(inv.id), 'it is sent up to the cloud first');
       assertEqual(created, 0, 'no signal: not sent to Xero');
       assertEqual(said[said.length - 1], "This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.", 'and says why');
+      // v210 (v209 check R3): the server refused it: said plainly, not "no signal".
+      pushResult = 'refused';
+      const refusedSaid = await catchToasts(win, async (heard) => {
+        doc.getElementById('invoice-xero-btn').click();
+        await waitFor(() => heard.length, 'something is said');
+      });
+      assertEqual(created, 0, 'refused: not sent to Xero');
+      assertEqual(refusedSaid[refusedSaid.length - 1], win.InvoiceUI.xeroPushWords({ result: 'refused' }), 'and says the server would not take it from this login');
       pushResult = 'stored';
       await catchToasts(win, async (heard) => {
         doc.getElementById('invoice-xero-btn').click();
@@ -17300,20 +17310,24 @@
     await waitFor(() => doc.getElementById('job-more-toggle') && doc.getElementById('plan-btn'), 'the job screen is drawn');
     if (doc.getElementById('job-more-toggle').getAttribute('aria-expanded') !== 'true') doc.getElementById('job-more-toggle').click();
     await waitFor(() => doc.getElementById('plan-btn').offsetParent !== null, 'the plan button is showing');
-    const realPrompt = win.prompt;
     const errors = [];
     const onError = (e) => errors.push(e.message || String(e.reason));
     win.addEventListener('error', onError);
     win.addEventListener('unhandledrejection', onError);
-    win.prompt = () => { win.showJobListView(); return '12'; }; // they pressed Back while it was open
     try {
+      // v210: a sheet of intervals to tap, not a number to type.
       doc.getElementById('plan-btn').click();
+      const choice = () => doc.querySelector('#plan-interval-sheet .plan-interval[data-months="12"]');
+      await waitFor(choice, 'the plan sheet asks how often');
+      win.showJobListView(); // they pressed Back while it was open
+      choice().click();
       await waitFor(async () => (await win.DB.getJob(job.id)).recurrenceMonths === 12, 'the plan went onto the job the tap was for');
       await wait(300);
       assert(!doc.getElementById('view-joblist').classList.contains('hidden'), 'they are still on the list, not pulled back into the job');
       assertEqual(errors.length, 0, `nothing blew up: ${errors.join(' | ')}`);
     } finally {
-      win.prompt = realPrompt;
+      const sheet = doc.getElementById('plan-interval-sheet');
+      if (sheet) sheet.remove();
       win.removeEventListener('error', onError);
       win.removeEventListener('unhandledrejection', onError);
       await win.DB.deleteJob(job.id);
@@ -22847,6 +22861,2169 @@
     void T; void doc;
   });
 
+  // ---------- Services (v210, services.js, migration 059) ----------
+  // New Job offers the business's own services instead of three chips. Each
+  // service says which form it starts, how long it is booked for, its starting
+  // price, its diary colour, when the client is reminded and the PPE ticked.
+  // The owner changes the list in Settings > Services; nothing is deleted.
+
+  // The source of one named function in a script's text, braces matched.
+  // For the parts of sync.js that only exist with a signed-in cloud.
+  function svcFnSource(text, name) {
+    const start = text.search(new RegExp(`(async )?function ${name}\\(`));
+    if (start < 0) return '';
+    let i = text.indexOf('{', start);
+    let depth = 0;
+    for (; i < text.length; i++) {
+      if (text[i] === '{') depth++;
+      else if (text[i] === '}') { depth--; if (depth === 0) return text.slice(start, i + 1); }
+    }
+    return '';
+  }
+  // A business with no list of its own: the starting list, whatever this
+  // browser's cached profile says.
+  function svcWithOrg(win, profile) {
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    win.Org.get = () => ({ ...real.get(), ...profile });
+    return () => { win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save; };
+  }
+  const svcColour = (win, cssValue) => {
+    const probe = win.document.createElement('span');
+    probe.style.color = cssValue;
+    win.document.body.appendChild(probe);
+    const c = win.getComputedStyle(probe).color;
+    probe.remove();
+    return c;
+  };
+
+  test('Services (v210): the starting list is Tal\'s 14 job types, each with its form, length, colour and reminder', async () => {
+    const win = frame.contentWindow;
+    const S = win.Services;
+    assert(S, 'services.js is loaded');
+    const restore = svcWithOrg(win, { services: null });
+    try {
+      const list = S.STARTING;
+      assertEqual(list.length, 14, 'fourteen services');
+      assertEqual(new Set(list.map((s) => s.id)).size, 14, 'each with its own id');
+      assertEqual(new Set(list.map((s) => s.colour)).size, 14, 'and its own diary colour');
+      const forms = new Set(S.FORMS.map((f) => f.id));
+      const ppeField = win.PEST_TREATMENT_SCHEMA.flatMap((sec) => sec.fields || []).find((f) => f.id === 'ppeUsed');
+      const ppeOptions = new Set(ppeField.options);
+      for (const s of list) {
+        assert(forms.has(s.documentType), `${s.name} starts a form Scope has (${s.documentType})`);
+        assertEqual(win.ReportUI.defaultDocumentType({ jobType: S.jobTypeFor(s.documentType), preferredDocumentType: s.documentType }), s.documentType,
+          `${s.name}: a job booked as it opens that form`);
+        assert(S.PALETTE.includes(s.colour), `${s.name} has a palette colour`);
+        assert(s.lengthMins >= 15 && s.lengthMins % 15 === 0, `${s.name} is booked in quarter hours`);
+        if (s.documentType === 'general_pest') assert(s.ppe.length > 0 && s.ppe.every((p) => ppeOptions.has(p)), `${s.name}: its PPE is from the report's own list`);
+        else assertEqual(s.ppe.length, 0, `${s.name}: PPE belongs to the general pest report only`);
+      }
+      const by = (id) => list.find((s) => s.id === id);
+      assertEqual(list[0].id, 'general-pest-spray', 'General Pest Spray is first');
+      assertEqual(by('termite-inspection').lengthMins, 120, 'a termite inspection is booked for two hours');
+      assertEqual(by('termite-inspection').remindMonths, 12, 'and reminds the client after a year');
+      assertEqual(by('retic-refill').remindMonths, 32, 'a reticulation refill reminds at 32 months');
+      assertEqual(by('retic-refill').documentType, 'termite_monitoring', 'on the termite service record');
+      assertEqual(by('termite-proposal').documentType, 'termite_action_plan', 'an action plan is started from New Job through its service');
+      assertEqual(by('termite-installation').documentType, 'termite_certificate', 'and a certificate through its');
+      assertEqual(by('new-construction-certificate').documentType, 'termite_certificate', 'new construction gets a certificate too');
+      assertEqual(by('commercial-rodent-stations').documentType, 'general_pest', 'rodent stations use the general pest report, which has its Rodent Bait Stations section');
+      assertEqual(by('general-pest-spray').remindMonths, undefined, 'no reminder unless the owner sets one');
+      assertEqual(S.all().length, 14, 'a business without its own list uses the starting list');
+      assertEqual(S.list().length, 14, 'all of them on New Job');
+      assertEqual(S.stored(), null, 'and nothing is stored until the owner saves');
+      assertEqual(S.normalise(S.STARTING).map((s) => s.ppe.length).join(','), list.map((s) => s.ppe.length).join(','), 'cleaning the list keeps every starting PPE item');
+    } finally {
+      restore();
+    }
+  });
+
+  test('Services (v210): a saved list is cleaned before it is used, whatever the database holds', async () => {
+    const S = frame.contentWindow.Services;
+    const out = S.normalise([
+      { id: 'spider', name: '  Spider   Treatment ', documentType: 'general_pest', lengthMins: 50, priceCents: '16550', colour: 'tartan', remindMonths: 500, ppe: ['Nitrile Gloves', 'A cape', 'Nitrile Gloves'], hidden: 'yes' },
+      { id: 'spider', name: 'Same id again' },
+      { id: 'blank', name: '   ' },
+      { id: 'cert', name: 'Cert', documentType: 'termite_certificate', lengthMins: 9999, priceCents: -5, remindMonths: 0, ppe: ['Nitrile Gloves'], hidden: true, colour: 'blue' },
+      null, 'text', 42,
+      { id: 'odd', name: 'Odd form', documentType: 'made_up', priceCents: 1e12 },
+    ]);
+    assertEqual(out.map((s) => s.id).join(','), 'spider,cert,odd', 'a repeated id, a blank name and anything not a service are dropped');
+    const [spider, cert, odd] = out;
+    assertEqual(spider.name, 'Spider Treatment', 'spaces tidied');
+    assertEqual(spider.lengthMins, 45, 'lengths go to the quarter hour');
+    assertEqual(spider.priceCents, 16550, 'a price in cents');
+    assertEqual(spider.colour, 'green', 'an unknown colour gets one from the palette');
+    assertEqual(spider.remindMonths, 120, 'a reminder is at most ten years');
+    assertEqual(spider.ppe.join('|'), 'Nitrile Gloves', 'PPE only from the report\'s list, once each');
+    assertEqual(spider.hidden, false, 'hidden only when it says true');
+    assertEqual(spider.jobType, 'pest_treatment', 'the job type follows the form');
+    assertEqual(cert.lengthMins, 600, 'at most ten hours');
+    assertEqual(cert.priceCents, null, 'a negative price is no price');
+    assertEqual(cert.remindMonths, null, 'zero months is no reminder');
+    assertEqual(cert.ppe.length, 0, 'no PPE on a certificate');
+    assertEqual(cert.hidden, true);
+    assertEqual(cert.jobType, 'termite');
+    assertEqual(odd.documentType, 'general_pest', 'a form Scope does not have becomes the general pest report');
+    assertEqual(odd.priceCents, 100000000, 'a price no bigger than one invoice line can be');
+    assertEqual(S.normalise('not a list').length, 0);
+    const many = Array.from({ length: 130 }, (_, i) => ({ id: `s${i}`, name: `Service ${i}` }));
+    assertEqual(S.normalise(many).length, 100, 'at most 100 services, as the database allows');
+  });
+
+  test('Services (v210): starting prices come from the last invoice this phone can see for that kind of job, else blank (v210 review: only one that was charged)', async () => {
+    const win = frame.contentWindow;
+    const S = win.Services;
+    const jobs = [
+      { id: 'sp-old-pest', jobType: 'pest_treatment' },
+      { id: 'sp-flea', jobType: 'pest_treatment', serviceId: 'flea-treatment' },
+      { id: 'sp-insp', jobType: 'termite' },
+      { id: 'sp-own', jobType: 'pest_treatment', serviceId: 'svc-the-owners-own' },
+    ];
+    const invoices = [
+      { jobId: 'sp-old-pest', issueDate: '2026-10-01', createdAt: 1, status: 'sent', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 19000 }] },
+      { jobId: 'sp-old-pest', issueDate: '2026-11-01', createdAt: 2, emailedAt: 5, lineItems: [{ description: 'Referral credit', quantity: 1, unitAmountCents: 5000, referralId: 'r1' }, { description: 'Spray', quantity: 1, unitAmountCents: 21000 }] },
+      { jobId: 'sp-old-pest', issueDate: '2026-11-20', createdAt: 3, xeroInvoiceId: 'x1', xeroStatus: 'VOIDED', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 99900 }] },
+      // v210 review: a draft saves itself the moment it opens. Never charged,
+      // so never a price, however new (the Flea Treatment invoice that
+      // started with General Pest Spray's line taught the list $290).
+      { jobId: 'sp-old-pest', issueDate: '2026-12-02', createdAt: 4, lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 77700 }] },
+      { jobId: 'sp-flea', issueDate: '2026-12-02', createdAt: 2, lineItems: [{ description: 'General Pest Spray', quantity: 1, unitAmountCents: 29000 }] },
+      { jobId: 'sp-flea', issueDate: '2026-09-01', createdAt: 1, paidAt: 7, lineItems: [{ description: 'No charge', quantity: 1, unitAmountCents: 0 }, { description: 'Flea', quantity: 1, unitAmountCents: 15500 }] },
+      { jobId: 'sp-insp', issueDate: '2026-08-01', createdAt: 1, xeroInvoiceId: 'x2', lineItems: [{ description: 'Inspection', quantity: 1, unitAmountCents: 38000 }] },
+      { jobId: 'sp-own', issueDate: '2026-12-01', createdAt: 9, squareInvoiceId: 'sq1', lineItems: [{ description: 'Own', quantity: 1, unitAmountCents: 1234 }] },
+      { jobId: 'no-such-job', issueDate: '2026-12-01', status: 'sent', lineItems: [{ quantity: 1, unitAmountCents: 1 }] },
+    ];
+    const p = S.startingPricesFrom(invoices, jobs);
+    assertEqual(p['general-pest-spray'], 21000, 'the latest invoice, passing over a referral credit, a voided invoice and a draft never sent');
+    assertEqual(p['flea-treatment'], 15500, 'the first line with a price, and not the draft that started with another service\'s line');
+    assertEqual(p['termite-inspection'], 38000, 'a job made before services counts for its form\'s usual service');
+    assertEqual(Object.keys(p).sort().join(','), 'flea-treatment,general-pest-spray,termite-inspection', 'no invoice, no price: the rest are blank');
+
+    const restore = svcWithOrg(win, { services: null });
+    const real = { inv: win.DB.getAllInvoices, jobs: win.DB.getJobs };
+    try {
+      win.DB.getAllInvoices = async () => invoices;
+      win.DB.getJobs = async () => jobs;
+      await S.refreshPrices();
+      assertEqual(S.get('general-pest-spray').priceCents, 21000, 'the starting list carries them');
+      assertEqual(S.get('monitoring-inspection').priceCents, null, 'and leaves the others blank');
+      assertEqual(S.summaryOf(S.get('general-pest-spray')), 'General pest treatment report · 1 hr · $210.00 ex GST', 'shown ex GST, as invoice lines are');
+      assertEqual(win.localStorage.getItem('scope.services.prices.v1') === JSON.stringify(p), false, 'the test suite does not write them into the real app\'s storage');
+    } finally {
+      win.DB.getAllInvoices = real.inv;
+      win.DB.getJobs = real.jobs;
+      await S.refreshPrices();
+      restore();
+    }
+  });
+
+  test('Services (v210): old jobs keep their labels; a booked job shows its service by name and colour', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Services;
+    const restore = svcWithOrg(win, { services: null });
+    try {
+      const oldPest = { id: 'lb1', jobType: 'pest_treatment' };
+      const oldMon = { id: 'lb2', jobType: 'termite', preferredDocumentType: 'termite_monitoring' };
+      const oldInsp = { id: 'lb3', jobType: 'termite' };
+      const booked = { id: 'lb4', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Retic (old name)' };
+      const unknown = { id: 'lb5', jobType: 'pest_treatment', serviceId: 'svc-from-another-phone', serviceName: 'Possum Removal' };
+      assertEqual(S.labelFor(oldPest), '', 'a job made before services has no service label');
+      assertEqual(win.Home.jobTypeLabel(oldPest), 'Pest treatment', 'and keeps the words it always had');
+      assertEqual(win.Home.jobTypeLabel(oldMon), 'Monitoring visit');
+      assertEqual(win.Home.jobTypeLabel(oldInsp), 'Termite inspection');
+      assertEqual(S.labelFor(booked), 'Reticulation System Refill', 'a booked job shows its service by its current name');
+      assertEqual(win.Home.jobTypeLabel(booked), 'Reticulation System Refill', 'on Home too');
+      assertEqual(S.labelFor(unknown), 'Possum Removal', 'a service this phone does not know shows the name it was booked under');
+      assertEqual(S.forJob(oldPest).id, 'general-pest-spray', 'an old job is matched to its form\'s usual service');
+      assertEqual(S.forJob(oldMon).id, 'monitoring-inspection');
+      assertEqual(S.forJob(oldInsp).id, 'termite-inspection');
+      assertEqual(S.colourVar(booked), 'var(--svc-sky)', 'its colour');
+      assertEqual(S.colourVar(oldPest), 'var(--svc-green)', 'an old job gets its usual service\'s colour');
+      assertEqual(S.colourVar('tartan'), '', 'no colour for nonsense');
+      assertEqual(S.ppeFor(oldPest).length, 0, 'an old job ticks no PPE');
+      assertEqual(S.ppeFor({ serviceId: 'end-of-lease-flea' }).join('|'), S.get('end-of-lease-flea').ppe.join('|'), 'a flea treatment\'s PPE');
+      assertEqual(S.remindMonthsFor({ serviceId: 'retic-refill' }), 32, 'and its reminder');
+      assertEqual(S.remindMonthsFor(oldInsp), null, 'none for an old job');
+
+      // Every colour is drawn in both themes, and reads as a mark on the card.
+      const root = doc.documentElement;
+      const was = root.getAttribute('data-theme');
+      const lum = (rgb) => {
+        const c = rgb.match(/\d+/g).slice(0, 3).map((v) => { const s = Number(v) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); });
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      };
+      const ratio = (a, b) => { const x = lum(a); const y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+      try {
+        const seen = {};
+        for (const theme of ['dark', 'light']) {
+          root.setAttribute('data-theme', theme);
+          const card = svcColour(win, 'var(--card)');
+          seen[theme] = S.PALETTE.map((k) => svcColour(win, `var(--svc-${k})`));
+          S.PALETTE.forEach((k, i) => {
+            assert(ratio(seen[theme][i], card) >= 3, `${k} stands out on the ${theme} card (${ratio(seen[theme][i], card).toFixed(2)}:1)`);
+          });
+          assertEqual(new Set(seen[theme]).size, S.PALETTE.length, `fourteen different colours in the ${theme} theme`);
+        }
+        assert(seen.dark.join() !== seen.light.join(), 'each theme has its own shades');
+      } finally {
+        if (was == null) root.removeAttribute('data-theme'); else root.setAttribute('data-theme', was);
+      }
+
+      // The job list, Today, Home search and the client's history.
+      const job = await win.DB.addJob({ name: 'Svc Label Flea', address: '3 Label St', jobType: 'pest_treatment', serviceId: 'flea-treatment', serviceName: 'Flea Treatment', scheduledAt: liveAt(10) });
+      const old = await win.DB.addJob({ name: 'Svc Label Old', address: '4 Label St', jobType: 'pest_treatment', scheduledAt: liveAt(13) });
+      try {
+        win.showJobListView();
+        await win.renderJobListPublic();
+        const item = (name) => Array.from(doc.querySelectorAll('#job-list .job-item')).find((li) => li.querySelector('.job-item-name').textContent === name);
+        await waitFor(() => item('Svc Label Flea') && item('Svc Label Old'), 'both jobs are listed');
+        const type = item('Svc Label Flea').querySelector('.job-item-type');
+        assertEqual(type.textContent, 'Flea Treatment', 'the list names the service');
+        assert(type.querySelector('.svc-dot'), 'beside its colour');
+        assertEqual(win.getComputedStyle(type.querySelector('.svc-dot')).backgroundColor, svcColour(win, 'var(--svc-purple)'), 'drawn in the flea treatment\'s purple');
+        assertEqual(item('Svc Label Old').querySelector('.job-item-type').textContent, '🧪 Pest Treatment', 'an old job keeps its old label');
+
+        win.localStorage.setItem('scope-home-tab', 'today');
+        try {
+          await wait(700);
+          await win.TodayUI.render([await win.DB.getJob(job.id), await win.DB.getJob(old.id)]);
+          const lines = Array.from(doc.querySelectorAll('#today-panel .today-service')).map((e) => e.textContent);
+          assertEqual(lines.join(' | '), 'Flea Treatment | Pest treatment', 'Today says what each job is, with the words Home uses');
+        } finally {
+          win.localStorage.setItem('scope-home-tab', 'all');
+          win.showJobListView();
+        }
+
+        const index = win.Home.searchIndex({ jobs: [await win.DB.getJob(job.id), await win.DB.getJob(old.id)] }, { clients: false });
+        assertEqual(win.Home.search(index, 'flea').job.map((r) => r.name).join(','), 'Svc Label Flea', 'search finds a job by its service');
+        assertEqual(win.Home.search(index, 'pest').job.length, 0, 'but the old labels do not make every job match');
+
+        const clientsUi = await (await fetch('../clients-ui.js', { cache: 'reload' })).text();
+        assert(clientsUi.includes("const what = (window.Services && window.Services.labelFor(job))\n      || (job.jobType === 'pest_treatment' ? 'Pest treatment' : 'Termite inspection');"),
+          'a client\'s history names the service, and an old job as before');
+      } finally {
+        await win.DB.deleteJob(job.id);
+        await win.DB.deleteJob(old.id);
+      }
+    } finally {
+      restore();
+    }
+  });
+
+  test('Services (v210): New Job offers the services, a termite inspection first on a new phone, the last one picked first after that', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Services;
+    const restore = svcWithOrg(win, { services: null });
+    S.rememberPick('');
+    const made = [];
+    const chips = () => Array.from(doc.querySelectorAll('#job-type-picker .svc-chip'));
+    const shown = () => chips().filter((c) => !c.classList.contains('hidden'));
+    const openNewJob = async () => {
+      win.showJobListView();
+      await wait(100);
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => chips().length && !doc.getElementById('job-form').classList.contains('hidden'), 'New Job shows the services');
+    };
+    // Create finishes by opening the new job. With a full day's jobs on the
+    // phone that takes a moment, and Create stays greyed out until it has
+    // (one save at a time), so the next booking waits for it, as a person does.
+    const savedAndOpen = () => waitFor(() => !doc.getElementById('job-form-save').disabled
+      && !doc.getElementById('view-job').classList.contains('hidden'), 'the new job opens');
+    try {
+      await openNewJob();
+      assertEqual(chips().length, 14, 'every service is on New Job');
+      assertEqual(shown().length, 5, 'five showing at first, with More');
+      assertEqual(shown()[0].dataset.serviceId, 'termite-inspection', 'a phone that has picked nothing yet starts on a termite inspection, as New Job always did');
+      assert(shown()[0].classList.contains('active') && shown()[0].getAttribute('aria-checked') === 'true', 'selected');
+      assertEqual(doc.getElementById('job-type-picker').getAttribute('role'), 'radiogroup', 'read out as one choice');
+      assert(!doc.getElementById('job-agreement-row').classList.contains('hidden'), 'with the agreement row a timber pest inspection always had');
+      assertEqual(doc.getElementById('job-scheduled-length').value, '120', 'booked for the service\'s two hours');
+      const spray = shown().find((c) => c.dataset.serviceId === 'general-pest-spray');
+      assert(spray, 'General Pest Spray is one tap away, not behind More');
+      const more = doc.getElementById('job-services-more');
+      assertEqual(more.textContent, 'More services (9)', 'the rest behind More');
+      assert(doc.elementFromPoint(more.getBoundingClientRect().left + 10, more.getBoundingClientRect().top + 10) === more, 'More can be tapped');
+      more.click();
+      assertEqual(shown().length, 14, 'More shows them all');
+      assertEqual(more.getAttribute('aria-expanded'), 'true', 'and says it is open');
+      assertEqual(more.textContent, 'Fewer services');
+      for (const c of chips()) {
+        assert(c.getBoundingClientRect().height >= 44, `${c.textContent} is big enough to tap (${Math.round(c.getBoundingClientRect().height)}px)`);
+        assertEqual(win.getComputedStyle(c.querySelector('.svc-dot')).backgroundColor, svcColour(win, `var(--svc-${S.get(c.dataset.serviceId).colour})`), `${c.textContent} shows its colour`);
+      }
+      assert(doc.getElementById('job-form').scrollWidth <= doc.getElementById('job-form').clientWidth + 1, 'nothing runs off the side of a phone');
+
+      // Alex's spray: one tap, then Create.
+      spray.click();
+      assert(spray.classList.contains('active') && !chips().find((c) => c.dataset.serviceId === 'termite-inspection').classList.contains('active'), 'one selected at a time');
+      assert(doc.getElementById('job-agreement-row').classList.contains('hidden'), 'no agreement row for a spray');
+      assertEqual(doc.getElementById('job-scheduled-length').value, '60', 'booked for an hour');
+      doc.getElementById('job-name').value = 'Svc New Job Spray';
+      doc.getElementById('job-form-save').click();
+      await waitFor(async () => (await win.DB.getJobs()).some((j) => j.name === 'Svc New Job Spray'), 'the job is made');
+      await savedAndOpen();
+      const job = (await win.DB.getJobs()).find((j) => j.name === 'Svc New Job Spray');
+      made.push(job.id);
+      assertEqual(job.serviceId, 'general-pest-spray', 'the job keeps which service it was booked as');
+      assertEqual(job.serviceName, 'General Pest Spray', 'and its name at the time');
+      assertEqual(job.jobType, 'pest_treatment', 'the job type follows the service');
+      assertEqual(job.preferredDocumentType, 'general_pest', 'and so does the form');
+      assertEqual(job.scheduledDurationMins, 60, 'and the length');
+      assertEqual(S.lastPicked(), 'general-pest-spray', 'remembered on this phone');
+
+      // Next time: General Pest Spray first and already selected.
+      await openNewJob();
+      assertEqual(shown()[0].dataset.serviceId, 'general-pest-spray', 'the last service picked comes first');
+      assert(shown()[0].classList.contains('active'), 'and selected, so a spray is no taps at all');
+      assertEqual(doc.getElementById('job-scheduled-length').value, '60');
+
+      // A 45-minute flea treatment: a length the list did not have.
+      doc.getElementById('job-services-more').click();
+      chips().find((c) => c.dataset.serviceId === 'end-of-lease-flea').click();
+      const len = doc.getElementById('job-scheduled-length');
+      assertEqual(len.value, '45', 'booked for 45 minutes');
+      assertEqual(len.selectedOptions[0].textContent, '45 min', 'shown as 45 min');
+      const values = Array.from(len.options).map((o) => Number(o.value));
+      assert(values.every((v, i) => i === 0 || values[i - 1] < v), 'kept in order among the other lengths');
+
+      // An action plan and a certificate, started from New Job.
+      for (const [id, doc2] of [['termite-proposal', 'termite_action_plan'], ['termite-installation', 'termite_certificate']]) {
+        chips().find((c) => c.dataset.serviceId === id).click();
+        assert(doc.getElementById('job-agreement-row').classList.contains('hidden'), `no inspection agreement for ${id}`);
+        doc.getElementById('job-name').value = `Svc New Job ${id}`;
+        doc.getElementById('job-form-save').click();
+        await waitFor(async () => (await win.DB.getJobs()).some((j) => j.name === `Svc New Job ${id}`), `the ${id} job is made`);
+        await savedAndOpen();
+        const j = (await win.DB.getJobs()).find((x) => x.name === `Svc New Job ${id}`);
+        made.push(j.id);
+        assertEqual(j.preferredDocumentType, doc2, `${id} is booked to produce its form`);
+        assertEqual(win.ReportUI.defaultDocumentType(j), doc2, 'and its report opens as that form');
+        await openNewJob();
+        doc.getElementById('job-services-more').click();
+      }
+      doc.getElementById('job-form-cancel').click();
+
+      // A hidden last pick is not offered; New Job starts on the usual one.
+      S.rememberPick('rodent-treatment');
+      const hiddenList = S.STARTING.map((s) => ({ ...s, hidden: s.id === 'rodent-treatment' }));
+      const restoreHidden = svcWithOrg(win, { services: hiddenList, servicesSupported: true });
+      try {
+        await openNewJob();
+        assertEqual(chips().length, 13, 'a hidden service is not on New Job');
+        assertEqual(shown()[0].dataset.serviceId, 'termite-inspection', 'and a hidden last pick falls back to the usual first choice');
+        doc.getElementById('job-form-cancel').click();
+      } finally {
+        restoreHidden();
+      }
+
+      // A page cached before services.js still makes jobs with the three chips.
+      const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+      assert(app.includes("const service = window.Services && jobTypePicker ? window.Services.renderPicker(jobTypePicker) : null;"), 'the old chips stay as the fallback');
+      assert(app.includes("serviceId: pickedService ? pickedService.id : '',"), 'the job is saved with the service picked');
+    } finally {
+      S.rememberPick('');
+      restore();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      if (!doc.getElementById('job-form').classList.contains('hidden')) doc.getElementById('job-form-cancel').click();
+      win.showJobListView();
+    }
+  });
+
+  test('Services (v210): Settings > Services is the owner\'s: add, rename, hide and reorder, nothing deleted, kept with Save', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Services;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { id: 'org-svc-test', name: 'Svc Co Pty Ltd', tradingName: 'Svc Co', abn: '', licenceNumber: '', phone: '', email: '', address: '', website: '', servicesSupported: true, services: null };
+    let saved = null;
+    const row = (id) => doc.querySelector(`#services-list .services-row[data-service-id="${id}"]`);
+    const order = () => Array.from(doc.querySelectorAll('#services-list .services-row')).map((r) => r.dataset.serviceId);
+    const editRow = async (id) => {
+      row(id).querySelector('.services-open').click();
+      await waitFor(() => doc.getElementById('service-edit-panel'), `the sheet for ${id} opens`);
+    };
+    const done = async () => {
+      doc.getElementById('service-edit-done').click();
+      await waitFor(() => !doc.getElementById('service-edit-panel'), 'the sheet closes');
+    };
+    try {
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; Object.assign(profile, c); return { ...profile }; };
+      await win.openBusinessDetails();
+      const open = doc.getElementById('business-services-open');
+      assert(open, 'the owner has Services in Settings');
+      assert(/^14 services on New Job\./.test(open.previousElementSibling.textContent), 'saying how many New Job offers');
+      open.click();
+      await waitFor(() => order().length === 14, 'the list of services');
+      const card = doc.querySelector('#services-panel .services-card');
+      const box = card.getBoundingClientRect();
+      assert(doc.elementFromPoint(box.left + box.width / 2, box.top + 12).closest('#services-panel'), 'drawn on top of Settings, not under it');
+      assert(!Array.from(doc.querySelectorAll('#services-panel button')).some((b) => /delete|remove/i.test(b.textContent + (b.getAttribute('aria-label') || ''))), 'nothing can be deleted: old jobs point at their service');
+
+      // Rename General Pest Spray, price it and change its colour.
+      await editRow('general-pest-spray');
+      assertEqual(doc.getElementById('service-edit-form').value, 'general_pest', 'its form');
+      assert(!doc.getElementById('service-edit-ppe').classList.contains('hidden'), 'a general pest service has PPE to tick');
+      const ppeBox = (label) => Array.from(doc.querySelectorAll('#service-edit-ppe input')).find((c) => c.value === label);
+      assert(ppeBox('Chemical-Resistant Nitrile Gloves').checked && !ppeBox('Shoe Covers').checked, 'its usual PPE ticked');
+      doc.getElementById('service-edit-name').value = 'General Pest Spray (house)';
+      doc.getElementById('service-edit-price').value = '1x';
+      doc.getElementById('service-edit-done').click();
+      await wait(50);
+      assert(doc.getElementById('service-edit-panel'), 'a price that is not money is not taken');
+      doc.getElementById('service-edit-price').value = '$165';
+      doc.querySelector('#service-edit-colours .svc-swatch[data-colour="blue"]').click();
+      assertEqual(doc.querySelector('#service-edit-colours .svc-swatch[aria-checked="true"]').dataset.colour, 'blue', 'one colour chosen');
+      ppeBox('Shoe Covers').click();
+      doc.getElementById('service-edit-form').value = 'timber_pest_inspection';
+      doc.getElementById('service-edit-form').dispatchEvent(new win.Event('change'));
+      assert(doc.getElementById('service-edit-ppe').classList.contains('hidden'), 'a termite form has no PPE list');
+      doc.getElementById('service-edit-form').value = 'general_pest';
+      doc.getElementById('service-edit-form').dispatchEvent(new win.Event('change'));
+      await done();
+      assert(/General Pest Spray \(house\)/.test(row('general-pest-spray').textContent), 'renamed in the list');
+      assert(/\$165\.00 ex GST/.test(row('general-pest-spray').textContent), 'with its price, ex GST');
+
+      // Leaving with changes asks first.
+      const answer = expectQuestion(win, doc, 'Leave', false);
+      doc.getElementById('services-cancel').click();
+      await answer();
+      await wait(50);
+      assert(doc.getElementById('services-panel'), 'Cancel with changes asks, and No keeps them');
+      // v210 review: the easy tap keeps the work. "Keep editing" is the
+      // plain button, and leaving is said in full, in red.
+      const realAsk = win.Dialog.confirm;
+      let askedWith = null;
+      win.Dialog.confirm = (msg, opts) => { askedWith = opts || {}; return Promise.resolve(false); };
+      try {
+        doc.getElementById('services-cancel').click();
+        await waitFor(() => askedWith, 'asked again');
+      } finally { win.Dialog.confirm = realAsk; }
+      assertEqual([askedWith.okLabel, askedWith.cancelLabel, askedWith.danger].join('|'), 'Leave without saving|Keep editing|true', 'Keep editing is the safe button; Leave without saving is red');
+      assert(doc.getElementById('services-panel'), 'and Keep editing keeps the list open');
+
+      // Hide Rodent Treatment.
+      await editRow('rodent-treatment');
+      doc.getElementById('service-edit-hidden').checked = true;
+      await done();
+      assert(/Hidden/.test(row('rodent-treatment').textContent), 'marked Hidden, still in the list');
+
+      // Move Flea Treatment up one.
+      assert(row(order()[0]).querySelector('.services-up').disabled, 'the first cannot go up');
+      assert(row(order()[13]).querySelector('.services-down').disabled, 'the last cannot go down');
+      const before = order().indexOf('flea-treatment');
+      row('flea-treatment').querySelector('.services-up').click();
+      assertEqual(order().indexOf('flea-treatment'), before - 1, 'moved up one');
+      // v210 review: focus stays on the arrow just pressed, on the row that moved.
+      assert(doc.activeElement === row('flea-treatment').querySelector('.services-up'), 'focus stays on the moved row\'s up arrow');
+      row('flea-treatment').querySelector('.services-down').click();
+      assert(doc.activeElement === row('flea-treatment').querySelector('.services-down'), 'and on its down arrow after moving down');
+      row('flea-treatment').querySelector('.services-up').click();
+      assertEqual(order().indexOf('flea-treatment'), before - 1, 'back up one');
+
+      // Add one.
+      doc.getElementById('services-add').click();
+      await waitFor(() => doc.getElementById('service-edit-panel'), 'a blank sheet');
+      assertEqual(doc.getElementById('service-edit-title').textContent, 'New service');
+      doc.getElementById('service-edit-done').click();
+      await wait(50);
+      assert(doc.getElementById('service-edit-panel'), 'it needs a name');
+      doc.getElementById('service-edit-name').value = 'Possum Removal';
+      doc.getElementById('service-edit-length').value = '90';
+      doc.getElementById('service-edit-remind').value = '6';
+      await done();
+      assertEqual(order().length, 15, 'added at the end');
+
+      doc.getElementById('services-save').click();
+      await waitFor(() => saved, 'saved');
+      await waitFor(() => !doc.getElementById('services-panel'), 'and the list closes');
+      const list = saved.services;
+      assertEqual(list.length, 15, 'the whole list is saved, the hidden one too');
+      const spray = list.find((s) => s.id === 'general-pest-spray');
+      assertEqual(spray.name, 'General Pest Spray (house)');
+      assertEqual(spray.priceCents, 16500, 'the price in cents');
+      assertEqual(spray.colour, 'blue');
+      assert(spray.ppe.includes('Shoe Covers') && spray.ppe.includes('Chemical-Resistant Nitrile Gloves'), 'the PPE ticked');
+      assertEqual(list.find((s) => s.id === 'rodent-treatment').hidden, true, 'hidden, not deleted');
+      assert(list.findIndex((s) => s.id === 'flea-treatment') < list.findIndex((s) => s.id === 'end-of-lease-flea'), 'in the new order');
+      const added = list[14];
+      assertEqual(added.name, 'Possum Removal');
+      assert(/^svc-/.test(added.id) && added.id.length <= 60, 'with an id of its own');
+      assertEqual(added.lengthMins, 90);
+      assertEqual(added.remindMonths, 6);
+      assertEqual(added.jobType, 'pest_treatment');
+
+      // New Job and old jobs, straight away.
+      assert(!S.list().some((s) => s.id === 'rodent-treatment'), 'a hidden service is off New Job');
+      assertEqual(S.labelFor({ serviceId: 'rodent-treatment', serviceName: 'Rodent Treatment' }), 'Rodent Treatment', 'old jobs keep it');
+      assertEqual(S.labelFor({ serviceId: 'general-pest-spray', serviceName: 'General Pest Spray' }), 'General Pest Spray (house)', 'a rename reaches old jobs');
+
+      // What cannot be saved.
+      let err = null;
+      try { await S.save(list.map((s) => ({ ...s, hidden: true }))); } catch (e) { err = e; }
+      assertEqual(err && err.message, 'Keep at least one service showing on New Job.', 'every service hidden is refused');
+      err = null;
+      try { await S.save([]); } catch (e) { err = e; }
+      assertEqual(err && err.message, 'Keep at least one service.', 'an empty list is refused');
+
+      // v210 review: Settings counts again once the list is saved. Hiding one
+      // more must change "14 services on New Job" underneath.
+      assert(/^14 services on New Job\./.test(doc.getElementById('business-services-count').textContent), 'fourteen showing after the save');
+      await S.save(list.map((x) => (x.id === 'end-of-lease-flea' ? { ...x, hidden: true } : x)));
+      await waitFor(() => /^13 services on New Job\./.test(doc.getElementById('business-services-count').textContent), 'Settings says 13 once another is hidden and saved');
+      await S.save(list);
+
+      // v210 review: a list too long for the server is refused with plain
+      // words before anything is sent, and the server's own refusal (23514)
+      // reads the same.
+      saved = null;
+      err = null;
+      const huge = list.map((x, i) => (i < 3 ? { ...x, name: 'x'.repeat(80) } : x));
+      const realMax = S.MAX_SAVED_BYTES;
+      assert(realMax === 256 * 1024, 'the app and 059 agree: 256 KB');
+      const realOrgSave = win.Org.save;
+      win.Org.save = async () => { const e = new Error('new row for relation "organisations" violates check constraint "organisations_services_shape"'); e.code = '23514'; throw e; };
+      try { await S.save(huge); } catch (e) { err = e; } finally { win.Org.save = realOrgSave; }
+      assertEqual(err && err.message, 'That list is too long to save. Shorten some names, or hide services you no longer offer.', 'a 23514 from the server is said plainly');
+
+      // A database without migration 059: the starting list, locked.
+      profile.servicesSupported = false;
+      profile.services = null;
+      saved = null;
+      await S.openEditor();
+      await waitFor(() => doc.getElementById('services-panel'), 'the list opens');
+      assert(doc.getElementById('services-locked'), 'it says the server needs its update first');
+      assert(!/059/.test(doc.getElementById('services-locked').textContent), 'in words, without a migration number');
+      assert(!doc.getElementById('services-save') && !doc.getElementById('services-add'), 'with nothing to save or add');
+      assert(Array.from(doc.querySelectorAll('#services-list .services-open')).every((b) => b.disabled), 'and nothing to change');
+      assertEqual(doc.getElementById('services-cancel').textContent, 'Close');
+      doc.getElementById('services-cancel').click();
+      await waitFor(() => !doc.getElementById('services-panel'), 'Close closes');
+      err = null;
+      try { await S.save(S.STARTING); } catch (e) { err = e; }
+      assert(err && /next update/.test(err.message) && !saved, 'and a save is refused before anything is sent');
+      // And Settings says what the button does before the update: look, not change.
+      doc.getElementById('business-panel').remove();
+      await win.openBusinessDetails();
+      assertEqual(doc.getElementById('business-services-open').textContent, 'See services', 'before 059 the button says See services');
+
+      // A technician: nothing to change.
+      profile.servicesSupported = true;
+      doc.getElementById('business-panel').remove();
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.openBusinessDetails();
+        await wait(50);
+        assert(!doc.getElementById('business-services-open'), 'a technician has no Services in Settings');
+        assertEqual(S.canEdit(), false, 'and cannot change the list');
+        await S.openEditor();
+        await wait(50);
+        assert(!doc.getElementById('services-panel'), 'even by asking for the screen');
+      });
+
+      const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+      assert(org.includes("servicesSupported: Object.prototype.hasOwnProperty.call(orgRow, 'services')"), 'whether the database has the column is read from the business row');
+      assert(/if \(org\.servicesSupported && 'services' in changes\) \{\s*row\.services = /.test(org), 'and the list is only written to a database that has it');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      for (const id of ['service-edit-panel', 'services-panel', 'business-panel']) {
+        const left = doc.getElementById(id);
+        if (left) left.remove();
+      }
+    }
+  });
+
+  test('Services (v210): a database without migration 059 keeps working: sync keeps the service this phone knows', async () => {
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const src = svcFnSource(sync, 'remoteJobToLocal');
+    assert(src, 'remoteJobToLocal is in sync.js');
+    // eslint-disable-next-line no-new-func
+    const toLocal = new Function('remoteJobFields', `${src}; return remoteJobToLocal;`)((rj) => ({ id: rj.id, name: rj.name }));
+    const local = { id: 'j1', serviceId: 'flea-treatment', serviceName: 'Flea Treatment' };
+    let out = toLocal({ id: 'j1', name: 'A' }, local);
+    assertEqual(out.serviceId, 'flea-treatment', 'a row from a database without 059 does not wipe the service this phone knows');
+    assertEqual(out.serviceName, 'Flea Treatment', 'or its name');
+    out = toLocal({ id: 'j1', name: 'A', service_id: 'retic-refill', service_name: 'Reticulation System Refill' }, local);
+    assertEqual(out.serviceId, 'retic-refill', 'with 059, the server\'s copy is used');
+    assertEqual(out.serviceName, 'Reticulation System Refill');
+    out = toLocal({ id: 'j2', name: 'B', service_id: '', service_name: '' }, null);
+    assert(!('serviceId' in out) && !('serviceName' in out), 'an old job gets no service keys, so it compares equal on both sides');
+    out = toLocal({ id: 'j2', name: 'B' }, undefined);
+    assert(!('serviceId' in out), 'nor with no local copy');
+    // v210 review: the day 059 goes on, every job on the server reads ''.
+    // A blank from the server is not an answer: the phone's own service stays,
+    // and it is sent up (sendMissingServices) instead of being wiped.
+    out = toLocal({ id: 'j1', name: 'A', service_id: '', service_name: '' }, local);
+    assertEqual(out.serviceId, 'flea-treatment', 'a blank service on the server never wipes the one this phone knows');
+    assertEqual(out.serviceName, 'Flea Treatment', 'nor its name');
+    out = toLocal({ id: 'j1', name: 'A', service_id: 'flea-treatment', service_name: '' }, local);
+    assertEqual(out.serviceName, 'Flea Treatment', 'the same service with no name keeps the name this phone has');
+    out = toLocal({ id: 'j1', name: 'A', service_id: 'retic-refill', service_name: '' }, local);
+    assertEqual(out.serviceId + '|' + (out.serviceName || ''), 'retic-refill|', 'another service with no name does not borrow this one\'s');
+
+    const missingSrc = svcFnSource(sync, 'jobsMissingService');
+    assert(missingSrc, 'jobsMissingService is in sync.js');
+    // eslint-disable-next-line no-new-func
+    const missing = new Function(`${missingSrc}; return jobsMissingService;`)();
+    const localById = new Map([
+      ['a', { id: 'a', serviceId: 'flea-treatment' }],
+      ['b', { id: 'b', serviceId: 'retic-refill' }],
+      ['c', { id: 'c', serviceId: '' }],
+      ['d', { id: 'd', serviceId: 'general-pest-spray' }],
+      ['e', { id: 'e', serviceId: 'general-pest-spray' }],
+    ]);
+    const rows = [
+      { id: 'a', service_id: '' }, // 059 on, the server has none: send it
+      { id: 'b', service_id: 'retic-refill' }, // already there
+      { id: 'c', service_id: '' }, // nothing to send
+      { id: 'd' }, // a database without 059: nothing to send to
+      { id: 'e', service_id: '' }, // deleted
+    ];
+    assertEqual(missing(rows, localById, new Set(['e'])).map((j) => j.id).join(','), 'a', 'only a job whose service the server lacks, that this phone knows, and that is not deleted');
+
+    const toRemote = svcFnSource(sync, 'localJobToRemote');
+    assert(/if \(!jobServiceMissing && job\.serviceId\) \{\s*row\.service_id = String\(job\.serviceId\)\.slice\(0, 60\);\s*row\.service_name = String\(job\.serviceName \|\| ''\)\.slice\(0, 120\);/.test(toRemote),
+      'the service is sent, within the database\'s limits, unless the database lacks the columns; a job with none never sends a blank over one');
+    const full = svcFnSource(sync, 'fullSync') || sync;
+    assert(/toLocal: \(r, local\) => remoteJobToLocal\(r, local\)[\s\S]{0,400}await sendMissingServices\(remoteJobs, deadJobs\);/.test(full), 'and after the jobs are matched up, any service the server lacks is sent once');
+    const sender = svcFnSource(sync, 'sendMissingServices');
+    assert(/currentRole === 'subcontractor'/.test(sender) && /currentRole !== 'admin' && String\(job\.assignedTo/.test(sender), 'only jobs this login may write: never a subcontractor, a technician only their own');
+    const push = svcFnSource(sync, 'pushJob');
+    const iSvc = push.indexOf('/service_id|service_name/');
+    const iFollow = push.indexOf('/follow_up/');
+    const iGeneric = push.indexOf('isMissingColumnError(error)');
+    assert(iSvc > 0 && iSvc < iFollow && iFollow < iGeneric, 'the service columns are checked before the catch-all, which would drop assigned_to with them');
+    assert(sync.includes('toLocal: (r, local) => remoteJobToLocal(r, local)'), 'a pull hands over this phone\'s copy');
+  });
+
+  test('Services (v210): the next visit is the same service when it is the same kind of visit', async () => {
+    const win = frame.contentWindow;
+    const DBx = win.DB;
+    const restore = svcWithOrg(win, { services: null });
+    const made = [];
+    try {
+      assertEqual(JSON.stringify(DBx.nextVisitService({ jobType: 'pest_treatment', serviceId: 'general-pest-spray', serviceName: 'General Pest Spray' }, 'general_pest')),
+        JSON.stringify({ serviceId: 'general-pest-spray', serviceName: 'General Pest Spray' }), 'a spray is followed by a spray');
+      assertEqual(JSON.stringify(DBx.nextVisitService({ jobType: 'termite', serviceId: 'termite-installation' }, '')), '{}',
+        'an installation is followed by an inspection, not another installation');
+      assertEqual(JSON.stringify(DBx.nextVisitService({ jobType: 'termite' }, '')), '{}', 'an old job carries nothing');
+      assertEqual(JSON.stringify(DBx.nextVisitService({ jobType: 'pest_treatment', serviceId: 'svc-unknown', serviceName: 'Possum Removal' }, 'general_pest')),
+        JSON.stringify({ serviceId: 'svc-unknown', serviceName: 'Possum Removal' }), 'a service this phone does not know carries its name');
+
+      // A retic refill on a three-yearly plan raises the next refill.
+      const done = await DBx.addJob({ name: 'Svc Plan Retic', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill', recurrenceMonths: 36 });
+      made.push(done.id);
+      const ended = new Date(2026, 0, 31, 10, 0).getTime();
+      await DBx.updateJob(done.id, { status: 'completed', inspectionEndedAt: ended });
+      const next = await DBx.ensureNextOccurrence(await DBx.getJob(done.id));
+      made.push(next.id);
+      assertEqual(next.serviceId, 'retic-refill', 'the next visit is the same service');
+      assertEqual(next.preferredDocumentType, 'termite_monitoring', 'on the same form');
+      assertEqual(next.recurrenceMonths, 36, 'still on the plan');
+      const due = new Date(next.nextDueAt);
+      assertEqual(`${due.getFullYear()}-${due.getMonth() + 1}-${due.getDate()}`, '2029-1-31', 'due three years on');
+
+      // Monthly stations: 31 January + 1 month is the last day of February.
+      const monthly = await DBx.addJob({ name: 'Svc Plan Monthly', jobType: 'pest_treatment', serviceId: 'commercial-rodent-stations', serviceName: 'Commercial Rodent Stations - set up / refill', recurrenceMonths: 1 });
+      made.push(monthly.id);
+      await DBx.updateJob(monthly.id, { status: 'completed', inspectionEndedAt: ended });
+      const nextMonthly = await DBx.ensureNextOccurrence(await DBx.getJob(monthly.id));
+      made.push(nextMonthly.id);
+      const d2 = new Date(nextMonthly.nextDueAt);
+      assertEqual(`${d2.getFullYear()}-${d2.getMonth() + 1}-${d2.getDate()}`, '2026-2-28', 'a month on, at the end of a short month');
+      assertEqual(nextMonthly.serviceId, 'commercial-rodent-stations', 'the same service');
+    } finally {
+      for (const id of made) await DBx.deleteJob(id).catch(() => {});
+      restore();
+    }
+  });
+
+  test('Services (v210): a repeat plan is a tap on 1, 2, 3, 4, 6, 12 or 36 months, and every reader takes any of them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Svc Plan Sheet', jobType: 'pest_treatment' });
+    const sheet = () => doc.getElementById('plan-interval-sheet');
+    const openPlan = async () => {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-more-toggle') && doc.getElementById('plan-btn'), 'the job screen is drawn');
+      if (doc.getElementById('job-more-toggle').getAttribute('aria-expanded') !== 'true') doc.getElementById('job-more-toggle').click();
+      await waitFor(() => doc.getElementById('plan-btn').offsetParent !== null, 'the plan button is showing');
+    };
+    try {
+      await openPlan();
+      doc.getElementById('plan-btn').click();
+      await waitFor(sheet, 'a sheet of intervals');
+      const card = sheet().querySelector('.app-dialog-card');
+      assertEqual(card.getAttribute('role'), 'dialog', 'read out as a dialog');
+      assertEqual(doc.getElementById(card.getAttribute('aria-labelledby')).textContent, 'Set up a repeat plan', 'named by its title');
+      const buttons = Array.from(sheet().querySelectorAll('.plan-interval'));
+      assertEqual(buttons.map((b) => b.dataset.months).join(','), '1,2,3,4,6,12,36', 'the seven intervals');
+      assertEqual(buttons.map((b) => b.textContent).join(' | '),
+        'Every month | Every 2 months | Every 3 months | Every 4 months | Every 6 months | Every year | Every 3 years', 'in plain words, no brackets (v210 review: one line at 360)');
+      assertEqual(doc.activeElement, buttons[0], 'the first has the keyboard');
+      const box = buttons[6].getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2), buttons[6], 'drawn on top, and tappable');
+      assert(buttons.every((b) => b.getBoundingClientRect().height >= 44), 'big enough to tap');
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await waitFor(() => !sheet(), 'Escape closes it');
+      assertEqual((await win.DB.getJob(job.id)).recurrenceMonths, null, 'and sets nothing');
+
+      for (const [months, words] of [[4, 'every 4 months'], [36, 'every 3 years'], [1, 'every month']]) {
+        await openPlan();
+        if ((await win.DB.getJob(job.id)).recurrenceMonths) {
+          const stop = expectQuestion(win, doc, 'Stop plan', true);
+          doc.getElementById('plan-btn').click();
+          await stop();
+          await waitFor(async () => !(await win.DB.getJob(job.id)).recurrenceMonths, 'the plan is stopped');
+          await openPlan();
+        }
+        doc.getElementById('plan-btn').click();
+        await waitFor(sheet, 'the sheet');
+        sheet().querySelector(`.plan-interval[data-months="${months}"]`).click();
+        await waitFor(async () => (await win.DB.getJob(job.id)).recurrenceMonths === months, `${months} months is kept`);
+        await waitFor(() => doc.getElementById('plan-text').textContent.includes(words), `the job says "${words}"`);
+      }
+
+      // The readers: the next visit is raised for any whole number of months,
+      // and the report only adopts its own interval when there is no plan.
+      const db = await (await fetch('../db.js', { cache: 'reload' })).text();
+      assert(db.includes('base.getMonth() + Number(job.recurrenceMonths)'), 'the next visit is worked out from any number of months');
+      const report = await (await fetch('../report.js', { cache: 'reload' })).text();
+      assert(report.includes('const planUpdate = (!currentJob.recurrenceMonths && intervalMonths)'), 'signing a report keeps a plan already chosen');
+      const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+      assert(sync.includes('row.recurrence_months = job.recurrenceMonths || null;') && sync.includes('recurrenceMonths: rj.recurrence_months || null,'), 'and sync carries it as it is');
+    } finally {
+      if (sheet()) sheet().remove();
+      await win.DB.deleteJob(job.id);
+      win.showJobListView();
+    }
+  });
+
+  test('Services (v210): the diary shows each job in its service\'s colour and books it for the service\'s length', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const restore = svcWithOrg(win, { services: null });
+    const day = 27;
+    const made = [];
+    const realConfirm = win.confirm;
+    try {
+      const retic = await win.DB.addJob({ name: 'Svc Diary Retic', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill', scheduledAt: dayThisMonth(day, 13).getTime(), scheduledDurationMins: 90 });
+      const old = await win.DB.addJob({ name: 'Svc Diary Old', jobType: 'pest_treatment', scheduledAt: dayThisMonth(day, 15).getTime() });
+      const install = await win.DB.addJob({ name: 'Svc Diary Install', jobType: 'termite', preferredDocumentType: 'termite_certificate', serviceId: 'termite-installation', serviceName: 'Termite System Installation' });
+      made.push(retic.id, old.id, install.id);
+      await win.Scheduler.open();
+      await wait(300);
+      Array.from(doc.querySelectorAll('.cal-cell:not(.cal-blank)'))
+        .find((c) => c.querySelector('.cal-daynum').textContent === String(dayThisMonth(day).getDate())).click();
+      await wait(300);
+      const slot = (name) => Array.from(doc.querySelectorAll('.slot-job')).find((b) => b.textContent.includes(name));
+      assert(slot('Svc Diary Retic').classList.contains('svc-striped'), 'a booked service is striped');
+      assertEqual(win.getComputedStyle(slot('Svc Diary Retic')).borderLeftColor, svcColour(win, 'var(--svc-sky)'), 'in its own colour');
+      assert(slot('Svc Diary Retic').querySelector('.slot-job-meta').textContent.includes('Reticulation System Refill'), 'and named');
+      assertEqual(win.getComputedStyle(slot('Svc Diary Old')).borderLeftColor, svcColour(win, 'var(--svc-green)'), 'an old pest job gets the general pest colour');
+      assert(!/General Pest Spray/.test(slot('Svc Diary Old').textContent), 'but says nothing new');
+
+      // Book the installation into 7am: four hours, from its service.
+      // A clash would ask; answered No here, so a clash fails the test instead of waiting.
+      win.confirm = () => false;
+      const row = Array.from(doc.querySelectorAll('.slot-row')).find((r) => /^7am/.test(r.textContent) && r.querySelector('.slot-free'));
+      assert(row, '7am is free');
+      row.querySelector('.slot-free').click();
+      await waitFor(() => !doc.getElementById('slot-picker-modal').classList.contains('hidden'), 'the picker opens');
+      const pick = Array.from(doc.querySelectorAll('.picker-row')).find((r) => r.textContent.includes('Svc Diary Install'));
+      assert(pick && pick.classList.contains('svc-striped'), 'the unbooked job is offered in its colour');
+      assert(pick.textContent.includes('Termite System Installation'), 'and named');
+      pick.click();
+      await waitFor(async () => (await win.DB.getJob(install.id)).scheduledAt, 'booked');
+      assertEqual((await win.DB.getJob(install.id)).scheduledDurationMins, 240, 'for the service\'s four hours, not the picker\'s hour');
+    } finally {
+      win.confirm = realConfirm;
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      restore();
+      win.showJobListView();
+    }
+  });
+
+  test('Services (v210): a priced service starts its invoice with the service and its price', async () => {
+    const win = frame.contentWindow;
+    const I = win.Invoicing;
+    const priced = win.Services.STARTING.map((s) => (s.id === 'flea-treatment' ? { ...s, priceCents: 16500 } : { ...s }));
+    const restore = svcWithOrg(win, { services: priced, servicesSupported: true });
+    try {
+      const draft = I.buildDraftInvoice({ id: 'inv-svc-1', name: 'Priced Flea', jobType: 'pest_treatment', serviceId: 'flea-treatment', serviceName: 'Flea Treatment' }, null, []);
+      assertEqual(draft.lineItems.length, 1, 'one line');
+      assertEqual(draft.lineItems[0].description, 'Flea Treatment', 'the service\'s name');
+      assertEqual(draft.lineItems[0].unitAmountCents, 16500, 'at its price, ex GST');
+      assertEqual(draft.lineItems[0].quantity, 1);
+      assert(draft.lineItems[0].id, 'a line like any other');
+      const old = I.buildDraftInvoice({ id: 'inv-svc-3', name: 'Old', jobType: 'termite' }, null, []);
+      assert(old.lineItems.length >= 1 && old.lineItems[0].description !== 'Termite Inspection', 'an old job starts as invoices always did');
+    } finally {
+      restore();
+    }
+  });
+
+  test('Invoices (v210 review): an unpriced service never starts with another service\'s line and price', async () => {
+    const win = frame.contentWindow;
+    const I = win.Invoicing;
+    const KEY = 'field-inspect-last-rates';
+    const kept = win.localStorage.getItem(KEY);
+    const restore = svcWithOrg(win, { services: null });
+    try {
+      win.localStorage.removeItem(KEY);
+      assertEqual(I.rateKeyFor({ jobType: 'pest_treatment', serviceId: 'general-pest-spray' }), 'svc:general-pest-spray', 'a service job remembers per service');
+      assertEqual(I.rateKeyFor({ jobType: 'pest_treatment' }), 'pest_treatment', 'an old job by its job type, as before');
+      // A General Pest Spray invoice is saved (invoice-ui.js remembers its lines).
+      I.rememberRates(I.rateKeyFor({ jobType: 'pest_treatment', serviceId: 'general-pest-spray' }), [{ description: 'General Pest Spray', quantity: 1, unitAmountCents: 29000 }]);
+      // Then Mia Rossi's Flea Treatment, a service with no price.
+      const flea = I.buildDraftInvoice({ id: 'inv-flea-1', name: 'Mia Rossi', jobType: 'pest_treatment', serviceId: 'flea-treatment', serviceName: 'Flea Treatment' }, null, []);
+      assertEqual(flea.lineItems.length, 1, 'one line');
+      assertEqual(flea.lineItems[0].description, 'Flea Treatment', 'named after the service booked');
+      assertEqual(flea.lineItems[0].unitAmountCents, 0, 'at $0 for the technician to price, never $290 from another service');
+      // The next General Pest Spray starts from its own lines.
+      const gps = I.buildDraftInvoice({ id: 'inv-gps-2', name: 'Next spray', jobType: 'pest_treatment', serviceId: 'general-pest-spray' }, null, []);
+      assertEqual(gps.lineItems[0].description + ' ' + gps.lineItems[0].unitAmountCents, 'General Pest Spray 29000', 'a service remembers its own lines');
+      // A Flea Treatment charged once is remembered for the next one.
+      I.rememberRates(I.rateKeyFor({ jobType: 'pest_treatment', serviceId: 'flea-treatment' }), [{ description: 'Flea Treatment', quantity: 1, unitAmountCents: 18000 }]);
+      const flea2 = I.buildDraftInvoice({ id: 'inv-flea-2', name: 'Next flea', jobType: 'pest_treatment', serviceId: 'flea-treatment' }, null, []);
+      assertEqual(flea2.lineItems[0].unitAmountCents, 18000, 'what was last charged for that service');
+      // An old job (no service) is untouched by any of it.
+      const oldPest = I.buildDraftInvoice({ id: 'inv-old-1', name: 'Old pest', jobType: 'pest_treatment' }, null, []);
+      assertEqual(oldPest.lineItems[0].description, 'General Pest Treatment', 'an old pest job keeps the lines it always had');
+      // A service this phone does not know yet still names the line from the job.
+      const unknown = I.buildDraftInvoice({ id: 'inv-unk-1', name: 'Unknown', jobType: 'pest_treatment', serviceId: 'svc-from-another-phone', serviceName: 'Spider Treatment' }, null, []);
+      assertEqual(unknown.lineItems[0].description, 'Spider Treatment', 'named from the job when this phone does not know the service');
+      const ui = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+      assert(ui.includes('I.rememberRates(I.rateKeyFor ? I.rateKeyFor(job) : (job && job.jobType), current.lineItems);'), 'the invoice screen remembers under the same key');
+    } finally {
+      if (kept === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, kept);
+      restore();
+    }
+  });
+
+  test('Services (v210): shipped with the page and the database update: script, offline cache, migration 059, demo', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    assert(scripts.includes('services.js'), 'the page loads services.js');
+    assert(scripts.indexOf('org.js') < scripts.indexOf('services.js') && scripts.indexOf('services.js') < scripts.indexOf('app.js'), 'after org.js and before app.js');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./services.js',"), 'cached for use with no signal');
+
+    const sql = await (await fetch('../supabase-migration-059-services.sql', { cache: 'reload' })).text();
+    assert(sql.includes('alter table public.organisations add column if not exists services jsonb;'), 'organisations.services, safe to run twice');
+    assert(/add column if not exists service_id\s+text not null default ''/.test(sql) && /add column if not exists service_name\s+text not null default ''/.test(sql), 'jobs.service_id and service_name, empty for old jobs');
+    assert(sql.includes('grant select (services), update (services) on public.organisations to authenticated;'), 'granted plainly, column by column');
+    assert(/grant select \(service_id, service_name\), insert \(service_id, service_name\), update \(service_id, service_name\)\s+on public\.jobs to authenticated;/.test(sql), 'and the job columns');
+    assert(!/grant [^;]* to anon/i.test(sql), 'nothing for anyone signed out');
+    assert(/organisations_services_shape/.test(sql) && /jsonb_array_length\(services\) between 1 and 100/.test(sql), 'the list is checked: 1 to 100 services');
+    const statements = sql.replace(/--[^\n]*/g, '').split(';').map((x) => x.trim()).filter(Boolean);
+    assert(/^select\s/i.test(statements[statements.length - 1]), 'it ends with a check of what it did');
+
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    const seeds = demo.slice(demo.indexOf('const SEED_JOBS = ['), demo.indexOf('// ---------- report builders ----------'));
+    const keys = Array.from(seeds.matchAll(/key: '([A-Za-z]+)'/g)).map((m) => m[1]);
+    const services = Array.from(seeds.matchAll(/service: '([a-z-]+)'/g)).map((m) => m[1]);
+    assertEqual(services.length, keys.length, 'every sample job is booked as a service');
+    const starting = new Set(frame.contentWindow.Services.STARTING.map((s) => s.id));
+    assert(services.every((id) => starting.has(id)), 'each one of the starting list');
+    assert(new Set(services).size >= 7, `in a spread of colours (${new Set(services).size} services)`);
+    const plans = Array.from(seeds.matchAll(/plan: (\d+)/g)).map((m) => Number(m[1])).sort((a, b) => a - b);
+    assertEqual(plans.join(','), '1,2,4,12,36', 'repeat plans at the new intervals');
+    const moffat = seeds.slice(seeds.indexOf("key: 'moffat'"));
+    assert(/service: 'retic-refill', plan: 36/.test(moffat), 'a retic refill on a three-yearly plan');
+    const offset = Number((moffat.match(/dayOffset: (-\d+)/) || [])[1]);
+    assert(offset <= -975 && offset > -1000, `done about 32 months ago, so its 32-month service reminder is due (${offset} days)`);
+    assert(demo.includes('serviceId: service ? service.id : undefined,') && demo.includes('recurrenceMonths: spec.plan || undefined,'), 'seeded with the service and the plan');
+    assert(demo.includes('await window.Services.refreshPrices()'), 'and starting prices from the sample invoices');
+  });
+
+  // ---------- Service reminders (v210, service-reminders.js) ----------
+  // A finished job whose service says "remind the client after N months"
+  // puts a reminder into Follow-ups for that client and property. It shows
+  // its date and its words, and a person moves it, removes it or sends it:
+  // Scope never sends it by itself, and the server never sees it.
+  const SR_DAY = 86400000;
+  const srIso = (ts) => {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const srRecord = (dueAt, extra) => ({ dueAt, months: 32, serviceId: 'retic-refill', serviceName: 'Reticulation System Refill', setAt: dueAt - 900 * SR_DAY, ...(extra || {}) });
+  // The business's phone and name, as the words use them.
+  function srBusiness(win, phone) {
+    const restore = svcWithOrg(win, { services: null, phone });
+    const realName = win.Org.businessName;
+    win.Org.businessName = () => 'Arcadian Pest Solutions';
+    return () => { win.Org.businessName = realName; restore(); };
+  }
+  // A finished retic refill with its reminder set, for the screen tests.
+  async function srFinishedJob(win, { name, address, clientId, dueAt, extra }) {
+    const job = await win.DB.addJob({ name, address, clientId, jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill' });
+    await win.DB.updateJob(job.id, { status: 'completed', inspectionEndedAt: Date.now() - 980 * SR_DAY, followUp: { serviceReminder: srRecord(dueAt, extra) } });
+    return win.DB.getJob(job.id);
+  }
+  // Every way a message could leave this page, watched. The report's site
+  // look-ups (geo.js: the address, the map, the weather) are plain GETs to
+  // public services that carry no message; one started by an earlier test
+  // can still be on its way, so those are listed apart, never as a send.
+  const SR_LOOKUP_HOSTS = /^https:\/\/(maps\.six\.nsw\.gov\.au|nominatim\.openstreetmap\.org|api\.open-meteo\.com|overpass-api\.de|server\.arcgisonline\.com)\//;
+  function srWatchSends(win) {
+    const calls = [];
+    const lookups = [];
+    const undo = [];
+    const watch = (obj, key, label) => {
+      if (!obj || typeof obj[key] !== 'function') return;
+      const own = Object.prototype.hasOwnProperty.call(obj, key);
+      const real = obj[key];
+      obj[key] = function (...args) {
+        const first = String(args[0] && args[0].url ? args[0].url : args[0]);
+        const method = String((args[1] && args[1].method) || (args[0] && args[0].method) || 'GET').toUpperCase();
+        if (label === 'fetch' && method === 'GET' && SR_LOOKUP_HOSTS.test(first)) lookups.push(first.slice(0, 60));
+        else calls.push(`${label} ${method === 'GET' ? '' : method + ' '}${first.slice(0, 120)}`);
+        return real.apply(this, args);
+      };
+      undo.push(() => { if (own) obj[key] = real; else delete obj[key]; });
+    };
+    watch(win, 'fetch', 'fetch');
+    watch(win, 'open', 'window.open');
+    watch(win.navigator, 'sendBeacon', 'sendBeacon');
+    watch(win.XMLHttpRequest && win.XMLHttpRequest.prototype, 'open', 'XMLHttpRequest');
+    const sb = win.supabaseClient;
+    if (sb) {
+      watch(sb, 'from', 'supabase.from');
+      watch(sb, 'rpc', 'supabase.rpc');
+      if (sb.functions) watch(sb.functions, 'invoke', 'functions.invoke');
+    }
+    const senders = [
+      ['CommsService', ['sendBookingConfirmation', 'sendReportReady', 'previewSweep', 'sendSweep']],
+      ['EmailService', ['sendReportEmail']],
+      ['DemoSend', ['reportEmail', 'invoiceEmail']],
+    ];
+    for (const [name, keys] of senders) for (const k of keys) watch(win[name], k, `${name}.${k}`);
+    return { calls, lookups, stop: () => { while (undo.length) undo.pop()(); } };
+  }
+
+  test('Service reminders (v210): a finished job of a service with a reminder gets one N months after the visit, and no second one for the same visit', () => {
+    const SR = frame.contentWindow.ServiceReminders;
+    assert(SR, 'service-reminders.js is loaded');
+    const at = (y, m, d) => new Date(y, m - 1, d, 9, 0, 0, 0).getTime();
+    const now = at(2026, 1, 20);
+    const report = { sections: { clientDetails: { inspectionDate: '2026-01-15' } } };
+    const job = (more) => ({ id: 'sr-plan', status: 'completed', serviceId: 'retic-refill', address: '1 Plan St', createdAt: at(2026, 1, 10), inspectionEndedAt: at(2026, 1, 19), ...(more || {}) });
+    const ctx = (more) => ({ months: 32, serviceId: 'retic-refill', serviceName: 'Reticulation System Refill', report, jobs: [], now, ...(more || {}) });
+
+    const retic = SR.plan(job({ nextDueAt: at(2029, 1, 15) }), ctx());
+    assert(retic.record, `a retic refill due again at 36 months still gets its heads-up at 32 (${retic.skip})`);
+    assertEqual(srIso(retic.dueAt), '2028-09-15', '32 months after the visit date on the report, not the day it was signed');
+    assertEqual(new Date(retic.dueAt).getHours(), 9, 'at 9 in the morning');
+    assertEqual(JSON.stringify(retic.record), JSON.stringify({ dueAt: retic.dueAt, months: 32, serviceId: 'retic-refill', serviceName: 'Reticulation System Refill', setAt: now }),
+      'what is stored, and nothing else');
+    assert(SR.plan(job({ nextDueAt: at(2026, 4, 15) }), ctx()).record, 'and so does one whose report gave the 3-monthly station date: that is another visit');
+
+    const yearly = (nextDueAt, more) => SR.plan(job({ serviceId: 'termite-inspection', nextDueAt, ...(more || {}) }),
+      ctx({ months: 12, serviceId: 'termite-inspection', serviceName: 'Termite Inspection' }));
+    assertEqual(yearly(at(2027, 1, 15)).skip, 'same-visit', 'a termite inspection whose report says 12 months: that due date IS the visit, so no second reminder');
+    assertEqual(yearly(at(2027, 2, 24)).skip, 'same-visit', '40 days later is still the same visit');
+    assertEqual(yearly(at(2026, 12, 6)).skip, 'same-visit', 'and so is 40 days sooner');
+    assert(yearly(at(2027, 3, 15)).record, 'two months apart is another visit');
+    assert(yearly(at(2026, 4, 15)).record, 'a re-inspection in 3 months is another visit: the yearly reminder is kept');
+    assertEqual(yearly(null, { recurrenceMonths: 12, inspectionEndedAt: at(2026, 1, 15) }).skip, 'same-visit', 'a yearly plan with no due date yet will raise that visit itself');
+    const raised = { id: 'sr-raised', recurringFromId: 'sr-plan', status: 'new', scheduledAt: at(2027, 1, 20) };
+    assertEqual(SR.plan(job({ serviceId: 'termite-inspection' }), ctx({ months: 12, jobs: [raised] })).skip, 'same-visit', 'nor when that visit is already booked');
+    assert(SR.plan(job({ serviceId: 'termite-inspection' }), ctx({ months: 12 })).record, 'with no next visit anywhere, the reminder is what brings them back');
+
+    // The visit date: the report's, else the job's, else when it ended.
+    assertEqual(srIso(SR.plan(job(), ctx({ report: null, months: 12 })).dueAt), '2027-01-19', 'no report date: when the job ended');
+    assertEqual(srIso(SR.plan(job({ inspectionDate: '2026-01-12' }), ctx({ report: null, months: 12 })).dueAt), '2027-01-12', 'the job\'s own date before that');
+    assertEqual(srIso(SR.addMonthsKeepingDay(at(2026, 8, 31), 6)), '2027-02-28', '31 August and 6 months is the end of February');
+
+    // When there is none.
+    assertEqual(SR.plan(job({ status: 'review' }), ctx()).skip, 'not-finished', 'only a finished job');
+    assertEqual(SR.plan(job(), ctx({ months: null })).skip, 'no-reminder', 'only a service that asks for one');
+    assertEqual(SR.plan(job({ followUp: { serviceReminder: srRecord(at(2028, 9, 15), { removedAt: now }) } }), ctx()).skip, 'already', 'never a second one, even after the first was removed');
+    assertEqual(SR.plan(job({ followUp: { stoppedAt: now } }), ctx()).skip, 'stopped', 'not for a client who was let go');
+    assertEqual(SR.plan(null, ctx()).skip, 'no-job');
+  });
+
+  test('Service reminders (v210): Follow-ups lists each reminder by its date, and lets it go once the client is booked, let go, or the visit itself is due', () => {
+    const win = frame.contentWindow;
+    const SR = win.ServiceReminders;
+    const F = win.FollowUps;
+    const DAY = SR_DAY;
+    const now = new Date(2027, 2, 20, 12).getTime();
+    const done = (id, address, dueAt, more) => ({
+      id, name: `Client ${id}`, status: 'completed', serviceId: 'retic-refill', jobType: 'termite', address,
+      createdAt: now - 1000 * DAY, inspectionEndedAt: now - 990 * DAY, followUp: { serviceReminder: srRecord(dueAt) }, ...(more || {}),
+    });
+    const clients = [{ id: 'c-gone', name: 'Gone', archivedAt: now - DAY }, { id: 'c-kept', name: 'Kept Client' }];
+    const jobs = [
+      done('over', '1 Over St', now - 5 * DAY, { clientId: 'c-kept' }),
+      done('soon', '2 Soon St', now + 10 * DAY),
+      done('later', '3 Later St', now + 90 * DAY),
+      done('snz', '4 Snooze St', now - 2 * DAY, { followUp: { serviceReminder: srRecord(now - 2 * DAY), snoozedUntil: now + 3 * DAY } }),
+      done('removed', '5 Removed St', now - 5 * DAY, { followUp: { serviceReminder: srRecord(now - 5 * DAY, { removedAt: now - DAY }) } }),
+      done('stopped', '6 Stop St', now - 5 * DAY, { followUp: { serviceReminder: srRecord(now - 5 * DAY), stoppedAt: now - DAY } }),
+      done('gone', '7 Gone St', now - 5 * DAY, { clientId: 'c-gone' }),
+      // Booked again (a newer refill at the same place): the reminder did its job.
+      done('rebooked', '8 Again Street', now - 5 * DAY),
+      { id: 'rebooked-new', name: 'Again', status: 'new', serviceId: 'retic-refill', jobType: 'termite', address: '8 Again St', createdAt: now - 2 * DAY, scheduledAt: now + 4 * DAY },
+      // Other work at the same place does not end it.
+      done('other-svc', '9 Other St', now - 5 * DAY),
+      { id: 'other-new', name: 'Other', status: 'new', serviceId: 'general-pest-spray', jobType: 'pest_treatment', address: '9 Other St', createdAt: now - 2 * DAY },
+      // Nor does the visit a repeat plan raised that nobody has booked.
+      done('plan', '10 Plan St', now - 5 * DAY),
+      { id: 'plan-next', name: 'Plan', status: 'new', serviceId: 'retic-refill', jobType: 'termite', address: '10 Plan St', recurringFromId: 'plan', createdAt: now - 2 * DAY },
+      // The visit's own due card is in Follow-ups: it takes over.
+      done('due-card', '11 Due St', now - 5 * DAY, { nextDueAt: now + 20 * DAY }),
+      done('due-far', '12 Far St', now - 5 * DAY, { nextDueAt: now + 120 * DAY }),
+    ];
+    const items = SR.items(jobs, clients, now);
+    const ids = (level) => items.filter((i) => i.level === level).map((i) => i.job.id).sort().join(',');
+    assertEqual(ids('overdue'), 'due-far,other-svc,over,plan', 'due: the ones nobody has dealt with');
+    assertEqual(ids('soon'), 'soon', 'due within 30 days');
+    assertEqual(ids('later'), 'later', 'further out');
+    assertEqual(ids('snoozed'), 'snz', 'a call said ring back later');
+    const over = items.find((i) => i.job.id === 'over');
+    assertEqual(over.kind, 'service', 'each says it is a service reminder');
+    assertEqual(over.what, 'Reticulation System Refill reminder');
+    assertEqual(over.daysOverdue, 5);
+    assertEqual(over.client.name, 'Kept Client', 'with its client');
+    assertEqual(over.reminderEmailed, false, 'never emailed by the server');
+
+    const due = F.dueItems(jobs, clients, now);
+    assertEqual(due.filter((i) => i.kind === 'service').map((i) => i.job.id).sort().join(','), 'due-far,other-svc,over,plan,snz,soon',
+      'Overdue, Due in 30 days and Snoozed carry them');
+    assertEqual(due.filter((i) => i.kind === 'due').map((i) => i.job.id).join(','), 'due-card', 'beside the visit that is due itself, shown once');
+    assertEqual(F.upcomingReminders(jobs, clients, now).map((i) => i.job.id).join(','), 'later', 'Reminders has the rest');
+    // v210 review: a reminder waiting to be sent is not a customer let down.
+    // It has its own count, and "overdue" is only visits.
+    assertEqual(F.counts(jobs, clients, now).overdue, 0, 'reminders are not counted as customers overdue');
+    assertEqual(F.counts(jobs, clients, now).reminders, 4, 'they have their own count: reminders to send');
+  });
+
+  test('Service reminders (v210 review): once sent it waits to hear, out of the counts; an opted-out client is said, not offered a text; old calls are not this reminder\'s', () => {
+    const win = frame.contentWindow;
+    const SR = win.ServiceReminders;
+    const F = win.FollowUps;
+    const DAY = SR_DAY;
+    const now = new Date(2027, 2, 20, 12).getTime();
+    const done = (id, more, rec) => ({
+      id, name: `Client ${id}`, status: 'completed', serviceId: 'retic-refill', jobType: 'termite', address: `${id} Review St`,
+      createdAt: now - 1000 * DAY, inspectionEndedAt: now - 990 * DAY, followUp: { serviceReminder: srRecord(now - 5 * DAY, rec) }, ...(more || {}),
+    });
+    const jobs = [
+      done('fresh'),
+      done('sent', {}, { sentAt: now - 2 * DAY, sentBy: 'text' }),
+      done('sent-old', {}, { sentAt: now - 61 * DAY, sentBy: 'email' }),
+      done('optout', { commsOptOut: true }),
+      // Opted out on another of the same client's jobs (a STOP, or the job's own switch).
+      done('sibling', { clientId: 'c-stop' }),
+      { id: 'sibling-other', name: 'Stop client', status: 'completed', jobType: 'pest_treatment', clientId: 'c-stop', commsOptOut: true, address: '1 Other St', createdAt: now - 400 * DAY },
+      // Same mobile on another job that said no.
+      done('phone', { clientPhone: '0412 345 678' }),
+      { id: 'phone-other', name: 'Phone', status: 'completed', jobType: 'termite', clientPhone: '+61 412 345 678', commsOptOut: true, address: '2 Other St', createdAt: now - 400 * DAY },
+      // A call made long before this reminder was set, about another visit.
+      done('old-call', { followUp: { serviceReminder: srRecord(now - 5 * DAY), log: [{ at: now - 950 * DAY, outcome: 'not_interested' }] } }),
+    ];
+    const items = SR.items(jobs, [], now);
+    const by = (id) => items.find((i) => i.job.id === id);
+    assertEqual(by('sent').level, 'sent', 'sent: its own state');
+    assert(!by('sent-old'), 'and after 60 days with no word it leaves the list');
+    assertEqual(by('fresh').optedOut, false, 'a client who did not opt out');
+    assertEqual(by('optout').optedOut, true, 'the job\'s own "no messages"');
+    assertEqual(by('sibling').optedOut, true, 'another of the same client\'s jobs said no');
+    assertEqual(by('phone').optedOut, true, 'the same mobile said no on another job');
+    assertEqual(by('old-call').attempts, 0, 'a call from before this reminder was set is not this reminder\'s');
+    assertEqual(by('old-call').last, null, 'nor shown as its last try');
+    const due = F.dueItems(jobs, [], now).filter((i) => i.kind === 'service').map((i) => i.job.id).sort().join(',');
+    assert(!/(^|,)sent(,|$)/.test(due), 'a sent reminder is not in Overdue');
+    assertEqual(F.upcomingReminders(jobs, [], now).map((i) => i.job.id)[0], 'sent', 'it waits under Reminders, newest sent first');
+    const n = F.counts(jobs, [], now);
+    assertEqual(n.reminders, 2, 'counted: the two still to send to clients who take messages (fresh, old-call), not the sent or the opted out');
+    // Home counts the same.
+    const model = win.Home.build({ jobs, reports: [], invoices: [], clients: [], leads: [] }, now, { followups: true });
+    assertEqual(model.counts.followupsDue, n.overdue + n.reminders, 'Home says the same: not the sent one, not the opted out');
+    // STOP is offered in every reminder's words.
+    const restore = srBusiness(win, '02 4655 0000');
+    try {
+      for (const id of ['retic-refill', 'termite-inspection', 'flea-treatment']) {
+        assert(SR.message({ name: 'Helen Moffat', address: '1 A St', serviceId: id, followUp: { serviceReminder: srRecord(1, { serviceId: id }) } }).text.endsWith(SR.STOP_LINE), `${id}: ends with how to stop them`);
+      }
+      assertEqual(SR.STOP_LINE, "Reply STOP if you'd rather not get these reminders.", 'in plain words');
+    } finally {
+      restore();
+    }
+  });
+
+  test('Service reminders (v210): the words are short, our own, fit the service, and give the business\'s phone', () => {
+    const win = frame.contentWindow;
+    const SR = win.ServiceReminders;
+    const restore = srBusiness(win, '02 4655 0000');
+    try {
+      const job = (serviceId, more) => ({ id: 'sr-words', name: 'Helen Moffat', address: '17 Thunderbolt Drive, Raby', serviceId, followUp: { serviceReminder: srRecord(1, { serviceId, serviceName: '' }) }, ...(more || {}) });
+      const retic = SR.message(job('retic-refill'));
+      assertEqual(retic.text, "Hi Helen, it's Arcadian Pest Solutions. The termite reticulation system at 17 Thunderbolt Drive, Raby will need its next refill in the coming months. Call 02 4655 0000 to book a time. Reply STOP if you'd rather not get these reminders.",
+        'the retic refill, in our own words (v210 review: not Formitize\'s), with how to stop them');
+      assertEqual(retic.subject, 'Reticulation System Refill: time to book again', 'an email subject');
+      assert(retic.text.length <= 306, `two text messages at most (${retic.text.length})`);
+      assertEqual(SR.message(job('termite-inspection')).text, "Hi Helen, it's Arcadian Pest Solutions. It's nearly time for the next termite inspection at 17 Thunderbolt Drive, Raby. Call 02 4655 0000 to book a time. Reply STOP if you'd rather not get these reminders.",
+        'an inspection: plain, and no claim (v210 review)');
+      assert(/The termite monitoring stations at 17 Thunderbolt Drive, Raby are due for their next check soon\./.test(SR.message(job('monitoring-inspection')).text), 'monitoring stations');
+      assert(/The termite system at 17 Thunderbolt Drive, Raby is due for its next check soon\./.test(SR.message(job('termite-installation')).text), 'an installed system');
+      assert(/ Your flea treatment at 17 Thunderbolt Drive, Raby is due again soon\. /.test(SR.message(job('flea-treatment')).text), 'any other service, by its name');
+      assert(SR.message(job('retic-refill', { name: 'Raby Road Warehouse' })).text.startsWith('Hi there,'), 'a business gets no first name');
+      assert(SR.message(job('retic-refill', { name: '12 Smith St' })).text.startsWith('Hi there,'), 'nor does an address used as a name');
+      assert(SR.message(job('retic-refill'), { client: { name: 'Jo Bloggs' } }).text.startsWith('Hi Jo,'), 'the client record\'s name wins');
+      for (const id of ['retic-refill', 'termite-inspection', 'monitoring-inspection', 'termite-installation', 'flea-treatment']) {
+        assert(!/found|activity|damage|live termites/i.test(SR.message(job(id)).text), `${id}: never a finding`);
+      }
+    } finally {
+      restore();
+    }
+    const noPhone = srBusiness(win, '');
+    try {
+      assert(SR.message({ name: 'Helen Moffat', address: '1 A St', serviceId: 'retic-refill', followUp: { serviceReminder: srRecord(1) } }).text.endsWith(`Reply to this message to book a time. ${SR.STOP_LINE}`),
+        'with no business phone on file, reply instead');
+    } finally {
+      noPhone();
+    }
+    const who = SR.contact({ clientPhone: '02 4600 1111', clientEmail: 'old@example.com' }, { phone: '0412 345 678', email: 'new@example.com' });
+    assertEqual(`${who.mobile}|${who.email}`, '0412 345 678|new@example.com', 'it goes to the client\'s current details');
+    assertEqual(SR.contact({ clientPhone: '02 4600 1111' }, null).mobile, '', 'a landline cannot take a text');
+    assert(SR.isMobile('+61 412 345 678') && !SR.isMobile('0412 345'), 'Australian mobiles only');
+  });
+
+  test('Service reminders (v210): moving, removing or sending a reminder keeps the rest of the chase and never stops the visit\'s own reminders', () => {
+    const SR = frame.contentWindow.ServiceReminders;
+    const job = { id: 'sr-change', followUp: { log: [{ at: 1, outcome: 'no_answer' }], snoozedUntil: 5, serviceReminder: srRecord(1000) } };
+    const before = JSON.stringify(job);
+    const moved = SR.changedDate(job, 2000, 3000);
+    assertEqual(moved.serviceReminder.dueAt, 2000, 'the new date');
+    assertEqual(moved.serviceReminder.changedAt, 3000, 'and when it was moved');
+    assertEqual(moved.serviceReminder.months, 32, 'the rest of the reminder kept');
+    assertEqual(moved.log.length, 1, 'the calls kept');
+    assertEqual(moved.snoozedUntil, 5, 'the snooze kept');
+    const gone = SR.removed(job, 4000);
+    assertEqual(gone.serviceReminder.removedAt, 4000, 'removed, not deleted');
+    assertEqual(gone.serviceReminder.dueAt, 1000, 'its date kept for the record');
+    assert(!SR.isActive(gone.serviceReminder), 'and no longer active');
+    const sent = SR.sent(job, 'text', 5000);
+    assertEqual(`${sent.serviceReminder.sentAt}|${sent.serviceReminder.sentBy}`, '5000|text', 'sent by text, and when');
+    assertEqual(SR.sent(job, 'email', 1).serviceReminder.sentBy, 'email');
+    assertEqual(SR.sent(job, 'carrier pigeon', 1).serviceReminder.sentBy, 'text', 'only text or email');
+    for (const f of [moved, gone, sent]) assert(!('stoppedAt' in f), 'stoppedAt is the part of the record the server reads: a reminder never sets it');
+    assertEqual(JSON.stringify(job), before, 'the job itself is not changed: the caller saves the result');
+  });
+
+  test('Service reminders (v210): signing a retic refill sets its reminder at 32 months beside the report\'s own due date; a yearly inspection due in 12 months gets none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.ServiceReminders;
+    const restore = svcWithOrg(win, { services: null });
+    const made = [];
+    try {
+      const job = await win.DB.addJob({ name: 'Retic Sign Job', address: '51 Refill Sign Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill' });
+      made.push(job.id);
+      const sections = fillRequired(win, win.TERMITE_MONITORING_SCHEMA);
+      sections.clientDetails.inspectionDate = '2026-01-15';
+      sections.stations.stationRecords = [{ id: 's1', assetId: 'a1', stationNumber: '1', status: 'No activity', action: 'Nothing required' }];
+      sections.recommendations.nextServiceDue = '2029-01-15';
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null });
+      await signThroughScreen(win, doc, job.id);
+      const after = await win.DB.getJob(job.id);
+      const rec = SR.recordOf(after);
+      assert(rec, 'the reminder is set when the report is signed');
+      assertEqual(srIso(rec.dueAt), '2028-09-15', '32 months after the visit');
+      assertEqual(`${rec.serviceId}|${rec.serviceName}|${rec.months}`, 'retic-refill|Reticulation System Refill|32', 'for the service the job was booked as');
+      assertEqual(srIso(after.nextDueAt), '2029-01-15', 'the report\'s own due date is untouched');
+      assert(!after.followUp.stoppedAt, 'nothing stopped');
+      assert(!after.reminderSentForDueAt, 'nothing marked as sent');
+
+      const insp = await win.DB.addJob({ name: 'Yearly Sign Job', address: '53 Yearly Sign Rd, Camden', jobType: 'termite', serviceId: 'termite-inspection', serviceName: 'Termite Inspection' });
+      made.push(insp.id);
+      const s2 = fillRequired(win, win.REPORT_SCHEMA);
+      s2.clientDetails.inspectionDate = srIso(Date.now());
+      s2.findings.reinspectionInterval = '12 months';
+      await win.DB.saveReport({ jobId: insp.id, sections: s2, finalizedAt: null });
+      await signThroughScreen(win, doc, insp.id);
+      const i2 = await win.DB.getJob(insp.id);
+      assert(i2.nextDueAt, 'the inspection is due again in a year');
+      assertEqual(SR.recordOf(i2), null, 'and gets no second reminder for that same visit');
+
+      const old = await win.DB.addJob({ name: 'Old Sign Job', address: '55 Old Sign Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      made.push(old.id);
+      const s3 = fillRequired(win, win.TERMITE_MONITORING_SCHEMA);
+      s3.stations.stationRecords = [{ id: 's1', assetId: 'a1', stationNumber: '1', status: 'No activity', action: 'Nothing required' }];
+      await win.DB.saveReport({ jobId: old.id, documentType: 'termite_monitoring', sections: s3, finalizedAt: null });
+      await signThroughScreen(win, doc, old.id);
+      assertEqual(SR.recordOf(await win.DB.getJob(old.id)), null, 'a job made before services gets none');
+    } finally {
+      restore();
+      for (const id of made) await win.DB.deleteJob(id);
+    }
+  });
+
+  test('Service reminders (v210): nothing is ever sent by itself: no network call, nothing the server reads, and a text needs a yes', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.ServiceReminders;
+
+    // The file: the only way out is the phone's own app, after a yes.
+    const src = await (await fetch('../service-reminders.js', { cache: 'reload' })).text();
+    const code = src.replace(/\/\/[^\n]*/g, '');
+    for (const word of ['fetch(', 'XMLHttpRequest', 'sendBeacon', 'WebSocket', 'supabaseClient', 'invoke(', 'CommsService', 'EmailService', 'DemoSend', 'setInterval', 'Notification', 'serviceWorker']) {
+      assert(!code.includes(word), `service-reminders.js has no ${word}`);
+    }
+    // v210 review: one timer, and it only SETS missing reminders (catchUp)
+    // on the owner's device. It sends nothing and opens nothing.
+    assertEqual((code.match(/setTimeout\(/g) || []).length, 1, 'one timer');
+    assert(/if \(!window\.IS_TEST\) \{[\s\S]{0,200}setTimeout\(\(\) => \{ catchUp\(\); \}, 2500\)/.test(code), 'and it is the catch-up, never under the suite');
+    const catchUpSrc = svcFnSource(code, 'catchUp');
+    assert(catchUpSrc && !/openLink|sendFromItem|sent\(|ask\(/.test(catchUpSrc), 'catch-up sets a reminder like signing does: it never sends, opens or marks anything sent');
+    assertEqual((code.match(/window\.location\.href = /g) || []).length, 1, 'one way out: the phone\'s own messages or email app');
+    assertEqual((code.match(/openLink\(/g) || []).length, 2, 'opened from one place');
+    const send = svcFnSource(code, 'sendFromItem');
+    const iAsk = send.indexOf('await ask(');
+    const iNo = send.indexOf('if (!ok) return false;');
+    assert(iAsk > 0 && iNo > iAsk && send.indexOf('openLink(') > iNo, 'and only after the person said yes');
+    const reportSrc = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assertEqual((reportSrc.match(/ServiceReminders\.onFinished/g) || []).length, 1, 'signing a report is the one thing that sets a reminder');
+
+    // The server: its yearly email reads three columns a reminder never sets.
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    // eslint-disable-next-line no-new-func
+    const toRemote = new Function('currentUserId', 'jobExtraColumnsMissing', 'jobFollowUpMissing', 'jobServiceMissing',
+      `${svcFnSource(sync, 'localJobToRemote')}; return localJobToRemote;`)(() => 'user-1', false, false, false);
+    const bare = { id: 'sr-quiet', name: 'Quiet', status: 'completed', serviceId: 'retic-refill', createdAt: 1, updatedAt: 2 };
+    const fresh = SR.plan(bare, { months: 32, serviceId: 'retic-refill', serviceName: 'Reticulation System Refill', jobs: [], now: Date.now() });
+    const row = toRemote({ ...bare, followUp: { serviceReminder: fresh.record } });
+    assertEqual(`${row.next_due_at}|${row.reinspection_interval_months}|${row.reminder_sent_for_due_at}`, 'null|null|null', 'no due date, no yearly cycle, nothing marked as sent');
+    assert(row.follow_up.serviceReminder && !('stoppedAt' in row.follow_up), 'it travels in the follow-up record, which the server reads only for stoppedAt');
+    const d = await Due();
+    assertEqual(d.dueReminderTiming(row, fresh.dueAt + SR_DAY), 'no-due-date', 'so the server\'s yearly email has nothing to send, even on the day');
+    const sendFn = await (await fetch('../supabase/functions/send-client-message/index.ts', { cache: 'reload' })).text();
+    assert(!/serviceReminder|service_reminder/.test(sendFn), 'and the server never reads it');
+
+    // On the page: set, listed, drawn on both screens, and declined.
+    const restore = srBusiness(win, '02 4655 0000');
+    const client = await win.DB.addClient({ name: 'Quiet Probe', phone: '0412 000 111', email: 'quiet@example.com' });
+    const job = await win.DB.addJob({ name: 'Quiet Probe', address: '61 Quiet Probe Rd, Camden', clientId: client.id, jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill' });
+    const openedBefore = SR.opened.length;
+    const realConfirm = win.confirm;
+    const watch = srWatchSends(win);
+    try {
+      await win.DB.updateJob(job.id, { status: 'completed', inspectionDate: srIso(Date.now() - 980 * SR_DAY) });
+      const rec = await SR.onFinished(job.id, null);
+      assert(rec && rec.dueAt < Date.now(), 'a reminder that is due now');
+      await win.FollowUpsUI.open('overdue');
+      const card = () => doc.querySelector(`#followups-list .followup-service[data-job-id="${job.id}"]`);
+      await waitFor(card, 'it is on the Overdue list');
+      let asked = '';
+      win.confirm = (m) => { asked = m; return false; };
+      card().querySelector('[data-action="svc-reminder-send"]').click();
+      await waitFor(() => asked, 'Text asks first');
+      await wait(200);
+      win.confirm = realConfirm;
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('svc-reminder-row'), 'the job screen says when it is due');
+      await wait(1500);
+      assertEqual(watch.calls.join(' | '), '', 'not one call to anything that could send');
+      assertEqual(SR.opened.length, openedBefore, 'no messages app opened');
+      assert(!SR.recordOf(await win.DB.getJob(job.id)).sentAt, 'and nothing marked as sent');
+    } finally {
+      watch.stop();
+      win.confirm = realConfirm;
+      restore();
+      await win.FollowUpsUI.open('overdue');
+      await atJobList(win, doc);
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteClient(client.id);
+    }
+  });
+
+  test('Service reminders (v210): Follow-ups shows the words and the date; Text asks first, then opens the phone\'s own messages with them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.ServiceReminders;
+    const restore = srBusiness(win, '02 4655 0000');
+    const client = await win.DB.addClient({ name: 'Card Probe', phone: '0412 345 678', email: 'card@example.com' });
+    const job = await srFinishedJob(win, { name: 'Card Probe', address: '71 Card Probe Rd, Camden', clientId: client.id, dueAt: Date.now() - 3 * SR_DAY });
+    const later = await srFinishedJob(win, { name: 'Later Probe', address: '73 Later Probe Rd, Camden', dueAt: Date.now() + 100 * SR_DAY });
+    const realConfirm = win.confirm;
+    const realPrompt = win.prompt;
+    const openedBefore = SR.opened.length;
+    const card = (id) => doc.querySelector(`#followups-list .followup-service[data-job-id="${id}"]`);
+    try {
+      await win.FollowUpsUI.open('overdue');
+      await waitFor(() => card(job.id), 'the reminder is on the Overdue list');
+      const words = SR.message(job, { client }).text;
+      assert(/^reminder to send \(due .+\)$/.test(card(job.id).querySelector('.followup-when').textContent), `it says it is a reminder to send, and since when (v210 review: not "overdue"): ${card(job.id).querySelector('.followup-when').textContent}`);
+      assert(card(job.id).classList.contains('followup-soon') && !card(job.id).classList.contains('followup-overdue'), 'amber, not the red of a customer let down');
+      assert(card(job.id).querySelector('.followup-what').textContent.startsWith('Reticulation System Refill · reminder due '), 'what it is, and the date');
+      assertEqual(card(job.id).querySelector('.followup-message').textContent, words, 'and exactly what it would say');
+      const send = () => card(job.id).querySelector('[data-action="svc-reminder-send"]');
+      assertEqual(send().textContent, 'Text reminder', 'a mobile on file: text it');
+      assert(card(job.id).querySelector('[data-action="followup-call"]'), 'or ring them');
+
+      let asked = '';
+      const asks = [];
+      win.confirm = (m) => { asks.push(m); return true; };
+      send().click();
+      await waitFor(() => SR.opened.length === openedBefore + 1, 'yes: the messages app opens');
+      await waitFor(() => asks.length === 2, 'and then asks whether it went');
+      win.confirm = realConfirm;
+      asked = asks[0];
+      assert(asked.startsWith('Text this reminder?'), `it asked first: ${asked.slice(0, 40)}`);
+      assert(asks[1].startsWith('Did you send it?'), `v210 review: marked sent only once the person says it went (${asks[1].slice(0, 30)})`);
+      assert(asked.includes('Card Probe, 0412 345 678') && asked.includes(words), 'who it goes to, and the exact words');
+      assert(asked.includes('Nothing is sent until you press send there.'), 'and that the person sends it, not Scope');
+      const href = SR.opened[SR.opened.length - 1];
+      assert(href.startsWith('sms:0412345678?&body='), `to the client's mobile (${href.slice(0, 30)})`);
+      assertEqual(decodeURIComponent(href.slice(href.indexOf('&body=') + 6)), words, 'with the words filled in');
+      const rec = SR.recordOf(await win.DB.getJob(job.id));
+      assertEqual(rec.sentBy, 'text', 'marked as sent by text');
+      assert(rec.sentAt > Date.now() - 60000, 'just now');
+      assert(!(await win.DB.getJob(job.id)).followUp.stoppedAt, 'nothing stopped');
+      // v210 review: sent is not overdue. It leaves Overdue and waits under
+      // Reminders, saying when it went; Call, Book or Clear, never text again.
+      await waitFor(() => !card(job.id), 'a sent reminder leaves Overdue');
+      const chip = () => doc.querySelector('#followups-tabs [data-tab="later"]');
+      assert(chip() && /^Reminders \(\d+\)$/.test(chip().textContent), `a Reminders list (${chip() && chip().textContent})`);
+      chip().click();
+      await waitFor(() => card(job.id) && /Reminder sent by text on/.test(card(job.id).textContent), 'the card says it went');
+      assert(/^sent .+ · waiting to hear$/.test(card(job.id).querySelector('.followup-when').textContent), `waiting to hear (${card(job.id).querySelector('.followup-when').textContent})`);
+      assert(!send(), 'no Text again: the client has it');
+      assert(!card(job.id).querySelector('[data-action="svc-reminder-change"]'), 'and not moved once it has gone');
+      assertEqual(card(job.id).querySelector('[data-action="svc-reminder-remove"]').textContent, 'Clear', 'it can be cleared once they answer');
+      assert(card(job.id).querySelector('[data-action="followup-book"]'), 'or booked');
+      await waitFor(() => card(later.id), 'with the reminder further out');
+      assert(!card(later.id).querySelector('[data-action="svc-reminder-send"]'), 'not sent from there: it moves into Due in 30 days a month before');
+      const moveTo = srIso(Date.now() + 200 * SR_DAY);
+      win.prompt = (m, dflt) => { asked = `${m}|${dflt}`; return moveTo; };
+      card(later.id).querySelector('[data-action="svc-reminder-change"]').click();
+      await waitFor(async () => srIso(SR.recordOf(await win.DB.getJob(later.id)).dueAt) === moveTo, 'the date moves');
+      win.prompt = realPrompt;
+      assert(asked.startsWith('Change the reminder date') && asked.endsWith(`|${srIso(later.followUp.serviceReminder.dueAt)}`), 'asked, starting from the date it had');
+      await waitFor(() => card(later.id), 'still listed');
+      win.confirm = (m) => { asked = m; return true; };
+      card(later.id).querySelector('[data-action="svc-reminder-remove"]').click();
+      await waitFor(async () => SR.recordOf(await win.DB.getJob(later.id)).removedAt, 'removed');
+      win.confirm = realConfirm;
+      assert(asked.startsWith('Remove this reminder?'), 'after asking');
+      await waitFor(() => !card(later.id), 'and gone from the list');
+    } finally {
+      win.confirm = realConfirm;
+      win.prompt = realPrompt;
+      restore();
+      await win.FollowUpsUI.open('overdue');
+      await atJobList(win, doc);
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(later.id);
+      await win.DB.deleteClient(client.id);
+    }
+  });
+
+  test('Service reminders (v210): a finished job says when its client will be reminded; the date can be moved or the reminder removed until it is sent', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.ServiceReminders;
+    const realConfirm = win.confirm;
+    const realPrompt = win.prompt;
+    const due = new Date(2029, 5, 15, 9).getTime();
+    const job = await srFinishedJob(win, { name: 'Row Probe', address: '81 Row Probe Rd, Camden', dueAt: due });
+    const plain = await win.DB.addJob({ name: 'Row Plain', address: '83 Row Plain Rd, Camden', jobType: 'termite' });
+    const row = () => doc.getElementById('svc-reminder-row');
+    const text = () => row().querySelector('.svc-reminder-text').textContent;
+    // The browser's own Australian short dates ("15 June 2029" in Edge).
+    const day = (ts) => new Date(ts).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(row, 'the line is on the job screen');
+      assert(row().closest('.inspection-card'), 'with the report');
+      assert(row().getBoundingClientRect().height > 0, 'drawn');
+      assertEqual(text(), `Client reminder for the reticulation system refill: due ${day(due)}. Nothing is sent until you send it from Follow-ups.`);
+
+      let asked = '';
+      win.prompt = () => null;
+      row().querySelector('[data-action="svc-reminder-change"]').click();
+      await wait(250);
+      assertEqual(SR.recordOf(await win.DB.getJob(job.id)).dueAt, due, 'cancelled: the date stays');
+      win.prompt = (m, dflt) => { asked = `${m}|${dflt}`; return '2029-07-01'; };
+      row().querySelector('[data-action="svc-reminder-change"]').click();
+      await waitFor(async () => SR.recordOf(await win.DB.getJob(job.id)).dueAt === new Date(2029, 6, 1, 9).getTime(), 'moved to the date picked');
+      win.prompt = realPrompt;
+      assert(asked.endsWith('|2029-06-15'), `starting from the date it had (${asked.slice(-12)})`);
+      await waitFor(() => row() && text().includes(`due ${day(new Date(2029, 6, 1, 9).getTime())}.`), 'the line follows');
+
+      win.confirm = () => false;
+      row().querySelector('[data-action="svc-reminder-remove"]').click();
+      await wait(250);
+      assert(SR.isActive(SR.recordOf(await win.DB.getJob(job.id))), 'no: it stays');
+      win.confirm = (m) => { asked = m; return true; };
+      row().querySelector('[data-action="svc-reminder-remove"]').click();
+      await waitFor(async () => !SR.isActive(SR.recordOf(await win.DB.getJob(job.id))), 'yes: removed');
+      win.confirm = realConfirm;
+      assert(asked.includes('will not be reminded about their Reticulation System Refill. The job and its report stay as they are.'), `it says what removing does: ${asked}`);
+      await waitFor(() => !row(), 'and the line goes');
+
+      await win.DB.updateJob(job.id, { followUp: { serviceReminder: srRecord(due, { sentAt: new Date(2029, 5, 16, 10).getTime(), sentBy: 'text' }) } });
+      await win.refreshJobViewStatus(job.id);
+      await waitFor(() => row() && text() === `Client reminder sent by text on ${day(new Date(2029, 5, 16, 10).getTime())}.`, 'a sent reminder says when it went');
+      assert(!row().querySelector('button'), 'with nothing left to change');
+
+      await win.showJobViewById(plain.id);
+      await wait(200);
+      assert(!row(), 'a job with no reminder has no line');
+    } finally {
+      win.confirm = realConfirm;
+      win.prompt = realPrompt;
+      await atJobList(win, doc);
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(plain.id);
+    }
+  });
+
+  test('Service reminders (v210): offboarding a client stops their reminder, bringing them back starts it again, and Clean up leaves them be meanwhile', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.ServiceReminders;
+    const F = win.FollowUps;
+    const client = await win.DB.addClient({ name: 'Leaving Reminder Probe', phone: '0412 999 000' });
+    const job = await srFinishedJob(win, { name: 'Leaving Reminder Probe', address: '91 Leaving Probe Rd, Camden', clientId: client.id, dueAt: Date.now() - 2 * SR_DAY });
+    const realConfirm = win.confirm;
+    try {
+      win.confirm = () => true;
+      assert(await win.FollowUpsUI.offboardClient(client.id, 'Not interested'), 'offboarded');
+      win.confirm = realConfirm;
+      let j = await win.DB.getJob(job.id);
+      assert(j.followUp.stoppedAt, 'a job with only a reminder on it is stopped too');
+      assert(SR.isActive(SR.recordOf(j)), 'without losing the reminder');
+      assertEqual(SR.items([j], [await win.DB.getClient(client.id)]).length, 0, 'and it is off the list');
+      assert(await win.FollowUpsUI.bringBack(client.id), 'brought back');
+      j = await win.DB.getJob(job.id);
+      assert(!j.followUp.stoppedAt, 'chased again');
+      assertEqual(SR.items([j], [await win.DB.getClient(client.id)]).length, 1, 'and the reminder is back');
+    } finally {
+      win.confirm = realConfirm;
+      await atJobList(win, doc);
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteClient(client.id);
+    }
+    const now = Date.now();
+    const quiet = (more) => ({ id: 'sr-quiet-old', clientId: 'sr-cq', status: 'completed', inspectionEndedAt: now - 800 * SR_DAY, createdAt: now - 800 * SR_DAY, ...(more || {}) });
+    assertEqual(F.offboardSuggestions([quiet()], [{ id: 'sr-cq', name: 'Quiet' }], now).length, 1, 'two quiet years with nothing due: suggested for Clean up');
+    assertEqual(F.offboardSuggestions([quiet({ followUp: { serviceReminder: srRecord(now + 100 * SR_DAY) } })], [{ id: 'sr-cq', name: 'Quiet' }], now).length, 0,
+      'not while a reminder is still to come');
+  });
+
+  test('Service reminders (v210): the home screen counts a reminder that has fallen due, the same as Follow-ups', () => {
+    const win = frame.contentWindow;
+    const now = Date.now();
+    const DAY = SR_DAY;
+    const jobs = [
+      { id: 'hr-svc', name: 'Home Reminder', status: 'completed', jobType: 'termite', serviceId: 'retic-refill', address: '1 Home Reminder St', createdAt: now - 1000 * DAY, inspectionEndedAt: now - 990 * DAY, followUp: { serviceReminder: srRecord(now - 4 * DAY) } },
+      { id: 'hr-due', name: 'Home Due', status: 'completed', jobType: 'termite', nextDueAt: now - 10 * DAY, address: '2 Home Due St', createdAt: now - 400 * DAY, inspectionEndedAt: now - 400 * DAY },
+      { id: 'hr-later', name: 'Home Later', status: 'completed', jobType: 'termite', serviceId: 'retic-refill', address: '3 Home Later St', createdAt: now - 1000 * DAY, inspectionEndedAt: now - 990 * DAY, followUp: { serviceReminder: srRecord(now + 60 * DAY) } },
+    ];
+    const model = win.Home.build({ jobs, reports: [], invoices: [], clients: [], leads: [] }, now, { followups: true });
+    assertEqual(model.counts.followupsDue, 2, 'the visit that is due and the reminder that has fallen due; not the one still to come');
+    const n = win.FollowUps.counts(jobs, [], now);
+    assertEqual(model.counts.followupsDue, n.overdue + n.reminders, 'the same number the Follow-ups screen gives (v210 review: visits overdue, plus reminders to send)');
+  });
+
+  test('Service reminders (v210): shipped with the page, cached for no signal, and set in the demo the way signing sets them', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    const at = (s) => scripts.indexOf(s);
+    assert(at('service-reminders.js') > 0, 'the page loads service-reminders.js');
+    assert(at('services.js') < at('service-reminders.js') && at('service-reminders.js') < at('followups.js') && at('followups.js') < at('app.js'),
+      'after services.js, before Follow-ups and app.js');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./service-reminders.js',"), 'in the offline cache');
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(demo.includes('await window.ServiceReminders.onFinished(j.id, await DB.getReport(j.id).catch(() => null));'), 'the demo sets them the way signing does');
+    const SR = frame.contentWindow.ServiceReminders;
+    const now = Date.now();
+    const day = (n) => now + n * SR_DAY;
+    const moffat = SR.plan({ id: 'm', status: 'completed', serviceId: 'retic-refill', inspectionEndedAt: day(-980), nextDueAt: day(116), recurrenceMonths: 36 }, { months: 32, jobs: [], now });
+    assert(moffat.record && moffat.dueAt < now && moffat.dueAt > day(-30), 'Helen Moffat\'s refill reminder, as the demo seeds it, has just fallen due');
+    const harrington = SR.plan({ id: 'h', status: 'completed', serviceId: 'termite-renewal', inspectionEndedAt: day(-354), nextDueAt: day(11), recurrenceMonths: 12 }, { months: 12, jobs: [], now });
+    assertEqual(harrington.skip, 'same-visit', 'Paul Harrington\'s yearly visit is already due: no second reminder');
+  });
+
+  // ---------- PPE from the service (v210, report.js applyServicePpe) ----------
+  test('PPE (v210): a general pest report starts with its service\'s PPE ticked, to untick; a job made before services starts blank', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const restore = svcWithOrg(win, { services: null });
+    const made = [];
+    const openSection = (label) => {
+      const li = Array.from(doc.querySelectorAll('#report-section-list .report-section-item')).find((el) => el.textContent.includes(label));
+      assert(li, `section not found: ${label}`);
+      li.click();
+    };
+    try {
+      const flea = win.Services.get('flea-treatment');
+      assert(flea.ppe.length >= 2, 'the flea treatment names its PPE');
+      const job = await win.DB.addJob({ name: 'PPE Flea Job', jobType: 'pest_treatment', preferredDocumentType: 'general_pest', serviceId: 'flea-treatment', serviceName: 'Flea Treatment' });
+      made.push(job.id);
+      // Start puts the start time in the report, which makes it: nothing else is tapped.
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'inspectionTime', '09:00');
+      const r = await win.DB.getReport(job.id);
+      assertEqual(r.documentType, 'general_pest');
+      assertEqual((r.sections.safety.ppeUsed || []).join('|'), flea.ppe.join('|'), 'the service\'s PPE is ticked');
+      const entry = (r.auditLog || []).find((e) => e.event === 'auto-filled' && e.fieldId === 'ppeUsed');
+      assert(entry, 'and the audit log says so');
+      assertEqual(`${entry.from}|${entry.basis}`, '(blank)|Service: Flea Treatment', 'from blank, because of the service');
+
+      await win.ReportUI.openReview(job.id);
+      await wait(250);
+      assert(!win.ReportUI.finishQuestions().some((q) => q.key === 'safety.ppeUsed'), 'the Finish step has no PPE screen left to tap through');
+      openSection('Risk Assessment');
+      await waitFor(() => finishTicked(doc, 'ppeUsed').length, 'the Safety section shows them');
+      assertEqual(finishTicked(doc, 'ppeUsed').join('|'), flea.ppe.join('|'), 'drawn ticked');
+      // v210 review: a line under it says why, with no tap.
+      const ppeRow = () => Array.from(doc.querySelectorAll('#view-report-section [data-field-row="ppeUsed"]')).find((r) => r.getClientRects().length);
+      const ppeNote = () => (ppeRow() ? ppeRow().querySelector('.field-from-note') : null);
+      assert(ppeNote() && ppeNote().textContent === 'Ticked from the Flea Treatment settings. Untick anything you did not wear.', `the row says where the ticks came from (${ppeNote() && ppeNote().textContent})`);
+      finishChip(doc, 'ppeUsed', flea.ppe[0]);
+      await waitFor(() => !ppeNote(), 'and the line goes once the technician changes it');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => !((await win.DB.getReport(job.id)).sections.safety.ppeUsed || []).includes(flea.ppe[0]), 'unticked and saved');
+      assertEqual((await win.DB.getReport(job.id)).sections.safety.ppeUsed.join('|'), flea.ppe.slice(1).join('|'), 'the rest kept');
+      win.hideAllAppViews();
+
+      const old = await win.DB.addJob({ name: 'PPE Old Job', jobType: 'pest_treatment' });
+      made.push(old.id);
+      await win.ReportUI.prefillFieldValue(old.id, 'clientDetails', 'inspectionTime', '09:00');
+      const o = await win.DB.getReport(old.id);
+      assertEqual(((o.sections.safety || {}).ppeUsed || []).length, 0, 'a job made before services starts blank, as it always did');
+      assert(!(o.auditLog || []).some((e) => e.fieldId === 'ppeUsed'), 'with nothing in the log');
+      const termite = await win.DB.addJob({ name: 'PPE Termite Job', jobType: 'termite', serviceId: 'termite-inspection' });
+      made.push(termite.id);
+      await win.ReportUI.prefillFieldValue(termite.id, 'clientDetails', 'inspectionTime', '09:00');
+      assert(!((await win.DB.getReport(termite.id)).sections.safety || {}).ppeUsed, 'PPE belongs to the general pest report only');
+    } finally {
+      restore();
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id);
+    }
+  });
+
+  // ---------- "Write the action plan" (v210, app.js writeActionPlan) ----------
+  test('Action plan (v210): a signed termite inspection has one button to start its action plan, with the client and property and no findings', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const restore = svcWithOrg(win, { services: null });
+    const realOpen = win.ReportUI.openReview;
+    const opened = [];
+    const jobs = [];
+    let clientId = null;
+    const btn = () => doc.getElementById('write-action-plan-btn');
+    const shown = () => !!btn() && !btn().classList.contains('hidden');
+    const address = '101 Plan Button Rd, Camden NSW 2570';
+    try {
+      const client = await win.DB.addClient({ name: 'Plan Button Client', phone: '0413 222 333', email: 'plan@example.com' });
+      clientId = client.id;
+      const insp = await win.DB.addJob({ name: 'Plan Button Client', address, clientId, jobType: 'termite', notes: 'Side gate; termites seen in the garage', clientPhone: '0400 000 000', commsOptOut: true });
+      jobs.push(insp.id);
+      const sections = fillRequired(win, win.REPORT_SCHEMA);
+      sections.clientDetails.inspectionDate = '2026-11-20';
+      sections.findings.liveTermitesFound = 'Yes';
+      sections.findings.liveTermitesLocation = 'SECRET-FINDING in the garage door frame';
+      await win.DB.saveReport({ jobId: insp.id, documentType: 'timber_pest_inspection', sections, finalizedAt: null });
+      await win.DB.updateJob(insp.id, { status: 'review' });
+      await win.showJobViewById(insp.id);
+      await wait(400);
+      assert(!shown(), 'not on an inspection still being written');
+
+      await win.DB.saveReport({ ...(await win.DB.getReport(insp.id)), finalizedAt: Date.now() - 3600000 });
+      await win.DB.updateJob(insp.id, { status: 'completed', inspectionEndedAt: Date.now() - 3600000 });
+      await win.refreshJobViewStatus(insp.id);
+      await waitFor(shown, 'on the signed inspection: one button');
+      assertEqual(btn().textContent, '📝 Write the action plan');
+      assert(btn().closest('.inspection-card'), 'beside the report');
+
+      win.ReportUI.openReview = function (id, d) { opened.push([id, d || '']); return realOpen.call(this, id, d); };
+      btn().click();
+      await waitFor(async () => (await win.DB.getJobs()).some((j) => j.planForJobId === insp.id), 'one tap makes the plan\'s job');
+      const plan = (await win.DB.getJobs()).find((j) => j.planForJobId === insp.id);
+      jobs.push(plan.id);
+      await waitFor(() => opened.some(([id]) => id === plan.id), 'and opens its report');
+      assertEqual(opened.find(([id]) => id === plan.id)[1], 'termite_action_plan', 'as an action plan');
+      assertEqual(`${plan.name}|${plan.address}|${plan.clientId}`, `Plan Button Client|${address}|${clientId}`, 'the client and the property');
+      assertEqual(plan.notes, '', 'v210 review: not the job notes, which can hold what someone saw');
+      assertEqual(plan.commsOptOut, true, 'v210 review: a client who asked for no messages is still asked for none');
+      // v210 review: the button says Open straight away, not after a reload.
+      await waitFor(() => btn() && btn().textContent === '📝 Open the action plan', 'the button already says Open');
+      assertEqual(`${plan.clientPhone}|${plan.clientEmail}`, '0413 222 333|plan@example.com', 'the client\'s current phone and email');
+      assertEqual(`${plan.jobType}|${plan.preferredDocumentType}|${plan.serviceId}|${plan.status}`, 'termite|termite_action_plan|termite-proposal|new', 'booked as the proposal service, not started');
+      assert(!JSON.stringify(plan).includes('SECRET-FINDING'), 'no finding rides on the job');
+      assert(!plan.nextDueAt && !plan.scheduledAt, 'and no date of its own');
+      win.hideAllAppViews();
+
+      await win.showJobViewById(insp.id);
+      await waitFor(() => shown() && btn().textContent === '📝 Open the action plan', 'the button now opens the plan');
+      opened.length = 0;
+      btn().click();
+      await waitFor(() => opened.length, 'it opens');
+      assertEqual(opened[0][0], plan.id, 'the plan already started');
+      assertEqual((await win.DB.getJobs()).filter((j) => j.preferredDocumentType === 'termite_action_plan' && j.address === address).length, 1, 'not a second one');
+      win.hideAllAppViews();
+
+      await win.showJobViewById(plan.id);
+      const back = () => doc.getElementById('plan-for-inspection-link');
+      await waitFor(back, 'the plan links back to its inspection');
+      assertEqual(back().textContent, 'Written for the termite inspection of 20 Nov 2026. Open that report ›');
+      assert(!shown(), 'and has no plan button of its own');
+      opened.length = 0;
+      back().click();
+      await waitFor(() => opened.length, 'the link opens');
+      assertEqual(opened[0][0], insp.id, 'the inspection report');
+      win.hideAllAppViews();
+
+      // A newer inspection at the address offers a plan of its own...
+      const newer = await win.DB.addJob({ name: 'Plan Button Client', address, clientId, jobType: 'termite' });
+      jobs.push(newer.id);
+      const s2 = fillRequired(win, win.REPORT_SCHEMA);
+      s2.clientDetails.inspectionDate = '2026-11-28';
+      await win.DB.saveReport({ jobId: newer.id, documentType: 'timber_pest_inspection', sections: s2, finalizedAt: Date.now() });
+      await win.DB.updateJob(newer.id, { status: 'completed' });
+      await win.showJobViewById(newer.id);
+      await waitFor(() => shown() && btn().textContent === '📝 Write the action plan', 'the newer inspection offers its own plan');
+      win.hideAllAppViews();
+      // ...while a plan written for the first one is filled from that one.
+      const linked = await win.DB.addJob({ name: 'Plan Button Client', address, clientId, jobType: 'termite', preferredDocumentType: 'termite_action_plan' });
+      jobs.push(linked.id);
+      await win.DB.updateJob(linked.id, { planForJobId: insp.id });
+      await win.ReportUI.prefillFieldValue(linked.id, 'clientDetails', 'inspectionTime', '09:00');
+      const carried = ((await win.DB.getReport(linked.id)).sections || {}).carried || {};
+      assertEqual(carried.fromJobId, insp.id, 'the plan follows the inspection it was written for, not the newest at the address');
+      const unlinked = await win.DB.addJob({ name: 'Plan Button Client', address, clientId, jobType: 'termite', preferredDocumentType: 'termite_action_plan' });
+      jobs.push(unlinked.id);
+      await win.ReportUI.prefillFieldValue(unlinked.id, 'clientDetails', 'inspectionTime', '09:00');
+      assertEqual((((await win.DB.getReport(unlinked.id)).sections || {}).carried || {}).fromJobId, newer.id, 'one started by hand follows the newest, as before');
+
+      const pest = await win.DB.addJob({ name: 'Plan Pest Job', address: '103 Plan Pest Rd, Camden', jobType: 'pest_treatment' });
+      jobs.push(pest.id);
+      await win.DB.saveReport({ jobId: pest.id, documentType: 'general_pest', sections: {}, finalizedAt: Date.now() });
+      await win.DB.updateJob(pest.id, { status: 'completed' });
+      await win.showJobViewById(pest.id);
+      await wait(300);
+      assert(!shown(), 'not on a general pest job');
+    } finally {
+      win.ReportUI.openReview = realOpen;
+      restore();
+      win.hideAllAppViews();
+      await atJobList(win, doc);
+      for (const id of jobs) await win.DB.deleteJob(id);
+      if (clientId) await win.DB.deleteClient(clientId);
+    }
+  });
+
+  // ---------- v209 leftovers (R2, R3) ----------
+  // ---------- v210 review fixes ----------
+  test('Retic refill (v210 review): a refill job starts its own page, not the station form, with its own title and next due date', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    const SR = win.ServiceReminders;
+    const schema = win.TERMITE_MONITORING_SCHEMA;
+    const restore = svcWithOrg(win, { services: null });
+    const made = [];
+    const ids = (systemType) => U.visibleSchema(schema, { sections: { systemServiced: { systemType } } }).map((s) => s.id);
+    try {
+      // The pages: the station pages for every system but retic, and before
+      // the question is answered; The Refill only for retic.
+      assert(!ids('').includes('reticRefill') && ids('').includes('stations') && ids('').includes('recommendations'), 'not answered yet: the station pages, as always');
+      assert(!ids('Termite baiting system').includes('reticRefill') && ids('Termite baiting system').includes('stations'), 'a baiting system: the station pages');
+      const retic = ids('Reticulation system');
+      assert(retic.includes('reticRefill'), 'a reticulation system: The Refill page');
+      for (const gone of ['stations', 'findings', 'recommendations']) assert(!retic.includes(gone), `and no ${gone} page (no stations to answer for)`);
+      for (const kept of ['clientDetails', 'systemServiced', 'terms', 'inspector', 'acknowledgement']) {
+        if (schema.some((s) => s.id === kept)) assert(retic.includes(kept), `${kept} stays`);
+      }
+      const refill = schema.find((s) => s.id === 'reticRefill');
+      const req = refill.fields.filter((f) => f.required).map((f) => f.id).join(',');
+      assertEqual(req, 'refillPointsDone,refillProducts,refillTotalMix,refillCondition,refillInterval,nextRefillDue', 'what a refill record needs');
+      assert(!refill.fields.find((f) => f.id === 'refillInterval').default, 'the refill interval is chosen, never assumed');
+      assert(refill.fields.every((f) => !f.aiFillable), 'nothing on it is guessed by the AI');
+      const gate = U.describeGate(schema.find((s) => s.id === 'systemServiced').fields.find((f) => f.id === 'systemType'), U.sectionsGatedBy(schema, 'systemServiced', 'systemType'));
+      assert(/takes away/.test(gate) && /The Refill/.test(gate), `the System question says what it changes: ${gate}`);
+      // The title.
+      const title = (systemType) => win.ReportUI.reportTitleFor('termite', { documentType: 'termite_monitoring', sections: { systemServiced: { systemType } } });
+      assertEqual(title('Reticulation system'), 'Reticulation System Service Record', 'named after the system');
+      assertEqual(title('Termite baiting system'), 'Termite Monitoring Station Report', 'the others keep their title');
+
+      // A job booked as the retic refill: the system is filled from the
+      // service (a description of the property, never a finding).
+      const job = await win.DB.addJob({ name: 'Refill Page Job', address: '91 Refill Page Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill' });
+      made.push(job.id);
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'inspectionTime', '09:00');
+      const r = await win.DB.getReport(job.id);
+      assertEqual(r.documentType, 'termite_monitoring');
+      assertEqual(r.sections.systemServiced.systemType, 'Reticulation system', 'the system is the one the job was booked for');
+      const entry = (r.auditLog || []).find((e) => e.event === 'auto-filled' && e.fieldId === 'systemType');
+      assert(entry && entry.basis === 'Service: Reticulation System Refill' && entry.from === '(blank)', 'and the audit log says why');
+      assert(!r.sections.reticRefill || !r.sections.reticRefill.refillInterval, 'no refill interval is assumed');
+      for (const finding of ['activityFound', 'colonyStatus', 'warrantyStatus']) {
+        assert(!Object.values(r.sections).some((sec) => sec && sec[finding] && finding !== 'warrantyStatus'), `${finding} is not filled`);
+      }
+      // A monitoring visit is not touched.
+      const mon = await win.DB.addJob({ name: 'Station Page Job', address: '93 Station Page Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'monitoring-inspection', serviceName: 'Monitoring Station Inspection' });
+      made.push(mon.id);
+      await win.ReportUI.prefillFieldValue(mon.id, 'clientDetails', 'inspectionTime', '09:00');
+      assert(!((await win.DB.getReport(mon.id)).sections.systemServiced || {}).systemType, 'a monitoring visit leaves the system for the technician');
+
+      // Signed: the next due date comes from The Refill, not the station page.
+      const sections = fillRequired(win, schema);
+      sections.clientDetails.inspectionDate = '2026-01-15';
+      sections.systemServiced.systemType = 'Reticulation system';
+      sections.reticRefill = {
+        refillPointsDone: '12 of 12',
+        refillProducts: [{ id: 'p1', productName: 'X', areaApplied: ['External'], concentrateUsed: '100 mL', totalMixApplied: '120 L' }],
+        refillTotalMix: '120',
+        refillCondition: 'Every fill point took product',
+        refillInterval: '36 months',
+        nextRefillDue: '2029-01-15',
+      };
+      sections.recommendations.nextServiceDue = '2026-04-15';
+      const signJob = await win.DB.addJob({ name: 'Refill Sign Job', address: '95 Refill Sign Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill' });
+      made.push(signJob.id);
+      await win.DB.saveReport({ jobId: signJob.id, documentType: 'termite_monitoring', sections, finalizedAt: null });
+      await signThroughScreen(win, doc, signJob.id);
+      const after = await win.DB.getJob(signJob.id);
+      assertEqual(srIso(after.nextDueAt), '2029-01-15', 'due again on the refill date the record gives, not the 3-monthly station date');
+      assertEqual(after.reinspectionIntervalMonths, 36, 'every 36 months');
+      const rec = SR.recordOf(after);
+      assert(rec && srIso(rec.dueAt) === '2028-09-15', 'and its client reminder is 32 months after the refill');
+    } finally {
+      restore();
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id);
+    }
+  });
+
+  test('Retic refill (v210 review): the next visit of a refill on a short cycle is the plain visit; the reminder still comes at 32 months; booking from it books the refill', async () => {
+    const win = frame.contentWindow;
+    const SR = win.ServiceReminders;
+    const DBx = win.DB;
+    const restore = svcWithOrg(win, { services: null });
+    const made = [];
+    try {
+      const retic = { jobType: 'termite', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill', preferredDocumentType: 'termite_monitoring' };
+      assertEqual(DBx.nextVisitService(retic, 'termite_monitoring', 3).serviceId, 'monitoring-inspection', 'a 3-monthly check after a refill is a monitoring visit, not another refill');
+      assertEqual(DBx.nextVisitService(retic, 'termite_monitoring', 36).serviceId, 'retic-refill', 'on a 3-yearly cycle it is the next refill');
+      assertEqual(DBx.nextVisitService(retic, 'termite_monitoring', 0).serviceId, 'retic-refill', 'with no cycle known, the same service as before');
+      assertEqual(DBx.nextVisitService({ jobType: 'pest_treatment', serviceId: 'general-pest-spray' }, 'general_pest', 3).serviceId, 'general-pest-spray', 'a service with no reminder is unchanged');
+      const day = 86400000;
+      assertEqual(DBx.visitCycleMonths({ recurrenceMonths: 36 }), 36, 'the plan first');
+      assertEqual(DBx.visitCycleMonths({ reinspectionIntervalMonths: 12 }), 12, 'then the report\'s interval');
+      assertEqual(DBx.visitCycleMonths({ inspectionEndedAt: 1000, nextDueAt: 1000 + 91 * day }), 3, 'then the gap to the due date');
+
+      // The reminder is not lost behind a 3-monthly date (code review #1).
+      const now = new Date(2028, 8, 20, 12).getTime();
+      const done = (id, more) => ({ id, name: `Client ${id}`, status: 'completed', serviceId: 'retic-refill', jobType: 'termite', address: `${id} Cycle St`, createdAt: now - 1000 * day, inspectionEndedAt: now - 980 * day, followUp: { serviceReminder: srRecord(now - 5 * day) }, ...(more || {}) });
+      const jobs = [
+        done('unbooked', { nextDueAt: now - 900 * day }),
+        done('booked'),
+        { id: 'booked-next', name: 'Next check', status: 'new', serviceId: 'monitoring-inspection', jobType: 'termite', address: 'booked Cycle St', recurringFromId: 'booked', createdAt: now - 970 * day, scheduledAt: now - 890 * day },
+        done('same-svc-early'),
+        { id: 'early-next', name: 'Early', status: 'new', serviceId: 'retic-refill', jobType: 'termite', address: 'same-svc-early Cycle St', createdAt: now - 970 * day, scheduledAt: now - 890 * day },
+        done('same-svc-near'),
+        { id: 'near-next', name: 'Near', status: 'new', serviceId: 'retic-refill', jobType: 'termite', address: 'same-svc-near Cycle St', createdAt: now - 20 * day, scheduledAt: now + 10 * day },
+      ];
+      const items = SR.items(jobs, [], now).map((i) => i.job.id).sort().join(',');
+      assertEqual(items, 'booked,same-svc-early,unbooked', 'shown even when a 3-monthly station date has been and gone, or a check 3 months in was booked; gone once the refill itself is booked near its time');
+
+      // Booking from the reminder books the refill, for its length.
+      const prev = await DBx.addJob({ name: 'Book Refill Job', address: '97 Book Refill Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill' });
+      made.push(prev.id);
+      await DBx.updateJob(prev.id, { status: 'completed', nextDueAt: Date.now() + 90 * day, inspectionEndedAt: Date.now() - 90 * day, commsOptOut: true });
+      const plainNext = await DBx.raiseNextVisit(prev.id, { scheduledAt: Date.now() + 60 * day });
+      made.push(plainNext.id);
+      assertEqual(plainNext.serviceId, 'monitoring-inspection', 'without asking, a visit on a 6-monthly cycle is the plain monitoring visit');
+      assertEqual(plainNext.commsOptOut, true, 'and a client who asked for no messages is still asked for none');
+      const next = await DBx.raiseNextVisit(prev.id, { scheduledAt: Date.now() + 30 * day, serviceId: 'retic-refill' });
+      made.push(next.id);
+      assertEqual(`${next.serviceId}|${next.scheduledDurationMins}`, 'retic-refill|90', 'asked for the refill: the refill, booked for its usual length');
+      assertEqual(next.commsOptOut, true, 'still no messages');
+      // Offboarding mutes, and bringing back unmutes: that is not carried.
+      await DBx.updateJob(prev.id, { followUp: { mutedByOffboard: true } });
+      assertEqual(DBx.carriesOptOut(await DBx.getJob(prev.id)), false, 'a client muted only by offboarding is left to "bring back"');
+    } finally {
+      restore();
+      for (const id of made) await win.DB.deleteJob(id);
+    }
+  });
+
+  test('Agreement (v210 review): Start asks for the inspection agreement only on a job booked as an inspection', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const modalOpen = () => !doc.getElementById('inspection-modal').classList.contains('hidden');
+    const restore = svcWithOrg(win, { services: null });
+    const realConfirm = win.confirm;
+    win.AGREEMENT_PROMPT_IN_TEST = true;
+    try {
+      for (const [svc, doc2] of [['termite-proposal', 'termite_action_plan'], ['retic-refill', 'termite_monitoring'], ['termite-installation', 'termite_certificate']]) {
+        const s = win.Services.get(svc);
+        if (!s) continue;
+        const job = await win.DB.addJob({ name: `Agree ${svc}`, jobType: 'termite', address: `3 Agree ${svc} St`, preferredDocumentType: s.documentType || doc2, serviceId: s.id, serviceName: s.name });
+        const asked = [];
+        win.confirm = (m) => { asked.push(m); return false; };
+        try {
+          await win.showJobViewById(job.id);
+          await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the job');
+          assertEqual(doc.getElementById('start-inspection-btn').textContent, '▶ Start the job', `${s.name}: not "Start inspection"`);
+          assert(doc.getElementById('job-subtitle').textContent.startsWith(`${s.name} · `), `the job screen names the service: ${doc.getElementById('job-subtitle').textContent}`);
+          doc.getElementById('start-inspection-btn').click();
+          await waitFor(() => modalOpen() || !doc.getElementById('view-report').classList.contains('hidden') || !doc.getElementById('view-report-section').classList.contains('hidden'), `${s.name}: it starts`, 8000);
+          assert(!asked.some((m) => /agreement/i.test(m)), `${s.name}: no inspection agreement question (${asked.join(' / ').slice(0, 80)})`);
+        } finally {
+          win.confirm = realConfirm;
+          if (modalOpen()) await closeInspection(win, doc, job);
+          else { win.hideAllAppViews(); await win.DB.deleteJob(job.id).catch(() => {}); }
+        }
+      }
+      const insp = await win.DB.addJob({ name: 'Agree Inspection', jobType: 'termite', address: '5 Agree St', serviceId: 'termite-inspection', serviceName: 'Termite Inspection' });
+      try {
+        await win.showJobViewById(insp.id);
+        await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the inspection');
+        assertEqual(doc.getElementById('start-inspection-btn').textContent, '▶ Start inspection', 'an inspection says Start inspection');
+        const answer = expectQuestion(win, doc, 'Start anyway', false);
+        doc.getElementById('start-inspection-btn').click();
+        await answer();
+        await waitFor(modalOpen, 'an inspection is still asked, and Start anyway goes on');
+        await closeInspection(win, doc, insp);
+      } catch (e) {
+        win.hideAllAppViews();
+        await win.DB.deleteJob(insp.id).catch(() => {});
+        throw e;
+      }
+      const pest = await win.DB.addJob({ name: 'Agree Pest', jobType: 'pest_treatment', address: '7 Agree St' });
+      await win.showJobViewById(pest.id);
+      await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the spray');
+      assertEqual(doc.getElementById('start-inspection-btn').textContent, '▶ Start treatment', 'a spray says Start treatment');
+      win.hideAllAppViews();
+      await win.DB.deleteJob(pest.id);
+    } finally {
+      win.AGREEMENT_PROMPT_IN_TEST = false;
+      win.confirm = realConfirm;
+      restore();
+    }
+  });
+
+  test('Service reminders (v210 review): an opted-out client is never texted; "Asked us to stop messages" closes it; Book books the service; Not yet leaves it unsent', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.ServiceReminders;
+    const restore = srBusiness(win, '02 4655 0000');
+    const realConfirm = win.confirm;
+    const realRebook = win.rebookJob;
+    const openedBefore = SR.opened.length;
+    const card = (id) => doc.querySelector(`#followups-list .followup-service[data-job-id="${id}"]`);
+    const out = await srFinishedJob(win, { name: 'Optout Probe', address: '101 Optout Rd, Camden', dueAt: Date.now() - 3 * SR_DAY });
+    await win.DB.updateJob(out.id, { commsOptOut: true, clientPhone: '0412 777 888' });
+    const stop = await srFinishedJob(win, { name: 'Stop Probe', address: '103 Stop Rd, Camden', dueAt: Date.now() - 4 * SR_DAY });
+    await win.DB.updateJob(stop.id, { clientPhone: '0412 777 999' });
+    const notYet = await srFinishedJob(win, { name: 'NotYet Probe', address: '105 NotYet Rd, Camden', dueAt: Date.now() - 5 * SR_DAY });
+    await win.DB.updateJob(notYet.id, { clientPhone: '0412 777 666' });
+    const booker = await srFinishedJob(win, { name: 'Booker Probe', address: '107 Booker Rd, Camden', dueAt: Date.now() - 6 * SR_DAY });
+    const made = [out.id, stop.id, notYet.id, booker.id];
+    try {
+      await win.FollowUpsUI.open('overdue');
+      await waitFor(() => card(out.id) && card(stop.id) && card(notYet.id), 'the reminders are listed');
+      // Opted out: said, and no Text or Email button.
+      assert(/Asked not to get messages/.test(card(out.id).textContent), 'an opted-out client is said on the card');
+      assert(!card(out.id).querySelector('[data-action="svc-reminder-send"]') && !card(out.id).querySelector('[data-action="svc-reminder-copy"]'), 'with no Text, Email or Copy words');
+      assert(!card(out.id).querySelector('.followup-message'), 'nor the words that would be sent');
+      assert(/^call to book \(due .+\)$/.test(card(out.id).querySelector('.followup-when').textContent),
+        `nor "reminder to send": there is nothing to send, only a call (${card(out.id).querySelector('.followup-when').textContent})`);
+      assert(/^reminder to send \(due .+\)$/.test(card(stop.id).querySelector('.followup-when').textContent), 'a client who can be texted still has a reminder to send');
+      // And refused if asked anyway.
+      win.confirm = () => true;
+      assertEqual(await SR.sendFromItem(out.id, 'text'), false, 'sending to them is refused');
+      assertEqual(SR.opened.length, openedBefore, 'nothing opened');
+      win.confirm = realConfirm;
+
+      // Copy words: the exact words, ready to paste.
+      const words = SR.message(await win.DB.getJob(notYet.id)).text;
+      card(notYet.id).querySelector('[data-action="svc-reminder-copy"]').click();
+      await waitFor(() => SR.opened.length === openedBefore + 1, 'copied');
+      assertEqual(SR.opened[SR.opened.length - 1], `copy:${words}`, 'the exact words');
+
+      // "Did you send it?" Not yet: not marked sent.
+      const asks = [];
+      win.confirm = (m) => { asks.push(m); return asks.length === 1; };
+      card(notYet.id).querySelector('[data-action="svc-reminder-send"]').click();
+      await waitFor(() => asks.length === 2, 'asked whether it went');
+      win.confirm = realConfirm;
+      await wait(150);
+      assert(!SR.recordOf(await win.DB.getJob(notYet.id)).sentAt, 'Not yet: it is not marked as sent');
+      await waitFor(() => card(notYet.id), 'and it stays in Overdue');
+
+      // Log a call: "Asked us to stop messages".
+      card(stop.id).querySelector('[data-action="followup-log"]').click();
+      await waitFor(() => card(stop.id).querySelector('[data-action="stop_messages"]'), 'the call outcomes include stop messages');
+      card(stop.id).querySelector('[data-action="stop_messages"]').click();
+      await waitFor(async () => (await win.DB.getJob(stop.id)).commsOptOut === true, 'messages turned off');
+      const closed = SR.recordOf(await win.DB.getJob(stop.id));
+      assert(closed.removedAt && closed.removedReason === 'asked to stop', `the reminder is closed (${closed.removedReason})`);
+      await waitFor(() => !card(stop.id), 'and off the list');
+
+      // Book: books the service the reminder is about.
+      let askedFor = null;
+      win.rebookJob = async (id, opts) => { askedFor = { id, opts }; return { id: 'pretend-next' }; };
+      card(booker.id).querySelector('[data-action="followup-book"]').click();
+      await waitFor(() => askedFor, 'Book asks for a time');
+      assertEqual(`${askedFor.id}|${askedFor.opts && askedFor.opts.serviceId}`, `${booker.id}|retic-refill`, 'for the refill the reminder was about');
+      await waitFor(async () => SR.recordOf(await win.DB.getJob(booker.id)).removedReason === 'booked', 'and booking ends the reminder');
+    } finally {
+      win.confirm = realConfirm;
+      win.rebookJob = realRebook;
+      restore();
+      await win.FollowUpsUI.open('overdue');
+      await atJobList(win, doc);
+      for (const id of made) await win.DB.deleteJob(id);
+    }
+  });
+
+  test('Service reminders (v210 review): the owner\'s device sets a reminder a job finished elsewhere missed, once, only for work signed since reminders came in', async () => {
+    const win = frame.contentWindow;
+    const SR = win.ServiceReminders;
+    const restore = svcWithOrg(win, { services: null });
+    const made = [];
+    let restoreJobs = () => {};
+    try {
+      const after = SR.CATCH_UP_FROM + 2 * SR_DAY;
+      const mk = async (name, ended, finalized) => {
+        const j = await win.DB.addJob({ name, address: `${name} Rd, Camden`, jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill', serviceName: 'Reticulation System Refill' });
+        made.push(j.id);
+        await win.DB.saveReport({ jobId: j.id, documentType: 'termite_monitoring', sections: { clientDetails: { inspectionDate: srIso(ended) } }, finalizedAt: finalized });
+        await win.DB.updateJob(j.id, { status: 'completed', inspectionEndedAt: ended });
+        return j.id;
+      };
+      const fresh = await mk('Catch Fresh', after, after);
+      const old = await mk('Catch Old', SR.CATCH_UP_FROM - 30 * SR_DAY, SR.CATCH_UP_FROM - 30 * SR_DAY);
+      const unsigned = await mk('Catch Unsigned', after, null);
+      // Only this test's jobs: catch-up looks at every job on the device.
+      const realGetJobs = win.DB.getJobs;
+      win.DB.getJobs = async (...args) => (await realGetJobs.apply(win.DB, args)).filter((j) => made.includes(j.id));
+      restoreJobs = () => { win.DB.getJobs = realGetJobs; };
+      const set = await SR.catchUp();
+      assert(set.includes(fresh), 'a finished, signed job with no reminder gets one');
+      assert(!set.includes(old) && !SR.recordOf(await win.DB.getJob(old)), 'not work signed before reminders came in');
+      assert(!set.includes(unsigned), 'not a job whose report is not signed');
+      assertEqual(srIso(SR.recordOf(await win.DB.getJob(fresh)).dueAt), srIso(SR.addMonthsKeepingDay(after, 32)), '32 months after the visit');
+      const again = await SR.catchUp();
+      assert(!again.includes(fresh), 'and never twice');
+      await win.DB.updateJob(fresh, { followUp: {} });
+      await asTechnician(win, 'tech@example.com', async () => {
+        assertEqual((await SR.catchUp()).length, 0, 'a technician\'s phone leaves it to the owner\'s');
+      });
+      assert(!SR.recordOf(await win.DB.getJob(fresh)), 'nothing set from a technician\'s phone');
+    } finally {
+      restoreJobs();
+      restore();
+      for (const id of made) await win.DB.deleteJob(id);
+    }
+  });
+
+  test('Services (v210 review): two screens saving the list keep both changes; nothing is dropped', async () => {
+    const win = frame.contentWindow;
+    const S = win.Services;
+    const base = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }];
+    const mine = [{ id: 'b', name: 'B' }, { id: 'a', name: 'A renamed' }, { id: 'c', name: 'C' }, { id: 'm', name: 'Mine new' }];
+    const theirs = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B', hidden: true }, { id: 'c', name: 'C' }, { id: 't', name: 'Theirs new' }];
+    const merged = S.mergeLists(base, mine, theirs);
+    assertEqual(merged.map((x) => x.id).join(','), 'b,a,c,m,t', 'this screen\'s order, both additions');
+    assertEqual(merged.find((x) => x.id === 'a').name, 'A renamed', 'my change kept');
+    assertEqual(merged.find((x) => x.id === 'b').hidden, true, 'their change to one I did not touch kept');
+    assertEqual(S.mergeLists(base, [{ id: 'a', name: 'A' }], theirs).map((x) => x.id).join(','), 'a,b,c,t', 'an id is never dropped');
+
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const startList = S.STARTING.map((x) => ({ ...x }));
+    const profile = { servicesSupported: true, services: startList };
+    let saved = null;
+    try {
+      win.Org.get = () => ({ ...real.get(), ...profile });
+      win.Org.save = async (c) => { saved = c; Object.assign(profile, c); return { ...profile }; };
+      const startedFrom = S.all();
+      // Meanwhile the phone hides Rodent Treatment and adds Spider Treatment.
+      const phone = startedFrom.map((x) => (x.id === 'rodent-treatment' ? { ...x, hidden: true } : x)).concat([{ ...startedFrom[0], id: 'svc-phone-spider', name: 'Spider Treatment' }]);
+      win.Org.refresh = async () => { profile.services = phone; return { ...profile }; };
+      // The PC renames General Pest Spray and saves.
+      const pc = startedFrom.map((x) => (x.id === 'general-pest-spray' ? { ...x, name: 'General Pest Spray (house)' } : x));
+      await S.save(pc, startedFrom);
+      const list = saved.services;
+      assertEqual(list.find((x) => x.id === 'general-pest-spray').name, 'General Pest Spray (house)', 'the PC\'s rename');
+      assertEqual(list.find((x) => x.id === 'rodent-treatment').hidden, true, 'the phone\'s hide is not undone');
+      assert(list.some((x) => x.id === 'svc-phone-spider'), 'the phone\'s new service is not dropped');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      await S.refreshPrices();
+    }
+  });
+
+  test('Services (v210 review): New Job shows every service on a PC; Jobs finds a job by its service; the diary books a service for its usual length unless a length is picked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Services;
+    const restore = svcWithOrg(win, { services: null });
+    const realMatch = win.matchMedia;
+    const made = [];
+    try {
+      // A PC: all fourteen, no More.
+      win.matchMedia = (q) => ({ matches: /min-width: 1024px/.test(q), addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+      const box = doc.createElement('div');
+      doc.body.appendChild(box);
+      S.renderPicker(box);
+      assertEqual(box.querySelectorAll('.svc-chip').length, 14, 'every service');
+      assertEqual(box.querySelectorAll('.svc-chip.hidden').length, 0, 'none behind More');
+      assert(!box.querySelector('#job-services-more'), 'and no More button');
+      win.matchMedia = realMatch;
+      S.renderPicker(box);
+      assertEqual(box.querySelectorAll('.svc-chip:not(.hidden)').length, 5, 'a phone keeps five');
+      assert(box.querySelector('#job-services-more'), 'and More');
+      box.remove();
+
+      // Jobs: search by the service.
+      const flea = await win.DB.addJob({ name: 'Search Svc Mia', address: '1 Search Svc St', jobType: 'pest_treatment', serviceId: 'flea-treatment', serviceName: 'Flea Treatment' });
+      made.push(flea.id);
+      assert(/service/.test(doc.getElementById('job-search-input').placeholder), `the box says it searches services (${doc.getElementById('job-search-input').placeholder})`);
+      win.localStorage.setItem('scope-home-tab', 'all');
+      win.showJobListView();
+      const input = doc.getElementById('job-search-input');
+      input.value = 'flea';
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+      await waitFor(() => Array.from(doc.querySelectorAll('.job-item-name')).some((e) => e.textContent === 'Search Svc Mia'), 'a search for "flea" finds the Flea Treatment job');
+      input.value = '';
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+
+      // The diary: "Each job's usual length" first; a length picked is the length booked.
+      const sel = doc.getElementById('slot-picker-duration');
+      assertEqual(sel.options[0].value, 'usual', 'the box starts at each job\'s usual length');
+      assert(/usual length/.test(sel.options[0].textContent), 'and says so');
+      const sched = await (await fetch('../scheduler.js', { cache: 'reload' })).text();
+      assert(sched.includes("pickerDuration.value = 'usual';"), 'each time the picker opens');
+      assert(/const mins = pickerDuration\.value === 'usual'\s*\? \(\(service && service\.lengthMins\) \|\| 60\)\s*: \(parseInt\(pickerDuration\.value, 10\) \|\| 60\);/.test(sched), 'usual: the service\'s length (an hour for an old job); any picked length, 1 hour included, is what is booked');
+      assert(!sched.includes('pickerDurationTouched'), 'no more guessing whether 1 hour was meant');
+      assert(sched.includes("'no time between them'") && sched.includes("'the two bookings overlap'"), 'never "only 0 min between them"');
+      // The month: a dot per job in its service's colour.
+      assert(sched.includes("d.className = 'svc-dot cal-svc-dot';"), 'the month marks each job with its service colour');
+      const desk = await (await fetch('../desk.js', { cache: 'reload' })).text();
+      assert(desk.includes('meta = [service, row.job.address, window.Today.dateLine(row.job)].filter(Boolean).join'), 'the PC search shows the service on each job line');
+    } finally {
+      win.matchMedia = realMatch;
+      restore();
+      for (const id of made) await win.DB.deleteJob(id);
+    }
+  });
+
+  test('Looks (v210 review): swatches are full taps, the picked chip keeps its dot, Follow-ups chips stay on one row, the diary colour is wide enough to see', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const probe = (cls, parentCls) => {
+      const parent = doc.createElement('div');
+      if (parentCls) parent.className = parentCls;
+      const n = doc.createElement(cls.startsWith('button') ? 'button' : 'span');
+      n.className = cls.replace(/^button\./, '');
+      parent.appendChild(n);
+      doc.body.appendChild(parent);
+      return { n, parent, done: () => parent.remove() };
+    };
+    const sw = probe('button.svc-swatch');
+    const cs = win.getComputedStyle(sw.n);
+    assertEqual(`${cs.width}|${cs.height}`, '44px|44px', 'a colour swatch is a 44px tap');
+    sw.done();
+    const tabs = doc.createElement('div');
+    tabs.className = 'followups-tabs';
+    doc.body.appendChild(tabs);
+    assertEqual(win.getComputedStyle(tabs).flexWrap, 'nowrap', 'the Follow-ups chips stay on one row');
+    assertEqual(win.getComputedStyle(tabs).overflowX, 'auto', 'and scroll sideways');
+    tabs.remove();
+    const slot = doc.createElement('button');
+    slot.className = 'slot-job svc-striped';
+    slot.style.setProperty('--svc', 'rgb(21, 128, 61)');
+    doc.body.appendChild(slot);
+    assertEqual(win.getComputedStyle(slot).borderLeftWidth, '6px', 'a 6px stripe in the diary');
+    assert(win.getComputedStyle(slot).backgroundColor !== win.getComputedStyle(doc.querySelector('.card') || doc.body).backgroundColor, 'with a faint wash of the colour');
+    slot.remove();
+    const chip = doc.createElement('button');
+    chip.className = 'job-type-chip svc-chip active';
+    const dot = doc.createElement('span');
+    dot.className = 'svc-dot';
+    chip.appendChild(dot);
+    doc.body.appendChild(chip);
+    assert(/255, 255, 255/.test(win.getComputedStyle(dot).boxShadow), `the picked chip\'s dot has a white ring (${win.getComputedStyle(dot).boxShadow})`);
+    chip.remove();
+    const plan = await (await fetch('../app.js', { cache: 'reload' })).text();
+    assert(plan.includes("n === 12 ? 'Every year' : n === 36 ? 'Every 3 years'"), 'plan choices have no brackets');
+  });
+
+  test('Reports (v210 review): a product row that is missing something is named by its row, once', async () => {
+    const report = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(report.includes("if (er.kind === 'rowIncomplete' && er.message) return String(er.message).split('. ')[0]"), 'a row names itself and what is missing');
+    assert(report.includes('const names = [...new Set(errors.map('), 'and the same words are never said twice');
+    assert(report.includes('const said = names.length > 1'), 'one name left reads as one sentence');
+    const notice = await (await fetch('../booking-notice.js', { cache: 'reload' })).text();
+    assert(notice.includes("'Nothing sent. Add the client’s email, then tap “Send booking details” on the job.'"), 'with no email, the toast says to add it first');
+  });
+
+  test('Migration 059 (v210 review): a list inside a list is refused, and the cap is 256 KB, matching the app', async () => {
+    const sql = await (await fetch('../supabase-migration-059-services.sql', { cache: 'reload' })).text();
+    assert(sql.includes("and not jsonb_path_exists(services, 'strict $[*] ? (@.type() != \"object\")')"), 'a strict test, which a nested list cannot slip past');
+    assert(sql.includes('octet_length(services::text) <= 262144'), 'the cap is 256 KB');
+    assert(!/<= 65536/.test(sql), 'not 64 KB');
+  });
+
+  test('Square (v210, v209 check R2): a cancelled copy with something wrong is said in the warning colour, not grey', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SC = win.SquareCopy;
+    const base = { id: 'r2', number: 'INV-2026-0701', status: 'sent', squareInvoiceId: 'S', squareStatus: 'CANCELED' };
+    assertEqual(SC.describe({ ...base }, { on: true }).tone, '', 'cancelled with nothing wrong: plain');
+    const wrong = SC.describe({ ...base, squareError: 'Square would not take the changed invoice.' }, { on: true });
+    assertEqual(wrong.tone, 'warn', 'cancelled because something went wrong: a warning');
+    assertEqual(wrong.text, 'In Square: cancelled. Square would not take the changed invoice.', 'saying what');
+    await withSquareApp(win, { on: false }, async () => {
+      const inv = await squareInvoice(win, 'Square R2 Job');
+      await win.DB.putInvoiceRaw({ ...(await win.DB.getInvoice(inv.id)), status: 'sent', squareInvoiceId: 'SQ-R2', squareStatus: 'CANCELED', squareError: 'Square would not take the changed invoice.' });
+      try {
+        await win.InvoiceUI.openById(inv.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+        const rowEl = () => doc.getElementById('invoice-square-row');
+        await waitFor(() => rowEl() && !rowEl().classList.contains('hidden'), 'with its Square line');
+        const colour = () => win.getComputedStyle(doc.getElementById('invoice-square-text')).color;
+        const danger = svcColour(win, 'var(--danger, #c0392b)');
+        assert(rowEl().classList.contains('invoice-square-warn'), 'marked as a warning');
+        assertEqual(colour(), danger, 'drawn in the warning colour');
+        await win.DB.putInvoiceRaw({ ...(await win.DB.getInvoice(inv.id)), squareError: null });
+        doc.dispatchEvent(new win.CustomEvent('scope-square-changed', { detail: { id: inv.id } }));
+        await waitFor(() => !rowEl().classList.contains('invoice-square-warn'), 'nothing wrong any more: not a warning');
+        assert(colour() !== danger, 'and not in the warning colour');
+      } finally {
+        await atJobList(win, doc);
+      }
+    });
+  });
+
+  test('Xero (v210, v209 check R3): a technician is told plainly why an invoice cannot go to Xero yet', () => {
+    const W = frame.contentWindow.InvoiceUI.xeroPushWords;
+    assert(typeof W === 'function', 'the words are shared');
+    const refused = W({ result: 'refused' });
+    assert(/would not take this invoice from your login/.test(refused) && /Ask the office to check that job\./.test(refused), `refused by the server: says so, and what to do (${refused})`);
+    assertEqual(W({ result: 'skipped' }), refused, 'refused before: the same');
+    assertEqual(W({ result: 'error', jobNotThere: true }), "This invoice's job has not reached Scope's cloud yet, so the invoice cannot go to Xero. Try again in a minute.", 'its job is not up yet');
+    assertEqual(W({ result: 'waiting' }), 'This invoice gets its number once you are online. Try again when you have signal.', 'no number yet');
+    const offline = "This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.";
+    assertEqual(W({ result: 'offline' }), offline, 'no signal: as before');
+    assertEqual(W({ result: 'error' }), offline, 'any other failure: as before');
+    for (const r of ['refused', 'skipped', 'waiting', 'offline']) assert(!/RLS|42501|row-level|policy/i.test(W({ result: r })), `${r}: plain words, no database talk`);
+  });
+
   // ---------- Partner business (partners-ui.js, migration 052, v197) ----------
   // Stage 1 of the shared pool: two businesses pair only when both owners
   // agree. The code is the one secret, so the app and the database must read
@@ -24869,6 +27046,13 @@
       // The first test of a full run is what loads the app; a part run has to.
       if (only) await reloadFrame();
       for (const t of chosen) {
+        // v210 review (code nit 11): New Job remembers the last service
+        // picked for the whole run. Each test starts on a phone that has
+        // picked nothing, so one test's booking never decides another's chip.
+        try {
+          const W = frame.contentWindow;
+          if (W && W.Services && typeof W.Services.rememberPick === 'function') W.Services.rememberPick('');
+        } catch (e) { /* the app is not loaded yet: nothing remembered */ }
         try {
           await t.fn();
           results.push({ name: t.name, pass: true });

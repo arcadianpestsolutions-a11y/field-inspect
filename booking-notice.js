@@ -147,7 +147,11 @@
       if (typeof openJob === 'function') await openJob(job.id);
       const editBtn = document.getElementById('job-details-edit-btn');
       if (editBtn) editBtn.click();
-      say('Nothing sent. Fix the details, then tap “Send booking details” on the job.');
+      // v210 review (seen along the way): with no email on the job the
+      // button reads "Add the email", so the toast names that one.
+      say(hasEmail(job)
+        ? 'Nothing sent. Fix the details, then tap “Send booking details” on the job.'
+        : 'Nothing sent. Add the client’s email, then tap “Send booking details” on the job.');
     } else {
       say('Nothing sent to the client. The job will keep reminding you until it is.');
     }

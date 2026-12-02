@@ -90,7 +90,7 @@
 
   <main class="content">
     <div class="joblist-toolbar">
-      <input id="job-search-input" type="search" class="job-search-input" placeholder="Search jobs by name or address…" autocomplete="off" />
+      <input id="job-search-input" type="search" class="job-search-input" placeholder="Search by name, address or service…" autocomplete="off" />
       <div id="job-status-filters" class="status-filter-row">
         <button class="status-filter-chip active" data-status="all">All</button>
         <button class="status-filter-chip" data-status="new">New</button>
@@ -890,8 +890,9 @@
     <h2 id="slot-picker-title">Book this slot</h2>
     <label class="field-label" for="slot-picker-duration">How long?</label>
     <select id="slot-picker-duration">
+      <option value="usual" selected>Each job's usual length</option>
       <option value="30">30 minutes</option>
-      <option value="60" selected>1 hour</option>
+      <option value="60">1 hour</option>
       <option value="90">1.5 hours</option>
       <option value="120">2 hours</option>
       <option value="180">3 hours</option>
@@ -1052,6 +1053,10 @@
 <script src="sync-merge.js"></script>
 <script src="sync.js"></script>
 <script src="org.js"></script>
+<!-- The business's services list (v210): New Job, the diary, the lists. -->
+<script src="services.js"></script>
+<!-- The client reminder a service asks for (v210): Follow-ups, never sent by itself. -->
+<script src="service-reminders.js"></script>
 <script src="unavailability.js"></script>
 <script src="tech-alert.js"></script>
 <script src="parts.js"></script>

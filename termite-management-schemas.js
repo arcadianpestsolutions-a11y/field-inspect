@@ -573,10 +573,46 @@
         { id: 'lastServiceDate', label: 'Date of previous visit', type: 'date' },
       ],
     },
+    // v210 review: a reticulation system has no stations. Its visit is a
+    // refill, and the station pages (records, activity in a station, bait,
+    // the 3-monthly station interval) could not be honestly answered for
+    // one. This page takes their place when the system is a reticulation
+    // system; for every other system, and before the question is answered,
+    // the station pages show as they always did (`unless`).
+    {
+      id: 'reticRefill', number: 3, title: 'The Refill',
+      subtitle: 'What was pumped into the reticulation system this visit, and when it is next due.',
+      icon: '💧', color: '#0369a1',
+      showIf: { section: 'systemServiced', field: 'systemType', equals: 'Reticulation system' },
+      fields: [
+        { id: 'refillPhotos', label: 'Photos from this visit', type: 'photos' },
+        { id: 'refillPointsDone', label: 'Fill points refilled (for example: 12 of 12)', type: 'text', required: true },
+        { id: 'refillProducts', label: 'Product used', type: 'productList', required: true },
+        { id: 'refillTotalMix', label: 'Total mix pumped into the system (litres)', type: 'text', required: true },
+        {
+          id: 'refillCondition', label: 'Condition of the system', type: 'select', required: true,
+          options: ['Every fill point took product', 'Some fill points would not take product — see notes',
+            'Damage found — repair needed'],
+        },
+        { id: 'refillStructureFindings', label: 'Anything found on the structure', type: 'textarea' },
+        { id: 'refillNotes', label: 'Notes (fill points that would not take product, repairs, access)', type: 'textarea' },
+        {
+          id: 'refillWarrantyStatus', label: 'Warranty status', type: 'select',
+          options: ['Current — maintained by this service', 'At risk — client actions outstanding',
+            'Lapsed — refill overdue'],
+        },
+        {
+          id: 'refillInterval', label: 'Next refill due in', type: 'select', required: true,
+          options: ['12 months', '24 months', '36 months', '48 months', '60 months'],
+        },
+        { id: 'nextRefillDue', label: 'Next refill due', type: 'date', required: true, future: true },
+      ],
+    },
     {
       id: 'stations', number: 3, title: 'The Stations',
       subtitle: 'Every station checked this visit, and what was in it. This is the report.',
       icon: '📍', color: '#7c2d12',
+      showIf: { section: 'systemServiced', field: 'systemType', unless: 'Reticulation system' },
       fields: [
         // The repeatable station record is the heart of this document — a
         // service record without a per-station result is just an assertion
@@ -601,6 +637,7 @@
       id: 'findings', number: 4, title: 'Activity Found',
       subtitle: 'What the stations and the structure turned up this visit.',
       icon: '🔍', color: '#b45309',
+      showIf: { section: 'systemServiced', field: 'systemType', unless: 'Reticulation system' },
       fields: [
         { id: 'servicePhotos', label: 'Photos from this visit', type: 'photos', triggersAiFill: true },
         {
@@ -640,6 +677,7 @@
       id: 'recommendations', number: 5, title: 'Recommendations & Next Visit',
       subtitle: 'What the client should do, and when you are next due.',
       icon: '📝', color: '#166534',
+      showIf: { section: 'systemServiced', field: 'systemType', unless: 'Reticulation system' },
       fields: [
         {
           id: 'clientActions', label: 'Client actions required', type: 'multiselect', aiFillable: true,

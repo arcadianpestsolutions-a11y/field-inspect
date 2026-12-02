@@ -224,7 +224,7 @@ const DB = {
   noteWrite,
 
   // ---------- Jobs ----------
-  async addJob({ name, address, addressLat, addressLng, notes, clientPhone, clientEmail, clientId, jobType, preferredDocumentType, recurringFromId, scheduledAt, scheduledDurationMins, recurrenceMonths }) {
+  async addJob({ name, address, addressLat, addressLng, notes, clientPhone, clientEmail, clientId, jobType, preferredDocumentType, recurringFromId, scheduledAt, scheduledDurationMins, recurrenceMonths, serviceId, serviceName, commsOptOut }) {
     const store = await tx('jobs', 'readwrite');
     const now = Date.now();
     const job = {
@@ -256,7 +256,10 @@ const DB = {
       // starting state for a client who just booked a job. The server checks
       // this too, and the server's copy is the one that decides — this is
       // here so the app can show the state and let a technician set it.
-      commsOptOut: false,
+      // v210 review: a job made FROM another (the next visit, an action
+      // plan) is handed that job's answer, so a client who said stop is not
+      // asked again on the next one.
+      commsOptOut: commsOptOut === true,
       status: 'new',
       inspectionDate: null,
       inspectionTime: null,
@@ -299,6 +302,13 @@ const DB = {
       createdAt: now,
       updatedAt: now,
     };
+    // Which of the business's services it was booked as (v210, services.js),
+    // and that service's name at the time. Left off a job with none, so a job
+    // made the old way looks exactly as it always did.
+    if (serviceId) {
+      job.serviceId = String(serviceId).slice(0, 60);
+      if (serviceName) job.serviceName = String(serviceName).slice(0, 120);
+    }
     await reqToPromise(store.add(job));
     if (window.Sync) window.Sync.pushJob(job);
     return job;
@@ -468,7 +478,58 @@ const DB = {
     return doc;
   },
 
-  async raiseNextVisit(previousId, { scheduledAt = null, scheduledDurationMins = null } = {}) {
+  // v210: the next visit is booked as the same service when it is the same
+  // kind of visit (a yearly inspection, a retic refill, monthly stations). A
+  // proposal or an installation is followed by an inspection, which is not
+  // the same service, so the next visit is left to its form's usual one.
+  //
+  // v210 review: a service that reminds the client after N months (a retic
+  // refill every few years) is not what a SHORTER cycle at the same property
+  // is. The service record's station check defaults to every 3 months, so a
+  // refill signed with that date raised a "Reticulation System Refill" three
+  // months on, priced and booked as one, and that newer "refill" then ended
+  // the 32-month reminder. A visit on a shorter cycle than the reminder is
+  // booked as its form's usual service instead (the monitoring check).
+  // cycleMonths: how far apart the visits are, when known.
+  nextVisitService(previous, nextDoc, cycleMonths) {
+    if (!previous || !previous.serviceId) return {};
+    const usual = (doc, jobType) => doc || (jobType === 'pest_treatment' ? 'general_pest' : 'timber_pest_inspection');
+    const want = usual(nextDoc, previous.jobType);
+    const S = window.Services;
+    const svc = S && S.get ? S.get(previous.serviceId) : null;
+    const was = svc ? svc.documentType : usual(previous.preferredDocumentType, previous.jobType);
+    if (was !== want) return {};
+    const cycle = Number(cycleMonths) || 0;
+    if (svc && svc.remindMonths && cycle > 0 && cycle < svc.remindMonths - 1 && S.defaultIdFor) {
+      const plain = S.get(S.defaultIdFor(want));
+      if (plain && plain.id !== previous.serviceId) return { serviceId: plain.id, serviceName: plain.name };
+    }
+    return { serviceId: previous.serviceId, serviceName: (svc && svc.name) || previous.serviceName || '' };
+  },
+
+  // How many months apart this property's visits are: its plan, else its
+  // report's interval, else the gap between the visit and its next due date.
+  visitCycleMonths(job) {
+    if (!job) return 0;
+    if (Number(job.recurrenceMonths) > 0) return Number(job.recurrenceMonths);
+    if (Number(job.reinspectionIntervalMonths) > 0) return Number(job.reinspectionIntervalMonths);
+    const from = job.inspectionEndedAt || job.scheduledAt || job.createdAt || 0;
+    if (job.nextDueAt && from && job.nextDueAt > from) return Math.round((job.nextDueAt - from) / (30.44 * 86400000));
+    return 0;
+  },
+
+  // v210 review: whether a job made from this one starts with messages off.
+  // A client who asked not to get messages is not asked again on the next
+  // visit. One muted only because the customer was offboarded is left to
+  // "bring back", which turns on only what offboarding turned off.
+  carriesOptOut(job) {
+    return !!(job && job.commsOptOut && !(job.followUp && job.followUp.mutedByOffboard));
+  },
+
+  // opts.serviceId (v210 review): book this service rather than the next
+  // visit's usual one, as Follow-ups does from a service's client reminder
+  // (the refill the reminder was about, not the station check in between).
+  async raiseNextVisit(previousId, { scheduledAt = null, scheduledDurationMins = null, serviceId = '' } = {}) {
     const previous = await this.getJob(previousId);
     if (!previous) return null;
     // The customer's CURRENT phone and email (v164), not the ones typed on
@@ -476,6 +537,8 @@ const DB = {
     // next visit (and its booking email) would still have used the old one.
     let client = null;
     try { client = previous.clientId ? await this.getClient(previous.clientId) : null; } catch (e) { client = null; }
+    const asked = serviceId && window.Services && window.Services.get ? window.Services.get(serviceId) : null;
+    const nextDoc = asked ? asked.documentType : await this.nextVisitDocumentType(previous);
     const next = await this.addJob({
       name: previous.name,
       address: previous.address,
@@ -485,15 +548,17 @@ const DB = {
       clientPhone: (client && client.phone) || previous.clientPhone,
       clientEmail: (client && client.email) || previous.clientEmail,
       clientId: previous.clientId || null,
-      jobType: previous.jobType,
+      jobType: asked ? asked.jobType : previous.jobType,
       // v207 (Formitize comparison): the same kind of visit, booked for as
       // long as the last one, unless the booking said otherwise.
-      preferredDocumentType: await this.nextVisitDocumentType(previous),
+      preferredDocumentType: nextDoc,
       recurringFromId: previous.id,
       scheduledAt: scheduledAt || null,
+      commsOptOut: this.carriesOptOut(previous),
+      ...(asked ? { serviceId: asked.id, serviceName: asked.name } : this.nextVisitService(previous, nextDoc, this.visitCycleMonths(previous))),
     });
     const extra = {};
-    const mins = scheduledDurationMins || previous.scheduledDurationMins;
+    const mins = scheduledDurationMins || (asked && asked.lengthMins) || previous.scheduledDurationMins;
     if (mins) extra.scheduledDurationMins = mins;
     if (previous.recurrenceMonths) extra.recurrenceMonths = previous.recurrenceMonths;
     if (previous.assignedTo) extra.assignedTo = previous.assignedTo;
@@ -530,6 +595,7 @@ const DB = {
     const lastDay = new Date(due.getFullYear(), due.getMonth() + 1, 0).getDate();
     due.setDate(Math.min(base.getDate(), lastDay));
 
+    const nextDoc = await this.nextVisitDocumentType(job);
     const next = await this.addJob({
       name: job.name,
       address: job.address,
@@ -540,11 +606,14 @@ const DB = {
       clientEmail: job.clientEmail,
       jobType: job.jobType,
       // v207 (Formitize comparison): the same kind of visit, for as long.
-      preferredDocumentType: await this.nextVisitDocumentType(job),
+      preferredDocumentType: nextDoc,
       scheduledDurationMins: typeof job.scheduledDurationMins === 'number' ? job.scheduledDurationMins : undefined,
       recurringFromId: job.id,
       // The plan travels with the series, or it would last exactly one hop.
       recurrenceMonths: job.recurrenceMonths,
+      commsOptOut: this.carriesOptOut(job),
+      // v210: and so does the service, for the same kind of visit.
+      ...this.nextVisitService(job, nextDoc, job.recurrenceMonths),
     });
 
     // Due, not booked. The visit is committed; which morning it happens on

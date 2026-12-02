@@ -3671,7 +3671,10 @@ body:has(#inspection-modal:not(.hidden)) .toast { bottom: calc(190px + var(--saf
 .followups-banner-bad { border-color: var(--danger); box-shadow: var(--glow-danger); }
 .followups-banner-text { font-weight: 600; flex: 1 1 200px; overflow-wrap: anywhere; }
 .followups-badge { display: inline-block; min-width: 20px; padding: 1px 6px; margin-left: 6px; border-radius: 10px; background: var(--danger); color: var(--danger-ink); font-size: 12px; font-weight: 700; text-align: center; }
-.followups-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+/* v210 review: one row that scrolls sideways; at 360 the chips wrapped to
+   three rows. */
+.followups-tabs { display: flex; gap: 6px; flex-wrap: nowrap; overflow-x: auto; margin-bottom: 12px; padding-bottom: 4px; scrollbar-width: thin; }
+.followups-tabs > * { flex: 0 0 auto; white-space: nowrap; }
 .followups-chip-bad:not(.active) { border-color: var(--danger); color: var(--danger); }
 .followups-hint { color: var(--text-dim); font-size: 0.86rem; margin: 0 0 10px; }
 .followup-card { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px; }
@@ -4312,6 +4315,148 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .business-toggle { min-height: 44px; }
 .business-toggle input[type="checkbox"] { width: 22px; height: 22px; flex: none; }
 
+/* ---------- Services (v210, services.js) ----------
+   One colour per service: on New Job, down the left edge of a job in the
+   diary, and beside its name in the lists. Each colour is a mark, never
+   text, and reads at 3:1 or better on the card in both themes. */
+:root {
+  --svc-green: #4ade80; --svc-lime: #a3e635; --svc-teal: #2dd4bf; --svc-cyan: #67e8f9;
+  --svc-sky: #38bdf8; --svc-blue: #60a5fa; --svc-indigo: #818cf8; --svc-purple: #c084fc;
+  --svc-pink: #f472b6; --svc-red: #f87171; --svc-orange: #fb923c; --svc-amber: #facc15;
+  --svc-brown: #d6a77a; --svc-slate: #94a3b8;
+}
+:root[data-theme="light"] {
+  --svc-green: #15803d; --svc-lime: #4d7c0f; --svc-teal: #0f766e; --svc-cyan: #0e7490;
+  --svc-sky: #0369a1; --svc-blue: #1d4ed8; --svc-indigo: #4338ca; --svc-purple: #7e22ce;
+  --svc-pink: #be185d; --svc-red: #b91c1c; --svc-orange: #c2410c; --svc-amber: #a16207;
+  --svc-brown: #7c4a1e; --svc-slate: #475569;
+}
+.svc-dot {
+  display: inline-block; flex: 0 0 auto;
+  width: 12px; height: 12px; border-radius: 50%;
+  background: var(--svc, var(--accent));
+}
+
+/* New Job: the service buttons, two to a row on a phone, three on a PC. */
+.job-type-picker.svc-picker { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@media (min-width: 700px) {
+  .job-type-picker.svc-picker { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.svc-chip {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 48px; padding: 8px 10px;
+  text-align: left; line-height: 1.25; color: var(--text);
+  font-family: inherit; cursor: pointer;
+}
+.svc-chip-name { min-width: 0; overflow-wrap: anywhere; }
+/* v210 review: on the picked (green) chip a green dot vanished. A white
+   ring keeps every colour visible on the accent background. */
+.svc-chip.active .svc-dot { box-shadow: 0 0 0 2px #fff, 0 0 0 3px rgba(0, 0, 0, 0.35); }
+.svc-more {
+  min-height: 48px; padding: 8px 10px;
+  background: transparent; border: 1px dashed var(--border); border-radius: 10px;
+  color: var(--accent); font: inherit; font-size: 0.85rem; font-weight: 600; cursor: pointer;
+}
+.svc-more:focus-visible, .svc-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* The diary: the service's colour down the left edge. A clash stays red.
+   v210 review: a 4px stripe was easy to miss (green ran into the card's
+   border), so 6px and a faint wash of the colour over the card. */
+.slot-job.svc-striped, .backlog-row.svc-striped, .picker-row.svc-striped { border-left: 6px solid var(--svc); }
+.slot-job.svc-striped { background: color-mix(in srgb, var(--svc) 12%, var(--card)); }
+.slot-job.svc-striped.slot-job-clash { border-left-color: var(--danger); }
+/* The month: a small dot per job, in its service's colour. */
+.cal-cell > span.cal-svc-dots { display: flex; gap: 2px; justify-content: center; overflow: hidden; }
+.cal-svc-dot { width: 6px; height: 6px; }
+.cal-selected .cal-svc-dot { box-shadow: 0 0 0 1px var(--accent-ink); }
+
+/* v210 review (seen along the way): at 360 the name, status, technician and
+   "Due 3 Feb 2027" ran past the card's edge. They now wrap to a second line. */
+.job-item-top { flex-wrap: wrap; row-gap: 4px; }
+.job-item-top .job-item-name { flex: 1 1 120px; min-width: 0; }
+
+/* The job list and Today: the service's name beside its colour. */
+.job-item-type.job-item-service { display: inline-flex; align-items: center; gap: 6px; color: var(--text); }
+.job-item-service .svc-dot, .today-service .svc-dot { width: 10px; height: 10px; }
+.today-service { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 600; color: var(--text); }
+
+/* Settings > Services: the list and one service's sheet. */
+#services-panel, #service-edit-panel {
+  align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.72); padding: 20px;
+}
+.services-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.services-row { display: flex; align-items: stretch; gap: 6px; }
+.services-open {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
+  min-height: 52px; padding: 8px 12px; text-align: left;
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  color: var(--text); font: inherit; cursor: pointer;
+}
+.services-open:disabled { cursor: default; opacity: 1; }
+.services-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.services-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.services-name { font-weight: 700; overflow-wrap: anywhere; }
+.services-sub { font-size: 0.78rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.services-row-hidden .services-name, .services-row-hidden .svc-dot { opacity: 0.6; }
+.services-hidden-tag {
+  margin-left: 8px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 999px;
+  font-size: 0.7rem; font-weight: 600; color: var(--text-dim); vertical-align: middle;
+}
+/* Up and down side by side, each a full 44px target. */
+.services-move { display: flex; align-items: center; gap: 4px; }
+.services-move .icon-btn {
+  width: 44px; height: 44px; flex: 0 0 auto; padding: 0; font-size: 1.1rem;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text);
+}
+@media (max-width: 480px) {
+  #services-panel, #service-edit-panel { padding: 10px; }
+  .services-card { padding: 16px; }
+}
+.services-move .icon-btn:disabled { opacity: 0.35; }
+.services-locked { color: var(--warning); }
+.services-card .booking-edit-select { margin-top: 0; }
+.svc-swatches { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 14px; }
+/* v210 review: 44px, a full tap target. */
+.svc-swatch {
+  width: 44px; height: 44px; border-radius: 50%; padding: 0; cursor: pointer;
+  background: var(--svc); border: 2px solid var(--card); box-shadow: 0 0 0 1px var(--border);
+}
+.svc-swatch.active { box-shadow: 0 0 0 3px var(--text); }
+.svc-swatch:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.services-ppe { border: 1px solid var(--border); border-radius: 10px; margin: 0 0 14px; padding: 10px 12px 0; }
+.services-ppe legend { padding: 0 4px; }
+
+/* The repeat plan: one button per interval. */
+.plan-interval-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 4px 0 6px; }
+.plan-interval-grid .plan-interval { min-height: 48px; margin: 0; }
+
+/* ---------- Client reminders from a service (v210, service-reminders.js) ----------
+   In Follow-ups: the words it would send, as a quote. On a finished job: one
+   line saying when, with Change date and Remove. */
+.followup-later { border-left-color: var(--accent-2); }
+.followup-when-later { color: var(--text-dim); }
+/* v210 review: sent and waiting to hear, and a client who asked for no
+   messages (said, not hidden: ring them if it suits). */
+.followup-sent { border-left-color: var(--accent-2); }
+.followup-when-sent { color: var(--text-dim); }
+.followup-optout { border-color: var(--warning); color: var(--text); }
+.followup-message {
+  margin: 8px 0 0; padding: 8px 10px; border-left: 3px solid var(--border); border-radius: 0 8px 8px 0;
+  background: var(--bg-elev); color: var(--text); font-size: 0.86rem; line-height: 1.4; overflow-wrap: anywhere;
+}
+.svc-reminder-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  margin-top: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px;
+  font-size: 0.85rem; line-height: 1.35;
+}
+.svc-reminder-text { flex: 1 1 200px; color: var(--text-dim); overflow-wrap: anywhere; }
+.svc-reminder-actions { display: flex; gap: 12px; }
+.svc-reminder-actions .link-btn { min-height: 44px; padding: 0 4px; }
+
+/* "Write the action plan" on a finished inspection, and the plan's way back. */
+.plan-from-inspection-link { display: block; width: 100%; margin-top: 8px; text-align: left; font-size: 0.85rem; color: var(--accent); min-height: 44px; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */
@@ -4602,3 +4747,4 @@ body.desk .home-pick-row {
 body.desk .home-pick-row:hover, body.desk .home-pick-row:focus-visible { border-color: var(--accent-dim); outline: none; }
 body.desk .home-pick-name { font-weight: 700; overflow-wrap: anywhere; }
 body.desk .home-pick-meta { font-size: 0.84rem; color: var(--text-dim); overflow-wrap: anywhere; }
+

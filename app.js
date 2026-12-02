@@ -339,6 +339,12 @@
     ? window.Today.dateLine(job)
     : fmtDate(job.createdAt));
   const addressAndWhen = (job) => (job.address ? `${job.address} · ${whenLine(job)}` : whenLine(job));
+  // v210 review: the job screen names the service it was booked as, where
+  // Alex is about to start. A job made before services reads as before.
+  const jobSubtitleText = (job) => {
+    const named = window.Services && window.Services.labelFor ? window.Services.labelFor(job) : '';
+    return named ? `${named} · ${addressAndWhen(job)}` : addressAndWhen(job);
+  };
 
   function fmtTimer(ms) {
     const s = Math.floor(ms / 1000);
@@ -584,7 +590,19 @@
   // A spray is not an inspection (v165): the office-admin test was told to
   // "Start Inspection" on a general pest booking.
   let currentJobType = 'termite';
-  const startLabel = (type) => (type === 'pest_treatment' ? '▶ Start treatment' : '▶ Start inspection');
+  // v210 review: by the form the job starts, not only its job type. An
+  // installation, plan, certificate, retic refill or monitoring visit is not
+  // an inspection either.
+  let currentJobForm = 'timber_pest_inspection';
+  const formOfJob = (job) => {
+    if (!job) return 'timber_pest_inspection';
+    if (window.ReportUI && typeof window.ReportUI.defaultDocumentType === 'function') return window.ReportUI.defaultDocumentType(job);
+    return job.jobType === 'pest_treatment' ? 'general_pest' : 'timber_pest_inspection';
+  };
+  const startLabel = (type, form) => {
+    if (type === 'pest_treatment') return '▶ Start treatment';
+    return !form || form === 'timber_pest_inspection' ? '▶ Start inspection' : '▶ Start the job';
+  };
 
   // On a finished job whose next visit has been booked: say so, with a way to
   // it (v165). Booking from the diary or Follow-ups makes a NEW job, and the
@@ -651,10 +669,11 @@
     const job = await DB.getJob(jobId);
     if (!job) { showJobListView(); return; }
     currentJobType = job.jobType || 'termite';
-    if (startInspectionBtn && !startInspectionBtn.disabled) startInspectionBtn.textContent = startLabel(currentJobType);
+    currentJobForm = formOfJob(job);
+    if (startInspectionBtn && !startInspectionBtn.disabled) startInspectionBtn.textContent = startLabel(currentJobType, currentJobForm);
     renderNextVisitLink(job);
     jobTitleEl.textContent = job.name;
-    jobSubtitleEl.textContent = addressAndWhen(job);
+    jobSubtitleEl.textContent = jobSubtitleText(job);
     await renderAssignedToButton(job);
     renderJobPermissions(job);
     // Messages to the client, the booking and the repeat plan are the
@@ -685,7 +704,7 @@
         canEdit: !asSub && canEditJob(job),
         onSaved: (saved) => {
           jobTitleEl.textContent = saved.name;
-          jobSubtitleEl.textContent = addressAndWhen(saved);
+          jobSubtitleEl.textContent = jobSubtitleText(saved);
           renderCommsRow(saved);
           renderBookingNotice(saved);
           toast('Details saved');
@@ -768,6 +787,9 @@
       return (data || []).find((r) => phoneTail(r.phone_e164) === tail) || null;
     } catch (e) { return null; }
   }
+  // v210 review: a service's client reminder checks the STOP list before
+  // anything opens (service-reminders.js sendFromItem).
+  window.numberOptOutFor = numberOptOutFor;
 
   // "Booking details have not been sent to the client" (booking-notice.js,
   // v149): on the job until the confirmation has gone for the time booked.
@@ -1053,9 +1075,12 @@
     return d.getTime();
   }
 
-  async function rebookJob(jobId) {
+  // opts.serviceId (v210 review): Follow-ups booking from a service's client
+  // reminder books that service, for its usual length.
+  async function rebookJob(jobId, opts) {
     const previous = await DB.getJob(jobId);
     if (!previous) return null;
+    const asked = opts && opts.serviceId && window.Services ? window.Services.get(opts.serviceId) : null;
     // Put it straight in the diary on the day it fell due, at 9am. The date
     // is a starting point the technician can drag around in the scheduler —
     // but a re-inspection that lands unscheduled is one that gets forgotten.
@@ -1070,10 +1095,10 @@
     // to book it straight in, so "book me in next Tuesday" meant booking
     // tomorrow 9am, hitting a clash, and starting again in the diary.
     let when = autoWhen;
-    let mins = previous.scheduledDurationMins || 60;
+    let mins = (asked && asked.lengthMins) || previous.scheduledDurationMins || 60;
     if (window.BookingEdit && window.BookingEdit.pickTime) {
       const picked = await window.BookingEdit.pickTime({
-        title: 'Book the next visit',
+        title: asked ? `Book the ${asked.name}` : 'Book the next visit',
         sub: previous.name || '',
         when: autoWhen || tomorrowNine,
         mins,
@@ -1085,7 +1110,7 @@
       const clear = await window.Scheduler.confirmNoOverlap(null, autoWhen, 60);
       if (!clear) { toast('Rebooking cancelled — pick a time in the scheduler instead.'); return null; }
     }
-    const next = await DB.raiseNextVisit(previous.id, { scheduledAt: when, scheduledDurationMins: mins });
+    const next = await DB.raiseNextVisit(previous.id, { scheduledAt: when, scheduledDurationMins: mins, serviceId: asked ? asked.id : '' });
     if (!next) return null;
     toast(`Next visit booked for ${next.name}${when ? ', ' + new Date(when).toLocaleString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : ''}`);
     await renderJobList();
@@ -1104,7 +1129,72 @@
   const planRow = document.getElementById('plan-row');
   const planText = document.getElementById('plan-text');
   const planBtn = document.getElementById('plan-btn');
-  const PLAN_INTERVALS = [3, 6, 12];
+  // v210: monthly stations, two-monthly and four-monthly commercial work and a
+  // three-yearly retic refill, as well as the 3, 6 and 12 there were.
+  const PLAN_INTERVALS = [1, 2, 3, 4, 6, 12, 36];
+  // "every month", "every 2 months", "every 3 years".
+  const planWords = (n) => (n === 1 ? 'every month' : n % 12 === 0 && n > 12 ? `every ${n / 12} years` : `every ${n} months`);
+  // v210 review: no brackets, so "Every 3 years" fits one line at 360.
+  const planChoiceLabel = (n) => (n === 12 ? 'Every year' : n === 36 ? 'Every 3 years'
+    : n === 1 ? 'Every month' : `Every ${n} months`);
+
+  // A sheet of buttons, one per interval: a tap, not a number to type.
+  // Resolves the months chosen, or null.
+  function choosePlanInterval() {
+    return new Promise((resolve) => {
+      const old = document.getElementById('plan-interval-sheet');
+      if (old) old.remove();
+      const overlay = document.createElement('div');
+      overlay.className = 'modal app-dialog';
+      overlay.id = 'plan-interval-sheet';
+      const card = document.createElement('div');
+      card.className = 'app-dialog-card';
+      card.setAttribute('role', 'dialog');
+      card.setAttribute('aria-modal', 'true');
+      card.setAttribute('aria-labelledby', 'plan-interval-title');
+      const h = document.createElement('h2');
+      h.id = 'plan-interval-title';
+      h.textContent = 'Set up a repeat plan';
+      const p = document.createElement('p');
+      p.className = 'app-dialog-message';
+      p.textContent = 'How often should this property be visited? The next visit is raised by itself each time one is finished.';
+      const grid = document.createElement('div');
+      grid.className = 'plan-interval-grid';
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        document.removeEventListener('keydown', onKey, true);
+        overlay.remove();
+        resolve(value);
+      };
+      const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); finish(null); } };
+      for (const m of PLAN_INTERVALS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn btn-outline plan-interval';
+        b.dataset.months = String(m);
+        b.textContent = planChoiceLabel(m);
+        b.addEventListener('click', () => finish(m));
+        grid.appendChild(b);
+      }
+      const row = document.createElement('div');
+      row.className = 'row gap app-dialog-actions';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'btn btn-secondary flex1';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', () => finish(null));
+      row.appendChild(cancel);
+      card.append(h, p, grid, row);
+      overlay.appendChild(card);
+      overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(null); });
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(overlay);
+      const first = grid.querySelector('button');
+      if (first) first.focus();
+    });
+  }
 
   function renderPlanRow(job) {
     if (!planRow) return;
@@ -1113,7 +1203,7 @@
       // v207 review: in plain words for any interval ("every month", "every
       // 9 months"); "1-monthly" and "9-monthly" read oddly.
       const n = Number(job.recurrenceMonths);
-      planText.textContent = `🔁 On a plan: every ${n === 1 ? 'month' : n + ' months'}. The next visit is raised automatically.`;
+      planText.textContent = `🔁 On a plan: ${planWords(n)}. The next visit is raised automatically.`;
       planBtn.textContent = 'Stop plan';
     } else {
       // Says what the due date (if any) will do, so it does not read as the
@@ -1142,20 +1232,11 @@
         await DB.updateJob(jobId, { recurrenceMonths: null });
         toast('Plan stopped');
       } else {
-        const answer = await askPrompt(
-          `How often should this property be revisited?\n\n${PLAN_INTERVALS.map((m, i) => `${i + 1}. Every ${m} months`).join('\n')}`,
-          '12',
-          { title: 'Set up a recurring plan', okLabel: 'Start plan', inputType: 'number' });
-        if (!answer) return;
-        const picked = parseInt(answer, 10);
-        // Accept either the menu position or the number of months outright —
-        // "12" means a year to a technician, not "the twelfth option".
-        const months = PLAN_INTERVALS.includes(picked)
-          ? picked
-          : (picked >= 1 && picked <= PLAN_INTERVALS.length ? PLAN_INTERVALS[picked - 1] : null);
-        if (!months) { toast('Enter 3, 6 or 12 months.'); return; }
+        const months = await choosePlanInterval();
+        if (!months || !PLAN_INTERVALS.includes(months)) return;
         await DB.updateJob(jobId, { recurrenceMonths: months });
-        toast(`Every ${months} months from now on`);
+        const words = planWords(months);
+        toast(`${words.charAt(0).toUpperCase()}${words.slice(1)} from now on`);
         // A job already finished gets its next visit straight away; one still
         // in progress raises it when it completes.
         const updated = await DB.getJob(jobId);
@@ -1188,6 +1269,135 @@
     anchor.parentNode.insertBefore(b, anchor.nextSibling);
     resumeInspectionBtn = b;
     return b;
+  }
+
+  // ---------- v210: "Write the action plan" on a finished inspection ----------
+  // One tap from a signed termite inspection to the action plan for the same
+  // client and property. The new job carries the client and the address
+  // (not the job notes, v210 review), and never a finding: the
+  // plan's own report is filled the way any action plan at this property is
+  // (report.js fillPlanFromInspection, which quotes the signed inspection and
+  // asks for it to be checked). The plan links back to the inspection, and a
+  // second tap opens the plan already started rather than making another.
+  let writePlanBtn = null;
+  let writingPlan = false;
+  function writePlanButton() {
+    if (writePlanBtn) return writePlanBtn;
+    const anchor = docTypeRow || viewReportBtn;
+    if (!anchor || !anchor.parentNode) return null;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'write-action-plan-btn';
+    b.className = 'btn btn-outline full hidden';
+    b.textContent = '📝 Write the action plan';
+    b.addEventListener('click', () => { if (currentJobId) writeActionPlan(currentJobId); });
+    anchor.parentNode.insertBefore(b, anchor.nextSibling);
+    writePlanBtn = b;
+    return b;
+  }
+
+  const sameProperty = (a, b) => {
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    return !!norm(a) && norm(a) === norm(b);
+  };
+  const isPlanJob = (j) => !!j && j.jobType === 'termite' && j.preferredDocumentType === 'termite_action_plan';
+
+  // The plan written for this inspection: the one that says so, else (on a
+  // phone the link has not reached) the plan for the same client and
+  // property made after the inspection was done.
+  async function planForInspection(inspection) {
+    const jobs = await DB.getJobs();
+    const linked = jobs.find((j) => j.planForJobId === inspection.id);
+    if (linked) return linked;
+    const doneAt = inspection.inspectionEndedAt || inspection.createdAt || 0;
+    return jobs
+      .filter((j) => j.id !== inspection.id && isPlanJob(j) && !j.planForJobId && (j.createdAt || 0) >= doneAt
+        && sameProperty(j.address, inspection.address)
+        && !(inspection.clientId && j.clientId && inspection.clientId !== j.clientId))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0] || null;
+  }
+
+  async function writeActionPlan(inspectionId) {
+    if (writingPlan) return null;
+    writingPlan = true;
+    try {
+      const inspection = await DB.getJob(inspectionId);
+      if (!inspection) return null;
+      const existing = await planForInspection(inspection);
+      if (existing) { await ReportUI.openReview(existing.id, 'termite_action_plan'); return existing; }
+      const S = window.Services;
+      const service = S ? (S.list().find((s) => s.documentType === 'termite_action_plan')
+        || S.all().find((s) => s.documentType === 'termite_action_plan') || null) : null;
+      let client = null;
+      try { client = inspection.clientId ? await DB.getClient(inspection.clientId) : null; } catch (e) { client = null; }
+      // v210 review: no job notes. They are free text and can hold what was
+      // seen on the day; the plan carries the client and the property only.
+      // A client who asked not to get messages stays that way.
+      const job = await DB.addJob({
+        name: inspection.name,
+        address: inspection.address,
+        addressLat: inspection.addressLat,
+        addressLng: inspection.addressLng,
+        clientPhone: (client && client.phone) || inspection.clientPhone,
+        clientEmail: (client && client.email) || inspection.clientEmail,
+        clientId: inspection.clientId || null,
+        jobType: 'termite',
+        preferredDocumentType: 'termite_action_plan',
+        scheduledDurationMins: service ? service.lengthMins : undefined,
+        serviceId: service ? service.id : undefined,
+        serviceName: service ? service.name : undefined,
+        commsOptOut: DB.carriesOptOut ? DB.carriesOptOut(inspection) : false,
+      });
+      await DB.updateJob(job.id, { planForJobId: inspection.id });
+      // Back on the inspection, the button says what it does now (v210
+      // review: it still said "Write" until the job was opened again).
+      if (writePlanBtn) writePlanBtn.textContent = '📝 Open the action plan';
+      toast(`Action plan started for ${inspection.name || 'this client'}`);
+      await ReportUI.openReview(job.id, 'termite_action_plan');
+      return job;
+    } finally {
+      writingPlan = false;
+    }
+  }
+  window.writeActionPlan = writeActionPlan;
+
+  // The button on a signed inspection, and on a plan the way back to the
+  // inspection it was written for.
+  async function renderPlanLinks(job) {
+    const b = writePlanButton();
+    if (b) b.classList.add('hidden');
+    const oldBack = document.getElementById('plan-for-inspection-link');
+    if (oldBack) oldBack.remove();
+    if (!job || job.jobType !== 'termite' || isSubUser()) return;
+    const report = await DB.getReport(job.id).catch(() => null);
+    if (currentJobId !== job.id) return;
+    const doc = report && window.ReportUI && window.ReportUI.documentTypeOf
+      ? window.ReportUI.documentTypeOf(report, job).id : (job.preferredDocumentType || 'timber_pest_inspection');
+    if (b && job.status === 'completed' && report && report.finalizedAt && doc === 'timber_pest_inspection') {
+      const plan = await planForInspection(job);
+      if (currentJobId !== job.id) return;
+      b.textContent = plan ? '📝 Open the action plan' : '📝 Write the action plan';
+      b.classList.remove('hidden');
+    }
+    // The link this device made, else the inspection the plan's report was
+    // filled from (that note travels with the report to every device).
+    const carried = report && report.sections && report.sections.carried;
+    const forId = job.planForJobId || (carried && carried.fromJobId) || '';
+    if (doc === 'termite_action_plan' && forId) {
+      const inspection = await DB.getJob(forId);
+      const its = inspection ? await DB.getReport(inspection.id).catch(() => null) : null;
+      if (!inspection || currentJobId !== job.id || document.getElementById('plan-for-inspection-link')) return;
+      const iso = its && its.sections && its.sections.clientDetails ? its.sections.clientDetails.inspectionDate : '';
+      const when = iso ? fmtDate(Date.parse(`${iso}T09:00:00`)) : fmtDate(inspection.inspectionEndedAt || inspection.createdAt);
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.id = 'plan-for-inspection-link';
+      back.className = 'link-btn plan-from-inspection-link';
+      back.textContent = `Written for the termite inspection of ${when}. Open that report ›`;
+      back.addEventListener('click', () => ReportUI.openReview(inspection.id));
+      const anchor = (b && b.parentNode) ? b : (docTypeRow || viewReportBtn);
+      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(back, anchor.nextSibling);
+    }
   }
 
   function renderInspectionControls(job) {
@@ -1247,6 +1457,15 @@
     } else {
       hide(viewReportBtn);
       if (docTypeRow) docTypeRow.classList.add('hidden');
+    }
+    // v210: the action plan from a signed inspection, and the plan's way back.
+    renderPlanLinks(job).catch((err) => console.warn('[job] action plan link failed:', err.message || err));
+    // v210: when this client will be reminded, if the job's service asked for
+    // it (service-reminders.js). The business's, not a subcontractor's.
+    if (window.ServiceReminders) {
+      const card = viewReportBtn ? viewReportBtn.closest('.inspection-card') : null;
+      if (isSubUser()) { const stale = document.getElementById('svc-reminder-row'); if (stale) stale.remove(); }
+      else window.ServiceReminders.renderJobRow(job, card, () => window.refreshJobViewStatus(job.id));
     }
 
     // Invoicing only makes sense once there's work to bill for, so it appears
@@ -1381,8 +1600,11 @@
       // Name, address, or phone: "who was the one at 0412...?" is how jobs are
       // remembered. Digits are compared without spaces so 0412345678 matches 0412 345 678.
       const digits = q.replace(/\D/g, '');
+      // v210 review: and the service it was booked as ("flea").
+      const service = window.Services ? window.Services.labelFor(job) : '';
       return String(job.name || '').toLowerCase().includes(q)
         || (job.address || '').toLowerCase().includes(q)
+        || (!!service && service.toLowerCase().includes(q))
         || (digits.length >= 3 && (job.clientPhone || '').replace(/\D/g, '').includes(digits));
     });
     // Most overdue first — the list should answer "what am I behind on?".
@@ -1441,8 +1663,21 @@
       // A job with no name (an old import, or a synced row) must still be tappable.
       li.querySelector('.job-item-name').textContent = job.name || job.address || 'Unnamed job';
       li.querySelector('.status-badge').textContent = DB.JOB_STATUS_LABELS[job.status] || 'New';
-      li.querySelector('.job-item-type').textContent = job.jobType === 'pest_treatment' ? '🧪 Pest Treatment'
-        : (job.preferredDocumentType === 'termite_monitoring' ? '📍 Monitoring' : '🐜 Termite');
+      // v210: the service it was booked as, with its diary colour. A job made
+      // before services keeps the label it always had.
+      const serviceName = window.Services ? window.Services.labelFor(job) : '';
+      const typeEl = li.querySelector('.job-item-type');
+      if (serviceName) {
+        const dot = document.createElement('span');
+        dot.className = 'svc-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        dot.style.setProperty('--svc', window.Services.colourVar(job));
+        typeEl.append(dot, document.createTextNode(serviceName));
+        typeEl.classList.add('job-item-service');
+      } else {
+        typeEl.textContent = job.jobType === 'pest_treatment' ? '🧪 Pest Treatment'
+          : (job.preferredDocumentType === 'termite_monitoring' ? '📍 Monitoring' : '🐜 Termite');
+      }
       // A booked job already says when, in the badge on the right, so only the
       // address goes here. An unbooked one says when it was added, which is the
       // only date it has.
@@ -1552,7 +1787,14 @@
     selectedAddressCoords = null;
     selectedJobType = 'termite';
     selectedDocType = 'timber_pest_inspection';
-    if (jobTypePicker) {
+    selectedServiceId = '';
+    // v210: the business's services (services.js), the last one picked on
+    // this device first and selected. A page without services.js keeps the
+    // three chips in index.html, exactly as before.
+    const service = window.Services && jobTypePicker ? window.Services.renderPicker(jobTypePicker) : null;
+    if (service) {
+      useService(service);
+    } else if (jobTypePicker) {
       jobTypePicker.querySelectorAll('.job-type-chip').forEach((chip) => {
         chip.classList.toggle('active', chip.dataset.docType === selectedDocType);
       });
@@ -1594,8 +1836,9 @@
     }
     const rows = history.slice(0, 5).map((j) => {
       const date = new Date(j.createdAt).toLocaleDateString('en-AU', { month: 'short', year: 'numeric' });
-      const type = j.jobType === 'pest_treatment' ? 'Pest Treatment' : 'Termite';
-      return `<li>${escapeHtml(j.name)} — ${type} · ${escapeHtml(j.address || 'no address')} · ${date}</li>`;
+      const type = (window.Services && window.Services.labelFor(j)) || (j.jobType === 'pest_treatment' ? 'Pest Treatment' : 'Termite');
+      // Escaped (v210 review): a service name is typed by people and synced.
+      return `<li>${escapeHtml(j.name)} — ${escapeHtml(type)} · ${escapeHtml(j.address || 'no address')} · ${date}</li>`;
     }).join('');
     returningClientPanel.innerHTML = `
       <div class="returning-client-title">↩ Returning client — ${history.length} previous job${history.length === 1 ? '' : 's'}</div>
@@ -1675,6 +1918,8 @@
     // Read before the form is hidden and reset.
     const agreeInput = document.getElementById('job-agreement');
     const wantsAgreement = !asSub && selectedDocType === 'timber_pest_inspection' && !!(agreeInput && agreeInput.checked);
+    // v210: the service it was booked as, with its name at the time.
+    const pickedService = selectedServiceId && window.Services ? window.Services.get(selectedServiceId) : null;
 
     const job = await DB.addJob({
       name,
@@ -1689,7 +1934,11 @@
       clientId,
       scheduledAt: newScheduledAt,
       scheduledDurationMins: newLength,
+      serviceId: pickedService ? pickedService.id : '',
+      serviceName: pickedService ? pickedService.name : '',
     });
+    // First next time on this device.
+    if (pickedService) window.Services.rememberPick(pickedService.id);
     if (window.BookingEdit) window.BookingEdit.resetNewJobLength();
     hide(jobForm);
     await renderJobList();
@@ -1804,14 +2053,30 @@
   // termite jobs — an inspection and a monitoring visit — so the chip's
   // document type, not its job type, is what identifies it.
   let selectedDocType = 'timber_pest_inspection';
+  // v210: which of the business's services (services.js), when New Job shows
+  // them. '' on a page still showing the three old chips.
+  let selectedServiceId = '';
+  // A service decides the job type, the document and how long it is booked
+  // for. The length can still be changed on the form afterwards.
+  function useService(service) {
+    if (!service) return;
+    selectedServiceId = service.id;
+    selectedJobType = service.jobType;
+    selectedDocType = service.documentType;
+    if (window.BookingEdit && window.BookingEdit.setNewJobLength) window.BookingEdit.setNewJobLength(service.lengthMins);
+  }
   if (jobTypePicker) {
     jobTypePicker.addEventListener('click', (e) => {
       const btn = e.target.closest('.job-type-chip');
       if (!btn) return;
       selectedJobType = btn.dataset.jobType;
       selectedDocType = btn.dataset.docType || '';
+      selectedServiceId = btn.dataset.serviceId || '';
+      const service = selectedServiceId && window.Services ? window.Services.get(selectedServiceId) : null;
+      if (service) useService(service);
       jobTypePicker.querySelectorAll('.job-type-chip').forEach((chip) => {
         chip.classList.toggle('active', chip === btn);
+        if (chip.hasAttribute('role')) chip.setAttribute('aria-checked', chip === btn ? 'true' : 'false');
       });
       syncAgreementRow();
     });
@@ -2364,7 +2629,11 @@
       if (!job || job.jobType !== 'termite' || job.status === 'review' || job.status === 'completed') return false;
       const report = await DB.getReport(jobId).catch(() => null);
       if (report && report.finalizedAt) return false;
-      const type = (report && report.documentType) || 'timber_pest_inspection';
+      // The form it was booked for when there is no report yet (v210 review:
+      // a new proposal, installation or refill job was asked for the
+      // inspection agreement, and "Sign it now" led nowhere).
+      const type = (report && report.documentType)
+        || (window.ReportUI && window.ReportUI.defaultDocumentType ? window.ReportUI.defaultDocumentType(job) : (job.preferredDocumentType || 'timber_pest_inspection'));
       if (type !== 'timber_pest_inspection') return false;
       const a = (report && report.sections && report.sections.agreement) || {};
       if (a.agreementStatus === 'No client agreement') return false;
@@ -2380,7 +2649,7 @@
     // Coming back to an inspection whose report is already open (v178).
     let resuming = false;
 
-    const originalLabel = startLabel(currentJobType);
+    const originalLabel = startLabel(currentJobType, currentJobForm);
     const resetButton = () => {
       startInspectionInProgress = false;
       startInspectionBtn.disabled = false;
@@ -3143,6 +3412,44 @@
       row.append(picker, sample);
       card.append(head, about, row, reset);
       drawColour();
+    }
+
+    // Settings > Services (v210, services.js): what New Job offers. The
+    // owner's alone (the database lets only admins write the business row);
+    // technicians use the list on New Job and have nothing to change here.
+    // Its own screen with its own Save, so a list of a dozen services is not
+    // squeezed into this form.
+    if (window.Services && isAdminUser() && !isSubUser()) {
+      const head = document.createElement('h3');
+      head.className = 'business-subhead';
+      head.textContent = 'Services';
+      const about = document.createElement('p');
+      about.className = 'business-hint';
+      about.id = 'business-services-count';
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'btn btn-outline full';
+      open.id = 'business-services-open';
+      // v210 review: counted again when the list is saved (it said "14" after
+      // one was hidden), and before the server has 059 the button says what
+      // it does: the list can be looked at, not changed.
+      const drawServicesCount = () => {
+        const shown = window.Services.list().length;
+        about.textContent = `${shown} service${shown === 1 ? '' : 's'} on New Job. Each sets the form, how long it is booked for, the starting price, its diary colour and when the client is reminded.`;
+        const canChange = window.IS_DEMO || !!(window.Org && window.Org.get && (window.Org.get() || {}).servicesSupported);
+        open.textContent = canChange ? 'Change services' : 'See services';
+      };
+      drawServicesCount();
+      if (!window.__servicesCountListener) {
+        window.__servicesCountListener = true;
+        document.addEventListener('scope-services', () => {
+          const host = document.getElementById('business-services-count');
+          if (host && host.__redraw) host.__redraw();
+        });
+      }
+      about.__redraw = drawServicesCount;
+      open.addEventListener('click', () => { window.Services.openEditor(); });
+      card.append(head, about, open);
     }
 
     // The referral reward (v198, migration 053). It was a fixed $50 in the

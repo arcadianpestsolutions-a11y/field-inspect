@@ -746,10 +746,78 @@
     }
     // Migration 046: the chase on a due property.
     if (!jobFollowUpMissing) row.follow_up = job.followUp || null;
+    // Migration 059 (v210): which service the job was booked as. Sent only
+    // when this device knows it (v210 review): a phone that pulled the job
+    // before 059 has no service, and sending '' would blank the one the
+    // office booked. Left out, an update leaves the column alone and a new
+    // row gets its default ''.
+    if (!jobServiceMissing && job.serviceId) {
+      row.service_id = String(job.serviceId).slice(0, 60);
+      row.service_name = String(job.serviceName || '').slice(0, 120);
+    }
     return row;
   }
 
-  function remoteJobToLocal(rj) {
+  // Handed this device's copy too (v210): a database without migration 059
+  // sends no service columns, and the service this device knows is kept
+  // rather than wiped by every sync. Only set when there is one, so a job
+  // made before services compares equal on both sides.
+  // v210 review: the server's value only when it says something. Once 059 is
+  // applied every job made before it has service_id '' (the column's
+  // default), and taking that as the truth wiped the service from the phone
+  // that booked it on the first sync after 059 (the merge saw the server
+  // "change" it). A service is never cleared on purpose, so '' means "not
+  // told yet", and this device's copy stands until the server has one.
+  function remoteJobToLocal(rj, local) {
+    const remoteId = String(rj.service_id || '');
+    const serviceId = remoteId || String((local && local.serviceId) || '');
+    const localName = String((local && local.serviceName) || '');
+    const serviceName = remoteId
+      ? (String(rj.service_name || '') || (local && local.serviceId === remoteId ? localName : ''))
+      : localName;
+    const out = remoteJobFields(rj);
+    if (serviceId) out.serviceId = serviceId;
+    if (serviceId && serviceName) out.serviceName = serviceName;
+    // v210: the inspection an action plan was written for (app.js
+    // writeActionPlan). Kept on this device only, so a pull keeps it; another
+    // device finds the plan by its client and property instead.
+    if (local && local.planForJobId) out.planForJobId = String(local.planForJobId);
+    return out;
+  }
+
+  // v210 review: jobs booked as a service before migration 059 reached the
+  // server without it. Once the server has the column, it holds '' for them;
+  // the device that knows the service (the one that booked it) sends it once,
+  // so the others get it on their next pull. Pure, so the suite can check it:
+  // the jobs this device should push, given what the server sent.
+  function jobsMissingService(remoteRows, localById, dead) {
+    const out = [];
+    for (const r of remoteRows || []) {
+      if (!r || !Object.prototype.hasOwnProperty.call(r, 'service_id') || r.service_id) continue;
+      if (dead && dead.has(r.id)) continue;
+      const l = localById.get(r.id);
+      if (l && l.serviceId) out.push(l);
+    }
+    return out;
+  }
+  // Only jobs this login may write (a technician's own; everything for the
+  // owner), so a refused upsert is never retried every sync.
+  async function sendMissingServices(remoteRows, dead) {
+    try {
+      if (currentRole === 'subcontractor' || jobServiceMissing) return;
+      const me = String((currentSession && currentSession.user && currentSession.user.email) || '').toLowerCase();
+      const local = new Map((await DB.getJobs()).map((j) => [j.id, j]));
+      for (const job of jobsMissingService(remoteRows, local, dead)) {
+        if (currentRole !== 'admin' && String(job.assignedTo || '').toLowerCase() !== me) continue;
+        if (await DB.isDeleted('jobs', job.id)) continue;
+        await pushJob(job);
+      }
+    } catch (e) {
+      console.warn('[sync] could not send job services:', e.message || e);
+    }
+  }
+
+  function remoteJobFields(rj) {
     return {
       id: rj.id,
       name: rj.name,
@@ -1161,11 +1229,21 @@
   const hostOnly = () => currentRole === 'subcontractor';
 
   let jobFollowUpMissing = false;
+  // Migration 059 (v210): jobs.service_id / service_name.
+  let jobServiceMissing = false;
   async function pushJob(job) {
     if (!isReady()) return;
     if (currentRole === 'subcontractor') return pushJobAsSubcontractor(job);
     try {
       let { data, error } = await supabaseClient.from('jobs').upsert(localJobToRemote(job)).select('id');
+      // Checked first (v210): PostgREST names an unknown column with the
+      // generic PGRST204, which the catch-all below would read as "no 011-013"
+      // and drop assigned_to and the rest along with it.
+      if (error && !jobServiceMissing && /service_id|service_name/.test(String(error.message || ''))) {
+        jobServiceMissing = true;
+        console.warn('[sync] jobs.service_id / service_name not in the database yet — run supabase-migration-059-services.sql. Job sync continues without them.');
+        ({ data, error } = await supabaseClient.from('jobs').upsert(localJobToRemote(job)).select('id'));
+      }
       if (error && !jobFollowUpMissing && /follow_up/.test(String(error.message || ''))) {
         jobFollowUpMissing = true;
         console.warn('[sync] jobs.follow_up not in the database yet — run supabase-migration-046-follow-ups.sql. Job sync continues without it.');
@@ -1945,9 +2023,10 @@
       await reconcileTable({
         table: 'jobs', remoteRows: remoteJobs, localRows: localJobs,
         remoteId: (r) => r.id, localId: (l) => l.id,
-        toLocal: (r) => remoteJobToLocal(r), putRaw: (rec) => DB.putJobRaw(rec), push: pushJob,
+        toLocal: (r, local) => remoteJobToLocal(r, local), putRaw: (rec) => DB.putJobRaw(rec), push: pushJob,
         dead: deadJobs, label: (j) => j.name || j.address || 'A job',
       });
+      await sendMissingServices(remoteJobs, deadJobs);
 
       const [remoteReports, localReports] = await Promise.all([
         fetchAllRows(supabaseClient, 'reports'),

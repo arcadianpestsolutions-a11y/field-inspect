@@ -72,6 +72,10 @@
 
   function jobTypeLabel(job) {
     if (!job) return '';
+    // v210: the service it was booked as (services.js); a job made before
+    // services keeps the words it always had.
+    const named = window.Services && window.Services.labelFor ? window.Services.labelFor(job) : '';
+    if (named) return named;
     if (job.jobType === 'pest_treatment') return 'Pest treatment';
     if (job.preferredDocumentType === 'termite_monitoring') return 'Monitoring visit';
     return 'Termite inspection';
@@ -249,6 +253,16 @@
     }
     unpaid.sort((a, b) => (b.overdue - a.overdue) || ((a.dueMs || 0) - (b.dueMs || 0)));
     const followups = o.followups ? followUpsDue(dueCandidates, open, clientsById, t) : [];
+    // v210: a service's client reminder that has fallen due is a follow-up
+    // too (service-reminders.js), counted the way the Follow-ups screen does.
+    const SR = window.ServiceReminders;
+    if (o.followups && SR && typeof SR.items === 'function') {
+      try {
+        // Not one already sent, nor one for a client who asked not to get
+        // messages (v210 review): FollowUps.counts().reminders.
+        for (const item of SR.items(jobs, clients, t)) if (item.level === 'overdue' && !item.optedOut) followups.push(item.job);
+      } catch (e) { /* the count without them */ }
+    }
     const unsentReports = unsent
       .filter((r) => jobsById.has(r.jobId))
       .sort((a, b) => b.finalizedAt - a.finalizedAt);
@@ -407,7 +421,9 @@
         name: j.name || j.address || 'Unnamed job',
         meta: [j.address, jobTypeLabel(j)].filter(Boolean).join(' · '),
         job: j,
-        hay: hayOf([j.name, j.address, j.clientPhone]),
+        // v210: "flea" finds the flea treatments. Only a booked service's
+        // name: the old labels would make "pest" match every job.
+        hay: hayOf([j.name, j.address, j.clientPhone, window.Services && window.Services.labelFor ? window.Services.labelFor(j) : '']),
         digits: digitsOf(j.clientPhone),
       });
     }

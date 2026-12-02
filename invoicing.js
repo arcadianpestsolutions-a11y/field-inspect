@@ -86,6 +86,16 @@
 
   const RATE_MEMORY_KEY = 'field-inspect-last-rates';
 
+  // v210 review: which memory a job's invoice uses. A job booked as a
+  // service remembers that service's lines, so a Flea Treatment invoice never
+  // starts with the General Pest Spray lines and price (all six pest services
+  // share one job type). An older job, booked before services, keeps the job
+  // type's memory as before.
+  function rateKeyFor(job) {
+    if (job && job.serviceId) return `svc:${String(job.serviceId).slice(0, 60)}`;
+    return (job && job.jobType) || 'termite';
+  }
+
   function rememberRates(jobType, lineItems) {
     try {
       const all = JSON.parse(localStorage.getItem(RATE_MEMORY_KEY) || '{}');
@@ -285,8 +295,21 @@
 
   function buildDraftInvoice(job, report, existingInvoices) {
     const jobType = (job && job.jobType) || 'termite';
-    const remembered = recallRates(jobType);
-    const lineItems = (remembered || DEFAULT_LINES[jobType] || DEFAULT_LINES.termite).map((l) => ({
+    const remembered = recallRates(rateKeyFor(job));
+    // v210: a job booked as a priced service starts its invoice with that
+    // service at its price. v210 review: an unpriced service starts with the
+    // lines last charged for THAT service, else one line named after it at
+    // $0 for the technician to price. Never another service's lines. An old
+    // job (no service): the job type's lines as before.
+    const service = job && job.serviceId && window.Services ? window.Services.get(job.serviceId) : null;
+    const serviceName = (service && service.name) || (job && job.serviceId ? String(job.serviceName || '') : '');
+    const priced = service && Number.isInteger(service.priceCents) && service.priceCents > 0
+      ? [{ description: service.name, quantity: 1, unitAmountCents: service.priceCents, taxExempt: false }]
+      : null;
+    const named = job && job.serviceId && serviceName
+      ? [{ description: serviceName, quantity: 1, unitAmountCents: 0, taxExempt: false }]
+      : null;
+    const lineItems = (priced || remembered || named || DEFAULT_LINES[jobType] || DEFAULT_LINES.termite).map((l) => ({
       id: DB.uid(),
       description: l.description || '',
       quantity: Number.isFinite(Number(l.quantity)) ? Number(l.quantity) : 1,
@@ -445,6 +468,7 @@
     nextInvoiceNumber,
     rememberRates,
     recallRates,
+    rateKeyFor,
     addDaysISO,
     todayISO,
   };

@@ -10,7 +10,7 @@
 // before telling the client (BookingNotice), the same as every booking path.
 //
 // EXPOSES: window.BookingEdit = { render, pickTime, LENGTHS, lengthLabel, addLengthToNewJobForm, readNewJobLength,
-//   resetNewJobLength, checkWhen, confirmWhen }
+//   resetNewJobLength, setNewJobLength, checkWhen, confirmWhen }
 (() => {
   'use strict';
 
@@ -276,7 +276,22 @@
     const s = document.getElementById('job-scheduled-length');
     if (s) s.value = '60';
   }
+  // v210: picking a service on New Job books it for that service's usual
+  // length (services.js). A length the list does not have (45 minutes, say)
+  // is added in its place, so it can be shown and still changed.
+  function setNewJobLength(mins) {
+    addLengthToNewJobForm();
+    const s = document.getElementById('job-scheduled-length');
+    const m = Math.round(Number(mins));
+    if (!s || !Number.isFinite(m) || m <= 0) return;
+    if (!Array.from(s.options).some((o) => Number(o.value) === m)) {
+      const o = el('option', '', lengthLabel(m));
+      o.value = String(m);
+      s.insertBefore(o, Array.from(s.options).find((x) => Number(x.value) > m) || null);
+    }
+    s.value = String(m);
+  }
 
-  window.BookingEdit = { render, pickTime, LENGTHS, lengthLabel, addLengthToNewJobForm, readNewJobLength, resetNewJobLength, checkWhen, confirmWhen };
+  window.BookingEdit = { render, pickTime, LENGTHS, lengthLabel, addLengthToNewJobForm, readNewJobLength, resetNewJobLength, setNewJobLength, checkWhen, confirmWhen };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', addLengthToNewJobForm); else addLengthToNewJobForm();
 })();

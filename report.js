@@ -211,7 +211,15 @@
     if (docType && docType.id === 'timber_pest_inspection' && window.ReportSchemaUtils && window.ReportSchemaUtils.inspectionStandard) {
       return window.ReportSchemaUtils.inspectionStandard(report).title;
     }
+    // v210 review: the service record for a reticulation system is a refill
+    // record, not a station report, and is named for what it is.
+    if (docType && docType.id === 'termite_monitoring' && isReticRecord(report)) return 'Reticulation System Service Record';
     return docType ? docType.title : 'Inspection Report';
+  }
+  // A service record whose system is a reticulation system (v210 review).
+  function isReticRecord(report) {
+    const sys = report && report.sections && report.sections.systemServiced;
+    return !!sys && sys.systemType === 'Reticulation system';
   }
 
   // The Standard a report cites under its title.
@@ -934,13 +942,81 @@
       schemaVersion: window.REPORT_SCHEMA_VERSION || null,
       auditLog: [],
     };
+    // v210 review: a job booked as a reticulation refill is a record for a
+    // reticulation system. Which system is installed describes the property
+    // (not a finding), so the service says it, and The Refill page shows.
+    const systemFilled = applyServiceSystem(job, report);
     // v207 (Formitize comparison, group C): the next visit date, worked out
     // from the interval and the visit date rather than typed. Editable.
     fillWorkedOutNextDue(report);
     await carryForwardStations(job, report);
     appendAudit(report, { event: 'created' });
+    if (systemFilled) appendAudit(report, systemFilled);
+    applyServicePpe(job, report);
     await carryForwardDescriptions(job, report);
     return report;
+  }
+
+  // ---------- The system a retic refill is for (v210 review) ----------
+  // A service record started for a job booked as a reticulation refill says
+  // the system installed is a reticulation system: that is what the job is,
+  // and it is a description of the property, never a finding. Only into a
+  // blank answer. Returns the audit entry to record, or null.
+  function applyServiceSystem(job, report) {
+    try {
+      if (!job || !report || report.documentType !== 'termite_monitoring' || !job.serviceId) return null;
+      const S = window.Services;
+      const s = S && S.get ? S.get(job.serviceId) : null;
+      const name = (s && s.name) || job.serviceName || '';
+      if (!/retic/i.test(`${job.serviceId} ${name}`)) return null;
+      const sys = report.sections.systemServiced || {};
+      if (sys.systemType) return null;
+      report.sections.systemServiced = { ...sys, systemType: 'Reticulation system' };
+      return {
+        event: 'auto-filled', sectionId: 'systemServiced', sectionTitle: 'The System Being Monitored',
+        fieldId: 'systemType', label: 'System installed', from: '(blank)', to: 'Reticulation system',
+        basis: `Service: ${name || 'reticulation refill'}`, confident: true,
+      };
+    } catch (e) {
+      console.warn('[report] could not set the system from the service:', e.message || e);
+      return null;
+    }
+  }
+
+  // ---------- The service's PPE, ticked when the report starts (v210) ----------
+  // A general pest report starts with the PPE its service names (Settings >
+  // Services) already ticked. What was worn describes the visit, it is not a
+  // finding, so a default is allowed, and the technician unticks what they
+  // did not wear. Only into a blank answer, never over one, and recorded in
+  // the audit log like the job category's prefill. A job made before
+  // services, or a service with no PPE, starts blank as it always did.
+  function applyServicePpe(job, report) {
+    try {
+      if (!job || !report || report.documentType !== 'general_pest') return;
+      const S = window.Services;
+      if (!S || typeof S.ppeFor !== 'function') return;
+      const ppe = S.ppeFor(job);
+      if (!ppe.length) return;
+      const safety = report.sections.safety || {};
+      const already = safety.ppeUsed;
+      if (Array.isArray(already) ? already.length : (already !== undefined && already !== null && already !== '')) return;
+      report.sections.safety = { ...safety, ppeUsed: ppe.slice() };
+      const name = (S.labelFor && S.labelFor(job)) || job.serviceName || 'the service';
+      appendAudit(report, {
+        event: 'auto-filled',
+        sectionId: 'safety',
+        sectionTitle: 'Risk Assessment & Safety',
+        fieldId: 'ppeUsed',
+        label: 'PPE worn',
+        from: '(blank)',
+        to: ppe.join(', '),
+        basis: `Service: ${name}`,
+        confident: true,
+      });
+    } catch (e) {
+      // A report with nothing ticked is the report as it always was.
+      console.warn('[report] could not tick the service PPE:', e.message || e);
+    }
   }
 
   // ---------- Carry forward: last visit's description of the property (v171) ----------
@@ -967,6 +1043,12 @@
     if (!job || job.jobType !== 'termite') return null;
     const usable = (r) => !!r && !!r.finalizedAt && !!r.sections
       && (r.documentType || 'timber_pest_inspection') === 'timber_pest_inspection';
+    // v210: an action plan started from an inspection ("Write the action
+    // plan", app.js) follows that inspection, whatever else is at the address.
+    if (job.planForJobId) {
+      const linked = await DB.getReport(job.planForJobId).catch(() => null);
+      if (usable(linked)) return linked;
+    }
     if (job.recurringFromId) {
       const linked = await DB.getReport(job.recurringFromId).catch(() => null);
       if (usable(linked)) return linked;
@@ -1758,6 +1840,9 @@
     documentTypesFor,
     documentTypeOf,
     defaultDocumentType,
+    // v210 review: the title a report prints under (a retic record is named
+    // after its system), for the suite.
+    reportTitleFor,
     // Exposed so the accuracy figure can be tested, and so it could be read
     // from anywhere else that ever wants it, without re-deriving the rules
     // for what counts as a kept suggestion.
@@ -3366,6 +3451,11 @@
         console.warn('[report] could not clear the earlier due date:', e.message || e);
       }
     }
+    // v210: the client reminder the job's service asks for ("remind after
+    // N months"), put into Follow-ups for a person to send. It sends nothing,
+    // and it is not added when this visit's own due date already covers it
+    // (service-reminders.js). The business's, not a subcontractor's.
+    if (!asSub && window.ServiceReminders) await window.ServiceReminders.onFinished(currentJobId, currentReport);
     // Nothing else happens here on purpose. A finalized report already sets
     // the due date and the existing backlog and rebook flow take it from
     // there — that works, and raising a second job now would show the same
@@ -3428,7 +3518,7 @@
     // back in Follow-ups. The date typed (or worked out) on the document
     // wins; failing that, its interval counted from the visit date.
     const docId = documentTypeOf(report, { jobType: job && job.jobType }).id;
-    const own = NEXT_DUE_FIELDS[docId];
+    const own = nextDueFieldsFor(report, docId);
     if (own) {
       const values = sections[own.section] || {};
       const span = intervalSpanOf(values[own.interval]);
@@ -3546,6 +3636,15 @@
     termite_certificate: { section: 'warranty', date: 'nextInspectionDue', interval: 'reinspectionInterval' },
     termite_action_plan: { section: 'warranty', date: null, interval: 'reinspectionInterval', startsPlan: false },
   };
+  // v210 review: a reticulation system's record keeps its next date on The
+  // Refill page (the station interval is hidden for it, and its 3-monthly
+  // default gave a refill a station visit 3 months on).
+  const RETIC_NEXT_DUE = { section: 'reticRefill', date: 'nextRefillDue', interval: 'refillInterval' };
+  function nextDueFieldsFor(report, docId) {
+    const id = docId || (report && report.documentType);
+    if ((id === 'termite_monitoring' || id === 'termite_service_record') && isReticRecord(report)) return RETIC_NEXT_DUE;
+    return NEXT_DUE_FIELDS[id];
+  }
 
   // "Every 6 weeks" -> { days: 42 }; "Monthly — termites feeding" -> { months: 1 };
   // "Every 3 months (the maximum)" or "12 months" -> { months: n }. null for
@@ -3581,7 +3680,7 @@
   // The next date a monitoring visit or certificate shows, worked out from
   // its interval and its date, or '' when there is nothing to go on.
   function workedOutNextDue(report) {
-    const own = NEXT_DUE_FIELDS[report && report.documentType];
+    const own = nextDueFieldsFor(report);
     if (!own || !own.date) return '';
     const values = ((report.sections || {})[own.section]) || {};
     return dueDateAfter(baseDateFor(report, own), intervalSpanOf(values[own.interval]));
@@ -3592,7 +3691,7 @@
   // filled from its interval and date (loadOrCreateReport), and picking a
   // different interval moves it, until somebody types a date of their own.
   function fillWorkedOutNextDue(report) {
-    const own = NEXT_DUE_FIELDS[report && report.documentType];
+    const own = nextDueFieldsFor(report);
     if (!own || !own.date) return;
     const values = report.sections[own.section] || {};
     if (values[own.date]) return;
@@ -3605,7 +3704,7 @@
   // from one somebody typed (left alone).
   let nextDueIntervalAtOpen = null;
   function currentNextDueField() {
-    const own = currentReport ? NEXT_DUE_FIELDS[currentReport.documentType] : null;
+    const own = currentReport ? nextDueFieldsFor(currentReport) : null;
     return own && own.date && own.section === currentSectionId ? own : null;
   }
   function noteNextDueInterval() {
@@ -3630,7 +3729,7 @@
   // signed report: an amendment changes only what it says it changes.
   function followReportDateChange(before, after) {
     if (currentSectionId !== 'clientDetails' || !currentReport || currentReport.finalizedAt) return;
-    const own = NEXT_DUE_FIELDS[currentReport.documentType];
+    const own = nextDueFieldsFor(currentReport);
     if (!own || !own.date) return;
     const oldIso = String((before || {}).inspectionDate || '');
     const newIso = String((after || {}).inspectionDate || '');
@@ -3891,6 +3990,25 @@
   // The wind and temperature looked up when Start was tapped (v207), while
   // they still read what the weather service said.
   const WEATHER_FIELDS = { windSpeed: 'windSpeed', windDirection: 'windDirection', temperature: 'temperature' };
+  // v210 review: an answer the booked service filled when the report
+  // started (the PPE it names, the system a retic refill is for). Said on the
+  // row, no tap, so it reads as the service's answer to check and not as the
+  // technician's own. Gone once the answer is changed.
+  function serviceFillNote(field) {
+    if (!field || !currentReport || currentReport.finalizedAt) return '';
+    const log = Array.isArray(currentReport.auditLog) ? currentReport.auditLog : [];
+    const entry = log.find((e) => e && e.event === 'auto-filled' && e.sectionId === currentSectionId
+      && e.fieldId === field.id && /^Service: /.test(String(e.basis || '')));
+    if (!entry) return '';
+    const now = pendingSectionValues[field.id];
+    const shown = Array.isArray(now) ? now.join(', ') : String(now == null ? '' : now);
+    if (!shown || shown !== String(entry.to || '')) return '';
+    const name = String(entry.basis).replace(/^Service: /, '');
+    return field.id === 'ppeUsed'
+      ? `Ticked from the ${name} settings. Untick anything you did not wear.`
+      : `Filled from the service booked (${name}). Change it if it is different.`;
+  }
+
   function weatherLookupNote(field) {
     const looked = currentReport && currentReport.sections && currentReport.sections.weatherLookup;
     const key = field && WEATHER_FIELDS[field.id];
@@ -4357,13 +4475,17 @@
       // ("…this property?. Or tap Skip.").
       // v205 (usability audit): every missing answer is named, not "and 2
       // more", and each is marked on the screen so the eye finds it.
-      const names = errors.map((er) => {
+      const names = [...new Set(errors.map((er) => {
+        // v210 review (seen along the way): a product or station row names
+        // the row and what is missing ("Product 2 (Termidor): no area
+        // recorded"), not "Products Used" once per gap.
+        if (er.kind === 'rowIncomplete' && er.message) return String(er.message).split('. ')[0].replace(/[.\s]+$/, '');
         const f = (section.fields || []).find((x) => x.id === er.fieldId);
         // The label up to any " — " explanation: "Client signature", not the
         // whole clause it agrees to.
         return String((f && f.label) || er.message || '').split(' — ')[0].replace(/\s*\*\s*$/, '').replace(/[.\s]+$/, '');
-      }).filter(Boolean);
-      const said = errors.length > 1
+      }).filter(Boolean))];
+      const said = names.length > 1
         ? `Still needed on this screen: ${names.slice(0, -1).join('; ')} and ${names[names.length - 1]}`
         : String(errors[0].message).replace(/[.\s]+$/, '');
       markMissing(errors.map((er) => er.fieldId));
@@ -4777,7 +4899,7 @@
     // checked rather than taken as the technician's own answer.
     const fromWhere = productDerivedFieldIds.has(field.id)
       ? 'Ticked from today\'s products. Check it and change it if needed.'
-      : (weatherLookupNote(field) || nextDueNote(field));
+      : (weatherLookupNote(field) || nextDueNote(field) || serviceFillNote(field));
     if (fromWhere) {
       const note = document.createElement('span');
       note.className = 'field-from-note';
@@ -5892,6 +6014,9 @@
   function reasonSectionIsShown(section) {
     const cond = section && section.showIf;
     if (!cond || !currentReport || !currentReport.sections) return '';
+    // A page shown unless an answer is given (v210 review: the station pages)
+    // is one that was always there; a note on it would be noise.
+    if (Object.prototype.hasOwnProperty.call(cond, 'unless')) return '';
     const sourceSection = currentSchema().find((s) => s.id === cond.section);
     const field = sourceSection && sourceSection.fields.find((f) => f.id === cond.field);
     const answer = (currentReport.sections[cond.section] || {})[cond.field];

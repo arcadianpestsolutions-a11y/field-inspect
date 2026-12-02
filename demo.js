@@ -209,106 +209,116 @@
     // feature that cannot be demonstrated may as well not have been built.
     {
       key: 'routeRydal', name: 'Rydal Street Units', address: '22 Rydal Street, Campbelltown NSW 2560',
-      lat: -34.0650, lng: 150.8140, jobType: 'pest_treatment',
+      lat: -34.0650, lng: 150.8140, jobType: 'pest_treatment', service: 'general-pest-spray',
       clientPhone: '0401 552 118', clientEmail: 'strata@example.com',
       dayOffset: 3, hour: 8, mins: 60,
     },
     {
       key: 'routeElderslie', name: 'Rachel Tanner', address: '9 Macarthur Road, Camden NSW 2570',
-      lat: -34.0547, lng: 150.6967, jobType: 'termite',
+      lat: -34.0547, lng: 150.6967, jobType: 'termite', service: 'termite-inspection',
       clientPhone: '0455 209 663', clientEmail: 'r.tanner@example.com',
       dayOffset: 3, hour: 9, mins: 90,
     },
     {
       key: 'routeMinto', name: 'Minto Marketplace Cafe', address: '3 Brookfield Road, Minto NSW 2566',
-      lat: -34.0340, lng: 150.8470, jobType: 'pest_treatment',
+      lat: -34.0340, lng: 150.8470, jobType: 'pest_treatment', service: 'german-cockroach',
       clientPhone: '0466 771 430', clientEmail: 'cafe@example.com',
       dayOffset: 3, hour: 11, mins: 60,
     },
     {
       key: 'routeNarellan', name: 'Daniel Whitfield', address: '18 Sunshine Place, Narellan Vale NSW 2567',
-      lat: -34.0420, lng: 150.7370, jobType: 'termite',
+      lat: -34.0420, lng: 150.7370, jobType: 'termite', service: 'termite-inspection',
       clientPhone: '0478 330 922', clientEmail: 'd.whitfield@example.com',
       dayOffset: 3, hour: 13, mins: 90,
     },
     {
       key: 'hartley', name: 'Jess Hartley', address: '14 Wattle Grove, Ingleburn NSW 2565',
-      lat: -33.9989, lng: 150.8671, jobType: 'termite',
+      lat: -33.9989, lng: 150.8671, jobType: 'termite', service: 'termite-inspection',
       clientPhone: '0412 334 561', clientEmail: 'j.hartley@example.com',
       dayOffset: -6, hour: 8, mins: 90, status: 'completed', report: 'termiteClean',
       invoice: 'sent', dueOffset: 359,
     },
     {
       key: 'okafor', name: 'Ada Okafor', address: '7 Banksia Crescent, Leumeah NSW 2560',
-      lat: -34.0533, lng: 150.8402, jobType: 'termite',
+      lat: -34.0533, lng: 150.8402, jobType: 'termite', service: 'termite-inspection',
       clientPhone: '0433 887 210', clientEmail: 'a.okafor@example.com',
       dayOffset: -4, hour: 9, mins: 120, status: 'completed', report: 'termiteActive',
       invoice: 'paid', dueOffset: 88,
     },
     {
       key: 'minto', name: 'Minto Trade Supplies', address: '2 Airds Road, Minto NSW 2566',
-      lat: -34.0361, lng: 150.8447, jobType: 'pest_treatment',
+      lat: -34.0361, lng: 150.8447, jobType: 'pest_treatment', service: 'general-pest-spray', plan: 2,
       clientPhone: '02 9603 1188', clientEmail: 'ops@mintotrade.example.com',
       dayOffset: -3, hour: 11, mins: 60, status: 'completed', report: 'pestCommercial',
-      invoice: 'paid', dueOffset: 87,
+      invoice: 'paid', dueOffset: 58,
     },
     {
       key: 'earlylearning', name: 'Campbelltown Early Learning', address: '31 Queen Street, Campbelltown NSW 2560',
-      lat: -34.0648, lng: 150.8142, jobType: 'pest_treatment',
+      lat: -34.0648, lng: 150.8142, jobType: 'pest_treatment', service: 'general-pest-spray', plan: 4,
       clientPhone: '02 4625 7740', clientEmail: 'admin@ctownearly.example.com',
       dayOffset: -2, hour: 13, mins: 90, status: 'completed', report: 'pestChildcare',
-      invoice: 'sent', dueOffset: 88,
+      invoice: 'sent', dueOffset: 119,
     },
     {
       key: 'raby', name: 'Raby Road Warehouse', address: '88 Raby Road, Gledswood Hills NSW 2557',
-      lat: -34.0004, lng: 150.7638, jobType: 'pest_treatment',
+      lat: -34.0004, lng: 150.7638, jobType: 'pest_treatment', service: 'commercial-rodent-stations', plan: 1,
       clientPhone: '02 4648 2201', clientEmail: 'site@rabyroad.example.com',
       dayOffset: -1, hour: 10, mins: 180, status: 'completed', report: 'pestIndustrial',
-      invoice: 'draft', dueOffset: 89,
+      invoice: 'draft', dueOffset: 29,
     },
     // Drafted but not signed off — shows the mid-flow review state.
     {
       key: 'whitmore', name: 'Sarah Whitmore', address: '9 Kendall Place, Glen Alpine NSW 2560',
-      lat: -34.0873, lng: 150.7794, jobType: 'termite',
+      lat: -34.0873, lng: 150.7794, jobType: 'termite', service: 'termite-inspection',
       clientPhone: '0400 552 913', clientEmail: 's.whitmore@example.com',
       dayOffset: 0, hour: 8, mins: 90, status: 'review', report: 'termiteDraft',
     },
     // Overdue and upcoming re-inspections, for the Due filter.
     {
       key: 'delaney', name: 'Mark Delaney', address: '5 Rosewood Avenue, Ambarvale NSW 2560',
-      lat: -34.0891, lng: 150.8006, jobType: 'termite',
+      lat: -34.0891, lng: 150.8006, jobType: 'termite', service: 'termite-inspection',
       clientPhone: '0421 668 034', clientEmail: 'm.delaney@example.com',
       // Last visited a year before it fell due (v179): it said "overdue 9d" over "last done today".
       unbooked: true, status: 'completed', report: 'termiteClean', dueOffset: -9, dayOffset: -374, hour: 9, mins: 90, invoice: 'paid',
     },
     {
       key: 'harrington', name: 'Paul Harrington', address: '22 Fitzgibbon Lane, Woodbine NSW 2560',
-      lat: -34.0796, lng: 150.8177, jobType: 'termite',
+      lat: -34.0796, lng: 150.8177, jobType: 'termite', service: 'termite-renewal', plan: 12,
       clientPhone: '0407 119 425', clientEmail: 'p.harrington@example.com',
       unbooked: true, status: 'completed', report: 'termiteClean', dueOffset: 11, dayOffset: -354, hour: 10, mins: 90, invoice: 'paid',
+    },
+    // v210: a reticulation system refilled about 32 months ago, on a
+    // three-yearly plan. Its service reminds the client at 32 months, so the
+    // demo has a service reminder that is due now.
+    {
+      key: 'moffat', name: 'Helen Moffat', address: '17 Thunderbolt Drive, Raby NSW 2566',
+      lat: -34.0198, lng: 150.8183, jobType: 'termite', service: 'retic-refill', plan: 36,
+      clientPhone: '0419 664 207', clientEmail: 'h.moffat@example.com',
+      unbooked: true, status: 'completed', dueOffset: 116, dayOffset: -980, hour: 9, mins: 90, invoice: 'paid',
+      lines: [{ description: 'Reticulation system refill', quantity: 1, unitAmountCents: 42000 }],
     },
     // The week ahead, so the scheduler and calendar aren't empty.
     {
       key: 'nasser', sub: true, name: 'Rania Nasser', address: '3 Sturt Close, Bradbury NSW 2560',
-      lat: -34.0846, lng: 150.8181, jobType: 'pest_treatment',
+      lat: -34.0846, lng: 150.8181, jobType: 'pest_treatment', service: 'flea-treatment',
       clientPhone: '0438 902 776', clientEmail: 'r.nasser@example.com',
       dayOffset: 1, hour: 9, mins: 60,
     },
     {
       key: 'kellerman', sub: true, name: 'David Kellerman', address: '41 Airds Road, Minto NSW 2566',
-      lat: -34.0332, lng: 150.8489, jobType: 'termite',
+      lat: -34.0332, lng: 150.8489, jobType: 'termite', service: 'termite-inspection',
       clientPhone: '0410 776 220', clientEmail: 'd.kellerman@example.com',
       dayOffset: 1, hour: 11, mins: 90,
     },
     {
       key: 'stgeorges', name: "St George's Parish Hall", address: '12 Broughton Street, Campbelltown NSW 2560',
-      lat: -34.0669, lng: 150.8171, jobType: 'pest_treatment',
+      lat: -34.0669, lng: 150.8171, jobType: 'pest_treatment', service: 'general-pest-spray',
       clientPhone: '02 4626 1180', clientEmail: 'office@stgeorges.example.com',
       dayOffset: 2, hour: 8, mins: 120,
     },
     {
       key: 'pemberton', name: 'Pemberton Street Units', address: '6 Pemberton Street, Oakdale NSW 2570',
-      lat: -34.0703, lng: 150.5153, jobType: 'termite',
+      lat: -34.0703, lng: 150.5153, jobType: 'termite', service: 'specialist-timber-pest',
       clientPhone: '0447 231 909', clientEmail: 'strata@pemberton.example.com',
       dayOffset: 4, hour: 8, mins: 180,
     },
@@ -716,7 +726,8 @@
   }
 
   async function seedInvoice(job, spec, made) {
-    const lines = INVOICE_LINES[spec.jobType] || INVOICE_LINES.termite;
+    // A sample job can bring its own lines (v210: the retic refill's price).
+    const lines = spec.lines || INVOICE_LINES[spec.jobType] || INVOICE_LINES.termite;
     const issue = localDate(spec.dayOffset || 0);
     const invoice = {
       id: DB.uid(),
@@ -810,16 +821,26 @@
 
     const numbers = invoiceNumbers(SEED_JOBS);
     for (const spec of SEED_JOBS) {
+      // v210: each sample job is booked as one of the starting services, so
+      // the lists, the diary's colours and the reminders have them to show.
+      const service = spec.service && window.Services ? window.Services.get(spec.service) : null;
       const job = await DB.addJob({
         name: spec.name,
         address: spec.address,
         addressLat: spec.lat,
         addressLng: spec.lng,
-        jobType: spec.jobType,
+        jobType: service ? service.jobType : spec.jobType,
+        preferredDocumentType: service && service.documentType !== 'general_pest' && service.documentType !== 'timber_pest_inspection'
+          ? service.documentType : undefined,
         clientPhone: spec.clientPhone,
         clientEmail: spec.clientEmail,
         scheduledAt: spec.unbooked ? null : atLocal(spec.dayOffset, spec.hour),
         scheduledDurationMins: spec.mins || 60,
+        serviceId: service ? service.id : undefined,
+        serviceName: service ? service.name : undefined,
+        // Repeat plans at the intervals v210 added: monthly stations, two- and
+        // four-monthly commercial work, yearly renewals, a three-yearly refill.
+        recurrenceMonths: spec.plan || undefined,
       });
 
       const changes = {};
@@ -918,6 +939,19 @@
         if (!at) at = atLocal(-(1 + (k % 6)), 9 + ((k * 3) % 8), (k * 17) % 60);
         k++;
         await DB.saveClient({ ...c, createdAt: Math.min(Date.now() - 60000, at) });
+      }
+    }
+    // v210: the starting services' prices, from the sample invoices just made.
+    if (window.Services && window.Services.refreshPrices) await window.Services.refreshPrices();
+    // v210: the client reminders the sample services ask for, set exactly the
+    // way signing a report sets them (service-reminders.js). Helen Moffat's
+    // retic refill comes up as due now in Follow-ups. A yearly inspection
+    // whose own due date is that same visit gets no second reminder; Ada
+    // Okafor's (re-inspect in 3 months) gets its yearly one under Coming up.
+    if (window.ServiceReminders) {
+      for (const j of await (DB.__allJobs ? DB.__allJobs() : DB.getJobs())) {
+        if (j.status !== 'completed' || !j.serviceId) continue;
+        await window.ServiceReminders.onFinished(j.id, await DB.getReport(j.id).catch(() => null));
       }
     }
   }

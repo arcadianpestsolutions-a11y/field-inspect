@@ -135,6 +135,15 @@
     ]);
     const body = el('div', { class: 'today-body' }, [head]);
     if (isNext) body.insertBefore(el('span', { class: 'today-flag', text: item.active ? 'In progress now' : 'Next up' }), head);
+    // v210: what the job is, in the service's colour (services.js). The same
+    // words as Home, so an old job reads as it does there.
+    const what = window.Home && window.Home.jobTypeLabel ? window.Home.jobTypeLabel(job) : '';
+    if (what) {
+      const dot = el('span', { class: 'svc-dot', 'aria-hidden': 'true' });
+      const colour = window.Services && window.Services.colourVar ? window.Services.colourVar(job) : '';
+      if (colour) dot.style.setProperty('--svc', colour);
+      body.appendChild(el('span', { class: 'today-service' }, [dot, document.createTextNode(what)]));
+    }
     if (job.address) body.appendChild(el('span', { class: 'today-address', text: job.address }));
 
     // What the day looks like around this job, in plain words.

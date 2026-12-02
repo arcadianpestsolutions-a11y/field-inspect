@@ -25,6 +25,8 @@
   const fmtDay = (ts) => new Date(ts).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
   const fmtShort = (ts) => new Date(ts).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' });
   const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + 's')}`;
+  // v210 review: 'stop_messages' is logged from a service reminder's card.
+  const outcomeLabel = (key) => (F.outcome(key) || (key === 'stop_messages' ? { label: 'Asked us to stop messages' } : { label: key })).label;
 
   function el(tag, cls, text) {
     const n = document.createElement(tag);
@@ -89,19 +91,31 @@
     const groups = {
       overdue: items.filter((i) => i.level === 'overdue'),
       soon: items.filter((i) => i.level === 'soon'),
+      // v210: client reminders set for later (service-reminders.js).
+      later: F.upcomingReminders ? F.upcomingReminders(jobs, clients, now) : [],
       snoozed: items.filter((i) => i.level === 'snoozed'),
       cleanup: suggest,
     };
+    // "Reminders" only when there is something in it (or it is the tab open),
+    // so a business with no reminders set sees the four chips it always had.
     const TABS = [
-      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['snoozed', 'Snoozed'], ['cleanup', 'Clean up'],
-    ];
+      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['later', 'Reminders'], ['snoozed', 'Snoozed'], ['cleanup', 'Clean up'],
+    ].filter(([key]) => key !== 'later' || groups.later.length || tab === 'later');
     const sub = document.getElementById('followups-subtitle');
-    if (sub) sub.textContent = groups.overdue.length ? `${plural(groups.overdue.length, 'customer')} overdue` : 'Nobody overdue';
+    // v210 review: a reminder waiting to be sent is not a customer overdue.
+    const lateVisits = groups.overdue.filter((i) => i.kind !== 'service').length;
+    const toSend = groups.overdue.filter((i) => i.kind === 'service' && !i.optedOut).length;
+    if (sub) {
+      const bits = [];
+      if (lateVisits) bits.push(`${plural(lateVisits, 'customer')} overdue`);
+      if (toSend) bits.push(`${plural(toSend, 'reminder')} to send`);
+      sub.textContent = bits.length ? bits.join(' · ') : 'Nobody overdue';
+    }
 
     const tabsEl = document.getElementById('followups-tabs');
     tabsEl.textContent = '';
     for (const [key, label] of TABS) {
-      const b = el('button', `status-filter-chip${tab === key ? ' active' : ''}${key === 'overdue' && groups.overdue.length ? ' followups-chip-bad' : ''}`, `${label} (${groups[key].length})`);
+      const b = el('button', `status-filter-chip${tab === key ? ' active' : ''}${key === 'overdue' && lateVisits ? ' followups-chip-bad' : ''}`, `${label} (${groups[key].length})`);
       b.type = 'button';
       b.dataset.tab = key;
       b.setAttribute('role', 'tab');
@@ -117,6 +131,7 @@
       list.appendChild(el('p', 'empty-hint', {
         overdue: 'Nobody is overdue. Customers appear here the day their next service falls due.',
         soon: 'Nobody falls due in the next 30 days.',
+        later: 'No client reminders are set beyond the next 30 days, and none were sent lately.',
         snoozed: 'Nobody is snoozed.',
         cleanup: 'Nobody looks inactive. Customers show here after "not interested", "moved away", months of no reply, or two years with no work.',
       }[tab]));
@@ -127,7 +142,10 @@
       for (const s of shown) list.appendChild(cleanupCard(s));
       return;
     }
-    for (const item of shown) list.appendChild(card(item));
+    if (tab === 'later') {
+      list.appendChild(el('p', 'followups-hint', 'Reminders your services set for clients, and the ones sent in the last 60 days. Each comes into "Due in 30 days" a month before its date. Nothing is sent until you send it.'));
+    }
+    for (const item of shown) list.appendChild(item.kind === 'service' ? serviceCard(item) : card(item));
   }
 
   function nameOf(item) {
@@ -150,7 +168,7 @@
     c.appendChild(el('div', 'followup-what', `${item.what} · due ${fmtDay(item.dueAt)}`));
 
     const chase = item.last
-      ? `${plural(item.attempts, 'try', 'tries')} · last ${fmtShort(item.last.at)}: ${(F.outcome(item.last.outcome) || { label: item.last.outcome }).label}${item.last.note ? ' (' + item.last.note + ')' : ''}`
+      ? `${plural(item.attempts, 'try', 'tries')} · last ${fmtShort(item.last.at)}: ${outcomeLabel(item.last.outcome)}${item.last.note ? ' (' + item.last.note + ')' : ''}`
       : 'Not contacted yet';
     c.appendChild(el('div', 'followup-chase', chase));
     if (item.reminderEmailed) c.appendChild(el('div', 'followup-tag', 'Reminder email already sent'));
@@ -191,13 +209,119 @@
       + `Would you like us to book a time? Just reply here${org.phone ? ' or call ' + org.phone : ''}.`;
   }
 
+  // ---------- a service's client reminder (v210, service-reminders.js) ----------
+  // The words it would send, word for word, and the date it falls due. Text
+  // (or Email) asks first and then opens the phone's own app with the words
+  // filled in: Scope sends nothing itself. Change date and Remove until it
+  // has gone.
+  // On a PC an sms: link often opens nothing, so email comes first there
+  // when there is one, and the words can be copied for a text (v210 review).
+  const onPc = () => !!(window.matchMedia && window.matchMedia('(min-width: 900px) and (pointer: fine)').matches);
+
+  function serviceCard(item) {
+    const SR = window.ServiceReminders;
+    const { job } = item;
+    // A reminder to send is not a customer let down: amber, not red.
+    const shade = item.level === 'overdue' ? 'soon' : item.level;
+    const c = el('div', `followup-card followup-${shade} followup-service`);
+    c.dataset.jobId = job.id;
+    const head = el('div', 'followup-head');
+    head.append(el('span', 'followup-name', nameOf(item)));
+    // Nothing to send to a client who asked for no messages: a call to make.
+    const due = item.optedOut ? 'call to book' : 'reminder to send';
+    const when = item.level === 'sent' ? `sent ${fmtShort(item.sentAt)} · waiting to hear`
+      : item.level === 'overdue'
+        ? (item.daysOverdue === 0 ? `${due} today` : `${due} (due ${fmtShort(item.dueAt)})`)
+        : item.level === 'soon' ? `reminder due in ${plural(item.daysUntil, 'day')}`
+          : item.level === 'snoozed' ? `snoozed until ${fmtShort(item.snoozedUntil)}`
+            : `reminder ${fmtDay(item.dueAt)}`;
+    head.append(el('span', `followup-when followup-when-${shade}`, when));
+    c.appendChild(head);
+    if (job.address) c.appendChild(el('div', 'followup-address', job.address));
+    c.appendChild(el('div', 'followup-what', `${item.serviceName} · reminder due ${fmtDay(item.dueAt)}`));
+    const words = SR ? SR.message(job, { client: item.client }).text : '';
+    if (item.optedOut) {
+      c.appendChild(el('div', 'followup-tag followup-optout', 'Asked not to get messages. Ring them if it suits.'));
+    } else if (words) {
+      c.appendChild(el('p', 'followup-message', words));
+    }
+    if (item.sentAt) {
+      c.appendChild(el('div', 'followup-tag', `Reminder sent by ${item.sentBy === 'email' ? 'email' : 'text'} on ${fmtDay(item.sentAt)}`));
+    } else if (item.last) {
+      c.appendChild(el('div', 'followup-chase', `${plural(item.attempts, 'try', 'tries')} · last ${fmtShort(item.last.at)}: ${outcomeLabel(item.last.outcome)}`));
+    }
+    const after = async () => { await render(); refreshBanner(); };
+    const who = SR ? SR.contact(job, item.client) : { phone: '', mobile: '', email: '' };
+    const tel = who.phone && window.JobDetails && window.JobDetails.telHref ? window.JobDetails.telHref(who.phone) : (who.phone ? `tel:${who.phone.replace(/[^0-9+]/g, '')}` : '');
+    const callLink = (cls) => {
+      const a = el('a', `btn ${cls}`, 'Call');
+      a.href = tel;
+      a.dataset.action = 'followup-call';
+      return a;
+    };
+
+    if (item.level === 'later') {
+      const row = el('div', 'followup-actions followup-actions-small');
+      row.appendChild(btn('Change date', 'btn-secondary', async () => { if (await SR.changeDate(job.id)) await after(); }, 'svc-reminder-change'));
+      row.appendChild(btn('Remove', 'btn-secondary', async () => { if (await SR.remove(job.id)) await after(); }, 'svc-reminder-remove'));
+      row.appendChild(btn('Open job', 'btn-secondary', () => { if (window.showJobViewById) window.showJobViewById(job.id); }, 'svc-reminder-open'));
+      c.appendChild(row);
+      return c;
+    }
+
+    // Sent: waiting to hear. No "text again" (the client has it); a call,
+    // a booking, or clear it once they have answered.
+    if (item.level === 'sent') {
+      const row = el('div', 'followup-actions');
+      if (tel) row.appendChild(callLink('btn-secondary'));
+      row.appendChild(btn('Book', 'btn-outline', () => book(item), 'followup-book'));
+      row.appendChild(btn('Clear', 'btn-secondary', async () => { if (await SR.remove(job.id)) await after(); }, 'svc-reminder-remove'));
+      c.appendChild(row);
+      const row2 = el('div', 'followup-actions followup-actions-small');
+      row2.appendChild(btn('Log a call', 'btn-secondary', () => logCall(item, c), 'followup-log'));
+      row2.appendChild(btn('Open job', 'btn-secondary', () => { if (window.showJobViewById) window.showJobViewById(job.id); }, 'svc-reminder-open'));
+      c.appendChild(row2);
+      return c;
+    }
+
+    const row1 = el('div', 'followup-actions');
+    const via = item.optedOut ? '' : (onPc() && who.email) ? 'email' : (who.mobile ? 'text' : (who.email ? 'email' : ''));
+    if (via) {
+      row1.appendChild(btn(via === 'email' ? 'Email reminder' : 'Text reminder', 'btn-primary', async () => { if (await SR.sendFromItem(job.id, via)) await after(); }, 'svc-reminder-send'));
+    } else if (!item.optedOut) {
+      row1.appendChild(el('span', 'followup-nophone', 'No mobile or email on file: ring them'));
+    }
+    if (tel) row1.appendChild(callLink(via ? 'btn-secondary' : 'btn-primary'));
+    row1.appendChild(btn('Book', 'btn-outline', () => book(item), 'followup-book'));
+    c.appendChild(row1);
+
+    const row2 = el('div', 'followup-actions followup-actions-small');
+    // The words for a text, copied: on a PC, or wherever a link opens nothing.
+    if (!item.optedOut && who.mobile && words) {
+      row2.appendChild(btn('Copy words', 'btn-secondary', () => { SR.copyWords(words); }, 'svc-reminder-copy'));
+    }
+    row2.appendChild(btn('Change date', 'btn-secondary', async () => { if (await SR.changeDate(job.id)) await after(); }, 'svc-reminder-change'));
+    row2.appendChild(btn('Remove', 'btn-secondary', async () => { if (await SR.remove(job.id)) await after(); }, 'svc-reminder-remove'));
+    row2.appendChild(btn('Log a call', 'btn-secondary', () => logCall(item, c), 'followup-log'));
+    row2.appendChild(btn('Offboard', 'btn-secondary followup-offboard', () => offboardFromItem(item), 'followup-offboard'));
+    c.appendChild(row2);
+    return c;
+  }
+
+  // A service reminder's Book books that service (the refill it was about,
+  // not the check in between), and booking ends the reminder (v210 review).
   async function book(item) {
     if (!window.rebookJob) { if (window.showJobViewById) window.showJobViewById(item.job.id); return; }
+    const svcId = item.kind === 'service' && item.reminder ? item.reminder.serviceId : '';
     // Logged only once it is really booked: a clash can be cancelled.
-    const next = await window.rebookJob(item.job.id);
+    const next = await window.rebookJob(item.job.id, svcId ? { serviceId: svcId } : undefined);
     if (!next) return;
     const fresh = await DB.getJob(item.job.id);
-    if (fresh) await DB.updateJob(fresh.id, { followUp: F.logged(fresh, 'booked', '') });
+    if (fresh) {
+      const f = F.logged(fresh, 'booked', '');
+      const closed = item.kind === 'service' && window.ServiceReminders ? window.ServiceReminders.closeFor({ ...fresh, followUp: f }, 'booked') : null;
+      await DB.updateJob(fresh.id, { followUp: closed || f });
+    }
     refreshBanner();
   }
 
@@ -219,22 +343,44 @@
     cardEl.appendChild(box);
   }
 
+  // v210 review: on a service's client reminder, a call that ends the chase
+  // ends the reminder too, and "Asked us to stop messages" turns messages
+  // off for the job (the reminder's words tell them to reply STOP).
+  const STOP_OUTCOME = { key: 'stop_messages', label: 'Asked us to stop messages' };
+  const ENDS_REMINDER = { booked: 'booked', not_interested: 'not interested', moved: 'moved', stop_messages: 'asked to stop' };
+  function closingReminder(item, job, f, key) {
+    const SR = window.ServiceReminders;
+    if (item.kind !== 'service' || !SR || !ENDS_REMINDER[key]) return f;
+    return SR.closeFor({ ...job, followUp: f }, ENDS_REMINDER[key]) || f;
+  }
+
   function logCall(item, cardEl) {
-    const opts = F.OUTCOMES.map((o, i) => Object.assign({}, o, { withNote: i === 0 }));
+    const base = item.kind === 'service' ? F.OUTCOMES.concat([STOP_OUTCOME]) : F.OUTCOMES;
+    const opts = base.map((o, i) => Object.assign({}, o, { withNote: i === 0 }));
     chooser(cardEl, 'How did it go?', opts, async (o, note) => {
       const fresh = await DB.getJob(item.job.id);
       if (!fresh) return;
       // "Booked in" asks for the time first (v164). If they back out, the call
       // and its note are still kept, as a call that did not end in a booking.
       if (o.key === 'booked') {
-        const next = window.rebookJob ? await window.rebookJob(fresh.id) : null;
-        const after = await DB.getJob(fresh.id);
-        await DB.updateJob(fresh.id, { followUp: F.logged(after || fresh, next ? 'booked' : 'no_answer', next ? note : ['Spoke to them, not booked yet', note].filter(Boolean).join(': ')) });
+        const svcId = item.kind === 'service' && item.reminder ? item.reminder.serviceId : '';
+        const next = window.rebookJob ? await window.rebookJob(fresh.id, svcId ? { serviceId: svcId } : undefined) : null;
+        const after = (await DB.getJob(fresh.id)) || fresh;
+        const f = F.logged(after, next ? 'booked' : 'no_answer', next ? note : ['Spoke to them, not booked yet', note].filter(Boolean).join(': '));
+        await DB.updateJob(fresh.id, { followUp: next ? closingReminder(item, after, f, 'booked') : f });
         if (!next) await render();
         refreshBanner();
         return;
       }
-      await DB.updateJob(fresh.id, { followUp: F.logged(fresh, o.key, note) });
+      if (o.key === STOP_OUTCOME.key) {
+        const f = F.logged(fresh, o.key, note);
+        await DB.updateJob(fresh.id, { followUp: closingReminder(item, fresh, f, o.key), commsOptOut: true });
+        toast('Logged. Messages are off for this client\'s job, and the reminder is closed.');
+        await render();
+        refreshBanner();
+        return;
+      }
+      await DB.updateJob(fresh.id, { followUp: closingReminder(item, fresh, F.logged(fresh, o.key, note), o.key) });
       if (o.offboard) {
         await render();
         await offboardFromItem(Object.assign({}, item, { job: await DB.getJob(fresh.id) }), o.label);
@@ -309,7 +455,9 @@
     for (const job of await DB.getJobsForClient(clientId)) {
       const patch = {};
       let f = job.followUp || null;
-      if (job.nextDueAt && !(f && f.stoppedAt)) f = F.stopped(job, 'Customer offboarded', now);
+      // A client reminder a service set (v210) stops with them too.
+      const reminderSet = !!(window.ServiceReminders && window.ServiceReminders.isActive(window.ServiceReminders.recordOf(job)));
+      if ((job.nextDueAt || reminderSet) && !(f && f.stoppedAt)) f = F.stopped(job, 'Customer offboarded', now);
       if (mute && !job.commsOptOut) {
         patch.commsOptOut = true;
         f = Object.assign({}, f || {}, { mutedByOffboard: true });
@@ -410,9 +558,10 @@
       if (!host || !window.DB) return;
       const n = await counts();
       const badge = document.getElementById('followups-more-badge');
-      if (badge) { badge.textContent = String(n.overdue); badge.classList.toggle('hidden', !n.overdue); }
+      const waiting = n.overdue + (n.reminders || 0);
+      if (badge) { badge.textContent = String(waiting); badge.classList.toggle('hidden', !waiting); }
       let bar = document.getElementById('followups-banner');
-      if (!n.overdue && !n.soon) { if (bar) bar.remove(); return; }
+      if (!waiting && !n.soon) { if (bar) bar.remove(); return; }
       if (!bar) {
         bar = el('div', 'card followups-banner');
         bar.id = 'followups-banner';
@@ -424,10 +573,12 @@
         bar.append(text, go);
         host.insertBefore(bar, host.firstChild);
       }
-      bar.dataset.tab = n.overdue ? 'overdue' : 'soon';
+      bar.dataset.tab = waiting ? 'overdue' : 'soon';
+      // Red only for customers overdue; a reminder to send is not one (v210 review).
       bar.classList.toggle('followups-banner-bad', n.overdue > 0);
       const parts = [];
       if (n.overdue) parts.push(`${plural(n.overdue, 'customer')} overdue for their service`);
+      if (n.reminders) parts.push(`${plural(n.reminders, 'reminder')} to send`);
       if (n.soon) parts.push(`${n.soon} due in the next 30 days`);
       document.getElementById('followups-banner-text').textContent = `📞 ${parts.join(' · ')}`;
     } catch (e) {

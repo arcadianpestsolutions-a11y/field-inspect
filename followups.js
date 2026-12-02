@@ -8,8 +8,13 @@
 // diary and the Business screen read any booking time as booked, and every
 // property booked through the diary dropped off the due lists for good.
 //
+// v210: a finished job whose service asks for a client reminder is due on
+// that reminder's date too (service-reminders.js). Those items carry
+// kind: 'service'; the ones above carry kind: 'due'.
+//
 // WHAT IS RECORDED (job.followUp, migration 046):
-//   { log: [{ at, outcome, note }], snoozedUntil, stoppedAt, stoppedReason }
+//   { log: [{ at, outcome, note }], snoozedUntil, stoppedAt, stoppedReason,
+//     serviceReminder (v210, service-reminders.js) }
 // and on a client, archivedAt / archivedReason for an offboarded customer.
 //
 // Pure: jobs and clients in, lists out. No DOM, no database, injectable clock.
@@ -36,6 +41,11 @@
   const archived = (client) => !!(client && client.archivedAt);
   const fu = (job) => (job && job.followUp && typeof job.followUp === 'object' ? job.followUp : {});
   const lastActivity = (job) => Math.max(job.inspectionEndedAt || 0, job.scheduledAt || 0, job.createdAt || 0);
+  // v210: a client reminder a service set is something still due.
+  const reminding = (job) => {
+    const SR = window.ServiceReminders;
+    return !!(SR && typeof SR.recordOf === 'function' && SR.isActive(SR.recordOf(job)));
+  };
 
   // "12 Smith St" and "12 Smith Street" are one place (same rule as clients.js).
   const placeKey = (addr) => String(addr || '').toLowerCase()
@@ -84,10 +94,30 @@
         last,
         snoozedUntil: snoozed ? f.snoozedUntil : null,
         reminderEmailed: job.reminderSentForDueAt === job.nextDueAt,
+        kind: 'due',
       });
+    }
+    // v210: the client reminders services ask for (service-reminders.js),
+    // once they are within 30 days. Each says it is one (kind 'service').
+    // One already sent waits under Reminders instead (v210 review).
+    const SR = window.ServiceReminders;
+    if (SR && typeof SR.items === 'function') {
+      for (const item of SR.items(all, clients, t)) if (item.level !== 'later' && item.level !== 'sent') out.push(item);
     }
     // Most overdue first; then soonest due.
     return out.sort((a, b) => a.dueAt - b.dueAt);
+  }
+
+  // v210: client reminders set for later than the next 30 days, soonest
+  // first, then the ones sent in the last 60 days, waiting to hear back.
+  // Shown under "Reminders", where they can be moved or removed.
+  function upcomingReminders(jobs, clients, now) {
+    const SR = window.ServiceReminders;
+    if (!SR || typeof SR.items !== 'function') return [];
+    const t = typeof now === 'number' ? now : Date.now();
+    const all = SR.items(jobs || [], clients || [], t);
+    return all.filter((i) => i.level === 'later')
+      .concat(all.filter((i) => i.level === 'sent').sort((a, b) => b.sentAt - a.sentAt));
   }
 
   // Customers worth letting go, each with the reason in plain words. Never
@@ -107,7 +137,7 @@
         const item = items.find((i) => i.client && i.client.id === client.id && i.level === 'overdue');
         if (item && item.daysOverdue >= 180 && item.attempts >= 3) {
           reason = `${Math.round(item.daysOverdue / 30)} months overdue, ${item.attempts} tries with no booking`;
-        } else if (theirs.length && !theirs.some((j) => isBooked(j) || j.status !== 'completed' || (j.nextDueAt && !fu(j).stoppedAt))) {
+        } else if (theirs.length && !theirs.some((j) => isBooked(j) || j.status !== 'completed' || ((j.nextDueAt || reminding(j)) && !fu(j).stoppedAt))) {
           const latest = Math.max(...theirs.map(lastActivity));
           if (latest && t - latest >= 730 * DAY) reason = `No work in ${Math.floor((t - latest) / (365 * DAY))} years and nothing due`;
         }
@@ -117,13 +147,18 @@
     return out;
   }
 
-  // The headline for the home screen.
+  // The headline for the home screen. v210 review: a client reminder waiting
+  // to be sent is not a customer overdue for their service, so it is counted
+  // apart (`reminders`), and one for a client who asked not to get messages
+  // has nothing to send (it stays on the list, as a call).
   function counts(jobs, clients, now) {
     const items = dueItems(jobs, clients, now);
+    const visits = items.filter((i) => i.kind !== 'service');
     return {
-      overdue: items.filter((i) => i.level === 'overdue').length,
+      overdue: visits.filter((i) => i.level === 'overdue').length,
       soon: items.filter((i) => i.level === 'soon').length,
       snoozed: items.filter((i) => i.level === 'snoozed').length,
+      reminders: items.filter((i) => i.kind === 'service' && i.level === 'overdue' && !i.optedOut).length,
     };
   }
 
@@ -151,7 +186,7 @@
   }
 
   window.FollowUps = {
-    OUTCOMES, outcome, isBooked, dueItems, offboardSuggestions, counts,
+    OUTCOMES, outcome, isBooked, dueItems, upcomingReminders, offboardSuggestions, counts,
     logged, snoozed, stopped, resumed, placeKey,
   };
 })();

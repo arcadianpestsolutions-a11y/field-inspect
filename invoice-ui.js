@@ -618,7 +618,9 @@
     // Remember what was charged so the next invoice of this kind starts close
     // to done — the second one should be nearly a single tap.
     const job = await DB.getJob(current.jobId);
-    I.rememberRates(job && job.jobType, current.lineItems);
+    // v210 review: per service (I.rateKeyFor), so one service's lines and
+    // price never start another service's invoice.
+    I.rememberRates(I.rateKeyFor ? I.rateKeyFor(job) : (job && job.jobType), current.lineItems);
     return current;
   }
 
@@ -688,6 +690,22 @@
     else if (window.showJobListView) window.showJobListView();
   });
 
+  // Why a technician's invoice did not go to Xero, from what Sync.pushInvoice
+  // answered (v210, v209 check R3). A refusal used to read "try again when
+  // you have signal", which no amount of signal fixes.
+  function xeroPushWords(pushed) {
+    const r = pushed && pushed.result;
+    if (r === 'refused' || r === 'skipped') {
+      return "Scope's server would not take this invoice from your login, so it cannot go to Xero. "
+        + 'Most likely its job is now assigned to someone else. Ask the office to check that job.';
+    }
+    if (r === 'error' && pushed.jobNotThere) {
+      return "This invoice's job has not reached Scope's cloud yet, so the invoice cannot go to Xero. Try again in a minute.";
+    }
+    if (r === 'waiting') return 'This invoice gets its number once you are online. Try again when you have signal.';
+    return "This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.";
+  }
+
   xeroBtn.addEventListener('click', async () => {
     if (!window.Xero) { toast('Xero is not configured.'); return; }
     const totals = I.computeTotals(current);
@@ -722,7 +740,7 @@
           return;
         }
         if (r !== 'stored') {
-          toast("This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.");
+          toast(xeroPushWords(pushed));
           return;
         }
       }
@@ -1004,5 +1022,7 @@
     // Whether the person signed in may delete invoices (v209: the owner only).
     // The screen offers no delete; this is for anything that might.
     mayDelete: () => I.mayDeleteInvoices(),
+    // What a technician is told when their invoice could not go to Xero (v210).
+    xeroPushWords,
   };
 })();

@@ -250,7 +250,9 @@
   // the date that matters for it. It used to repeat the address and show the
   // day the job was typed in, so a job booked for today read "17 Nov".
   function historyLine(job) {
-    const what = job.jobType === 'pest_treatment' ? 'Pest treatment' : 'Termite inspection';
+    // v210: the service it was booked as, when it was (services.js).
+    const what = (window.Services && window.Services.labelFor(job))
+      || (job.jobType === 'pest_treatment' ? 'Pest treatment' : 'Termite inspection');
     const status = (DB.JOB_STATUS_LABELS && DB.JOB_STATUS_LABELS[job.status]) || job.status || '';
     let when = '';
     if (job.inspectionEndedAt) when = `done ${fmtDate(job.inspectionEndedAt)}`;

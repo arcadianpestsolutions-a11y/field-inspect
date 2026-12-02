@@ -1058,6 +1058,11 @@ function isSectionVisible(section, record) {
   const values = (record && record.sections && record.sections[cond.section]) || {};
   const value = values[cond.field];
   if (Array.isArray(cond.oneOf)) return cond.oneOf.includes(value);
+  // `unless` (v210 review): shown unless that answer is given, so it is also
+  // shown before the question is answered. The service record's station
+  // pages show for every system except a reticulation system, and from the
+  // start, as they always did.
+  if (Object.prototype.hasOwnProperty.call(cond, 'unless')) return value !== cond.unless;
   if (Object.prototype.hasOwnProperty.call(cond, 'equals')) return value === cond.equals;
   if (Object.prototype.hasOwnProperty.call(cond, 'notEquals')) {
     return value !== undefined && value !== '' && value !== cond.notEquals;
@@ -1094,10 +1099,21 @@ function sectionsGatedBy(schema, sectionId, fieldId) {
 function describeGate(field, gatedSections) {
   const gated = gatedSections || [];
   if (!field || !gated.length) return '';
-  const titles = gated.map((s) => s.title);
-  const named = titles.length > 1
-    ? `${titles.slice(0, -1).join(', ')} and ${titles[titles.length - 1]}`
-    : titles[0];
+  const listOf = (secs) => {
+    const t = secs.map((s) => s.title);
+    return t.length > 1 ? `${t.slice(0, -1).join(', ')} and ${t[t.length - 1]}` : t[0];
+  };
+  // v210 review: pages shown `unless` an answer is given are taken away by
+  // it (the service record's station pages, for a reticulation system), and
+  // the same answer may bring its own page in their place.
+  const has = (c, k) => Object.prototype.hasOwnProperty.call(c, k);
+  const taken = gated.filter((s) => has(s.showIf, 'unless'));
+  if (taken.length) {
+    const answer = taken[0].showIf.unless;
+    const brought = gated.filter((s) => !has(s.showIf, 'unless') && s.showIf.equals === answer);
+    return `Answering “${answer}” takes away: ${listOf(taken)}${brought.length ? `, and adds: ${listOf(brought)}` : ''}.`;
+  }
+  const named = listOf(gated);
 
   // All gated sections are decided by the same condition in this schema; the
   // first one describes it.

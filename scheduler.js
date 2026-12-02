@@ -55,6 +55,11 @@
   const pickerList = el('slot-picker-list');
   const pickerDuration = el('slot-picker-duration');
   const pickerCancel = el('slot-picker-cancel');
+  // v210: whether the length was chosen in the picker (bookInto).
+  // v210 review: the box starts at "Each job's usual length" (the service's
+  // length, or an hour for a job made before services). Any length picked
+  // from it is the length booked, 1 hour included: picking 1 hour when the
+  // box already showed it used to book a 90-minute retic refill at 90.
 
   // Shared helpers (common.js). The in-app confirm matters here: it is the
   // only thing standing between a technician and a double-booking they never saw.
@@ -158,6 +163,17 @@
 
   const typeIcon = (job) => (job.jobType === 'pest_treatment' ? '🧪' : (job.preferredDocumentType === 'termite_monitoring' ? '📍' : '🐜'));
 
+  // v210 (services.js): the service's colour down the job's left edge, and
+  // its name, for a job booked as one. A job made before services is drawn
+  // in its form's usual service colour and says nothing new.
+  const serviceName = (job) => (window.Services && window.Services.labelFor ? window.Services.labelFor(job) : '');
+  function paintService(node, job) {
+    const colour = window.Services && window.Services.colourVar ? window.Services.colourVar(job) : '';
+    if (!colour) return;
+    node.style.setProperty('--svc', colour);
+    node.classList.add('svc-striped');
+  }
+
   function jobsOn(date) {
     return jobs
       .filter((j) => j.scheduledAt && sameDay(new Date(j.scheduledAt), date))
@@ -242,6 +258,24 @@
           (minutes > CAPACITY_MINS ? ' cal-bar-over' : minutes >= CAPACITY_MINS * 0.75 ? ' cal-bar-tight' : '');
         bar.appendChild(fill);
         cell.appendChild(bar);
+
+        // v210 review: the month showed no service colour at all. One small
+        // dot per job (up to four), in its service's colour. A mark only:
+        // the cell's label already says how many jobs.
+        const colours = window.Services && window.Services.colourVar
+          ? jobsOn(date).map((j) => window.Services.colourVar(j)).filter(Boolean) : [];
+        if (colours.length) {
+          const dots = document.createElement('span');
+          dots.className = 'cal-svc-dots';
+          dots.setAttribute('aria-hidden', 'true');
+          for (const c of colours.slice(0, 4)) {
+            const d = document.createElement('span');
+            d.className = 'svc-dot cal-svc-dot';
+            d.style.setProperty('--svc', c);
+            dots.appendChild(d);
+          }
+          cell.appendChild(dots);
+        }
       }
 
       // v200: someone (or the business) has time blocked out that day.
@@ -410,7 +444,8 @@
         // "Not sent": the client has not been told about this time yet
         // (booking-notice.js). Read here so a day shows who still needs it.
         const unsent = window.BookingNotice && window.BookingNotice.needsSending(entry.job) ? '✉ client not told yet' : null;
-        meta.textContent = [fmtTime(entry.job.scheduledAt), `${durationOf(entry.job)} min`, unsent, entry.job.address, who]
+        paintService(btn, entry.job);
+        meta.textContent = [fmtTime(entry.job.scheduledAt), `${durationOf(entry.job)} min`, serviceName(entry.job), unsent, entry.job.address, who]
           .filter(Boolean).join(' · ');
         btn.appendChild(meta);
         btn.addEventListener('click', () => {
@@ -433,8 +468,12 @@
           const tooTight = gap < travel;
           const note = document.createElement('span');
           note.className = 'slot-travel' + (tooTight ? ' slot-travel-tight' : '');
+          // v210 review (seen along the way): "only 0 min between them" read
+          // oddly when one job starts as the other ends, or they overlap.
+          const gapWords = gap < 0 ? 'the two bookings overlap'
+            : gap === 0 ? 'no time between them' : `only ${fmtTravel(gap)} between them`;
           note.textContent = tooTight
-            ? `⚠ ~${fmtTravel(travel)} drive from ${previous.name}, but only ${fmtTravel(Math.max(0, gap))} between them`
+            ? `⚠ ~${fmtTravel(travel)} drive from ${previous.name}, but ${gapWords}`
             : `🚗 ~${fmtTravel(travel)} drive from ${previous.name}`;
           // Inside the job block, not beside it: .slot-row is a flex row, so
           // a sibling would sit alongside the job and squeeze it. .slot-job
@@ -489,7 +528,8 @@
       btn.appendChild(name);
       const meta = document.createElement('span');
       meta.className = 'slot-job-meta';
-      meta.textContent = `Outside working hours · ${durationOf(job)} min`;
+      meta.textContent = [`Outside working hours · ${durationOf(job)} min`, serviceName(job)].filter(Boolean).join(' · ');
+      paintService(btn, job);
       btn.appendChild(meta);
       btn.addEventListener('click', () => openJob(job.id));
       row.appendChild(btn);
@@ -699,7 +739,7 @@
   function openPicker(slot) {
     pendingSlotHour = slot;
     pickerTitle.textContent = `Book ${fmtSlot(slot)}, ${fmtDayLabel(selected)}`;
-    pickerDuration.value = '60';
+    pickerDuration.value = 'usual';
     pickerList.innerHTML = '';
 
     const candidates = unbookedJobs();
@@ -719,8 +759,9 @@
       btn.appendChild(name);
       const meta = document.createElement('span');
       meta.className = 'agenda-meta';
-      meta.textContent = job.address || (job.nextDueAt ? 'Due for re-inspection' : 'Not booked yet');
+      meta.textContent = [serviceName(job), job.address || (job.nextDueAt ? 'Due for re-inspection' : 'Not booked yet')].filter(Boolean).join(' · ');
       btn.appendChild(meta);
+      paintService(btn, job);
       btn.addEventListener('click', () => bookInto(job, slot));
       pickerList.appendChild(btn);
     }
@@ -746,7 +787,12 @@
   async function bookInto(job, slot) {
     const when = new Date(selected);
     when.setHours(0, slot, 0, 0);
-    const mins = parseInt(pickerDuration.value, 10) || 60;
+    // v210: a job booked as a service takes that service's usual length,
+    // unless a length was picked here first.
+    const service = job.serviceId && window.Services ? window.Services.get(job.serviceId) : null;
+    const mins = pickerDuration.value === 'usual'
+      ? ((service && service.lengthMins) || 60)
+      : (parseInt(pickerDuration.value, 10) || 60);
     // The grid only ever shows the tapped hour as free — it says nothing
     // about whether the chosen duration runs into the hour after, which is
     // exactly how a 2pm slot with a 3-hour job silently landed on top of a
@@ -781,6 +827,7 @@
     for (const job of items) {
       const row = document.createElement('div');
       row.className = 'backlog-row';
+      paintService(row, job);
 
       const body = document.createElement('span');
       body.className = 'agenda-body';

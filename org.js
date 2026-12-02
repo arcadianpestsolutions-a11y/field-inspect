@@ -46,6 +46,10 @@
     // until the owner turns it on. squareSupported: whether the server has
     // the column, as above.
     squareSupported: false, squareOn: false,
+    // The business's services (v210, migration 059, services.js): null means
+    // the starting list. servicesSupported: whether the server has the
+    // column, as above.
+    servicesSupported: false, services: null,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -81,6 +85,8 @@
     // The demo shows the logo and brand colour settings too (v196): a change
     // there lasts the session (save, above) and never reaches a real row.
     logoSupported: true, colourSupported: true, referralSupported: true,
+    // v210: the services can be changed for the session too.
+    servicesSupported: true,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -241,6 +247,8 @@
             partsOff: Array.isArray(orgRow.parts_off) ? orgRow.parts_off.filter((x) => typeof x === 'string') : [],
             squareSupported: Object.prototype.hasOwnProperty.call(orgRow, 'square_on'),
             squareOn: orgRow.square_on === true,
+            servicesSupported: Object.prototype.hasOwnProperty.call(orgRow, 'services'),
+            services: Array.isArray(orgRow.services) && orgRow.services.length ? orgRow.services : null,
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -364,6 +372,10 @@
       }
       if (org.squareSupported && 'squareOn' in changes) {
         row.square_on = changes.squareOn === true;
+      }
+      // v210 (migration 059): the whole list, or null for the starting list.
+      if (org.servicesSupported && 'services' in changes) {
+        row.services = Array.isArray(changes.services) && changes.services.length ? changes.services.slice(0, 100) : null;
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');
