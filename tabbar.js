@@ -137,7 +137,9 @@
     // While the More sheet is open, More is where you are.
     const sheetOpen = !!document.querySelector('#more-sheet:not(.hidden)');
     const active = sheetOpen ? 'more' : (viewId ? tabFor(viewId, homeTab()) : null);
-    const show = !!viewId;
+    // On a PC the bar across the top replaces this one (desk.js, v208).
+    const desk = !!document.body && document.body.classList.contains('desk');
+    const show = !!viewId && !desk;
     bar.classList.toggle('hidden', !show);
     document.body.classList.toggle('has-tabbar', show);
     bar.querySelectorAll('.tab-btn').forEach((b) => {
@@ -163,6 +165,7 @@
     if (sheet) observer.observe(sheet, { attributes: true, attributeFilter: ['class'] });
     document.addEventListener('scope-hometab', update);
     document.addEventListener('scope-today-updated', update);
+    document.addEventListener('scope-desk', update);
     // Out of the way while typing: with the keyboard up, a bar on top of it
     // eats a quarter of the visible screen.
     const typing = (el) => el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)

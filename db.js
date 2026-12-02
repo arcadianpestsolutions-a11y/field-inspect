@@ -175,8 +175,24 @@ function openDB() {
   return dbPromise;
 }
 
+// Writes per store, counted as each write starts (v208). The PC home screen
+// and its search box keep what they read and read a kind of record again only
+// when its count has moved, instead of reading years of reports every time
+// Home is opened. Counting at the start is enough: IndexedDB runs a read
+// opened after a write on the same store only once that write has finished,
+// so a read that saw the new count also sees the new records, and one that
+// did not is read again next time.
+const storeWrites = Object.create(null);
+function noteWrite(names) {
+  for (const n of [].concat(names)) storeWrites[n] = (storeWrites[n] || 0) + 1;
+}
+
 function tx(storeName, mode) {
-  return openDB().then((db) => db.transaction(storeName, mode).objectStore(storeName));
+  return openDB().then((db) => {
+    const t = db.transaction(storeName, mode);
+    if (mode === 'readwrite') noteWrite(storeName);
+    return t.objectStore(storeName);
+  });
 }
 
 function reqToPromise(req) {
@@ -202,6 +218,10 @@ const DB = {
   uid,
   JOB_STATUSES,
   JOB_STATUS_LABELS,
+  // How many writes a store has had on this page (see storeWrites). Only its
+  // moving matters, never its value.
+  writeCount: (store) => storeWrites[store] || 0,
+  noteWrite,
 
   // ---------- Jobs ----------
   async addJob({ name, address, addressLat, addressLng, notes, clientPhone, clientEmail, clientId, jobType, preferredDocumentType, recurringFromId, scheduledAt, scheduledDurationMins, recurrenceMonths }) {
@@ -1321,6 +1341,7 @@ const DB = {
     const names = Array.from(db.objectStoreNames);
     await new Promise((resolve, reject) => {
       const t = db.transaction(names, 'readwrite');
+      noteWrite(names);
       for (const n of names) t.objectStore(n).clear();
       t.oncomplete = () => resolve();
       t.onerror = () => reject(t.error);

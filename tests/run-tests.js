@@ -13434,7 +13434,9 @@
     const doc = frame.contentDocument;
     const stranded = [];
     for (const view of doc.querySelectorAll('section.view')) {
-      if (view.id === 'view-joblist' || view.id === 'view-login') continue;
+      // Home (v208) is where a PC starts, like the job list on a phone: there is
+      // nothing behind it to go back to.
+      if (view.id === 'view-joblist' || view.id === 'view-login' || view.id === 'view-home') continue;
       if (!view.querySelector('button[id$="back-btn"]')) stranded.push(view.id);
     }
     assertEqual(stranded.join(','), '',
@@ -17748,15 +17750,16 @@
     // Without it turned on, Start in a test looks nothing up.
     const quiet = await win.DB.addJob({ name: 'Breeze Quiet Job', address: '7 Breeze St', jobType: 'pest_treatment' });
     let reached = 0;
-    win.Geo.ensureJobCoords = async () => { reached++; return { lat: -34.05, lng: 150.7 }; };
+    const whence = [];
+    win.Geo.ensureJobCoords = async (j) => { reached++; whence.push(`coords for ${j && j.name}: ${String(new Error().stack).split('\n').slice(2, 6).join(' < ')}`); return { lat: -34.05, lng: 150.7 }; };
     win.fetch = async (url, ...rest) => {
-      if (/api\.open-meteo\.com/.test(String(url))) { reached++; return new win.Response('{}', { status: 200 }); }
+      if (/api\.open-meteo\.com/.test(String(url))) { reached++; whence.push(`weather: ${String(new Error().stack).split('\n').slice(2, 6).join(' < ')}`); return new win.Response('{}', { status: 200 }); }
       return realFetch.call(win, url, ...rest);
     };
     try {
       await openInspection(win, doc, quiet, { guided: false });
       await wait(400);
-      assertEqual(reached, 0, 'no address or weather lookup from a test\'s Start');
+      assertEqual(reached, 0, `no address or weather lookup from a test's Start (${whence.join(' || ')})`);
       await closeInspection(win, doc, quiet);
     } finally {
       win.fetch = realFetch;
@@ -20945,6 +20948,1532 @@
     assertEqual(head, '%PDF-', 'it is a PDF');
     assert(blob.size > 5000, `with something in it (${blob.size} bytes)`);
     assert(!win.document.querySelector('.cr-root'), 'and nothing is left on the app screen afterwards');
+  });
+
+  // =====================================================================
+  // PC home (v208): Scope on a PC, laptop or large tablet. The bar of
+  // labelled icons across the top, the one search box (desk.js) and the
+  // home screen (home.js, home-ui.js). Tal: "log in on the PC and select
+  // where you want to go."
+  //
+  // The suite's frame is a phone (375 px), and desk mode never switches itself
+  // on under the suite: these tests widen the frame AND ask for it
+  // (DESK_IN_TEST), and always put both back, so every other test still sees
+  // exactly the phone app.
+  // =====================================================================
+  async function frameViewport(win, px) {
+    const border = frame.offsetWidth - frame.clientWidth;
+    frame.style.width = `${px + border}px`;
+    await waitFor(() => win.innerWidth === px, `the frame is ${px} px wide`);
+  }
+  async function deskOn(win, doc) {
+    await frameViewport(win, 1160);
+    win.DESK_IN_TEST = true;
+    // Home is drawn from the tests' own records: no refresh of its own on a
+    // timer or a sync event part way through one.
+    if (win.HomeUI) win.HomeUI.paused = true;
+    win.Desk.apply();
+    await waitFor(() => doc.body.classList.contains('desk'), 'desk mode is on');
+  }
+  async function deskOff(win, doc) {
+    win.DESK_IN_TEST = false;
+    if (win.HomeUI) win.HomeUI.paused = false;
+    frame.style.height = '';
+    // Panels a test left open over the screen.
+    for (const id of ['help-panel', 'team-panel', 'business-panel', 'home-pick-panel', 'unavailability-panel']) {
+      const p = doc.getElementById(id);
+      if (p) p.remove();
+    }
+    if (win.Desk) win.Desk.closeResults();
+    frame.style.width = '';
+    await waitFor(() => win.innerWidth < 900, 'the frame is a phone again');
+    win.Desk.apply();
+    win.showJobListView();
+    await wait(80);
+  }
+  const deskShown = (win, el) => !!el && win.getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+  // A fresh copy of the app in the frame, opened the way a person opens it.
+  async function openAppFresh(extra) {
+    const loaded = new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }));
+    frame.src = `../index.html?test=1${extra || ''}&_r=${Date.now()}`;
+    await loaded;
+    installDialogDouble(frame.contentWindow);
+  }
+
+  test('PC home (v208): registered: loaded before app.js, cached for offline use, and every PC style keyed on body.desk', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    for (const f of ['home.js', 'home-ui.js', 'desk.js']) {
+      assert(scripts.includes(f), `${f} is loaded`);
+      assert(scripts.indexOf(f) < scripts.indexOf('app.js'), `${f} before app.js, which picks the start screen as it loads`);
+    }
+    assert(scripts.indexOf('tabbar.js') < scripts.indexOf('desk.js'), 'after tabbar.js, whose icons the bar shares');
+    assertEqual(scripts[scripts.length - 1], 'nav-history.js', 'and the Back button module is still last');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    for (const f of ['home.js', 'home-ui.js', 'desk.js']) assert(sw.includes(`'./${f}'`), `${f} is cached for offline use`);
+    // Not a test of how anything looks (the tests below look at the drawn
+    // page): a guard on the one rule that keeps a phone untouched.
+    const css = await (await fetch('../styles.css', { cache: 'reload' })).text();
+    const block = css.slice(css.indexOf('/* ---------- On a PC: the bar across the top and Home')).replace(/\/\*[\s\S]*?\*\//g, '');
+    assert(block.length > 2000, 'the PC block is in the stylesheet');
+    const loose = [];
+    for (const rule of block.split('}')) {
+      const parts = rule.split('{');
+      if (parts.length < 2) continue; // the close of an @media block
+      const sel = parts[parts.length - 2].trim(); // the selector, after any "@media (...) {"
+      if (!sel) continue;
+      for (const s of sel.split(',')) {
+        const one = s.trim();
+        if (one && one !== '#desk-bar' && !one.includes('body.desk')) loose.push(one);
+      }
+    }
+    assertEqual(loose.join(' | '), '', 'every PC rule is keyed on body.desk (only the bar\'s own "hidden" is not)');
+  });
+
+  test('PC home (v208): desk mode comes on at 900 px and wider, follows the window as it is resized, and never under the suite by default', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    try {
+      assert(!doc.body.classList.contains('desk'), 'the suite\'s phone frame: no desk mode');
+      await frameViewport(win, 1160);
+      win.Desk.apply();
+      assert(!doc.body.classList.contains('desk'), 'wide, but not asked for: the suite\'s tests still see the phone app');
+      assertEqual(win.Desk.isOn(), false, 'and Desk says so');
+      win.DESK_IN_TEST = true;
+      win.Desk.apply();
+      assert(doc.body.classList.contains('desk'), 'wide and asked for: desk mode');
+      await frameViewport(win, 899);
+      await waitFor(() => !doc.body.classList.contains('desk'), 'narrowed to 899 px it goes off by itself, with nothing called');
+      await frameViewport(win, 900);
+      await waitFor(() => doc.body.classList.contains('desk'), 'and at exactly 900 px it comes back on');
+      // Narrowed while on Home: a phone does not have Home, so the job list.
+      await win.HomeUI.open();
+      assertEqual(navView(doc), 'view-home', 'Home is open');
+      await frameViewport(win, 700);
+      await waitFor(() => navView(doc) === 'view-joblist', 'narrowed on Home, it lands on the job list, where a phone starts');
+      assert(!doc.body.classList.contains('desk'), 'with desk mode off');
+    } finally { await deskOff(win, doc); }
+    assert(!doc.body.classList.contains('desk'), 'put back: the phone app');
+  });
+
+  test('PC home (v208): the bar shows each person only the doors they can open, and a part switched off takes its item with it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const items = () => Array.from(doc.querySelectorAll('#desk-bar .desk-item')).filter((b) => deskShown(win, b)).map((b) => b.dataset.desk).join(',');
+    const label = (id) => doc.querySelector(`#desk-${id} .desk-item-label`).textContent;
+    const realGet = win.Org.get;
+    const realSub = win.Subcontractor.isSub;
+    try {
+      await deskOn(win, doc);
+      win.Desk.update();
+      assertEqual(items(), 'home,today,jobs,diary,leads,clients,followups,money,stations,reports,team,help,settings,more', 'the owner, with every part on, sees every door');
+      assertEqual(['home', 'today', 'jobs', 'diary', 'leads', 'clients', 'followups', 'money', 'stations', 'reports', 'team', 'help', 'settings', 'more'].map(label).join(','),
+        'Home,Today,Jobs,Diary,Enquiries,Clients,Follow-ups,Money,Stations,Reports,Team,Help,Settings,More', 'each with its name under the icon');
+      assert(doc.querySelectorAll('#desk-bar .desk-item svg.desk-icon').length === 14, 'and an icon');
+      const placeholder = () => doc.getElementById('desk-search-input').placeholder;
+      // The hint as drawn: it fits inside the box, not cut off part way.
+      const hintFits = () => {
+        const inp = doc.getElementById('desk-search-input');
+        const cs = win.getComputedStyle(inp);
+        const ctx = doc.createElement('canvas').getContext('2d');
+        ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+        const room = inp.getBoundingClientRect().width - parseFloat(cs.borderLeftWidth) - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+        return ctx.measureText(inp.placeholder).width <= room + 1;
+      };
+      assertEqual(placeholder(), 'Search', 'at 1160 px the box shares the row with the items, so it just says Search');
+      assert(hintFits(), 'and that fits in the box');
+      await frameViewport(win, 1120);
+      await waitFor(() => placeholder() === 'Search clients, jobs, invoices', 'with the box on its own row, it says what it finds');
+      assert(hintFits(), 'and all of it fits in the box');
+
+      await asTechnician(win, 'tech@example.com', async () => {
+        win.Desk.update();
+        assertEqual(items(), 'home,today,jobs,diary,leads,clients,followups,stations,reports,help,settings,more', 'a technician: no Money and no Team');
+        assertEqual(placeholder(), 'Search clients and jobs', 'and invoices are not searched for them');
+      });
+
+      win.Subcontractor.isSub = () => true;
+      win.Desk.update();
+      assertEqual(items(), 'home,today,jobs,settings', 'a subcontractor: their jobs and their own details, as on a phone (no More: their phone has none)');
+      assertEqual(label('settings'), 'My details', 'which is what Settings is called for them');
+      assertEqual(placeholder(), 'Search jobs', 'and they search only their jobs');
+      win.Subcontractor.isSub = realSub;
+
+      win.Org.get = () => ({ ...realGet(), partsOff: ['enquiries', 'followups', 'stations', 'figures'] });
+      win.Parts.apply();
+      win.Desk.update();
+      assertEqual(items(), 'home,today,jobs,diary,clients,reports,team,help,settings,more', 'Enquiries, Follow-ups, Stations and Money leave with their parts');
+      win.Org.get = () => ({ ...realGet(), partsOff: ['invoices'] });
+      win.Parts.apply();
+      win.Desk.update();
+      assertEqual(placeholder(), 'Search clients and jobs', 'with invoices switched off, the search leaves them out');
+    } finally {
+      win.Subcontractor.isSub = realSub;
+      win.Org.get = realGet;
+      win.Parts.apply();
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): every item on the bar lands on its screen, and is the one lit while you are there', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const panelUp = (id) => { const p = doc.getElementById(id); return !!p && p.parentNode === doc.body && deskShown(win, p); };
+    const LANDS = {
+      home: () => navView(doc) === 'view-home',
+      today: () => navView(doc) === 'view-joblist' && win.TodayUI.getTab() === 'today',
+      jobs: () => navView(doc) === 'view-joblist' && win.TodayUI.getTab() === 'all',
+      diary: () => navView(doc) === 'view-scheduler',
+      leads: () => navView(doc) === 'view-leads',
+      clients: () => navView(doc) === 'view-clients',
+      followups: () => navView(doc) === 'view-followups',
+      money: () => navView(doc) === 'view-business',
+      stations: () => navView(doc) === 'view-assets',
+      reports: () => navView(doc) === 'view-archive',
+      team: () => panelUp('team-panel'),
+      help: () => panelUp('help-panel'),
+      settings: () => panelUp('business-panel'),
+      more: () => panelUp('more-sheet'),
+    };
+    try {
+      await deskOn(win, doc);
+      for (const [id, landed] of Object.entries(LANDS)) {
+        if (id === 'more') {
+          // Over Home, not the job list the sheet lives in on a phone.
+          doc.getElementById('desk-home').click();
+          await waitFor(() => navView(doc) === 'view-home', 'Home, before More');
+        }
+        const b = doc.getElementById(`desk-${id}`);
+        assert(deskShown(win, b), `${id} is on the bar`);
+        b.click();
+        await waitFor(landed, `${id} opens its screen`, 6000);
+        await waitFor(() => b.classList.contains('active'), `${id} is lit while it is open`);
+        const lit = Array.from(doc.querySelectorAll('#desk-bar .desk-item.active')).map((x) => x.dataset.desk);
+        assertEqual(lit.join(), id, 'and only it');
+        assertEqual(b.getAttribute('aria-current'), 'page', 'said for a screen reader too');
+        assert(win.getComputedStyle(b).color !== win.getComputedStyle(doc.getElementById(id === 'home' ? 'desk-jobs' : 'desk-home')).color,
+          `the lit item is drawn in a different colour from the rest (${id})`);
+        // The bar is still across the top on every one of them, over nothing.
+        const bar = doc.getElementById('desk-bar');
+        assert(deskShown(win, bar) && bar.getBoundingClientRect().top <= 1, `the bar is still at the top on ${id}`);
+        if (id === 'more') {
+          assertEqual(navView(doc), 'view-home', 'More opens over the screen you are on');
+          const panel = doc.querySelector('#more-sheet .more-sheet-panel');
+          const pr = panel.getBoundingClientRect();
+          assert(panel.contains(doc.elementFromPoint(pr.left + pr.width / 2, pr.top + 12)), 'drawn on top');
+          for (const twice of ['open-clients-btn', 'open-business-btn', 'open-archive-btn', 'open-team-btn', 'open-help-btn', 'open-settings-btn', 'open-assets-btn']) {
+            assert(!deskShown(win, doc.getElementById(twice)), `${twice}: what the bar already names is not listed again`);
+          }
+          for (const rest of ['open-referrals-btn', 'open-sops-btn', 'open-swms-btn', 'open-chem-register-btn', 'theme-picker']) {
+            assert(deskShown(win, doc.getElementById(rest)), `${rest}: the rest of the phone's More is there`);
+          }
+          doc.getElementById('open-chem-register-btn').click();
+          await waitFor(() => navView(doc) === 'view-chem-register' && !landed(), 'an item in it opens its screen and the sheet goes');
+          await waitFor(() => b.classList.contains('active'), 'with More still lit, which is where it lives');
+          doc.getElementById('desk-more').click();
+          await waitFor(landed, 'More again');
+          assert(win.NavHistory.escape(), 'Esc puts More away');
+          await waitFor(() => !landed(), 'gone');
+        }
+        // A panel (Team, Help, Settings) is put away before the next door.
+        if (/^(team|help|settings)$/.test(id)) {
+          assert(win.NavHistory.escape(), `Esc puts the ${id} panel away`);
+          await waitFor(() => !landed(), `the ${id} panel is gone`);
+        }
+      }
+    } finally { await deskOff(win, doc); }
+  });
+
+  test('PC home (v208): on a PC the bar across the top replaces the bottom tab bar; on a phone the tab bar is back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const tab = doc.getElementById('tab-bar');
+    assert(deskShown(win, tab) && doc.body.classList.contains('has-tabbar'), 'a phone, before: the tab bar is there');
+    try {
+      await deskOn(win, doc);
+      await waitFor(() => !doc.body.classList.contains('has-tabbar'), 'the tab bar steps aside');
+      assertEqual(win.getComputedStyle(tab).display, 'none', 'it is not drawn');
+      const bar = doc.getElementById('desk-bar');
+      assert(deskShown(win, bar), 'the bar across the top is');
+      const r = bar.getBoundingClientRect();
+      assert(r.top <= 1 && r.width >= win.innerWidth - 20 && r.height >= 56, `across the top, the whole width (${Math.round(r.width)} x ${Math.round(r.height)})`);
+      const hit = doc.elementFromPoint(r.left + 40, r.top + r.height / 2);
+      assert(bar.contains(hit), 'with nothing drawn over it');
+      const content = doc.querySelector('#view-joblist .content');
+      assert(content.getBoundingClientRect().top >= r.bottom - 1, 'the screen starts below it, not under it');
+      // The phone's own doubles of what the bar holds are put away.
+      for (const sel of ['#view-joblist > .topbar', '#new-job-btn']) {
+        assertEqual(win.getComputedStyle(doc.querySelector(sel)).display, 'none', `${sel} is not drawn twice`);
+      }
+      const newJob = doc.getElementById('desk-new-job');
+      assert(deskShown(win, newJob) && /New job/.test(newJob.textContent), 'the bar has + New job');
+      assert(deskShown(win, doc.getElementById('desk-search-input')), 'and the search box');
+      newJob.click();
+      await waitFor(() => deskShown(win, doc.getElementById('job-form')), '+ New job opens the job form');
+      doc.getElementById('job-form-cancel').click();
+      await wait(100);
+      // On a screen deeper in, too.
+      doc.getElementById('desk-diary').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'the diary');
+      assert(deskShown(win, bar) && win.getComputedStyle(tab).display === 'none', 'the diary has the bar across the top and no tab bar');
+    } finally { await deskOff(win, doc); }
+    await waitFor(() => doc.body.classList.contains('has-tabbar'), 'back on a phone, the tab bar returns');
+    assert(deskShown(win, tab), 'and is drawn');
+    assert(!deskShown(win, doc.getElementById('desk-bar')), 'and the bar across the top is gone');
+  });
+
+  test('PC home (v208): a PC opens on Home; a phone opens on the job list, as it always has', async () => {
+    try {
+      await frameViewport(frame.contentWindow, 1160);
+      await openAppFresh('&desk=1');
+      let win = frame.contentWindow;
+      let doc = frame.contentDocument;
+      await waitFor(() => navView(doc) === 'view-home' && doc.getElementById('home-greeting'), 'a wide window starts on Home', 8000);
+      assert(doc.body.classList.contains('desk'), 'in desk mode');
+      await waitFor(() => doc.getElementById('desk-home').classList.contains('active'), 'with Home lit on the bar');
+      assert(deskShown(win, doc.getElementById('home-greeting')), 'and the greeting drawn');
+
+      frame.style.width = '';
+      await openAppFresh('&desk=1');
+      win = frame.contentWindow;
+      doc = frame.contentDocument;
+      await waitFor(() => navView(doc) === 'view-joblist', 'a phone starts on the job list, even when desk mode is asked for', 8000);
+      await wait(150);
+      assert(!doc.body.classList.contains('desk'), 'no desk mode');
+      const home = doc.getElementById('view-home');
+      assert(!home || home.classList.contains('hidden'), 'and never on Home');
+      assertEqual(win.HomeUI.isStart(), false, 'Home is not where a phone starts');
+    } finally {
+      frame.style.width = '';
+      await reloadFrame();
+    }
+  });
+
+  test('PC home (v208): Back on Home goes nowhere, and Back from a screen opened from Home comes back to Home', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const at = new win.Date();
+    at.setHours(0, 5, 0, 0); // first in the day, so it is among the jobs Home lists
+    const job = await win.DB.addJob({ name: 'Home Back Job', address: '3 Homeward Way, Camden NSW 2570' });
+    await win.DB.updateJob(job.id, { scheduledAt: at.getTime(), scheduledDurationMins: 60 });
+    const rec = historyRecorder();
+    win.NavHistory.setHistory(rec);
+    try {
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      await waitFor(() => navView(doc) === 'view-home', 'Home is open');
+      await wait(100);
+      assertEqual(win.NavHistory.needsSentinel(), false, 'Home has nothing above it: Back leaves, as it does from the job list on a phone');
+      assertEqual(win.NavHistory.handleBack(), 'nothing to go back to', 'Back on Home does nothing to Home');
+      assertEqual(navView(doc), 'view-home', 'still on Home');
+
+      const row = doc.querySelector(`#home-today .home-job[data-job="${job.id}"]`);
+      assert(row, 'the job booked today is under Today\'s jobs');
+      row.click();
+      await waitFor(() => navView(doc) === 'view-job', 'clicking it opens the job');
+      assertEqual(doc.getElementById('job-title').textContent, 'Home Back Job', 'that job');
+      await waitFor(() => win.NavHistory.hasSentinel(), 'Back has somewhere to go now');
+      win.NavHistory.onPop();
+      await waitFor(() => navView(doc) === 'view-home', 'Back from the job comes back to Home');
+
+      doc.getElementById('desk-jobs').click();
+      await waitFor(() => navView(doc) === 'view-joblist', 'Jobs from the bar');
+      await wait(60);
+      assertEqual(win.NavHistory.needsSentinel(), true, 'on a PC the job list sits under Home');
+      win.NavHistory.onPop();
+      await waitFor(() => navView(doc) === 'view-home', 'so Back from it goes Home');
+
+      doc.getElementById('desk-clients').click();
+      await waitFor(() => navView(doc) === 'view-clients', 'Clients from the bar, from Home');
+      doc.getElementById('clients-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-home', 'its own Back button comes back to Home, not the job list');
+
+      doc.getElementById('desk-jobs').click();
+      await waitFor(() => navView(doc) === 'view-joblist', 'the job list');
+      doc.getElementById('desk-clients').click();
+      await waitFor(() => navView(doc) === 'view-clients', 'then Clients');
+      doc.getElementById('clients-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-joblist', 'from the job list, Back goes back to the job list');
+      await wait(200);
+      assertEqual(navView(doc), 'view-joblist', 'and stays there');
+    } finally {
+      win.NavHistory.setHistory(null);
+      await deskOff(win, doc);
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('PC home (v208): one search box finds a client by phone, a job by address and an invoice by number, and opens each', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const client = await win.DB.addClient({ name: 'Wilhelmina Quarrell', phone: '0491 570 156', email: 'wq@example.com', address: '1 Post Office Lane, Camden NSW 2570' });
+    const job = await win.DB.addJob({ name: 'Quarrell Residence', address: '88 Zanzibar Crescent, Camden NSW 2570', clientPhone: '0491 570 157' });
+    const inv = await win.DB.saveInvoice({
+      id: win.DB.uid(), jobId: job.id, number: 'INV-77031', clientName: 'Wilhelmina Quarrell', propertyAddress: job.address,
+      issueDate: '2026-11-01', dueDate: '2026-11-15', gstRegistered: true, status: 'sent', createdAt: win.Date.now(),
+      lineItems: [{ id: 'l1', description: 'Termite inspection', quantity: 1, unitAmountCents: 30000, taxExempt: false }],
+    });
+    // Looked up once desk mode is on: the bar is built then.
+    let input = null;
+    let results = null;
+    const type = (text) => { input.focus(); input.value = text; input.dispatchEvent(new win.Event('input', { bubbles: true })); };
+    const group = (title) => Array.from(results.querySelectorAll('.desk-results-group'))
+      .find((g) => g.querySelector('.desk-results-head').textContent === title);
+    const hitIn = (title, id) => { const g = group(title); return g ? g.querySelector(`.desk-result[data-id="${id}"]`) : null; };
+    try {
+      await deskOn(win, doc);
+      input = doc.getElementById('desk-search-input');
+      results = doc.getElementById('desk-search-results');
+      type('0491570156');
+      assert(results.classList.contains('hidden'), 'nothing is searched on the key press itself: it waits for a pause in typing');
+      await waitFor(() => hitIn('Clients', client.id), 'the client is found by their phone number, typed without its spaces');
+      const hit = hitIn('Clients', client.id);
+      assert(deskShown(win, results) && hit.getBoundingClientRect().height > 0, 'in a list drawn under the box');
+      assert(doc.elementFromPoint(hit.getBoundingClientRect().left + 10, hit.getBoundingClientRect().top + 8) === hit
+        || hit.contains(doc.elementFromPoint(hit.getBoundingClientRect().left + 10, hit.getBoundingClientRect().top + 8)), 'over the screen, not under it');
+      assert(/0491 570 156/.test(hit.textContent), 'showing the number as it was written');
+      hit.click();
+      await waitFor(() => navView(doc) === 'view-client' && win.ClientsUI.currentId() === client.id, 'clicking it opens that client');
+      assert(results.classList.contains('hidden') && input.value === '', 'and the list is put away, the box cleared');
+
+      type('zanzibar cres');
+      await waitFor(() => hitIn('Jobs', job.id), 'the job is found by its address');
+      hitIn('Jobs', job.id).click();
+      await waitFor(() => navView(doc) === 'view-job' && doc.getElementById('job-title').textContent === 'Quarrell Residence', 'and opens');
+
+      type('INV-77031');
+      await waitFor(() => hitIn('Invoices', inv.id), 'the invoice is found by its number');
+      assert(/\$330\.00/.test(hitIn('Invoices', inv.id).textContent), 'showing what it is for');
+      hitIn('Invoices', inv.id).click();
+      await waitFor(() => navView(doc) === 'view-invoice', 'and opens the invoice screen');
+      assert(/INV-77031/.test(doc.getElementById('invoice-subtitle') ? doc.getElementById('invoice-subtitle').textContent : doc.querySelector('#view-invoice').textContent), 'on that invoice');
+
+      type('Quarrell');
+      await waitFor(() => group('Clients') && group('Jobs') && group('Invoices'), 'one word can find all three kinds');
+      assertEqual(Array.from(results.querySelectorAll('.desk-results-head')).map((h) => h.textContent).join(','), 'Clients,Jobs,Invoices', 'grouped in that order');
+
+      type('zzqx no such thing');
+      await waitFor(() => /Nothing found/.test(results.textContent), 'a search with no match says so');
+    } finally {
+      await deskOff(win, doc);
+      await win.DB.deleteInvoice(inv.id);
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteClient(client.id);
+    }
+  });
+
+  test('PC home (v208): search waits for a pause in typing, moves with the arrow keys, opens with Enter and puts the list away with Esc', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const jobs = [];
+    for (const [name, address] of [['Brindabella Bakery', '4 Kosciuszko Road, Camden NSW 2570'], ['Brindabella Motors', '9 Kosciuszko Road, Camden NSW 2570'], ['Brindabella Strata', '12 Kosciuszko Road, Camden NSW 2570']]) {
+      jobs.push(await win.DB.addJob({ name, address }));
+    }
+    // Looked up once desk mode is on: the bar is built then.
+    let input = null;
+    let results = null;
+    const key = (k) => input.dispatchEvent(new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+    const type = (text) => { input.value = text; input.dispatchEvent(new win.Event('input', { bubbles: true })); };
+    const options = () => Array.from(results.querySelectorAll('.desk-result'));
+    const activeIndex = () => options().findIndex((o) => o.classList.contains('active'));
+    const realSearch = win.Home.search;
+    let searches = 0;
+    win.Home.search = (...args) => { searches++; return realSearch(...args); };
+    try {
+      await deskOn(win, doc);
+      input = doc.getElementById('desk-search-input');
+      results = doc.getElementById('desk-search-results');
+      input.focus();
+      type('k'); type('ko'); type('kos'); type('kosc'); type('kosciuszko');
+      await waitFor(() => options().length >= 3, 'the list comes up');
+      await wait(250);
+      assertEqual(searches, 1, 'five quick key presses are one search, not five');
+
+      assertEqual(activeIndex(), 0, 'the first result is ready for Enter');
+      key('ArrowDown');
+      assertEqual(activeIndex(), 1, 'Down moves to the next');
+      key('ArrowDown');
+      assertEqual(activeIndex(), 2, 'and the next');
+      key('ArrowUp');
+      assertEqual(activeIndex(), 1, 'Up moves back');
+      assertEqual(input.getAttribute('aria-activedescendant'), options()[1].id, 'a screen reader is told which one');
+      assertEqual(options()[1].getAttribute('aria-selected'), 'true', 'and that it is chosen');
+      const chosenId = options()[1].dataset.id;
+      const chosen = jobs.find((j) => j.id === chosenId);
+      assert(chosen, 'the chosen row is one of the three jobs');
+
+      key('Escape');
+      assert(results.classList.contains('hidden'), 'Esc puts the list away');
+      assertEqual(input.value, 'kosciuszko', 'and keeps what was typed');
+      assertEqual(navView(doc), 'view-joblist', 'and does nothing else');
+      key('Escape');
+      assertEqual(input.value, '', 'a second Esc clears the box');
+
+      type('kosciuszko');
+      await waitFor(() => options().length >= 3, 'the list again');
+      key('ArrowDown');
+      const pick = options()[activeIndex()].dataset.id;
+      key('Enter');
+      await waitFor(() => navView(doc) === 'view-job', 'Enter opens the one chosen');
+      assertEqual(doc.getElementById('job-title').textContent, jobs.find((j) => j.id === pick).name, 'which is the one that was lit');
+      assert(results.classList.contains('hidden'), 'and the list is gone');
+
+      // Typed and Enter pressed at once, before the pause: still the top match.
+      input.focus();
+      type('Brindabella Strata');
+      key('Enter');
+      await waitFor(() => doc.getElementById('job-title').textContent === 'Brindabella Strata', 'Enter straight after typing opens the top match');
+    } finally {
+      win.Home.search = realSearch;
+      await deskOff(win, doc);
+      for (const j of jobs) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  test('PC home (v208): Needs attention counts what is waiting, the same as the screens behind it, and hides a row at nought', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const DAY = 86400000;
+    const now = new win.Date(2026, 10, 18, 10, 0, 0, 0).getTime(); // Wednesday 18 November, 10am
+    const iso = (ms) => { const d = new win.Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+    const lines = [{ id: 'l1', description: 'Inspection', quantity: 1, unitAmountCents: 20000, taxExempt: false }];
+    const jobs = [
+      { id: 'na-1', name: 'Finished Not Billed', address: '1 Acre St', status: 'completed', createdAt: now - 3 * DAY, inspectionEndedAt: now - 2 * DAY },
+      { id: 'na-2', name: 'Billed Overdue', address: '2 Birch St', status: 'completed', createdAt: now - 30 * DAY, inspectionEndedAt: now - 29 * DAY },
+      { id: 'na-3', name: 'Billed Paid', address: '3 Cedar St', status: 'completed', createdAt: now - 12 * DAY, inspectionEndedAt: now - 11 * DAY },
+      { id: 'na-4', name: 'Billed Due Later', address: '4 Daisy St', status: 'completed', createdAt: now - 2 * DAY, inspectionEndedAt: now - DAY },
+      { id: 'na-5', name: 'Due For Service', address: '5 Elm St', status: 'completed', createdAt: now - 400 * DAY, nextDueAt: now - 5 * DAY },
+      { id: 'na-6', name: 'Due But Snoozed', address: '6 Fig St', status: 'completed', createdAt: now - 400 * DAY, nextDueAt: now - 5 * DAY, followUp: { snoozedUntil: now + 3 * DAY } },
+      { id: 'na-7', name: 'Due And Booked', address: '7 Gum St', status: 'new', createdAt: now - 400 * DAY, scheduledAt: now + 2 * DAY, nextDueAt: now - 2 * DAY },
+      { id: 'na-8', name: 'Voided Invoice Job', address: '8 Holly St', status: 'completed', createdAt: now - 5 * DAY, inspectionEndedAt: now - 4 * DAY },
+      { id: 'na-9', name: 'Signed Not Sent', address: '9 Iris St', status: 'completed', createdAt: now - 4 * DAY, inspectionEndedAt: now - 3 * DAY },
+      { id: 'na-10', name: 'Signed And Sent', address: '10 Jarrah St', status: 'completed', createdAt: now - 4 * DAY, inspectionEndedAt: now - 3 * DAY },
+      { id: 'na-11', name: 'Signed Long Ago', address: '11 Kauri St', status: 'completed', createdAt: now - 45 * DAY, inspectionEndedAt: now - 44 * DAY },
+      { id: 'na-12', name: 'Draft Invoice Job', address: '12 Lilly St', status: 'completed', createdAt: now - 3 * DAY, inspectionEndedAt: now - 2 * DAY },
+    ];
+    const reports = [
+      { jobId: 'na-9', finalizedAt: now - 3 * DAY, sections: {} },
+      { jobId: 'na-10', finalizedAt: now - 3 * DAY, emailedAt: now - 2 * DAY, sections: {} },
+      { jobId: 'na-11', finalizedAt: now - 44 * DAY, sections: {} },
+    ];
+    const inv = (id, jobId, extra) => ({ id, jobId, number: id.toUpperCase(), clientName: jobId, lineItems: lines, gstRegistered: true, createdAt: now - 10 * DAY, ...extra });
+    const invoices = [
+      inv('inv-2', 'na-2', { status: 'sent', dueDate: iso(now - 14 * DAY) }),
+      inv('inv-3', 'na-3', { status: 'sent', dueDate: iso(now - 7 * DAY), paidAt: now - 8 * DAY }),
+      inv('inv-4', 'na-4', { status: 'sent', dueDate: iso(now + 10 * DAY) }),
+      inv('inv-8', 'na-8', { status: 'sent', xeroInvoiceId: 'x8', xeroStatus: 'VOIDED', dueDate: iso(now - 3 * DAY) }),
+      inv('inv-9', 'na-9', { status: 'sent', paidAt: now - DAY }),
+      inv('inv-10', 'na-10', { status: 'sent', paidAt: now - DAY }),
+      inv('inv-11', 'na-11', { status: 'sent', paidAt: now - 40 * DAY }),
+      inv('inv-12', 'na-12', { status: 'draft' }),
+    ];
+    const leads = [
+      { id: 'le-1', name: 'Rang On Sunday', phone: '0400 111 222', stage: 'new', createdAt: now - 3 * DAY },
+      { id: 'le-2', name: 'Already Won', phone: '0400 111 333', stage: 'won', createdAt: now - 3 * DAY },
+    ];
+    const data = { jobs, reports, invoices, clients: [], leads };
+    const model = win.Home.build(data, now, { followups: true, invoices: true, enquiries: true, clients: true });
+    const c = model.counts;
+    assertEqual(c.followupsDue, 1, 'one follow-up due: not the snoozed one, not the one already booked');
+    assertEqual(c.followupsDue, win.FollowUps.counts(jobs, [], now).overdue, 'the same number the Follow-ups screen gives');
+    assertEqual(c.notInvoiced, 2, 'two finished jobs not invoiced: one with none, one whose invoice was voided');
+    assertEqual(c.unpaid, 2, 'two invoices sent and not paid');
+    assertEqual(c.overdue, 1, 'one of them overdue');
+    const figures = win.Reporting.summarise({ jobs, reports, invoices, now });
+    assertEqual(c.notInvoiced, figures.notInvoiced.count, 'the same as Business figures says is not invoiced');
+    assertEqual(c.unpaid, figures.money.outstandingCount, 'and not paid');
+    assertEqual(c.overdue, figures.money.overdueCount, 'and overdue');
+    assertEqual(c.unsentReports, 1, 'one signed report not sent: not the emailed one, not the one signed six weeks ago');
+    assertEqual(c.leadsToChase, 1, 'one enquiry to chase');
+    assertEqual(c.leadsToChase, win.Pipeline.dueList({ leads, now }).length, 'the same as the Enquiries board');
+
+    try {
+      await deskOn(win, doc);
+      win.hideAllAppViews();
+      win.HomeUI.build().classList.remove('hidden');
+      win.HomeUI.render(data, now);
+      const row = (id) => doc.querySelector(`#home-attention .home-attn[data-attn="${id}"]`);
+      const count = (id) => row(id).querySelector('.home-attn-count').textContent;
+      for (const [id, n] of [['followups', '1'], ['not-invoiced', '2'], ['unpaid', '2'], ['unsent', '1'], ['leads', '1']]) {
+        assert(row(id) && deskShown(win, row(id)), `the ${id} row is drawn`);
+        assertEqual(count(id), n, `with its count (${id})`);
+      }
+      assertEqual(row('unpaid').querySelector('.home-attn-text').textContent, 'invoices not paid, 1 overdue', 'the overdue part is said in words');
+      assert(row('unpaid').classList.contains('home-attn-bad'), 'and marked');
+      assert(!doc.getElementById('home-nothing-waiting'), 'there is something waiting');
+      assert(/Good morning/.test(doc.getElementById('home-greeting').textContent), 'at 10am: good morning');
+      assertEqual(doc.getElementById('home-date').textContent, 'Wednesday 18 November 2026', 'today\'s date in words');
+      assert(/No jobs booked today, 1 follow-up due, 1 enquiry to chase/.test(doc.getElementById('home-summary').textContent),
+        `one summary line: ${doc.getElementById('home-summary').textContent}`);
+
+      // A count opens what is behind it.
+      row('not-invoiced').click();
+      await waitFor(() => doc.getElementById('home-pick-panel'), 'the finished jobs not invoiced are listed');
+      const names = Array.from(doc.querySelectorAll('#home-pick-panel .home-pick-name')).map((n) => n.textContent);
+      assertEqual(names.join(','), 'Finished Not Billed,Voided Invoice Job', 'the two, newest first');
+      assert(win.NavHistory.escape(), 'Esc puts the list away');
+      assert(!doc.getElementById('home-pick-panel'), 'gone');
+      row('followups').click();
+      await waitFor(() => navView(doc) === 'view-followups', 'follow-ups due opens the Follow-ups screen');
+      win.hideAllAppViews();
+      win.HomeUI.build().classList.remove('hidden');
+
+      // Only one thing waiting: only its row.
+      win.HomeUI.render({ jobs: [jobs[0]], reports: [], invoices: [], clients: [], leads: [] }, now);
+      assertEqual(Array.from(doc.querySelectorAll('#home-attention .home-attn')).map((r) => r.dataset.attn).join(), 'not-invoiced', 'a row at nought is not shown');
+      // Nothing at all.
+      win.HomeUI.render({ jobs: [jobs[2]], reports: [], invoices: [invoices[1]], clients: [], leads: [] }, now);
+      assertEqual(doc.querySelectorAll('#home-attention .home-attn').length, 0, 'every count nought: no rows');
+      const none = doc.getElementById('home-nothing-waiting');
+      assert(deskShown(win, none) && none.textContent === 'Nothing waiting', 'and it says "Nothing waiting"');
+      // A technician is not shown the money rows.
+      await asTechnician(win, 'tech@example.com', async () => {
+        win.HomeUI.render(data, now);
+        const ids = Array.from(doc.querySelectorAll('#home-attention .home-attn')).map((r) => r.dataset.attn).join();
+        assertEqual(ids, 'followups,unsent,leads', 'a technician sees no invoice rows');
+        assert(!doc.getElementById('home-tile-invoice'), 'and no Invoice a finished job tile');
+      });
+    } finally { await deskOff(win, doc); }
+  });
+
+  test('PC home (v208): Recent activity shows the last 7 days by day, newest first, and each line opens its record', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const DAY = 86400000;
+    const now = win.Date.now();
+    const midnight = new win.Date(now);
+    midnight.setHours(0, 0, 0, 0);
+    const today = (minsAfterMidnight) => midnight.getTime() + minsAfterMidnight * 60000;
+    const daysAgo = (n, hour) => { const d = new win.Date(midnight.getTime()); d.setDate(d.getDate() - n); d.setHours(hour, 0, 0, 0); return d.getTime(); };
+    const finished = await win.DB.addJob({ name: 'Activity Finished Job', address: '21 Recent Rd, Camden NSW 2570' });
+    await win.DB.updateJob(finished.id, { status: 'review', inspectionEndedAt: today(30) });
+    const signed = await win.DB.addJob({ name: 'Activity Signed Job', address: '22 Recent Rd, Camden NSW 2570' });
+    await win.DB.updateJob(signed.id, { status: 'completed', inspectionEndedAt: daysAgo(3, 9) });
+    await win.DB.saveReport({ jobId: signed.id, sections: { clientDetails: { clientName: 'Activity Signed Client' } }, finalizedAt: daysAgo(3, 11) });
+    const old = await win.DB.addJob({ name: 'Activity Old Job', address: '23 Recent Rd, Camden NSW 2570' });
+    await win.DB.updateJob(old.id, { status: 'completed', inspectionEndedAt: daysAgo(9, 10) });
+    const client = await win.DB.addClient({ name: 'Activity New Client', phone: '0400 765 432' });
+    const savedClient = await win.DB.saveClient({ ...client, createdAt: today(45) });
+    const invoice = await win.DB.saveInvoice({
+      id: win.DB.uid(), jobId: signed.id, number: 'INV-55120', clientName: 'Activity Signed Client', gstRegistered: true, status: 'sent',
+      lineItems: [{ id: 'l1', description: 'Pest treatment', quantity: 1, unitAmountCents: 22000, taxExempt: false }],
+      createdAt: daysAgo(1, 15), paidAt: today(20),
+    });
+    const fresh = await Promise.all([win.DB.getJob(finished.id), win.DB.getJob(signed.id), win.DB.getJob(old.id)]);
+    const data = { jobs: fresh, reports: [await win.DB.getReport(signed.id)], invoices: [invoice], clients: [savedClient], leads: [] };
+    const showHome = () => { win.hideAllAppViews(); win.HomeUI.build().classList.remove('hidden'); win.HomeUI.render(data, now); };
+    try {
+      await deskOn(win, doc);
+      showHome();
+      const days = Array.from(doc.querySelectorAll('#home-activity .home-day'));
+      const labels = days.map((d) => d.querySelector('.home-day-label').textContent);
+      const threeAgo = new win.Date(daysAgo(3, 11)).toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' });
+      assertEqual(labels.join(' | '), `Today | Yesterday | ${threeAgo}`, 'grouped by day: Today, Yesterday, then the weekday and date');
+      assert(/^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday) \d{1,2} [A-Z][a-z]+$/.test(threeAgo), `which reads like "${threeAgo}"`);
+      const acts = Array.from(doc.querySelectorAll('#home-activity .home-act'));
+      const ats = acts.map((a) => Number(a.dataset.at));
+      assert(ats.every((t, i) => i === 0 || ats[i - 1] >= t), 'newest first, all the way down');
+      const texts = acts.map((a) => a.querySelector('.home-act-text').textContent);
+      assertEqual(texts.join(' | '), [
+        'New client: Activity New Client',
+        'Job finished for Activity Finished Job',
+        'Invoice INV-55120 paid by Activity Signed Client',
+        'Invoice INV-55120 sent to Activity Signed Client',
+        'Report signed for Activity Signed Client',
+        'Job finished for Activity Signed Job',
+      ].join(' | '), 'each line says what happened and to whom');
+      assert(!texts.some((t) => /Activity Old Job/.test(t)), 'nothing older than 7 days');
+      assert(acts.every((a) => /\d(am|pm)$/.test(a.querySelector('.home-act-time').textContent)), 'each with its time');
+      assert(acts.every((a) => deskShown(win, a)), 'all drawn');
+
+      const line = (kind, id) => doc.querySelector(`#home-activity .home-act[data-kind="${kind}"][data-ref$=":${id}"]`);
+      line('client_new', client.id).click();
+      await waitFor(() => navView(doc) === 'view-client' && win.ClientsUI.currentId() === client.id, 'the new client line opens the client');
+      showHome();
+      line('job_done', finished.id).click();
+      await waitFor(() => navView(doc) === 'view-job' && doc.getElementById('job-title').textContent === 'Activity Finished Job', 'a finished job line opens the job');
+      showHome();
+      line('invoice_paid', invoice.id).click();
+      await waitFor(() => navView(doc) === 'view-invoice', 'an invoice line opens the invoice');
+      showHome();
+      line('report_signed', signed.id).click();
+      await waitFor(() => navView(doc) === 'view-report', 'a report line opens the report');
+    } finally {
+      await deskOff(win, doc);
+      for (const j of [finished, signed, old]) await win.DB.deleteJob(j.id);
+      await win.DB.deleteClient(client.id);
+    }
+  });
+
+  test('PC home (v208): each shortcut on Home opens the screen that already does that job', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const done = await win.DB.addJob({ name: 'Shortcut Finished Job', address: '31 Tile St, Camden NSW 2570' });
+    await win.DB.updateJob(done.id, { status: 'completed', inspectionEndedAt: win.Date.now() - 3600000 });
+    const goHome = async () => { await win.HomeUI.open(); await waitFor(() => navView(doc) === 'view-home' && doc.getElementById('home-tiles'), 'Home'); };
+    const blankClients = [];
+    try {
+      await deskOn(win, doc);
+      await goHome();
+      const tiles = Array.from(doc.querySelectorAll('#home-tiles .home-tile')).map((t) => t.querySelector('.home-tile-label').textContent);
+      assertEqual(tiles.join(','), 'New job,New client,Book in the diary,Invoice a job,New enquiry,Block out time,Follow-ups', 'the big shortcuts');
+      const tile = (id) => doc.getElementById(`home-tile-${id}`);
+      const r = tile('new-client').getBoundingClientRect();
+      assert(r.height >= 56 && r.width >= 130, `big enough to hit (${Math.round(r.width)} x ${Math.round(r.height)})`);
+
+      tile('new-job').click();
+      await waitFor(() => navView(doc) === 'view-joblist' && deskShown(win, doc.getElementById('job-form')), 'New job opens the job form');
+      doc.getElementById('job-form-cancel').click();
+      await goHome();
+      tile('new-client').click();
+      await waitFor(() => navView(doc) === 'view-client', 'New client opens a new client');
+      blankClients.push(win.ClientsUI.currentId());
+      doc.getElementById('client-back-btn').click();
+      await wait(200);
+      await goHome();
+      tile('book').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'Book in the diary opens the diary');
+      await goHome();
+      tile('invoice').click();
+      await waitFor(() => doc.getElementById('home-pick-panel'), 'Invoice a finished job asks which job');
+      const pickRow = Array.from(doc.querySelectorAll('#home-pick-panel .home-pick-row')).find((b) => /Shortcut Finished Job/.test(b.textContent));
+      assert(pickRow, 'listing the finished job with no invoice');
+      pickRow.click();
+      await waitFor(() => navView(doc) === 'view-invoice', 'picking it opens its invoice');
+      const made = await win.DB.getInvoicesForJob(done.id);
+      assertEqual(made.length, 1, 'a draft for that job');
+      await goHome();
+      tile('new-enquiry').click();
+      await waitFor(() => navView(doc) === 'view-lead', 'New enquiry opens a new enquiry');
+      doc.getElementById('lead-back-btn').click();
+      await wait(250);
+      await goHome();
+      tile('block-out').click();
+      await waitFor(() => deskShown(win, doc.getElementById('unavailability-panel')), 'Block out time opens its panel');
+      assert(win.NavHistory.escape(), 'which Esc puts away');
+      await goHome();
+      tile('followups').click();
+      await waitFor(() => navView(doc) === 'view-followups', 'Follow-ups opens Follow-ups');
+    } finally {
+      await deskOff(win, doc);
+      await win.DB.deleteJob(done.id);
+      for (const id of blankClients) if (id && await win.DB.getClient(id)) await win.DB.deleteClient(id);
+      const leads = await win.DB.getLeads();
+      for (const l of leads) if (!l.name && !l.phone && win.Date.now() - (l.createdAt || 0) < 120000) await win.DB.deleteLead(l.id);
+    }
+  });
+
+  test('PC home (v208): with 3,000 jobs Home still draws in well under 150 ms, and the search keeps up', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const DAY = 86400000;
+    const now = win.Date.now();
+    const midnight = new win.Date(now);
+    midnight.setHours(0, 0, 0, 0);
+    const jobs = [];
+    const reports = [];
+    const invoices = [];
+    const clients = [];
+    const leads = [];
+    for (let c = 0; c < 1200; c++) {
+      clients.push({ id: `perf-c${c}`, name: `Speedy Client ${c}`, phone: `04${String(20000000 + c * 7)}`, email: `c${c}@example.com`, address: `${c} Client Ave, Narellan NSW 2567`, createdAt: now - (c % 900) * DAY });
+    }
+    for (let i = 0; i < 3000; i++) {
+      const c = i % 1200;
+      const age = (i * 7) % 720;
+      const finishedJob = i % 3 !== 0;
+      jobs.push({
+        id: `perf-j${i}`, name: `Speedy Client ${c}`, address: `${i} Speed Street, Camden NSW 2570`, clientPhone: clients[c].phone, clientId: clients[c].id,
+        jobType: i % 2 ? 'pest_treatment' : 'termite', assignedTo: i % 4 ? 'tech@example.com' : '',
+        status: finishedJob ? 'completed' : 'new',
+        createdAt: now - age * DAY,
+        scheduledAt: i % 40 === 0 ? midnight.getTime() + (8 + (i % 9)) * 3600000 : now - age * DAY,
+        inspectionEndedAt: finishedJob ? now - age * DAY + 3600000 : undefined,
+        nextDueAt: finishedJob ? now + ((i % 500) - 250) * DAY : undefined,
+      });
+      if (finishedJob) reports.push({ jobId: `perf-j${i}`, finalizedAt: now - age * DAY + 7200000, emailedAt: i % 5 ? now - age * DAY + 9000000 : null, sections: { clientDetails: { clientName: `Speedy Client ${c}` } } });
+      if (finishedJob && i % 2) {
+        invoices.push({ id: `perf-i${i}`, jobId: `perf-j${i}`, number: `INV-${10000 + i}`, clientName: `Speedy Client ${c}`, status: 'sent', createdAt: now - age * DAY + 10800000,
+          paidAt: i % 7 ? now - age * DAY + 864000000 : undefined, dueDate: '2026-01-01', gstRegistered: true,
+          lineItems: [{ id: 'l1', description: 'Work', quantity: 1, unitAmountCents: 25000, taxExempt: false }] });
+      }
+    }
+    for (let l = 0; l < 200; l++) leads.push({ id: `perf-l${l}`, name: `Lead ${l}`, phone: `0499 ${l}`, stage: ['new', 'contacted', 'quoted', 'won', 'lost'][l % 5], createdAt: now - (l % 30) * DAY });
+    const data = { jobs, reports, invoices, clients, leads };
+    try {
+      await deskOn(win, doc);
+      win.hideAllAppViews();
+      win.HomeUI.build().classList.remove('hidden');
+      // Measured in the page: building the screen, and the browser laying it out.
+      const t0 = win.performance.now();
+      const drawMs = win.HomeUI.render(data, now);
+      void doc.getElementById('home-content').getBoundingClientRect().height;
+      const totalMs = win.performance.now() - t0;
+      assert(doc.querySelectorAll('#home-today .home-job').length === 6, 'Today\'s jobs shows the first six');
+      assert(/^\d+ more today\. Open Today$/.test(doc.getElementById('home-today-more').textContent), 'and says how many more');
+      assert(doc.querySelectorAll('#home-activity .home-act').length > 0, 'Recent activity is filled');
+      assert(doc.querySelectorAll('#home-attention .home-attn').length >= 4, 'and Needs attention');
+      assert(drawMs < 100, `the screen is worked out and built in well under 100 ms (${drawMs.toFixed(1)} ms)`);
+      assert(totalMs < 150, `and drawn, layout and all, under 150 ms (${totalMs.toFixed(1)} ms)`);
+
+      const s0 = win.performance.now();
+      const index = win.Home.searchIndex(data, { clients: true, invoices: true });
+      const indexMs = win.performance.now() - s0;
+      assert(index.rows.length === 1200 + 3000 + invoices.length, 'every client, job and invoice can be found');
+      assert(indexMs < 100, `the search list is made once, quickly (${indexMs.toFixed(1)} ms)`);
+      for (const q of ['speedy client 77', '2977 speed', 'INV-12999', clients[500].phone.replace(/^04/, '04 ')]) {
+        const q0 = win.performance.now();
+        const found = win.Home.search(index, q, 8);
+        const ms = win.performance.now() - q0;
+        assert(found.total > 0, `"${q}" finds something`);
+        assert(found.client.length <= 8 && found.job.length <= 8 && found.invoice.length <= 8, 'at most eight of each kind');
+        assert(ms < 30, `and a key press costs ${ms.toFixed(1)} ms with ${index.rows.length} records`);
+      }
+    } finally { await deskOff(win, doc); }
+  });
+
+  test('PC home (v208): a phone at 375 px is just as it was: no bar across the top, the tab bar at the bottom, no Home', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    try {
+      await frameViewport(win, 375);
+      win.DESK_IN_TEST = true; // asked for, and still a phone
+      win.Desk.apply();
+      assert(!doc.body.classList.contains('desk'), 'below 900 px there is no desk mode, even when asked for');
+      assert(!deskShown(win, doc.getElementById('desk-bar')), 'no bar across the top');
+      const tab = doc.getElementById('tab-bar');
+      const r = tab.getBoundingClientRect();
+      assert(deskShown(win, tab) && r.height >= 50 && Math.abs(r.bottom - win.innerHeight) <= 1, 'the tab bar sits along the bottom');
+      assert(doc.body.classList.contains('has-tabbar'), 'and the screens leave room for it');
+      assert(deskShown(win, doc.querySelector('#view-joblist > .topbar')), 'the job list keeps its own header');
+      assert(deskShown(win, doc.getElementById('new-job-btn')), 'and its + New Job button');
+      assert(doc.getElementById('more-sheet').closest('#view-joblist'), 'and the More sheet is where it lives on a phone, in the job list');
+      doc.getElementById('open-more-btn').click();
+      await waitFor(() => deskShown(win, doc.getElementById('more-sheet')), 'More opens');
+      assert(deskShown(win, doc.getElementById('open-clients-btn')) && deskShown(win, doc.getElementById('open-settings-btn')), 'listing everything, as before');
+      doc.getElementById('more-close-btn').click();
+      await wait(60);
+      assertEqual(win.HomeUI.isStart(), false, 'Home is not the start screen');
+      win.showStartView();
+      await wait(80);
+      assertEqual(navView(doc), 'view-joblist', 'the start screen is the job list');
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'with nothing wider than the phone');
+    } finally {
+      await deskOff(win, doc);
+    }
+  });
+
+  // ---- v208 review fixes ----
+  const setField = (win, doc, sel, v) => {
+    const input = doc.querySelector(sel);
+    assert(input, `the box is there: ${sel}`);
+    input.value = v;
+    input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    input.dispatchEvent(new win.Event('change', { bubbles: true }));
+  };
+  const searchFor = (win, doc, text) => {
+    const input = doc.getElementById('desk-search-input');
+    input.focus();
+    input.value = text;
+    input.dispatchEvent(new win.Event('input', { bubbles: true }));
+  };
+  const resultFor = (doc, id) => doc.querySelector(`#desk-search-results .desk-result[data-id="${id}"]`);
+  async function frameHeight(win, px) {
+    const border = frame.offsetHeight - frame.clientHeight;
+    frame.style.height = `${px + border}px`;
+    await waitFor(() => win.innerHeight === px, `the frame is ${px} px tall`);
+  }
+
+  test('PC home (v208): the bar, the search and + New job leave a screen its own way, so nothing typed is lost', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const client = await win.DB.addClient({ name: 'Leaving Lorna', phone: '0400 000 111' });
+    const job = await win.DB.addJob({ name: 'Leaving Job', address: '5 Leave Lane, Camden NSW 2570', jobType: 'termite' });
+    const leadsBefore = (await win.DB.getLeads()).map((l) => l.id);
+    const origConfirm = win.confirm;
+    try {
+      await deskOn(win, doc);
+      // A client: a changed phone number, then Jobs on the bar.
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => navView(doc) === 'view-client', 'the client is open');
+      setField(win, doc, '#client-fields [data-field-row="phone"] input', '0400 999 222');
+      doc.getElementById('desk-jobs').click();
+      await waitFor(() => navView(doc) === 'view-joblist' && win.TodayUI.getTab() === 'all', 'Jobs from the bar', 6000);
+      assertEqual((await win.DB.getClient(client.id)).phone, '0400 999 222', 'the changed phone number was saved on the way, as the ← arrow saves it');
+
+      // A new enquiry: a name typed, then Home.
+      doc.getElementById('lead-new-btn').click();
+      await waitFor(() => navView(doc) === 'view-lead', 'a new enquiry');
+      setField(win, doc, '#lead-fields [data-field-row="name"] input', 'Typed Then Left');
+      doc.getElementById('desk-home').click();
+      await waitFor(() => navView(doc) === 'view-home', 'Home from the bar', 6000);
+      const newLeads = (await win.DB.getLeads()).filter((l) => !leadsBefore.includes(l.id));
+      assertEqual(newLeads.map((l) => l.name).join(','), 'Typed Then Left', 'the enquiry kept its name, and no blank one was left behind');
+
+      // A blank new client, then Diary: no empty client left in the list.
+      const clientsBefore = (await win.DB.getClients()).length;
+      doc.getElementById('client-new-btn').click();
+      await waitFor(() => navView(doc) === 'view-client', 'a new client');
+      await wait(150);
+      doc.getElementById('desk-diary').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'the diary', 6000);
+      assertEqual((await win.DB.getClients()).length, clientsBefore, 'the blank client went, as it does with the ← arrow');
+
+      // An invoice: a changed name, then a search result.
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => navView(doc) === 'view-invoice', 'the invoice');
+      setField(win, doc, '#invoice-client-name', 'Name Changed Before Leaving');
+      searchFor(win, doc, 'Leaving Lorna');
+      await waitFor(() => resultFor(doc, client.id), 'the search finds the client');
+      resultFor(doc, client.id).click();
+      await waitFor(() => navView(doc) === 'view-client' && win.ClientsUI.currentId() === client.id, 'and opens them', 6000);
+      const [saved] = await win.DB.getInvoicesForJob(job.id);
+      assertEqual(saved.clientName, 'Name Changed Before Leaving', 'the invoice was saved on the way out, not lost');
+
+      // A report section with a change: "stay" stays, "discard" goes.
+      await win.showJobViewById(job.id);
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report');
+      openReportSection(doc, 'Client Details');
+      await waitFor(() => navView(doc) === 'view-report-section', 'a section');
+      await wait(150);
+      const box = Array.from(doc.querySelectorAll('#view-report-section [data-field-row] input[type="text"]')).find((i) => i.getBoundingClientRect().width > 0);
+      assert(box, 'a text box in the section');
+      box.value = 'Typed in the section';
+      box.dispatchEvent(new win.Event('input', { bubbles: true }));
+      let asked = 0;
+      win.confirm = () => { asked++; return false; };
+      doc.getElementById('desk-clients').click();
+      await waitFor(() => asked === 1, 'leaving asks first, as the ← arrow does');
+      await wait(3000); // the bar waits to see whether the answer was to stay
+      assertEqual(navView(doc), 'view-report-section', 'answered "stay": still on the section');
+      assertEqual(box.value, 'Typed in the section', 'with what was typed');
+      win.confirm = () => true;
+      doc.getElementById('desk-clients').click();
+      await waitFor(() => navView(doc) === 'view-clients', 'answered "discard": on to Clients, through the report and the job', 10000);
+
+      // + New job from a screen deep in: left its own way too.
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => navView(doc) === 'view-client', 'the client again');
+      setField(win, doc, '#client-fields [data-field-row="phone"] input', '0400 333 444');
+      doc.getElementById('desk-new-job').click();
+      await waitFor(() => navView(doc) === 'view-joblist' && deskShown(win, doc.getElementById('job-form')), '+ New job opens the form', 6000);
+      assertEqual((await win.DB.getClient(client.id)).phone, '0400 333 444', 'and the client\'s change was kept');
+      doc.getElementById('job-form-cancel').click();
+    } finally {
+      win.confirm = origConfirm;
+      await deskOff(win, doc);
+      await win.DB.deleteJob(job.id);
+      if (await win.DB.getClient(client.id)) await win.DB.deleteClient(client.id);
+      for (const l of await win.DB.getLeads()) if (!leadsBefore.includes(l.id)) await win.DB.deleteLead(l.id);
+    }
+  });
+
+  test('PC home (v208): narrowed to a phone with a job from Home open, Back lands on the job list, never a bare Home', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const at = new win.Date();
+    at.setHours(0, 6, 0, 0);
+    const job = await win.DB.addJob({ name: 'Narrowed Job', address: '6 Narrow St, Camden NSW 2570' });
+    await win.DB.updateJob(job.id, { scheduledAt: at.getTime(), scheduledDurationMins: 60 });
+    try {
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      await waitFor(() => doc.querySelector(`#home-today .home-job[data-job="${job.id}"]`), 'the job is on Home');
+      doc.querySelector(`#home-today .home-job[data-job="${job.id}"]`).click();
+      await waitFor(() => navView(doc) === 'view-job', 'opened from Home');
+      await frameViewport(win, 700);
+      await waitFor(() => !doc.body.classList.contains('desk'), 'snapped to half a laptop screen: the phone app');
+      doc.getElementById('back-btn').click();
+      await waitFor(() => navView(doc) === 'view-joblist', 'Back lands on the job list, where a phone belongs');
+      assert(doc.getElementById('view-home').classList.contains('hidden'), 'not on Home');
+      await waitFor(() => doc.body.classList.contains('has-tabbar'), 'with the tab bar to get anywhere');
+      await win.HomeUI.open();
+      assertEqual(navView(doc), 'view-joblist', 'and asking for Home off a PC is the job list too');
+    } finally {
+      await deskOff(win, doc);
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('PC home (v208): a big phone turned on its side (932 x 430) stays the phone app', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    try {
+      win.DESK_IN_TEST = true;
+      await frameViewport(win, 932);
+      await frameHeight(win, 430);
+      win.Desk.apply();
+      assert(!doc.body.classList.contains('desk'), 'wide but short: not a PC');
+      assert(!deskShown(win, doc.getElementById('desk-bar')), 'no bar across the top');
+      await waitFor(() => doc.body.classList.contains('has-tabbar') && deskShown(win, doc.getElementById('tab-bar')), 'the tab bar stays at the bottom');
+      await frameHeight(win, 768);
+      await waitFor(() => doc.body.classList.contains('desk'), 'a tablet that tall is a PC, followed as it changes');
+    } finally {
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): the page never scrolls under the bar, on any screen the bar opens', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    try {
+      await deskOn(win, doc);
+      for (const id of ['home', 'today', 'jobs', 'diary', 'leads', 'clients', 'followups', 'money', 'stations', 'reports']) {
+        const b = doc.getElementById(`desk-${id}`);
+        b.click();
+        await waitFor(() => b.classList.contains('active') && navView(doc) !== 'view-joblist' || (/^(today|jobs)$/.test(id) && b.classList.contains('active')), `${id} is open`, 6000);
+        await wait(150);
+        const page = doc.scrollingElement;
+        page.scrollTop = 400;
+        assertEqual(page.scrollTop, 0, `the page itself cannot be scrolled on ${id}`);
+        assert(page.scrollHeight <= win.innerHeight + 1, `nothing hangs below the screen on ${id} (${page.scrollHeight} > ${win.innerHeight})`);
+        const r = doc.getElementById('desk-bar').getBoundingClientRect();
+        assert(r.top >= -1 && r.top <= 1, `the bar is still at the top on ${id}`);
+      }
+    } finally {
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): while the first sync runs Home shows placeholders, not "Nothing waiting"; it has the sync line and tomorrow\'s reminders', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const syncBar = doc.getElementById('sync-bar');
+    const barWasHidden = syncBar.classList.contains('hidden');
+    const empty = { jobs: [], reports: [], invoices: [], clients: [], leads: [] };
+    const show = (data, t) => { win.hideAllAppViews(); win.HomeUI.build().classList.remove('hidden'); win.HomeUI.render(data, t); };
+    const now = new win.Date(2026, 10, 18, 10, 0, 0, 0).getTime();
+    try {
+      await deskOn(win, doc);
+      win.hideAllAppViews();
+      win.SyncState.setTestInput({ online: true, status: { state: 'syncing' }, pending: 0 });
+      show(empty, now);
+      for (const id of ['home-today', 'home-attention', 'home-activity']) {
+        assert(doc.querySelector(`#${id} .skeleton-card`), `${id}: grey placeholders while the jobs come in`);
+      }
+      assert(!doc.getElementById('home-nothing-waiting'), 'no "Nothing waiting" before anything has arrived');
+      assert(!/No jobs booked today/.test(doc.getElementById('home-summary').textContent), 'nor "No jobs booked today"');
+      assert(/Getting your jobs/.test(doc.getElementById('home-summary').textContent), 'it says they are coming');
+      assert(!doc.getElementById('home-sync'), 'not signed in (no sync line on the job list): none on Home');
+
+      win.hideAllAppViews();
+      syncBar.classList.remove('hidden');
+      win.SyncState.setTestInput({ online: true, status: { state: 'partial', lastSyncedAt: now - 60000, error: '2 photos could not upload' }, pending: 2 });
+      show(empty, now);
+      assert(!doc.querySelector('#home-today .skeleton-card'), 'the first sync is over: no placeholders');
+      const line = doc.getElementById('home-sync');
+      assert(deskShown(win, line) && /not backed up/.test(line.textContent), `signed in: the sync line, as on the job list (${line && line.textContent})`);
+      assert(deskShown(win, doc.getElementById('home-sync-detail')) && /2 photos could not upload/.test(doc.getElementById('home-sync-detail').textContent), 'with the detail under it');
+      assert(deskShown(win, doc.getElementById('home-sync-now')), 'and Sync now');
+
+      // Tomorrow's clients with no reminder, from mid-afternoon, as the job list's nudge.
+      const at3 = new win.Date(2026, 10, 18, 15, 0, 0, 0).getTime();
+      const tomorrow = { id: 'rm-1', name: 'Remind Me Tomorrow', address: '1 Remind St', status: 'new', clientPhone: '0400 111 999', scheduledAt: new win.Date(2026, 10, 19, 9, 0, 0, 0).getTime() };
+      show({ ...empty, jobs: [tomorrow] }, at3);
+      const row = doc.querySelector('#home-attention .home-attn[data-attn="reminders"]');
+      assert(row && deskShown(win, row), 'at 3pm: a row for tomorrow\'s reminders');
+      assertEqual(row.querySelector('.home-attn-count').textContent, '1', 'counting the one client');
+      assertEqual(row.querySelector('.home-attn-text').textContent, 'client booked tomorrow has not had a reminder', 'in plain words');
+      show({ ...empty, jobs: [tomorrow] }, now);
+      assert(!doc.querySelector('#home-attention .home-attn[data-attn="reminders"]'), 'at 10am it is not due yet, the same rule as the job list');
+    } finally {
+      win.SyncState.setTestInput(null);
+      if (barWasHidden) syncBar.classList.add('hidden');
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): with 3,000 jobs, 2,000 reports and 1,000 invoices in the database, Home opens fast and reads again only what changed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const DAY = 86400000;
+    const now = win.Date.now();
+    const STORES = ['jobs', 'reports', 'invoices'];
+    const raw = await new Promise((resolve, reject) => {
+      const r = win.indexedDB.open('field-inspect-db-test');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    const inTx = (fn) => new Promise((resolve, reject) => {
+      const t = raw.transaction(STORES, 'readwrite');
+      fn(t);
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+    });
+    const ids = { jobs: [], reports: [], invoices: [] };
+    const filler = 'The subfloor was inspected with a moisture meter and a sounding tool. '.repeat(40);
+    const spies = {};
+    const spy = (name) => {
+      const real = win.DB[name];
+      spies[name] = { real, calls: 0 };
+      win.DB[name] = (...a) => { spies[name].calls++; return real.apply(win.DB, a); };
+    };
+    try {
+      await inTx((t) => {
+        for (let i = 0; i < 3000; i++) {
+          const id = `dbperf-j${i}`;
+          ids.jobs.push(id);
+          const age = (i * 7) % 700;
+          t.objectStore('jobs').put({ id, name: `Stored Client ${i % 900}`, address: `${i} Stored Street, Camden NSW 2570`, status: i % 3 ? 'completed' : 'new', jobType: 'termite', createdAt: now - age * DAY, scheduledAt: now - age * DAY, inspectionEndedAt: i % 3 ? now - age * DAY + 3600000 : null, updatedAt: now });
+          if (i % 3 && ids.reports.length < 2000) {
+            ids.reports.push(id);
+            t.objectStore('reports').put({ jobId: id, finalizedAt: now - age * DAY + 7200000, emailedAt: i % 5 ? now - age * DAY + 9000000 : null, sections: { clientDetails: { clientName: `Stored Client ${i % 900}` }, notes: { text: filler } }, updatedAt: now });
+          }
+          if (i % 3 && ids.invoices.length < 1000) {
+            const invId = `dbperf-i${i}`;
+            ids.invoices.push(invId);
+            t.objectStore('invoices').put({ id: invId, jobId: id, number: `INV-${30000 + i}`, clientName: `Stored Client ${i % 900}`, status: 'sent', createdAt: now - age * DAY, dueDate: '2026-01-01', gstRegistered: true, lineItems: [{ id: 'l1', description: 'Work', quantity: 1, unitAmountCents: 25000, taxExempt: false }], updatedAt: now });
+          }
+        }
+      });
+      win.DB.noteWrite(STORES);
+      await deskOn(win, doc);
+      win.HomeUI.forget();
+      const c0 = win.performance.now();
+      await win.HomeUI.open();
+      const cold = win.performance.now() - c0;
+      assert(doc.querySelectorAll('#home-attention .home-attn').length > 0, 'Home is drawn from the stored records');
+      assert(cold < 3000, `the first visit reads everything once (${cold.toFixed(0)} ms)`);
+
+      for (const name of ['getJobs', 'getAllReports', 'getAllInvoices', 'getClients']) spy(name);
+      const w0 = win.performance.now();
+      await win.HomeUI.open();
+      void doc.getElementById('home-content').getBoundingClientRect().height;
+      const warm = win.performance.now() - w0;
+      assertEqual(spies.getAllReports.calls + spies.getJobs.calls + spies.getAllInvoices.calls + spies.getClients.calls, 0, 'nothing changed since: nothing is read again');
+      assert(warm < 150, `so going Home again takes ${warm.toFixed(1)} ms, laid out and all`);
+
+      await win.DB.updateJob('dbperf-j1', { name: 'Changed While Away' });
+      await win.HomeUI.open();
+      assertEqual(spies.getJobs.calls, 1, 'a job changed: the jobs are read again');
+      assertEqual(spies.getAllReports.calls, 0, 'and not the reports, which did not');
+      // The search box shares what Home read.
+      win.Desk.markStale();
+      await win.Desk.ensureIndex();
+      assertEqual(spies.getJobs.calls, 1, 'the search list is built from the same copies, not a second read');
+    } finally {
+      for (const [name, s] of Object.entries(spies)) win.DB[name] = s.real;
+      await inTx((t) => {
+        for (const id of ids.jobs) t.objectStore('jobs').delete(id);
+        for (const id of ids.reports) t.objectStore('reports').delete(id);
+        for (const id of ids.invoices) t.objectStore('invoices').delete(id);
+      }).catch(() => {});
+      win.DB.noteWrite(STORES);
+      raw.close();
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): after a reload on a screen, the first Back press works', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const rec = historyRecorder();
+    win.NavHistory.setHistory(rec, { ignoreWindowMs: 60 });
+    try {
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      await wait(100);
+      const backs = rec.backs;
+      // F5 on the diary: the page comes back on our old entry, on Home.
+      win.NavHistory.resume({ scopeNav: 1 });
+      await waitFor(() => rec.backs === backs + 1, 'Home has nothing above it: the old entry is taken away');
+      assertEqual(win.NavHistory.hasSentinel(), false, 'and none is left behind');
+      await wait(120);
+      doc.getElementById('desk-followups').click();
+      await waitFor(() => navView(doc) === 'view-followups', 'Follow-ups');
+      await waitFor(() => win.NavHistory.hasSentinel(), 'one entry for it');
+      win.NavHistory.onPop({ state: null });
+      await waitFor(() => navView(doc) === 'view-home', 'the first Back press goes back to Home');
+      const before = rec.backs;
+      win.NavHistory.resume(null);
+      await wait(100);
+      assertEqual(rec.backs, before, 'a page that was not on our entry is left alone');
+    } finally {
+      win.NavHistory.setHistory(null);
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): search knows street short forms, ignores punctuation, finds a record added a moment ago, and Tab or a late Enter do the right thing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const client = await win.DB.addClient({ name: 'Brigid O’Sullivan', phone: '0412 777 888', address: '88 Ribbonwood Road, Gledswood Hills NSW 2557' });
+    const job = await win.DB.addJob({ name: 'St George\'s Parish Hall', address: '14 Menangle Street, Picton NSW 2571' });
+    const inv = await win.DB.saveInvoice({
+      id: win.DB.uid(), jobId: job.id, number: 'INV-88123', clientName: 'Parish Council', gstRegistered: true, status: 'draft', createdAt: win.Date.now(),
+      lineItems: [{ id: 'l1', description: 'Pest treatment', quantity: 1, unitAmountCents: 18000, taxExempt: false }],
+    });
+    let late = null;
+    const realRecords = win.HomeUI.records;
+    try {
+      await deskOn(win, doc);
+      for (const [text, id, what] of [
+        ['88 Ribbonwood Rd', client.id, '"Rd" finds "Road"'],
+        ['ribbonwood road gledswood', client.id, 'and the full word still does'],
+        ['osullivan', client.id, 'an apostrophe does not count'],
+        ['st georges', job.id, '"st georges" finds "St George\'s"'],
+        ['Menangle St', job.id, '"St" finds "Street"'],
+        ['INV88123', inv.id, 'an invoice number without its dash'],
+        ['inv-88123', inv.id, 'and with it'],
+      ]) {
+        searchFor(win, doc, text);
+        await waitFor(() => resultFor(doc, id), `${what} (${text})`);
+      }
+      late = await win.DB.addClient({ name: 'Latecomer Lachlan', phone: '0499 000 321' });
+      searchFor(win, doc, 'Latecomer');
+      await waitFor(() => resultFor(doc, late.id), 'a client added after the list was made is found, with nothing else done');
+
+      // Tab away: the list goes.
+      searchFor(win, doc, 'ribbonwood');
+      await waitFor(() => resultFor(doc, client.id), 'the list is up');
+      doc.getElementById('desk-new-job').focus();
+      await waitFor(() => doc.getElementById('desk-search-results').classList.contains('hidden'), 'Tab to the next thing on the bar puts the list away');
+
+      // Enter pressed, then more typed while the list was being made: the old
+      // list's top result is not opened.
+      searchFor(win, doc, 'ribbonwood');
+      await waitFor(() => resultFor(doc, client.id), 'the list for "ribbonwood"');
+      win.Desk.markStale();
+      win.HomeUI.records = async (...a) => { await wait(250); return realRecords(...a); };
+      const input = doc.getElementById('desk-search-input');
+      input.value = 'ribbonwood r';
+      input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await wait(40);
+      input.value = 'ribbonwood rx';
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+      await wait(700);
+      assertEqual(navView(doc), 'view-joblist', 'nothing opened: the box no longer said what Enter was pressed for');
+    } finally {
+      win.HomeUI.records = realRecords;
+      await deskOff(win, doc);
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteClient(client.id);
+      if (late) await win.DB.deleteClient(late.id);
+    }
+  });
+
+  test('PC home (v208): the bar sits under the demo banner, and panels dim the screen instead of blacking it out', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const banner = doc.createElement('div');
+    banner.className = 'demo-banner';
+    banner.id = 'test-demo-banner';
+    banner.textContent = 'DEMO · a banner put up before the window was widened';
+    doc.body.insertBefore(banner, doc.body.firstChild);
+    try {
+      await deskOn(win, doc);
+      const bar = doc.getElementById('desk-bar');
+      assertEqual(bar.previousElementSibling, banner, 'the bar comes after the banner');
+      assert(bar.getBoundingClientRect().top >= banner.getBoundingClientRect().bottom - 1, 'and is drawn below it');
+      banner.remove();
+
+      await win.HomeUI.open();
+      for (const [id, panelId] of [['team', 'team-panel'], ['help', 'help-panel']]) {
+        doc.getElementById(`desk-${id}`).click();
+        await waitFor(() => deskShown(win, doc.getElementById(panelId)), `${id} opens`);
+        const panel = doc.getElementById(panelId);
+        const bg = win.getComputedStyle(panel).backgroundColor;
+        const alpha = Number((bg.match(/rgba\([^)]*,\s*([\d.]+)\)/) || [])[1] || 1);
+        assert(alpha > 0.3 && alpha < 0.9, `${id}: the screen behind is dimmed, not black (${bg})`);
+        const card = panel.querySelector('.business-card').getBoundingClientRect();
+        assert(Math.abs((card.left + card.right) / 2 - win.innerWidth / 2) < 3, `${id}: the card is in the middle`);
+        assert(Math.abs((card.top + card.bottom) / 2 - win.innerHeight / 2) < 3 || card.height >= win.innerHeight * 0.85, `${id}: and in the middle top to bottom`);
+        assert(win.NavHistory.escape(), `Esc closes ${id}`);
+        await waitFor(() => !deskShown(win, doc.getElementById(panelId)), `${id} gone`);
+      }
+    } finally {
+      banner.remove();
+      await deskOff(win, doc);
+    }
+    // A phone is untouched: the panel fills the screen as before.
+    doc.getElementById('open-team-btn').click();
+    await waitFor(() => deskShown(win, doc.getElementById('team-panel')), 'Team on a phone');
+    assertEqual(win.getComputedStyle(doc.getElementById('team-panel')).backgroundColor, 'rgb(0, 0, 0)', 'on a phone the panel is as it was');
+    win.NavHistory.escape();
+    await wait(80);
+  });
+
+  test('PC home (v208): opening an invoice to look at it is a draft "not sent yet", never a job quietly dropped; Recent activity says started, sent or paid', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const DAY = 86400000;
+    const now = new win.Date(2026, 10, 18, 10, 0, 0, 0).getTime();
+    const lines = [{ id: 'l1', description: 'Inspection', quantity: 1, unitAmountCents: 20000, taxExempt: false }];
+    const jobs = [
+      { id: 'dr-1', name: 'Only A Draft', address: '1 Draft St', status: 'completed', createdAt: now - 3 * DAY, inspectionEndedAt: now - 2 * DAY },
+      { id: 'dr-2', name: 'Emailed Today', address: '2 Draft St', status: 'completed', createdAt: now - 3 * DAY, inspectionEndedAt: now - 2 * DAY },
+      { id: 'dr-3', name: 'No Invoice At All', address: '3 Draft St', status: 'completed', createdAt: now - 3 * DAY, inspectionEndedAt: now - DAY },
+    ];
+    const invoices = [
+      { id: 'dri-1', jobId: 'dr-1', number: 'INV-2026-0101', clientName: 'Only A Draft', status: 'draft', createdAt: now - 2 * 3600000, lineItems: lines, gstRegistered: true },
+      { id: 'dri-2', jobId: 'dr-2', number: 'INV-2026-0102', clientName: 'Emailed Today', status: 'sent', createdAt: now - DAY, emailedAt: now - 3600000, dueDate: '2026-12-02', lineItems: lines, gstRegistered: true },
+    ];
+    const data = { jobs, reports: [], invoices, clients: [], leads: [] };
+    try {
+      await deskOn(win, doc);
+      win.hideAllAppViews();
+      win.HomeUI.build().classList.remove('hidden');
+      win.HomeUI.render(data, now);
+      const row = (id) => doc.querySelector(`#home-attention .home-attn[data-attn="${id}"]`);
+      assertEqual(row('not-invoiced').querySelector('.home-attn-count').textContent, '1', 'the job with no invoice at all is not invoiced');
+      assert(row('drafts') && deskShown(win, row('drafts')), 'the one with only a draft is under its own row');
+      assertEqual(row('drafts').querySelector('.home-attn-text').textContent, 'invoice not sent yet', 'which says it has not gone');
+      assertEqual(row('drafts').querySelector('.home-attn-count').textContent, '1', 'counting it');
+      assertEqual(win.HomeUI.model().counts.drafts, win.Reporting.summarise({ jobs, reports: [], invoices, now, period: 'this-fy' }).money.draftCount, 'the same rule as "Still drafts" on the Money screen');
+      const acts = Array.from(doc.querySelectorAll('#home-activity .home-act')).map((a) => `${a.dataset.kind}: ${a.querySelector('.home-act-text').textContent}`);
+      assert(acts.includes('invoice_started: Invoice INV-2026-0101 started for Only A Draft, not sent yet'), `a draft is "started" (${acts.join(' | ')})`);
+      assert(acts.includes('invoice_sent: Invoice INV-2026-0102 sent to Emailed Today'), 'one emailed is "sent"');
+      assert(!acts.some((a) => /raised/.test(a)), 'nothing is called "raised"');
+      row('drafts').click();
+      await waitFor(() => doc.getElementById('home-pick-panel'), 'the drafts are listed');
+      assert(/INV-2026-0101/.test(doc.getElementById('home-pick-panel').textContent), 'that one');
+      assert(win.NavHistory.escape(), 'Esc puts the list away');
+    } finally {
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): Home is tidy on a laptop: Needs attention on the first screen, a full grid of tiles, even text, lined-up rows, and a short activity list', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const DAY = 86400000;
+    const now = new win.Date(2026, 10, 18, 10, 0, 0, 0).getTime();
+    const at = (h, m) => new win.Date(2026, 10, 18, h, m || 0, 0, 0).getTime();
+    const jobs = [
+      { id: 'td-1', name: 'Early Bird Bakery', address: '1 Dawn St, Camden NSW 2570', status: 'completed', scheduledAt: at(7), inspectionEndedAt: at(8), assignedTo: '' },
+      { id: 'td-2', name: 'Midmorning Motors', address: '2 Noon St, Camden NSW 2570', status: 'in_progress', scheduledAt: at(9, 30), assignedTo: '' },
+      { id: 'td-3', name: 'Lunchtime Laundromat', address: '3 Lunch St, Camden NSW 2570', status: 'new', scheduledAt: at(12), assignedTo: '' },
+      { id: 'td-4', name: 'Afternoon Arcade', address: '4 Late St, Camden NSW 2570', status: 'new', scheduledAt: at(14), assignedTo: '' },
+    ];
+    for (let i = 0; i < 14; i++) jobs.push({ id: `act-${i}`, name: `Busy Week ${i}`, address: `${i} Week St`, status: 'completed', createdAt: now - 6 * DAY, inspectionEndedAt: now - (i % 6) * DAY - (i + 1) * 60000 });
+    jobs.push({ id: 'due-1', name: 'Due Again', address: '9 Due St', status: 'completed', createdAt: now - 400 * DAY, nextDueAt: now - 3 * DAY });
+    const data = { jobs, reports: [], invoices: [], clients: [], leads: [] };
+    const show = (d) => { win.hideAllAppViews(); win.HomeUI.build().classList.remove('hidden'); win.HomeUI.render(d || data, now); };
+    const realGet = win.Org.get;
+    try {
+      await deskOn(win, doc);
+      await frameViewport(win, 1366);
+      await frameHeight(win, 768);
+      show();
+      const attn = doc.getElementById('home-attention-section');
+      const firstRow = doc.querySelector('#home-attention .home-attn');
+      assert(firstRow && firstRow.getBoundingClientRect().bottom <= win.innerHeight, `at 1366 x 768 Needs attention is on the first screen (row ends at ${Math.round(firstRow && firstRow.getBoundingClientRect().bottom)})`);
+      assert(attn.getBoundingClientRect().top < doc.getElementById('home-today-section').getBoundingClientRect().top, 'above today\'s jobs');
+
+      // Every row of tiles reaches the right-hand edge: no empty slot.
+      const gridFull = (label) => {
+        const grid = doc.getElementById('home-tiles').getBoundingClientRect();
+        const tiles = Array.from(doc.querySelectorAll('#home-tiles .home-tile')).map((t) => t.getBoundingClientRect());
+        const rows = new Map();
+        for (const t of tiles) { const k = Math.round(t.top); rows.set(k, Math.max(rows.get(k) || 0, t.right)); }
+        for (const [, right] of rows) assert(Math.abs(right - grid.right) <= 1, `${label}: each row of tiles is full (${Math.round(right)} of ${Math.round(grid.right)})`);
+        const heights = new Set(tiles.map((t) => Math.round(t.height)));
+        assert(heights.size === 1, `${label}: every tile the same height (${Array.from(heights).join(', ')})`);
+      };
+      gridFull('seven tiles');
+      win.Org.get = () => ({ ...realGet(), partsOff: ['enquiries', 'followups'] });
+      win.Parts.apply();
+      show();
+      assertEqual(doc.querySelectorAll('#home-tiles .home-tile').length, 5, 'five with two parts off');
+      gridFull('five tiles');
+      win.Org.get = realGet;
+      win.Parts.apply();
+      await asTechnician(win, 'tech@example.com', async () => { show(); gridFull('a technician\'s six'); });
+      show();
+
+      // The page's text size for names, bigger than the line under them.
+      const px = (sel) => parseFloat(win.getComputedStyle(doc.querySelector(sel)).fontSize);
+      const body = parseFloat(win.getComputedStyle(doc.body).fontSize);
+      assertEqual(px('#home-today .home-job-name'), body, 'a job\'s name is the page\'s text size');
+      assertEqual(px('#home-attention .home-attn-text'), body, 'and so are the Needs attention words');
+      assert(px('#home-today .home-job-name') > px('#home-today .home-job-addr'), 'a name is bigger than the address under it');
+
+      // With a status label on some rows, the job type lines up down the list.
+      const rights = Array.from(doc.querySelectorAll('#home-today .home-job-type')).map((s) => Math.round(s.getBoundingClientRect().right));
+      assert(rights.length === 4 && rights.every((r) => Math.abs(r - rights[0]) <= 1), `the job type lines up on every row (${rights.join(', ')})`);
+      assertEqual(doc.querySelector('#home-today .home-job[data-job="td-3"] .home-job-who').textContent, 'Unassigned', 'nobody on it: "Unassigned", the job page\'s word');
+
+      // Fifteen things this week (the bakery this morning and fourteen
+      // more): ten, then Show all.
+      assertEqual(doc.querySelectorAll('#home-activity .home-act').length, win.HomeUI.ACTIVITY_SHOWN, 'the first ten');
+      const toggle = doc.getElementById('home-activity-toggle');
+      assertEqual(toggle.textContent, 'Show all 15', 'and a way to the rest');
+      toggle.focus();
+      toggle.click();
+      assertEqual(doc.querySelectorAll('#home-activity .home-act').length, 15, 'all of them');
+      assertEqual(doc.activeElement && doc.activeElement.id, 'home-activity-toggle', 'with the keyboard left where it was');
+      assertEqual(doc.getElementById('home-activity-toggle').textContent, 'Show fewer', 'and a way back');
+
+      // The minute's redraw keeps the keyboard where it was.
+      doc.getElementById('home-tile-book').focus();
+      win.HomeUI.render(data, now + 60000);
+      assertEqual(doc.activeElement && doc.activeElement.id, 'home-tile-book', 'a tile reached with Tab keeps the focus through a redraw');
+      doc.querySelector('#home-today .home-job[data-job="td-2"]').focus();
+      win.HomeUI.render(data, now + 120000);
+      assertEqual(doc.activeElement && doc.activeElement.dataset.job, 'td-2', 'so does a row');
+
+      // Bigger icons and names on a big screen.
+      const iconAt = () => doc.querySelector('#desk-home .desk-icon').getBoundingClientRect().width;
+      assertEqual(Math.round(iconAt()), 24, 'on a laptop the bar\'s icons are 24 px');
+      await frameViewport(win, 1700);
+      await waitFor(() => Math.round(iconAt()) === 28, 'on a big screen 28 px');
+      assert(parseFloat(win.getComputedStyle(doc.querySelector('#desk-home .desk-item-label')).fontSize) >= 13, 'with names at least 13 px');
+    } finally {
+      win.Org.get = realGet;
+      win.Parts.apply();
+      await deskOff(win, doc);
+    }
+  });
+
+  test('PC home (v208): Back from a client, an enquiry or an invoice opened from Home comes back to Home; from their own lists, to the list', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const client = await win.DB.addClient({ name: 'Homeward Harriet', phone: '0400 121 343' });
+    const lead = await win.DB.addLead({ name: 'Homeward Enquirer', phone: '0400 565 787' });
+    const job = await win.DB.addJob({ name: 'Homeward Invoice Job', address: '8 Homeward Way, Camden NSW 2570' });
+    const inv = await win.DB.saveInvoice({
+      id: win.DB.uid(), jobId: job.id, number: 'INV-66410', clientName: 'Homeward Harriet', gstRegistered: true, status: 'draft', createdAt: win.Date.now(),
+      lineItems: [{ id: 'l1', description: 'Inspection', quantity: 1, unitAmountCents: 30000, taxExempt: false }],
+    });
+    try {
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      searchFor(win, doc, 'Homeward Harriet');
+      await waitFor(() => resultFor(doc, client.id), 'the client in the search');
+      resultFor(doc, client.id).click();
+      await waitFor(() => navView(doc) === 'view-client', 'opened from Home');
+      doc.getElementById('client-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-home', 'Back: Home, in one press');
+
+      await win.LeadsUI.openLead(lead.id);
+      await waitFor(() => navView(doc) === 'view-lead', 'an enquiry opened from Home');
+      doc.getElementById('lead-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-home', 'Back: Home');
+
+      searchFor(win, doc, 'INV-66410');
+      await waitFor(() => resultFor(doc, inv.id), 'the invoice in the search');
+      resultFor(doc, inv.id).click();
+      await waitFor(() => navView(doc) === 'view-invoice', 'the invoice, from Home');
+      doc.getElementById('invoice-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-home', 'Back: Home, not its job and then Home', 6000);
+
+      doc.getElementById('desk-clients').click();
+      await waitFor(() => navView(doc) === 'view-clients', 'the Clients list');
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => navView(doc) === 'view-client', 'a client from the list');
+      assert(doc.getElementById('client-offboard-btn').offsetParent !== null, 'a client with a name can be offboarded, as before');
+      doc.getElementById('client-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-clients', 'Back: the list it came from');
+      await wait(250);
+      assertEqual(navView(doc), 'view-clients', 'and it stays there');
+    } finally {
+      await deskOff(win, doc);
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteClient(client.id);
+      await win.DB.deleteLead(lead.id);
+    }
+  });
+
+  test('PC home (v208): + New job then Cancel goes back where you were; New client and New enquiry are ready to type; Help speaks of Home and clicks', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const leadsBefore = (await win.DB.getLeads()).map((l) => l.id);
+    try {
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      doc.getElementById('desk-new-job').click();
+      await waitFor(() => deskShown(win, doc.getElementById('job-form')), 'the job form');
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => navView(doc) === 'view-home', 'Cancel: back on Home, where it was pressed');
+      doc.getElementById('desk-diary').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'the diary');
+      doc.getElementById('desk-new-job').click();
+      await waitFor(() => deskShown(win, doc.getElementById('job-form')), 'the job form from the diary');
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'Cancel: back on the diary');
+      assert(doc.querySelector('#view-scheduler > .topbar').getBoundingClientRect().height <= 64, 'whose own header is slimmer under the bar');
+
+      await win.HomeUI.open();
+      doc.getElementById('home-tile-new-client').click();
+      await waitFor(() => navView(doc) === 'view-client' && doc.activeElement && doc.activeElement.closest && doc.activeElement.closest('#client-fields [data-field-row="name"]'), 'New client: the cursor is in Name');
+      const offboard = doc.getElementById('client-offboard-btn');
+      assert(!offboard || offboard.offsetParent === null, 'and no "Offboard customer" on a client with nothing in it yet');
+      doc.getElementById('client-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-home', 'back on Home');
+      doc.getElementById('home-tile-new-enquiry').click();
+      await waitFor(() => navView(doc) === 'view-lead' && doc.activeElement && doc.activeElement.closest && doc.activeElement.closest('#lead-fields [data-field-row="name"]'), 'New enquiry: the cursor is in Name');
+      doc.getElementById('lead-back-btn').click();
+      await waitFor(() => navView(doc) === 'view-home', 'back on Home again');
+
+      doc.getElementById('desk-help').click();
+      await waitFor(() => doc.getElementById('help-panel'), 'Help');
+      const panel = doc.getElementById('help-panel');
+      assertEqual(panel.querySelector('.help-topic').dataset.topic, 'home', 'opened from Home, it starts with Home');
+      assert(/Click any line to open it/.test(panel.textContent), 'saying what Home is for');
+      assert(!/\bTap\b|\btap\b/.test(panel.textContent), 'and "click", not "tap", on a PC');
+      win.NavHistory.escape();
+      await waitFor(() => !doc.getElementById('help-panel'), 'closed');
+    } finally {
+      await deskOff(win, doc);
+      for (const l of await win.DB.getLeads()) if (!leadsBefore.includes(l.id) && !l.name) await win.DB.deleteLead(l.id);
+    }
+    win.HelpUI.open();
+    const phone = doc.getElementById('help-panel');
+    assert(!phone.querySelector('.help-topic[data-topic="home"]'), 'a phone has no Home, and no Home in Help');
+    assert(/Tap New Job/.test(phone.textContent), 'and it still says tap');
+    phone.remove();
+  });
+
+  test('Job list (v208): a job booked for tomorrow morning says "Tomorrow" late at night, not "Today"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const RealDate = win.Date;
+    const lateNow = new RealDate(2026, 10, 1, 23, 26, 0, 0).getTime();
+    const job = await win.DB.addJob({ name: 'Booked Tomorrow Morning', address: '1 Tomorrow St, Camden NSW 2570' });
+    await win.DB.updateJob(job.id, { scheduledAt: new RealDate(2026, 10, 2, 9, 0, 0, 0).getTime(), scheduledDurationMins: 60 });
+    class LateDate extends RealDate {
+      constructor(...a) { if (a.length) super(...a); else super(lateNow); }
+      static now() { return lateNow; }
+    }
+    try {
+      win.Date = LateDate;
+      win.showJobListView();
+      await waitFor(() => Array.from(doc.querySelectorAll('#job-list .job-item')).some((li) => /Booked Tomorrow Morning/.test(li.textContent)), 'the job is listed');
+      const li = Array.from(doc.querySelectorAll('#job-list .job-item')).find((x) => /Booked Tomorrow Morning/.test(x.textContent));
+      assertEqual(li.querySelector('.due-badge').textContent, 'Tomorrow 9am', 'at 11:26pm, 9am tomorrow is tomorrow');
+    } finally {
+      win.Date = RealDate;
+      await win.DB.deleteJob(job.id);
+      win.showJobListView();
+      await wait(100);
+    }
   });
 
   async function runAll() {

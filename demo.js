@@ -681,13 +681,47 @@
     ],
   };
 
-  async function seedInvoice(job, spec, index) {
+  // When each sample invoice was made (v208): on the day of its job, so the
+  // PC home screen's Recent activity does not list every one as made in the
+  // same minute. Never before this financial year began, so Business figures
+  // count the same sample invoices in "this year" as they always did.
+  const visitEndsAt = (spec) => atLocal(spec.dayOffset || 0, spec.hour || 8) + (spec.mins || 60) * 60000;
+  function invoiceMadeAt(spec) {
+    const now = new Date();
+    const fyStart = new Date(now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1, 6, 1, 9, 0, 0, 0).getTime();
+    // An hour after the visit ends, and never before three hours after it
+    // starts: a long job's invoice still comes after it is signed.
+    const made = Math.max(atLocal(spec.dayOffset || 0, (spec.hour || 8) + 3), visitEndsAt(spec) + 60 * 60000);
+    return Math.max(fyStart, Math.min(Date.now(), made));
+  }
+  // Numbered the way the app numbers its own (invoicing.js, INV-2026-0041),
+  // in the order they were made, so the next invoice made in the demo follows
+  // on from them instead of starting again at 0001 beside INV-1046. Two made
+  // at the same moment (both from before this financial year) are a minute
+  // apart, so every list shows them in number order.
+  function invoiceNumbers(specs) {
+    const out = new Map();
+    const perYear = {};
+    let last = 0;
+    specs.filter((s) => s.invoice).slice()
+      .sort((a, b) => invoiceMadeAt(a) - invoiceMadeAt(b))
+      .forEach((s) => {
+        const at = Math.min(Date.now(), Math.max(invoiceMadeAt(s), last + 60000));
+        last = at;
+        const year = new Date(at).getFullYear();
+        perYear[year] = (perYear[year] || 40) + 1;
+        out.set(s, { number: `INV-${year}-${String(perYear[year]).padStart(4, '0')}`, at });
+      });
+    return out;
+  }
+
+  async function seedInvoice(job, spec, made) {
     const lines = INVOICE_LINES[spec.jobType] || INVOICE_LINES.termite;
     const issue = localDate(spec.dayOffset || 0);
     const invoice = {
       id: DB.uid(),
       jobId: job.id,
-      number: 'INV-' + String(1042 + index),
+      number: made.number,
       issueDate: issue,
       dueDate: localDate((spec.dayOffset || 0) + 14),
       clientName: spec.name,
@@ -699,7 +733,7 @@
       status: spec.invoice === 'draft' ? 'draft' : 'sent',
       xeroInvoiceId: spec.invoice === 'draft' ? null : 'demo-xero-' + job.id,
       xeroStatus: spec.invoice === 'paid' ? 'PAID' : spec.invoice === 'sent' ? 'AUTHORISED' : null,
-      createdAt: Date.now(),
+      createdAt: made.at,
       updatedAt: Date.now(),
     };
     await DB.saveInvoice(invoice);
@@ -774,7 +808,7 @@
     const existing = await (DB.__allJobs ? DB.__allJobs() : DB.getJobs());
     if (existing.length) return;
 
-    let invoiceIndex = 0;
+    const numbers = invoiceNumbers(SEED_JOBS);
     for (const spec of SEED_JOBS) {
       const job = await DB.addJob({
         name: spec.name,
@@ -821,7 +855,9 @@
           schemaVersion: window.REPORT_SCHEMA_VERSION || null,
         };
         if (spec.status === 'completed') {
-          report.finalizedAt = atLocal(spec.dayOffset || 0, (spec.hour || 8) + 2);
+          // Two hours after the start, or half an hour after a long visit
+          // ends (v208: a three-hour job was signed before it finished).
+          report.finalizedAt = Math.max(atLocal(spec.dayOffset || 0, (spec.hour || 8) + 2), visitEndsAt(spec) + 30 * 60000);
         }
         report.auditLog = seedAuditLog(spec, report.finalizedAt);
         await DB.saveReport(report);
@@ -831,7 +867,7 @@
         await seedCaptures(job.id, spec.jobType, atLocal(spec.dayOffset, spec.hour));
       }
 
-      if (spec.invoice) await seedInvoice(job, spec, invoiceIndex++);
+      if (spec.invoice) await seedInvoice(job, spec, numbers.get(spec));
     }
     // A few enquiries at each open stage (v179), so the Enquiries tab shows
     // what it is for instead of an empty screen.
@@ -847,9 +883,13 @@
         { name: 'Tom Whitfield', phone: '0435 117 602', address: '9 Kurrajong Street, Gregory Hills NSW 2557', source: 'Repeat client', jobType: 'termite',
           notes: 'Annual inspection due. Prefers a morning.', stage: 'new', ageDays: 1 },
       ];
-      for (const spec of LEADS) {
+      // At working-hours times on their days (v208), not the clock time the
+      // demo was opened at: Recent activity said 11:23pm on every day.
+      const LEAD_HOURS = [[8, 40], [10, 15], [13, 5], [15, 30]];
+      for (const [k, spec] of LEADS.entries()) {
         const lead = await DB.addLead(spec);
-        const at = Date.now() - spec.ageDays * DAY;
+        const [h, m] = LEAD_HOURS[k % LEAD_HOURS.length];
+        const at = Math.min(Date.now() - (k + 1) * 60000, atLocal(-spec.ageDays, h, m));
         await DB.saveLead({ ...lead, stage: spec.stage, stageChangedAt: at, createdAt: at,
           lastContactedAt: spec.stage === 'new' ? null : at });
       }
@@ -858,6 +898,28 @@
     // runs as it opens, before these exist, so every demo client said
     // "no jobs yet" and searching Clients by address found nothing.
     if (DB.backfillClients) await DB.backfillClients();
+    // Each sample client was added when their first job was (v208), at a
+    // working-hours time, not all in the minute the demo was opened ("16 new
+    // clients added" at 11:23pm on the PC home screen).
+    if (DB.getClients && DB.saveClient) {
+      const jobs = await (DB.__allJobs ? DB.__allJobs() : DB.getJobs());
+      const firstJob = new Map();
+      for (const j of jobs) {
+        if (!j.clientId) continue;
+        const at = typeof j.inspectionStartedAt === 'number' ? j.inspectionStartedAt - 3 * DAY : null;
+        const prev = firstJob.get(j.clientId);
+        if (at && (!prev || at < prev)) firstJob.set(j.clientId, at);
+        else if (!at && !prev) firstJob.set(j.clientId, 0);
+      }
+      let k = 0;
+      for (const c of await DB.getClients()) {
+        let at = firstJob.get(c.id);
+        // Clients of jobs still to come were added over the last week.
+        if (!at) at = atLocal(-(1 + (k % 6)), 9 + ((k * 3) % 8), (k * 17) % 60);
+        k++;
+        await DB.saveClient({ ...c, createdAt: Math.min(Date.now() - 60000, at) });
+      }
+    }
   }
 
   function banner() {
@@ -893,7 +955,9 @@
     try {
       banner();
       await seedIfEmpty();
-      if (window.showJobListView) window.showJobListView();
+      // The home screen on a PC, the job list on a phone (v208).
+      if (window.showStartView) window.showStartView();
+      else if (window.showJobListView) window.showJobListView();
       if (window.renderJobListPublic) await window.renderJobListPublic();
     } catch (err) {
       console.error('[demo] could not start demo mode:', err);

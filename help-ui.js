@@ -26,6 +26,13 @@
   // Each answer says what to tap, in the app's own words. Kept short on
   // purpose: a help page that needs scrolling is not read on a job.
   const TOPICS = [
+    // Only on a PC, where Scope opens on Home (desk.js, v208).
+    { id: 'home', title: 'Home', deskOnly: true, points: [
+      'Home shows what needs doing, today\'s jobs and what happened this week. Click any line to open it.',
+      'The bar across the top goes to every part of Scope, and is there on every screen.',
+      'The search box finds a client, job or invoice by name, address, phone or invoice number.',
+      '+ New job is at the top right. Back (or the ← arrow) brings you back to Home.',
+    ] },
     { id: 'jobs', title: 'Jobs and Today', points: [
       'Tap New Job. Only the client\'s name is needed; choose the kind of job and add the address if you have it.',
       'Today lists today\'s booked jobs in time order, with Call and Directions on each.',
@@ -73,8 +80,12 @@
 
   const VIEW_TOPIC = {
     'view-joblist': 'jobs', 'view-job': 'job', 'view-report': 'report', 'view-report-section': 'report',
-    'view-scheduler': 'diary', 'view-leads': 'enquiries', 'view-invoice': 'invoice',
+    'view-scheduler': 'diary', 'view-leads': 'enquiries', 'view-invoice': 'invoice', 'view-home': 'home',
   };
+  // On a PC there is a mouse, not a finger: "Click", not "Tap" (usability
+  // review, v208).
+  const onDesk = () => !!(document.body && document.body.classList.contains('desk'));
+  const forScreen = (text) => (onDesk() ? text.replace(/\bTap\b/g, 'Click').replace(/\btap\b/g, 'click') : text);
   function topicFor() {
     const modal = document.getElementById('inspection-modal');
     if (modal && !modal.classList.contains('hidden')) return 'walk';
@@ -100,12 +111,12 @@
     if (old) old.remove();
     const list = el('div', { class: 'help-list' });
     // The screen's own topic first and open; the rest folded beneath it.
-    const ordered = TOPICS.slice().sort((a, b) => (b.id === want) - (a.id === want));
+    const ordered = TOPICS.filter((t) => !t.deskOnly || onDesk()).sort((a, b) => (b.id === want) - (a.id === want));
     for (const t of ordered) {
       const d = el('details', { class: 'help-topic', 'data-topic': t.id });
       if (t.id === want) d.open = true;
       d.appendChild(el('summary', { text: t.title }));
-      d.appendChild(el('ul', {}, t.points.map((p) => el('li', { text: p }))));
+      d.appendChild(el('ul', {}, t.points.map((p) => el('li', { text: forScreen(p) }))));
       list.appendChild(d);
     }
     const close = el('button', { type: 'button', class: 'btn btn-secondary full', id: 'help-close', text: 'Close' });

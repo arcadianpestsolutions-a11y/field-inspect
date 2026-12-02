@@ -358,6 +358,17 @@
     renderJobList();
   }
   window.showJobListView = showJobListView;
+  // Where Scope opens after signing in: the job list on a phone, the home
+  // screen on a PC (home-ui.js, desk.js, v208). Guarded, so a stale cached
+  // page without Home still opens on the job list.
+  function showStartView() {
+    if (window.HomeUI && typeof window.HomeUI.isStart === 'function' && window.HomeUI.isStart()) {
+      window.HomeUI.open();
+      return;
+    }
+    showJobListView();
+  }
+  window.showStartView = showStartView;
   // Used by invoice-ui.js to return to the job it was opened from.
   window.showJobViewById = showJobView;
   // Which job is on screen, if any. swms-ui.js uses it to start a safety
@@ -590,6 +601,8 @@
     'view-clients': () => window.ClientsUI && window.ClientsUI.open(),
     'view-business': () => window.BusinessUI && window.BusinessUI.open(),
     'view-chem-register': () => window.ChemRegisterUI && window.ChemRegisterUI.open(),
+    // The PC home screen (v208).
+    'view-home': () => window.HomeUI && window.HomeUI.open(),
   };
   function noteJobReturn() {
     const open = Array.from(document.querySelectorAll('section.view')).filter((v) => !v.classList.contains('hidden'));
@@ -1429,7 +1442,11 @@
 
       if (job.scheduledAt && !(finished && due)) {
         const when = new Date(job.scheduledAt);
-        const days = Math.round((when - Date.now()) / 86400000);
+        // Calendar days, not hours rounded (v208): at 11:26pm a job at 9am
+        // tomorrow is 9.5 hours away, which rounded to 0 and said "Today".
+        const nowDate = new Date();
+        const days = Math.round((new Date(when.getFullYear(), when.getMonth(), when.getDate())
+          - new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate())) / 86400000);
         const late = days < 0 && !finished && (job.status || 'new') === 'new';
         const badge = document.createElement('span');
         badge.className = 'due-badge ' + (late ? 'due-overdue' : days < 0 ? 'due-later' : days <= 7 ? 'due-soon' : 'due-later');
@@ -3573,7 +3590,7 @@
     // policy here is `using (true)`, so any real login would expose every
     // real client's details to whoever is holding the phone.
     if (window.IS_DEMO) {
-      showJobListView();
+      showStartView();
       return;
     }
     // Ask the browser not to evict this app's data when the phone runs low on
@@ -3585,7 +3602,7 @@
     }
     if (!window.Sync) {
       // Supabase not configured — fall back to fully local-only mode.
-      showJobListView();
+      showStartView();
       return;
     }
 
@@ -3593,8 +3610,15 @@
 
     Sync.onAuthChange((session) => {
       if (session) {
+        // This also fires when a session is only refreshed (about hourly, and
+        // when the tab comes back into view). On a PC (v208) that must not
+        // take somebody off the invoice they are typing, so the start screen
+        // is shown only when arriving from the sign-in screen. A phone does
+        // exactly what it always did.
+        const fromSignIn = !viewLogin.classList.contains('hidden') || !document.querySelector('section.view:not(.hidden)');
+        const onPc = !!(window.HomeUI && typeof window.HomeUI.isStart === 'function' && window.HomeUI.isStart());
         showLoggedInUI(session);
-        showJobListView();
+        if (fromSignIn || !onPc) showStartView();
         // Business details and the team roster, before the job list draws —
         // they decide what a report header says and whose name appears on a
         // job. Not awaited: a cached profile is already on hand, and the app
@@ -3633,7 +3657,7 @@
     const session = await Sync.getSession();
     if (session) {
       showLoggedInUI(session);
-      showJobListView();
+      showStartView();
       // A restored session does not go through onAuthChange, so the
       // subcontractor screens are set from here (v166).
       if (window.Subcontractor) window.Subcontractor.apply();

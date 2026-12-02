@@ -169,6 +169,8 @@
 
   window.ReminderNudge = {
     refresh, dismissToday,
+    // The PC home screen's "booked tomorrow, no reminder" row opens the same panel (v208).
+    openReminders,
     // Exposed for the suite.
     dueTomorrow, needsReminder, tomorrowRange, isTimeToNudge, dismissedFor, FROM_HOUR,
   };

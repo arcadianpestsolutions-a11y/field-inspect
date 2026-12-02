@@ -165,6 +165,10 @@
       });
     }
     b.textContent = offboarded(current) ? 'Bring back as a customer' : 'Offboard customer';
+    // A client just made with + New client has nothing in it yet: nobody to
+    // offboard (usability review, v208). It shows once a detail is saved.
+    const blank = !['name', 'phone', 'email', 'address'].some((k) => String(current[k] || '').trim());
+    b.classList.toggle('hidden', blank && !offboarded(current));
     let note = document.getElementById('client-offboarded-note');
     if (offboarded(current)) {
       if (!note) {

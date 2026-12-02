@@ -839,5 +839,19 @@
       show(view);
       startAutosave();
     },
+    // Opens one particular invoice (v208): a search result or a line on the
+    // PC home screen names the invoice, and a job can have more than one.
+    // Back still returns to its job.
+    async openById(invoiceId) {
+      const inv = invoiceId ? await DB.getInvoice(invoiceId) : null;
+      if (!inv) { toast('That invoice is no longer here.'); return; }
+      returnToJobId = inv.jobId || null;
+      current = inv;
+      renderAll();
+      if (window.hideAllAppViews) window.hideAllAppViews();
+      else document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
+      show(view);
+      startAutosave();
+    },
   };
 })();

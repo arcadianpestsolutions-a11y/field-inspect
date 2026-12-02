@@ -35,6 +35,15 @@
   // Screens with nowhere above them. The login screen is here too: nothing to go
   // back to, and a Back press there should leave.
   const ROOT_VIEWS = new Set(['view-joblist', 'view-login']);
+  // On a PC (desk.js, v208) Home is the screen with nowhere above it, and the
+  // job list is a place Back leaves for Home. Only once Home exists: a stale
+  // page without it keeps the phone's rule.
+  const deskHome = () => !!(document.body && document.body.classList.contains('desk') && document.getElementById('view-home'));
+  function isRoot(view) {
+    if (view === 'view-login') return true;
+    if (deskHome()) return view === 'view-home';
+    return ROOT_VIEWS.has(view);
+  }
 
   // Overlays Back should close first, nearest-to-the-finger first. Ids, because
   // every one of them already has a working close or cancel button and that is
@@ -182,7 +191,7 @@
   function needsSentinel() {
     const view = currentView();
     if (!view) return false;
-    return !ROOT_VIEWS.has(view) || !!openDialog() || !!openSheet() || !!guardedOpen() || !!openCloser() || !!openPanel();
+    return !isRoot(view) || !!openDialog() || !!openSheet() || !!guardedOpen() || !!openCloser() || !!openPanel();
   }
 
   // Brings the sentinel in line with what is on screen. Cheap, and safe to call
@@ -236,7 +245,12 @@
       if (top) return closeOverlay(top);
 
       const view = currentView();
-      if (!view || ROOT_VIEWS.has(view)) return 'nothing to go back to';
+      if (!view || isRoot(view)) return 'nothing to go back to';
+      // On a PC the job list has no Back button of its own: Home is above it.
+      if (view === 'view-joblist' && deskHome() && window.HomeUI) {
+        window.HomeUI.open();
+        return 'back to home';
+      }
       // Exact suffix, not a loose match: "backlog" is an id on the scheduler too.
       const back = Array.from(document.querySelectorAll('#' + view + ' button[id$="back-btn"]')).find(shown);
       if (back) { back.click(); return 'back from ' + view; }
@@ -292,6 +306,17 @@
     queued = true;
     setTimeout(() => { queued = false; try { sync(); } catch (e) { /* never break the page */ } }, 0);
   }
+  // A reload (F5, a PC habit) keeps the history entry the page was on. When
+  // that is our sentinel, it is still there above the page's own entry: say
+  // so, and sync() keeps it or takes it away as the screen needs. Treated as
+  // missing, the next screen pushed a second one and the first Back press
+  // after the reload landed on the old one and did nothing (code review and
+  // usability review, v208).
+  function resume(state) {
+    if (state && state.scopeNav) hasSentinel = true;
+    schedule();
+  }
+
   function start() {
     if (!document.body) return;
     new MutationObserver(schedule).observe(document.body, {
@@ -299,12 +324,14 @@
     });
     window.addEventListener('popstate', onPop);
     document.addEventListener('keydown', onKey);
-    schedule();
+    let state = null;
+    try { state = hist === realHistory ? window.history.state : null; } catch (e) { state = null; }
+    resume(state);
   }
 
   window.NavHistory = {
     // For the suite and the chaos harness.
-    handleBack, onPop, sync, needsSentinel, escape,
+    handleBack, onPop, sync, needsSentinel, escape, resume,
     hasSentinel: () => hasSentinel,
     isConsuming: () => Date.now() < ignoreUntil,
     // Passing nothing restores the default, which under test is a no-op: never
