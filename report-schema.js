@@ -71,7 +71,9 @@ const REPORT_SCHEMA = [
       // itself and still counts.
       {
         id: 'weather', label: 'Weather Conditions at time of inspection', type: 'text', required: true, aiFillable: true,
-        quickPicks: ['Fine', 'Overcast', 'Light rain', 'Heavy rain', 'Windy'],
+        // v207 (Formitize comparison): the long spells too, which change how
+        // moisture readings and activity are read.
+        quickPicks: ['Fine', 'Overcast', 'Light rain', 'Heavy rain', 'Windy', 'Prolonged dry period', 'Prolonged wet period'],
       },
       // v139, from Tal's Formitize Timber Pest Inspection form (AS 4349.3).
       { id: 'peoplePresent', label: 'People present at the time of inspection', type: 'multiselect', options: ['Client', 'Vendor', 'Purchaser', 'Real Estate Agent', 'Tenant'] },
@@ -182,16 +184,21 @@ const REPORT_SCHEMA = [
       },
       {
         id: 'topography', label: 'Site Topography', type: 'select', aiFillable: true,
-        options: ['Falls to the North', 'Falls to the South', 'Falls to the East', 'Falls to the West', 'Relatively Flat'],
+        // v207 (Formitize comparison): the four in-between falls. Choices are
+        // only ever added, never renamed, so saved answers keep their place.
+        options: ['Falls to the North', 'Falls to the South', 'Falls to the East', 'Falls to the West',
+          'Falls to the North East', 'Falls to the South East', 'Falls to the South West', 'Falls to the North West', 'Relatively Flat'],
       },
       {
         id: 'structureType', label: 'Type of Structure', type: 'select', required: true, aiFillable: true,
-        options: ['Detached house', 'Semi-detached house', 'Townhouse', 'Unit/Apartment', 'Duplex', 'Commercial premises'],
+        // v207: Villa and Flat, as Tal's Formitize form offered.
+        options: ['Detached house', 'Semi-detached house', 'Townhouse', 'Unit/Apartment', 'Duplex', 'Villa', 'Flat', 'Commercial premises'],
         default: 'Detached house',
       },
       {
         id: 'structureHeight', label: 'Height of Structure', type: 'select', aiFillable: true,
-        options: ['Single Storey', 'Double Storey', 'Triple Storey or more'],
+        // v207: split level, common on sloping blocks.
+        options: ['Single Storey', 'Double Storey', 'Triple Storey or more', 'Split Level'],
         default: 'Single Storey',
       },
       {
@@ -203,7 +210,9 @@ const REPORT_SCHEMA = [
       },
       {
         id: 'floorType', label: 'Floor Type', type: 'select', required: true, aiFillable: true,
-        options: ['Timber Floor', 'Concrete Slab', 'Suspended Concrete', 'Mixed Timber/Concrete'],
+        // v207 (Formitize comparison): infill slab, a construction with a
+        // known higher termite risk that Tal could choose in Formitize.
+        options: ['Timber Floor', 'Concrete Slab', 'Infill Concrete Slab', 'Suspended Concrete', 'Mixed Timber/Concrete'],
         default: 'Concrete Slab',
       },
       {
@@ -312,7 +321,7 @@ const REPORT_SCHEMA = [
       // v177, AS 3660.2 cl 3.4.1 and 3.4.3: where termites are active the report
       // must say where they are, what they are as far as that can be told, and
       // how much damage they could do. All three could be left blank.
-      { id: 'termiteSpecies', label: 'Termite species (genus/species), if determinable', type: 'text', required: true, placeholder: 'e.g. Coptotermes acinaciformis, or "not determinable"', quickPicks: ['Coptotermes', 'Schedorhinotermes', 'Nasutitermes', 'Heterotermes', 'Not determinable'], showIf: { field: 'liveTermitesFound', equals: 'Yes' }, aiFillable: true },
+      { id: 'termiteSpecies', label: 'Termite species (genus/species), if determinable', type: 'text', required: true, placeholder: 'e.g. Coptotermes acinaciformis, or "not determinable"', quickPicks: ['Coptotermes', 'Schedorhinotermes', 'Nasutitermes', 'Heterotermes', 'Microcerotermes', 'Mastotermes', 'Porotermes', 'Not determinable'], showIf: { field: 'liveTermitesFound', equals: 'Yes' }, aiFillable: true },
       { id: 'riskOfAssociatedDamage', label: 'Potential for associated damage arising from this activity', type: 'select', required: true, options: ['Low', 'Moderate', 'High'], showIf: { field: 'liveTermitesFound', equals: 'Yes' }, aiFillable: true },
       { id: 'liveTermitesAreas', label: 'Termites were found but not necessarily limited to the following areas', type: 'multiselect', required: true, options: ['Tree stumps', 'The Interior', 'The Exterior', 'Subfloor', 'Roof Void', 'Outbuildings', 'The Site', 'Fences', 'Retaining Walls', 'Landscaping Timbers'], showIf: { field: 'liveTermitesFound', equals: 'Yes' }, aiFillable: true },
       { id: 'liveTermitesLocation', label: 'Location details', type: 'textarea', showIf: { field: 'liveTermitesFound', equals: 'Yes' }, aiFillable: true },
@@ -414,7 +423,9 @@ const REPORT_SCHEMA = [
       { id: 'majorSafetyHazard', label: 'Does any timber pest damage found present a Major Safety Hazard?', type: 'yesno', aiFillable: true, confirmBeforeUse: true },
       { id: 'majorSafetyHazardDetails', label: 'Details & location of the safety hazard (must be rectified by a licensed builder)', type: 'textarea', showIf: { field: 'majorSafetyHazard', equals: 'Yes' }, aiFillable: true },
       { id: 'otherTimberPestsObserved', label: 'Evidence of other timber pests observed (e.g. drywood termites) — outside the scope of this Standard but noted as a duty to warn', type: 'textarea', aiFillable: true },
-      { id: 'reinspectionInterval', label: 'A full inspection and written report should be conducted at this property every', type: 'select', options: ['3 months', '6 months', '12 months'], default: '12 months' },
+      // v207 (Formitize comparison): 1 and 9 months as well. The due date
+      // (report.js computeNextDueAt) reads the number, so any interval works.
+      { id: 'reinspectionInterval', label: 'A full inspection and written report should be conducted at this property every', type: 'select', options: ['1 month', '3 months', '6 months', '9 months', '12 months'], default: '12 months' },
       { id: 'susceptibility', help: "In plain words: how likely is this property to be attacked by termites? Think about activity found nearby, moisture, timber against the ground, and gaps in protection. Termite activity found usually means not Low.", label: 'In our opinion, the susceptibility of this property to termites is considered to be', type: 'select', required: true, options: ['LOW', 'MODERATE', 'HIGH'], aiFillable: true, confirmBeforeUse: true, askWith: ['reinspectionInterval'] },
     ],
   },
@@ -455,15 +466,30 @@ const REPORT_SCHEMA = [
       { id: 'fungalDecayPhotos', label: 'Fungal Decay Photos', type: 'photos', photoRequired: true, showIf: { field: 'fungalDecayFound', equals: 'Yes' }, aiFillable: true },
       { id: 'mouldFound', label: 'Was evidence of mould growth found at the time of inspection?', type: 'yesno', aiFillable: true },
       { id: 'mouldDetails', label: 'Mould: details & recommendations', type: 'textarea', showIf: { field: 'mouldFound', equals: 'Yes' }, aiFillable: true },
-      { id: 'siteDrainage', label: 'Site drainage appears to be generally', type: 'select', options: ['Adequate', 'Inadequate'], aiFillable: true, default: 'Adequate' },
+      // v207 (Formitize comparison): these five start blank. Their defaults
+      // ('Adequate', weep holes 'Yes') were findings nobody made: a slab house
+      // with no ant caps was saved as "ant capping adequate". The walk fills
+      // each from its ticks (walk-rollup.js), a slab answer makes the subfloor
+      // ones "Not applicable" (walk-rollup.js `noSubfloor`), and none of them
+      // is required, so the Finish step asks no new question.
+      // v207 review: `formerDefault` is the value a report started before
+      // this release still holds without anyone having chosen it (`before`:
+      // the SCHEMA_VERSION that took the default away). The walk, the slab
+      // answer and an AI suggestion may replace it there, as they could the
+      // default (ReportSchemaUtils.formerDefaultFor). Never written by itself.
+      { id: 'siteDrainage', label: 'Site drainage appears to be generally', type: 'select', options: ['Adequate', 'Inadequate'], aiFillable: true, formerDefault: { value: 'Adequate', before: 11 } },
       { id: 'siteDrainageDetails', label: 'Site drainage: details & recommendations', type: 'textarea', showIf: { field: 'siteDrainage', equals: 'Inadequate' }, aiFillable: true },
-      { id: 'subfloorDrainage', label: 'Subfloor drainage appears to be generally', type: 'select', options: ['Adequate', 'Inadequate', 'Not applicable'], aiFillable: true, default: 'Adequate' },
+      { id: 'subfloorDrainage', label: 'Subfloor drainage appears to be generally', type: 'select', options: ['Adequate', 'Inadequate', 'Not applicable'], aiFillable: true, formerDefault: { value: 'Adequate', before: 11 } },
       { id: 'subfloorDrainageDetails', label: 'Subfloor drainage: details & recommendations', type: 'textarea', showIf: { field: 'subfloorDrainage', equals: 'Inadequate' }, aiFillable: true },
-      { id: 'ventilation', label: 'At the time of inspection, ventilation appeared to be', type: 'select', options: ['Adequate', 'Inadequate', 'Not applicable'], aiFillable: true, default: 'Adequate' },
+      { id: 'ventilation', label: 'At the time of inspection, ventilation appeared to be', type: 'select', options: ['Adequate', 'Inadequate', 'Not applicable'], aiFillable: true, formerDefault: { value: 'Adequate', before: 11 } },
       { id: 'ventilationDetails', label: 'Ventilation: details & recommendations', type: 'textarea', showIf: { field: 'ventilation', equals: 'Inadequate' }, aiFillable: true },
-      { id: 'antCappingCondition', label: 'Termite shields (ant capping) appear to be', type: 'select', options: ['Adequate', 'Inadequate', 'Not present', 'Not applicable'], aiFillable: true, default: 'Adequate' },
+      { id: 'antCappingCondition', label: 'Termite shields (ant capping) appear to be', type: 'select', options: ['Adequate', 'Inadequate', 'Not present', 'Not applicable'], aiFillable: true, formerDefault: { value: 'Adequate', before: 11 } },
       { id: 'antCappingDetails', label: 'Details & Recommendations', type: 'textarea', showIf: { field: 'antCappingCondition', equals: 'Inadequate' }, aiFillable: true },
-      { id: 'weepHolesClear', label: 'Weep holes are clear and visible', type: 'yesno', aiFillable: true, default: 'Yes' },
+      // v207: a choice rather than yes/no, so a house with none can say so
+      // (the walk's N/A on Weep Holes writes it). Yes and No keep their values.
+      // v207 review: `buttons` keeps it one tap, as the Yes/No buttons were,
+      // rather than a drop-down list (form-render.js).
+      { id: 'weepHolesClear', label: 'Weep holes are clear and visible', type: 'select', options: ['Yes', 'No', 'No weep holes'], buttons: true, aiFillable: true, formerDefault: { value: 'Yes', before: 11 } },
       { id: 'weepHoleDetails', label: 'Weep holes: details & recommendations', type: 'textarea', showIf: { field: 'weepHolesClear', equals: 'No' }, aiFillable: true },
       { id: 'externalTimbers', label: 'The fitness for purpose of visible structural timber exposed to the weather appears to be', type: 'select', options: ['Adequate', 'Inadequate', 'Not applicable'], aiFillable: true },
       { id: 'externalTimberDetails', label: 'Exposed timbers: details & recommendations', type: 'textarea', showIf: { field: 'externalTimbers', equals: 'Inadequate' }, aiFillable: true },
@@ -471,7 +497,10 @@ const REPORT_SCHEMA = [
       // where termites come in unseen. The Formitize form Tal used before
       // Scope asked this on every inspection and Scope never did; 33 of the
       // 189 findings photos in the October trial were of exactly this.
-      { id: 'slabEdgeComplies', label: 'Does the slab edge inspection zone fully comply (exposed and clear all round)?', type: 'yesno', aiFillable: true },
+      // v207: "Not applicable - no slab" for a timber floor (the walk writes
+      // it for an N/A on Slab Edge, or a subfloor on a timber floor).
+      // v207 review: one tap (`buttons`), as the Yes/No buttons were.
+      { id: 'slabEdgeComplies', label: 'Does the slab edge inspection zone fully comply (exposed and clear all round)?', type: 'select', options: ['Yes', 'No', 'Not applicable - no slab'], buttons: true, aiFillable: true },
       { id: 'slabEdgeDetails', label: 'Details & Recommendations', type: 'textarea', showIf: { field: 'slabEdgeComplies', equals: 'No' }, aiFillable: true },
       { id: 'slabEdgeComments', label: 'Slab edge: additional comments', type: 'textarea' },
       // ---- v9: conducive conditions AS 3660.2 names, which Scope only ever
@@ -564,7 +593,9 @@ const REPORT_SCHEMA = [
         id: 'drillingDetail', label: 'What will be drilled, and how it will be made good',
         type: 'textarea', required: true, showIf: { field: 'drillingRequired', equals: 'Yes' },
       },
-      { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true },
+      // v207 (Formitize comparison, group C): a proposal, so only the
+      // product (and an optional note) is asked, as on the Action Plan.
+      { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true },
       {
         id: 'untreatableAreas', label: 'Areas that cannot be treated, and why',
         type: 'textarea', aiFillable: true,
@@ -755,6 +786,33 @@ function noPhotoReason(field, values) {
   return String((values || {})[noPhotoReasonKey(field)] || '').trim();
 }
 
+// v207 (Formitize comparison): `requiredWhenTicked: { field, except }` makes
+// a field required once another tick list in its section has something in
+// it other than the `except` answers. "What did you do about it?" is needed
+// when a risk was ticked, and not when the only answer is "Nothing of
+// concern". Nothing ticked yet asks nothing: that list is asked first.
+function requiredByTicks(field, values) {
+  const rule = field && field.requiredWhenTicked;
+  if (!rule || !rule.field) return false;
+  const ticked = (values || {})[rule.field];
+  const list = Array.isArray(ticked) ? ticked : (ticked ? [ticked] : []);
+  const except = Array.isArray(rule.except) ? rule.except : (rule.except ? [rule.except] : []);
+  return list.some((v) => v !== undefined && v !== null && v !== '' && !except.includes(v));
+}
+
+// v207 review: the default a field used to have, on a report started while
+// it still had it (`formerDefault: { value, before }` above), or undefined.
+// A report with no schema stamp predates versioning, so it had it too. Used
+// only to let the walk or an AI suggestion replace that value; nothing ever
+// writes it.
+function formerDefaultFor(field, report) {
+  const fd = field && field.formerDefault;
+  if (!fd || fd.value === undefined) return undefined;
+  const stamped = report ? report.schemaVersion : null;
+  if (stamped != null && Number(stamped) >= Number(fd.before)) return undefined;
+  return fd.value;
+}
+
 function fieldValidationErrors(field, values) {
   const errors = [];
   if (!isFieldVisible(field, values)) return errors;
@@ -774,7 +832,7 @@ function fieldValidationErrors(field, values) {
     return errors;
   }
 
-  if (field.required && blank) {
+  if ((field.required || requiredByTicks(field, values)) && blank) {
     errors.push({ fieldId: field.id, label: field.label, kind: 'missing', message: missingMessage(field.label) });
     return errors; // no point range-checking something that isn't there
   }
@@ -818,11 +876,19 @@ function fieldValidationErrors(field, values) {
         errors.push({ fieldId: field.id, label: field.label, kind: 'rowIncomplete', message: `${position}: no product chosen.` });
         return;
       }
-      const readyToUse = window.PestProducts && window.PestProducts.isReadyToUse(row.productName);
+      // v207 (Formitize comparison, group C): a proposed product is for work
+      // not done yet. Only the product is needed; asking for the concentrate
+      // used and the mix applied meant making figures up to sign a plan.
+      if (field.proposed) return;
+      const P = window.PestProducts;
+      const readyToUse = P && P.isReadyToUse(row.productName);
+      // v207 (group C): only a product known to be diluted must give its
+      // concentrate. One typed in under "Other product" gives an amount.
+      const diluted = P && P.needsConcentrate ? P.needsConcentrate(row.productName) : !readyToUse;
       if (!row.areaApplied || (Array.isArray(row.areaApplied) && !row.areaApplied.length)) {
         errors.push({ fieldId: field.id, label: field.label, kind: 'rowIncomplete', message: `${position}: no area recorded.` });
       }
-      if (!readyToUse && !row.concentrateUsed) {
+      if (diluted && !row.concentrateUsed) {
         errors.push({
           fieldId: field.id, label: field.label, kind: 'rowIncomplete',
           message: `${position}: concentrate used is blank. This is a diluted product, so the record needs it.`,
@@ -831,9 +897,25 @@ function fieldValidationErrors(field, values) {
       if (!row.totalMixApplied) {
         errors.push({
           fieldId: field.id, label: field.label, kind: 'rowIncomplete',
-          message: `${position}: ${readyToUse ? 'amount applied' : 'total mix applied'} is blank.`,
+          message: `${position}: ${diluted ? 'total mix applied' : 'amount applied'} is blank.`,
         });
       }
+    });
+  }
+
+  // v207 review (Formitize comparison, group C): a station row is a finding
+  // only once something is marked under Found. A register carried from the
+  // last visit arrives with every finding blank, and "required" was met by
+  // the list alone, so a visit signed without looking at the stations would
+  // have printed "8 stations inspected, all clear". Nobody made that finding.
+  if (field.type === 'stationList' && Array.isArray(value)) {
+    value.forEach((row, i) => {
+      if (row && String(row.status || '').trim()) return;
+      const number = (row && String(row.stationNumber || '').trim()) || String(i + 1);
+      errors.push({
+        fieldId: field.id, label: field.label, kind: 'rowIncomplete',
+        message: `Station ${number}: nothing marked under Found.`,
+      });
     });
   }
 
@@ -946,7 +1028,11 @@ function defaultValuesForSection(section, org) {
 //       options. Action plan, certificate and monitoring record: see
 //       termite-management-schemas.js. Field visibility gains `includes`
 //       for tick lists.
-const SCHEMA_VERSION = 10;
+//  11 — general pest treatment (v207, Formitize comparison): "What did you
+//       do about it?" (riskActions) is required once a risk other than
+//       "Nothing of concern" is ticked (`requiredWhenTicked`). No field
+//       added, removed or renamed; the internal notes no longer print.
+const SCHEMA_VERSION = 11;
 
 window.REPORT_SCHEMA = REPORT_SCHEMA;
 window.REPORT_SCHEMA_VERSION = SCHEMA_VERSION;
@@ -1071,4 +1157,5 @@ window.ReportSchemaUtils = { inspectionStandard, INSPECTION_STANDARDS,
   computeSectionStatus, defaultValuesForSection, YES_NO,
   fieldValidationErrors, sectionValidationErrors, reportValidationErrors,
   photoRequiredNow, noPhotoReason, noPhotoReasonKey,
+  requiredByTicks, formerDefaultFor,
 };

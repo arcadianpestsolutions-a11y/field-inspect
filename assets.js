@@ -28,15 +28,34 @@
   // A property, not a job. Jobs recur — a standing termite programme is a new
   // job every visit — so a station belongs to the address, and the chain of
   // recurring jobs is what ties those visits together.
-  function propertyKeyFor(job, jobsById) {
+  // v207 review (Formitize comparison, group C): `registerFrom` maps a job id
+  // to the job its station register was carried from when that was found by
+  // address (report.sections.stationsFrom, see carryForwardStations in
+  // report.js). A visit booked through New Job has no recurringFromId, so it
+  // used to start a second copy of the property with each station's history
+  // split between the two. The register's source is followed first: it is
+  // the visit the stations actually came from.
+  function propertyKeyFor(job, jobsById, registerFrom) {
     if (!job) return '';
+    const from = registerFrom || {};
+    const nextOf = (j) => (from[j.id] && jobsById[from[j.id]] ? from[j.id] : j.recurringFromId);
     let root = job;
     const seen = new Set();
-    while (root.recurringFromId && jobsById[root.recurringFromId] && !seen.has(root.id)) {
+    while (nextOf(root) && jobsById[nextOf(root)] && !seen.has(root.id)) {
       seen.add(root.id);
-      root = jobsById[root.recurringFromId];
+      root = jobsById[nextOf(root)];
     }
     return root.id;
+  }
+
+  // Job id -> the job its register was carried from by address.
+  function registerSources(reports) {
+    const out = {};
+    for (const r of reports || []) {
+      const from = r && r.sections && r.sections.stationsFrom;
+      if (from && from.jobId && from.jobId !== r.jobId) out[r.jobId] = from.jobId;
+    }
+    return out;
   }
 
   const STATION_FIELDS = ['stationRecords'];
@@ -71,6 +90,7 @@
     const reports = o.reports || [];
     const jobsById = {};
     for (const j of jobs) jobsById[j.id] = j;
+    const sources = registerSources(reports);
 
     const wanted = o.propertyKey;
     const byAsset = new Map();
@@ -78,7 +98,7 @@
     for (const report of reports) {
       const job = jobsById[report.jobId];
       if (!job) continue;
-      if (wanted && propertyKeyFor(job, jobsById) !== wanted) continue;
+      if (wanted && propertyKeyFor(job, jobsById, sources) !== wanted) continue;
 
       for (const row of stationsIn(report)) {
         if (!byAsset.has(row.assetId)) {
@@ -87,7 +107,7 @@
             kind: row.sectionId === 'rodentStations' ? 'rodent_station' : 'termite_station',
             stationNumber: row.stationNumber || '',
             location: row.location || '',
-            propertyKey: propertyKeyFor(job, jobsById),
+            propertyKey: propertyKeyFor(job, jobsById, sources),
             address: job.address || '',
             history: [],
           });
@@ -132,6 +152,7 @@
     const reports = o.reports || [];
     const jobsById = {};
     for (const j of jobs) jobsById[j.id] = j;
+    const sources = registerSources(reports);
 
     const byProperty = new Map();
     for (const report of reports) {
@@ -139,7 +160,7 @@
       if (!job) continue;
       const rows = stationsIn(report);
       if (!rows.length) continue;
-      const key = propertyKeyFor(job, jobsById);
+      const key = propertyKeyFor(job, jobsById, sources);
       const at = visitTime(report, job);
       if (!byProperty.has(key)) {
         byProperty.set(key, {

@@ -1136,6 +1136,17 @@ select {
   color: var(--accent);
   margin: -4px 0 6px;
 }
+/* v207: an answer filled from today's products or the weather service. */
+.field-from-note {
+  display: block;
+  margin-top: 6px;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--accent);
+}
+/* v207: a list of very short answers (the eight wind directions) as a grid. */
+.choice-buttons.choice-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.choice-buttons.choice-grid .choice-button { text-align: center; padding: 10px 4px; }
 
 /* ---------- Report section list ---------- */
 .report-section-list {

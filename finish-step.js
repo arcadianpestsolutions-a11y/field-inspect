@@ -77,11 +77,17 @@
 
   // Where a question sits in the form, as one number, so "the next one after
   // this" still means something after answers have changed the list.
+  // v207 (Formitize comparison): a section with `askAfter: '<section id>'` is
+  // asked straight after that section instead of in its own place. The pest
+  // treatment details come after the products, so the methods and areas can
+  // be ticked from the product rows for a check. The form's order is unchanged.
   function position(schema, sectionId, fieldId) {
-    const s = (schema || []).findIndex((x) => x.id === sectionId);
+    const list = schema || [];
+    const s = list.findIndex((x) => x.id === sectionId);
     if (s === -1) return -1;
-    const f = fieldsOf(schema[s]).findIndex((x) => x.id === fieldId);
-    return s * 1000 + Math.max(0, f);
+    const f = fieldsOf(list[s]).findIndex((x) => x.id === fieldId);
+    const after = list[s].askAfter ? list.findIndex((x) => x.id === list[s].askAfter) : -1;
+    return (after > -1 ? after * 1000 + 500 : s * 1000) + Math.max(0, f);
   }
 
   // The questions still to answer, in the order of the form.
@@ -95,6 +101,10 @@
     const out = [];
     for (const section of utils.visibleSchema(schema || [], report)) {
       if (section.computed || section.fixed) continue;
+      // v207 (Formitize comparison): `inFinishStep: false` keeps a section
+      // out of the one-at-a-time questions (the general pest client
+      // signature). It is still on the report, and opened from there.
+      if (section.inFinishStep === false) continue;
       const mine = new Map();
       for (const err of utils.sectionValidationErrors(section, sections[section.id] || {})) {
         const owner = ownerOf(section, err.fieldId);
@@ -117,15 +127,20 @@
       const order = fieldsOf(section).map((f) => f.id);
       out.push(...Array.from(mine.values()).sort((a, b) => order.indexOf(a.fieldId) - order.indexOf(b.fieldId)));
     }
-    return out;
+    // In the order they are asked (position), which is the form's order
+    // except where a section is asked after another (askAfter, v207).
+    return out.sort((a, b) => position(schema, a.sectionId, a.fieldId) - position(schema, b.sectionId, b.fieldId));
   }
 
   // Answered with one tap on a large button: yes or no, or a short list.
+  // v207: a field can allow more with `maxTapChoices` (the eight wind
+  // directions on a pest treatment report).
   function tapAnswers(field) {
     if (!field) return false;
     if (field.type === 'yesno') return true;
+    const max = Number(field.maxTapChoices) > 0 ? Number(field.maxTapChoices) : MAX_TAP_CHOICES;
     return field.type === 'select' && Array.isArray(field.options)
-      && field.options.length > 0 && field.options.length <= MAX_TAP_CHOICES
+      && field.options.length > 0 && field.options.length <= max
       && field.options.every((o) => typeof o === 'string');
   }
 

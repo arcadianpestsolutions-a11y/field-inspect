@@ -1003,8 +1003,13 @@
     if (!el) return;
     const due = dueInfo(job);
     if (!due || due.level === 'later') { el.classList.add('hidden'); return; }
+    // v207 review (Formitize comparison, group C): monitoring visits come
+    // back in Follow-ups now, and a monitoring client is due a visit, not a
+    // re-inspection. The button under it says "Book the next visit" for
+    // every job (index.html).
+    const monitoring = job.preferredDocumentType === 'termite_monitoring' || job.preferredDocumentType === 'termite_service_record';
     document.getElementById('due-callout-title').textContent =
-      due.level === 'overdue' ? `Re-inspection ${due.label.toLowerCase()}` : `Re-inspection ${due.label.toLowerCase()}`;
+      `${monitoring ? 'Next visit' : 'Re-inspection'} ${due.label.toLowerCase()}`;
     document.getElementById('due-callout-sub').textContent =
       `${job.name}${job.address ? ' · ' + job.address : ''} was last done ${fmtDate(job.inspectionEndedAt || job.scheduledAt || job.createdAt)}.`;
     el.classList.remove('hidden');
@@ -1077,7 +1082,10 @@
     if (!planRow) return;
     show(planRow);
     if (job.recurrenceMonths) {
-      planText.textContent = `🔁 On a ${job.recurrenceMonths}-monthly plan — the next visit is raised automatically.`;
+      // v207 review: in plain words for any interval ("every month", "every
+      // 9 months"); "1-monthly" and "9-monthly" read oddly.
+      const n = Number(job.recurrenceMonths);
+      planText.textContent = `🔁 On a plan: every ${n === 1 ? 'month' : n + ' months'}. The next visit is raised automatically.`;
       planBtn.textContent = 'Stop plan';
     } else {
       // Says what the due date (if any) will do, so it does not read as the
@@ -2400,7 +2408,13 @@
       // service record. No report yet (a brand new job) means forJob's own
       // default (the standard inspection) applies, same as always.
       const existingReport = await DB.getReport(startJobId).catch(() => null);
-      const documentTypeForChecklist = existingReport ? existingReport.documentType : null;
+      // v207 (Formitize comparison): with no report yet, the document the
+      // job was booked for. A Monitoring Station Visit used to get the full
+      // inspection walk here.
+      const bookedDocumentType = (jobForChecklist && window.ReportUI && window.ReportUI.documentTypeOf)
+        ? (window.ReportUI.documentTypeOf(null, jobForChecklist) || {}).id || null
+        : null;
+      const documentTypeForChecklist = existingReport ? existingReport.documentType : bookedDocumentType;
       inspectionChecklistItems = (window.PhotoChecklists ? window.PhotoChecklists.forJob(jobForChecklist, jobCategoryForChecklist, documentTypeForChecklist) : [])
         .filter((item) => item.id !== 'frontElevation');
       renderInspectionChecklist();
@@ -2518,16 +2532,45 @@
     // Both are best-effort, fire-and-forget: neither should delay the
     // inspection screen opening, and both only fill an empty field (never
     // overwrite something the technician already entered).
+    let startTimeIn = Promise.resolve();
     if (window.ReportUI) {
       const hhmm = new Date((resuming && job && job.inspectionStartedAt) || inspectionStartedAt).toTimeString().slice(0, 5);
-      window.ReportUI.prefillFieldValue(jobIdForStart, 'clientDetails', 'inspectionTime', hhmm)
+      startTimeIn = window.ReportUI.prefillFieldValue(jobIdForStart, 'clientDetails', 'inspectionTime', hhmm)
         .catch((err) => console.warn('[inspection] could not prefill inspection time:', err.message || err));
     }
-    if (window.Geo && typeof job.addressLat === 'number' && typeof job.addressLng === 'number') {
-      window.Geo.fetchCurrentWeather(job.addressLat, job.addressLng)
-        .then((weather) => weather && window.ReportUI && window.ReportUI.prefillFieldValue(jobIdForStart, 'clientDetails', 'weather', weather))
-        .catch((err) => console.warn('[inspection] could not prefill weather:', err.message || err));
-    }
+    // After the start time is in (v207): both can be the save that creates
+    // the report, and two of those at once keep only one.
+    startTimeIn.then(() => prefillWeatherAtStart(job, jobIdForStart, { resuming }))
+      .catch((err) => console.warn('[inspection] could not prefill weather:', err.message || err));
+  }
+
+  // v207 (Formitize comparison): the weather at Start. The sentence goes in
+  // Weather as before; on a general pest report the wind speed, wind
+  // direction and temperature go in their own fields too (ReportUI.
+  // prefillWeather), each only if blank. A job typed without picking an
+  // address suggestion has no coordinates, and used to get no weather at
+  // all: the address itself is looked up now (Geo.ensureJobCoords). The
+  // phone's own location is never asked for.
+  //
+  // v207 review: coming back to a job already in review keeps its first
+  // start time, so a lookup now is not the weather "at start of
+  // application". A resume fills the Weather sentence only, as it always
+  // did; the wind and temperature are left for the technician.
+  //
+  // Tests never reach the real address or weather services: a lookup landing
+  // part way through a test wrote into the report under it. The weather
+  // test turns this on (Geo.lookupAtStartInTests) with both stubbed.
+  async function prefillWeatherAtStart(job, jobId, { resuming } = {}) {
+    if (!job || !window.Geo || !window.ReportUI || !window.ReportUI.prefillWeather) return;
+    if (window.IS_TEST && !window.Geo.lookupAtStartInTests) return;
+    let coords = (typeof job.addressLat === 'number' && typeof job.addressLng === 'number')
+      ? { lat: job.addressLat, lng: job.addressLng } : null;
+    if (!coords && job.address && window.Geo.ensureJobCoords) coords = await window.Geo.ensureJobCoords(job);
+    if (!coords) return;
+    const reading = window.Geo.fetchWeatherReading
+      ? await window.Geo.fetchWeatherReading(coords.lat, coords.lng)
+      : null;
+    if (reading) await window.ReportUI.prefillWeather(jobId, reading, { sentenceOnly: !!resuming });
   }
 
   inspectionZoneInput.addEventListener('input', () => {
@@ -2708,12 +2751,25 @@
       closeInspectionModal();
 
       setStage('updating the job');
+      let endedJob = null;
       try {
-        await DB.updateJob(jobIdAtStart, { status: 'review', inspectionEndedAt: Date.now() });
+        endedJob = await DB.updateJob(jobIdAtStart, { status: 'review', inspectionEndedAt: Date.now() });
       } catch (err) {
         console.error('[inspection] updateJob failed:', err);
         if (!watchdogFired) toast('Could not update the job status: ' + (err.message || err));
         return;
+      }
+
+      // v207 (Formitize comparison): the finish time of a general pest
+      // treatment is the moment Finish was tapped, as the start time is the
+      // moment Start was. Only if blank, and it can be changed. The "Now"
+      // chip gave the time the paperwork was done, which is wrong whenever
+      // it is done later. Awaited: the photo filing below saves the same
+      // report, and two saves at once can lose one.
+      if (endedJob && endedJob.jobType === 'pest_treatment' && endedJob.inspectionEndedAt && window.ReportUI) {
+        const finishedAt = new Date(endedJob.inspectionEndedAt).toTimeString().slice(0, 5);
+        await window.ReportUI.prefillFieldValue(jobIdAtStart, 'clientDetails', 'applicationFinishTime', finishedAt)
+          .catch((err) => console.warn('[inspection] could not prefill the finish time:', err.message || err));
       }
 
       // Files each checklist photo into the report field it belongs to

@@ -25,6 +25,9 @@ import { emailAllowed, parseEmailList } from '../_shared/allow-list.js';
 // Signed in is not enough (v166): only a business's own people send a client
 // their report. A subcontractor hands theirs to the host to review and send.
 import { ACCESS_REFUSAL, callerAccess, mayUse } from '../_shared/access.js';
+// The subject and the PDF's name carry the property and the service date
+// (v207), so twenty of them in an agent's inbox can be told apart.
+import { reportAttachmentName, reportEmailSubject } from '../_shared/report-email-names.js';
 const EMAIL_ALLOWED = parseEmailList(Deno.env.get('EMAIL_ALLOWED_ADDRESSES'));
 
 // Who the email is signed as comes from the signed-in user's own business
@@ -96,7 +99,7 @@ Deno.serve(async (req) => {
     const bizHtml = escapeHtml(biz.name);
 
     const body = await req.json();
-    const { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, pdfBase64 } = body;
+    const { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBase64 } = body;
 
     if (!recipientEmail || !EMAIL_PATTERN.test(recipientEmail)) {
       return json({ error: 'A valid recipientEmail is required' }, 400);
@@ -117,9 +120,21 @@ Deno.serve(async (req) => {
     const reportLabel = givenTitle || (isPestTreatment ? 'General Pest Treatment Report' : 'Termite Inspection Report');
     // Not registered for GST: not a tax invoice, and must not be called one.
     const invoiceWord = taxInvoice === false ? 'Invoice' : 'Tax Invoice';
+    // v207 (Formitize comparison): a report's subject says who, which
+    // property and which day: "General Pest Treatment Report - Jo Citizen -
+    // 12 Example St Camden - 2 Dec 2026". The PDF name is the title, the
+    // property and the day, with the client's name (jobName) standing in when
+    // there is no address. An app older than v207 sends neither address nor
+    // date, and gets the title and the client.
+    const naming = {
+      title: reportLabel,
+      address: typeof propertyAddress === 'string' ? propertyAddress.slice(0, 200) : '',
+      clientName: typeof jobName === 'string' ? jobName.slice(0, 120) : '',
+      serviceDate: typeof serviceDate === 'string' ? serviceDate.slice(0, 10) : '',
+    };
     const subject = isInvoice
       ? `${invoiceWord}${jobName ? ' ' + jobName : ''} — ${biz.name}`
-      : `${reportLabel}${jobName ? ' — ' + jobName : ''}`;
+      : reportEmailSubject(naming);
 
     const bodyHtml = isInvoice
       ? `
@@ -138,7 +153,7 @@ Deno.serve(async (req) => {
 
     const attachmentFilename = isInvoice
       ? `${(jobName || 'invoice').replace(/[^A-Za-z0-9._-]/g, '-')}.pdf`
-      : `${reportLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'report'}.pdf`;
+      : reportAttachmentName(naming);
 
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',

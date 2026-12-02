@@ -41,21 +41,45 @@
   //
   // `tick: true` (the inside) is a check with no photo: OK or Issue, and a
   // photo only when there is an issue to show.
+  //
+  // `maybeAbsent` (v207, Formitize comparison): a spot that is not at every
+  // property. "Rest are OK" leaves it blank instead of ticking it, because a
+  // sweep would print that a water tank or bait stations were checked and
+  // fine at a house that has none. Blank writes nothing to the report, is
+  // left out of the client's "What we inspected" table, and does not hold up
+  // the walk. Ticked OK or Issue on purpose, it counts as before.
+  // `true` is always; `{ subfloor: [answers] }` is only after the walk's
+  // subfloor question got one of those answers (no slab edge to see on a
+  // house with a subfloor; no subfloor vents on a slab).
+  // `sweptAwayWhen` (v207 review): when an OK from "Rest are OK" stops
+  // counting, if not the same as `maybeAbsent`. The slab edge's is the
+  // report's floor type, not the subfloor answer: a house with a subfloor
+  // and a slab extension ("Mixed Timber/Concrete") still has a slab edge,
+  // and the sweep's OK on it must still print.
+  // `noSubfloor` (v207 review): the answer written when the walk found no
+  // subfloor (a slab) and nothing was ticked for it. Written by the roll-up
+  // (walk-rollup.js), so it never replaces an answer the technician chose,
+  // and a subfloor after all takes back only that "Not applicable".
   const TERMITE_CHECKLIST = [
     { id: 'frontElevation', label: 'Front Elevation', area: 'outside' }, // handled by the existing front-photo prompt at Start Inspection
     { id: 'meterBox', label: 'Meter Box', area: 'outside', schemaSection: 'findings', schemaField: 'durableNoticePhotos',
       hint: 'Open it and photograph the inside of the door. The termite durable notice is usually there.',
       okLabel: 'Notice found', issueLabel: 'No notice', photoWhen: 'ok', rollup: { set: ['findings', 'durableNoticeFound'], ok: 'Yes', issue: 'No' } },
-    { id: 'slabEdge', label: 'Slab Edge', area: 'outside', ...CONDUCIVE,
+    // v207: `notHere` is what N/A writes (Formitize could say there are no
+    // weep holes, or no slab); `noSlabOnTimberFloor` writes the slab edge's
+    // "no slab" answer by itself on a house the walk found has a subfloor and
+    // the report calls a timber floor, unless the slab edge was tapped OK or
+    // Issue (an OK from "Rest are OK" does not count on a timber floor).
+    { id: 'slabEdge', label: 'Slab Edge', area: 'outside', ...CONDUCIVE, maybeAbsent: { subfloor: ['yes', 'blocked'] }, sweptAwayWhen: { floorType: ['Timber Floor'] },
       hint: 'Each side of the house. Issue if the slab edge is covered by soil, paving, render or garden beds.',
-      rollup: { set: ['conducive', 'slabEdgeComplies'], ok: 'Yes', issue: 'No', details: 'slabEdgeDetails' } },
+      rollup: { set: ['conducive', 'slabEdgeComplies'], ok: 'Yes', issue: 'No', details: 'slabEdgeDetails', notHere: 'Not applicable - no slab', noSlabOnTimberFloor: true } },
     { id: 'weepHoles', label: 'Weep Holes', area: 'outside', ...CONDUCIVE,
       hint: 'Issue if weep holes are blocked, buried or bridged.',
-      rollup: { set: ['conducive', 'weepHolesClear'], ok: 'Yes', issue: 'No', details: 'weepHoleDetails' } },
-    { id: 'hotWater', label: 'Hot Water System', area: 'outside', ...CONDUCIVE,
+      rollup: { set: ['conducive', 'weepHolesClear'], ok: 'Yes', issue: 'No', details: 'weepHoleDetails', notHere: 'No weep holes' } },
+    { id: 'hotWater', label: 'Hot Water System', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
       hint: 'The relief valve overflow, and where it drains to.',
       rollup: { leak: 'Hot Water Service relief valve' } },
-    { id: 'airCon', label: 'Air Con Unit', area: 'outside', ...CONDUCIVE,
+    { id: 'airCon', label: 'Air Con Unit', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
       hint: 'The outdoor unit and where its drain drips. Water against a wall draws termites.',
       rollup: { leak: 'Air conditioning overflow' } },
     { id: 'outsideTaps', label: 'Outside Taps', area: 'outside', ...CONDUCIVE,
@@ -64,7 +88,7 @@
     { id: 'downpipes', label: 'Downpipes & Gutters', area: 'outside', ...CONDUCIVE,
       hint: 'Downpipes connected to stormwater, not draining against the house. Leaking gutters.',
       rollup: { leak: 'Down Pipes' } },
-    { id: 'waterTank', label: 'Water Tank', area: 'outside', ...CONDUCIVE,
+    { id: 'waterTank', label: 'Water Tank', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
       hint: 'The tank and where its overflow drains to.',
       rollup: { set: ['conducive', 'tankDrainageWorkNeeded'], ok: 'No', issue: 'Yes', details: 'tankDetails', present: ['conducive', 'waterTankPresent'] } },
     { id: 'siteDrainage', label: 'Ground Levels & Drainage', area: 'outside', ...CONDUCIVE,
@@ -82,9 +106,9 @@
     { id: 'gardenBeds', label: 'Garden Beds Against Walls', area: 'outside', since: 10, ...CONDUCIVE,
       hint: 'Garden beds, mulch, raised soil or plants against the walls.',
       rollup: { set: ['conducive', 'gardenBedsAgainstWall'], ok: 'No', issue: 'Yes', details: 'gardenBedsDetails', notHereIsOk: true } },
-    { id: 'subfloorVents', label: 'Subfloor Vents', area: 'outside', ...CONDUCIVE,
+    { id: 'subfloorVents', label: 'Subfloor Vents', area: 'outside', ...CONDUCIVE, maybeAbsent: { subfloor: ['no'] },
       hint: 'Vents in the outside walls. Issue if they are blocked, buried or too few.',
-      rollup: { set: ['conducive', 'ventilation'], ok: 'Adequate', issue: 'Inadequate', details: 'ventilationDetails' } },
+      rollup: { set: ['conducive', 'ventilation'], ok: 'Adequate', issue: 'Inadequate', details: 'ventilationDetails', noSubfloor: 'Not applicable' } },
     { id: 'trees', label: 'Trees & Stumps', area: 'outside', schemaSection: 'conducive', schemaField: 'treePhotos',
       hint: 'Trees close to the house, and any old stumps. Get close to any mud or nest.',
       rollup: { timber: true } },
@@ -100,10 +124,10 @@
     { id: 'bridging', label: 'Built Against the House', area: 'outside', since: 10, ...CONDUCIVE,
       hint: 'Steps, decks, pergolas, hot water or air con units with no clear gap of about 25 mm to the wall.',
       rollup: { set: ['conducive', 'bridgingFound'], ok: 'No', issue: 'Yes', details: 'bridgingDetails', notHereIsOk: true } },
-    { id: 'sheds', label: 'Sheds & Detached Garage', area: 'outside', ...CONDUCIVE,
+    { id: 'sheds', label: 'Sheds & Detached Garage', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
       hint: 'Sheds, cubbies and a detached garage: damage, and timber stored inside.',
       rollup: { timber: true } },
-    { id: 'baitStations', label: 'Bait / Monitoring Stations', area: 'outside', ...CONDUCIVE,
+    { id: 'baitStations', label: 'Bait / Monitoring Stations', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
       hint: 'Any termite stations in the ground or on the walls, and their condition.' },
     { id: 'storedGoods', label: 'Stored Goods Against Walls', area: 'outside', ...ACCESS,
       hint: 'Timber, firewood or belongings stacked against the house. One photo can show several.',
@@ -117,16 +141,16 @@
       hint: 'The view across the subfloor, showing ducting, plumbing or stored goods in the way.' },
     { id: 'antCapping', label: 'Piers & Ant Capping', area: 'subfloor', ...CONDUCIVE,
       hint: 'Issue if ant caps are missing, rusted, damaged or bridged.',
-      rollup: { set: ['conducive', 'antCappingCondition'], ok: 'Adequate', issue: 'Inadequate', details: 'antCappingDetails' } },
+      rollup: { set: ['conducive', 'antCappingCondition'], ok: 'Adequate', issue: 'Inadequate', details: 'antCappingDetails', noSubfloor: 'Not applicable' } },
     { id: 'subfloorTimbers', label: 'Bearers & Joists', area: 'subfloor', ...ACCESS,
       hint: 'Bearers, joists and flooring from below. Get close to any damage, mud leads or decay.',
       rollup: { timber: true } },
     { id: 'subfloorSoil', label: 'Subfloor Soil & Drainage', area: 'subfloor', ...CONDUCIVE,
       hint: 'Issue if the soil is damp or water is ponding.',
-      rollup: { set: ['conducive', 'subfloorDrainage'], ok: 'Adequate', issue: 'Inadequate', details: 'subfloorDrainageDetails' } },
+      rollup: { set: ['conducive', 'subfloorDrainage'], ok: 'Adequate', issue: 'Inadequate', details: 'subfloorDrainageDetails', noSubfloor: 'Not applicable' } },
     { id: 'subfloorVentilation', label: 'Subfloor Ventilation', area: 'subfloor', ...CONDUCIVE,
       hint: 'Airflow from one side to the other. Issue if vents are blocked or the air is stale and damp.',
-      rollup: { set: ['conducive', 'ventilation'], ok: 'Adequate', issue: 'Inadequate', details: 'ventilationDetails' } },
+      rollup: { set: ['conducive', 'ventilation'], ok: 'Adequate', issue: 'Inadequate', details: 'ventilationDetails', noSubfloor: 'Not applicable' } },
     { id: 'subfloorPlumbing', label: 'Plumbing Under Wet Areas', area: 'subfloor', ...CONDUCIVE,
       hint: 'Pipes under the bathroom, kitchen and laundry. Issue if anything is leaking.',
       rollup: { leak: 'Plumbing under floor' } },
@@ -368,5 +392,31 @@
     return [];
   }
 
-  window.PhotoChecklists = { forJob };
+  // v207 (Formitize comparison): whether a spot may not be at this property,
+  // given the walk's answers so far (`maybeAbsent` above). photo-walk.js,
+  // walk-rollup.js and report-print.js all ask this one function.
+  function matchesRule(rule, facts) {
+    if (!rule) return false;
+    if (rule === true) return true;
+    const a = facts || {};
+    return Object.keys(rule).some((q) => Array.isArray(rule[q]) && rule[q].includes(a[q]));
+  }
+  function maybeAbsent(item, answers) {
+    return matchesRule(item && item.maybeAbsent, answers);
+  }
+
+  // An OK from "Rest are OK" (`swept`) on a spot that may not be here is not
+  // an answer. The sweep never ticks one, but the outside is walked before
+  // the subfloor question, so it may have ticked the vents of a house that
+  // turns out to be a slab. `facts` is what the report says ({ floorType }),
+  // where the caller has the report: the slab edge's OK stops counting only
+  // on a timber floor (`sweptAwayWhen`). The walk itself does not have the
+  // report, so there it is the walk's answers alone.
+  function sweptAway(item, result, answers, facts) {
+    if (!item || !result || !result.swept) return false;
+    const rule = item.sweptAwayWhen !== undefined ? item.sweptAwayWhen : item.maybeAbsent;
+    return matchesRule(rule, { ...(answers || {}), ...(facts || {}) });
+  }
+
+  window.PhotoChecklists = { forJob, maybeAbsent, sweptAway };
 })();

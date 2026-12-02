@@ -476,15 +476,22 @@
       return `<div class="finding${tone === 'bad' ? '' : ` ${tone}`}${keep}"><h3>${e(heading)}</h3>${body}</div>`;
     };
     const block = (tone, heading, body) => { found += findingBox(tone, heading, body); };
+    // v207 (Formitize comparison): every AS 3660.2 answer Scope asks for is
+    // printed where it belongs, once answered: samples beside the live
+    // termites, the potential for hidden damage beside the workings, the
+    // protection period beside the previous treatment, and the rest in the
+    // inspection details and the "could not inspect" part below. They were
+    // asked (several are required) and left out of the client's copy.
     if (f.liveTermitesFound === 'Yes') {
       block('bad', 'Live termites', `<p>${e(SAID.live.yes + where(f.liveTermitesAreas))}</p>`
-        + facts([['Species', f.termiteSpecies], ['Potential for associated damage', f.riskOfAssociatedDamage]])
+        + facts([['Species', f.termiteSpecies], ['Potential for associated damage', f.riskOfAssociatedDamage],
+          ['Samples collected for identification', f.samplesCollected]])
         + para(f.liveTermitesLocation) + figures(f.liveTermitesPhotos, 'Live termites'));
     }
     if (f.nestFound === 'Yes') block('bad', 'Termite nest', `<p>${e(SAID.nest.yes)}</p>${para(f.nestLocation)}${figures(f.nestPhotos, 'Termite nest')}`);
     if (f.workingsFound === 'Yes') {
       block('bad', 'Termite workings or damage', `<p>${e(SAID.workings.yes + where(f.workingsAreas))}</p>`
-        + para(f.evidenceDetails) + facts([['Damage appears to be', f.damageSeverity]])
+        + para(f.evidenceDetails) + facts([['Damage appears to be', f.damageSeverity], ['Potential for hidden damage', f.workingsDamagePotential]])
         + para(f.findingsAdditionalComments) + figures(f.damagePhotos, 'Termite workings or damage'));
     }
     if (f.majorSafetyHazard === 'Yes') block('bad', 'Safety hazard', `<p>${e(SAID.hazard.yes)}</p>${para(f.majorSafetyHazardDetails)}`);
@@ -495,7 +502,8 @@
     }
     if (f.priorTreatmentEvidence === 'Yes') {
       block('info', 'Previous termite treatment', `<p>${e(SAID.priorTreatment.yes)}</p>`
-        + facts([['Evidence found', list(f.priorTreatmentDescription)]]) + para(f.priorTreatmentComments));
+        + facts([['Evidence found', list(f.priorTreatmentDescription)], ['Protection period of the past treatment', f.priorTreatmentProtectionPeriod]])
+        + para(f.priorTreatmentComments));
     }
     if (f.durableNoticeFound === 'Yes') {
       block('info', 'Durable notice', `<p>${e(SAID.notice.yes)}</p>`
@@ -554,6 +562,11 @@
     html += blocked
       ? `<p>Timber pests and damage may be present in areas that could not be inspected.</p>${blocked}`
       : `<p>No obstructions or restricted areas were recorded.</p>`;
+    // v207: the specialist inspection answer (thermal camera, radar, dog).
+    html += facts([
+      ['Specialist inspection recommended (thermal camera, termite radar or detector dog)', a.specialistToolsRecommended === 'Yes'
+        ? `Yes. ${str(a.specialistToolsDetails)}`.trim() : a.specialistToolsRecommended],
+    ]);
     html += figures(a.obstructionPhotos, 'Obstruction') + figures(a.accessPhotos, '');
 
     // ---- sketch ----
@@ -583,6 +596,11 @@
     }
 
     // ---- the detail ----
+    // v207: a special inspection's purpose and what it left out (asked only
+    // for one), invasive work only when some was done (with the owner's
+    // permission), and the tools.
+    const special = /^Special inspection/.test(str(client.inspectionClassification));
+    const invasive = a.invasivePerformed === 'Yes';
     html += `<h2 class="break">The property and this inspection</h2>` + facts([
       ['Client', client.clientName],
       ['Property inspected', address],
@@ -591,6 +609,12 @@
       ['Weather', client.weather],
       ['People present', list(client.peoplePresent)],
       ['Inspection type', client.inspectionClassification],
+      ['Purpose of this special inspection', special ? client.specialInspectionPurpose : ''],
+      ['What this special inspection left out', special ? client.specialInspectionExclusions : ''],
+      ['Invasive inspection carried out', invasive ? 'Yes' : ''],
+      ["Owner's permission for the invasive work", invasive ? a.invasivePermission : ''],
+      ['Permission given by, and making good', invasive ? a.invasivePermissionBy : ''],
+      ['Inspection tools carried, and used where needed', list(a.toolsUsed)],
       ['The front of the dwelling faces', prop.facade],
       ['Site topography', prop.topography],
       ['Type of structure', prop.structureType],
@@ -635,7 +659,8 @@
     ]);
     if (ackFacts) html += ackFacts + image('sig', ack.clientSignature, "Client's signature");
 
-    if (P && P.buildAmendmentsAppendixHtml) html += P.buildAmendmentsAppendixHtml(report);
+    // v207: with the job, so a change to an office-only field is left out.
+    if (P && P.buildAmendmentsAppendixHtml) html += P.buildAmendmentsAppendixHtml(report, job);
     return html;
   }
 

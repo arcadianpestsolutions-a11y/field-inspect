@@ -428,6 +428,26 @@ const DB = {
   // showing as due. Used by Book next visit, the diary and Follow-ups, so a
   // finished job's own record (when it was done) is never overwritten by a
   // booking for the next one, which is what booking it in the diary did.
+  // v207 (Formitize comparison): which document the next visit is for. A
+  // monitoring property used to come back as a Timber Pest Inspection, so the
+  // technician got the full inspection walk and the front photo locked the
+  // job as an inspection. The finished visit's own report says what it was
+  // (the job screen can change it after booking); failing that, what the job
+  // was booked as. A plan or a certificate is followed by an inspection, not
+  // by another plan or certificate, so those give the usual default ('').
+  async nextVisitDocumentType(previous) {
+    if (!previous) return '';
+    let doc = '';
+    try {
+      const report = await this.getReport(previous.id);
+      doc = (report && report.documentType) || '';
+    } catch (e) { doc = ''; }
+    if (doc === 'termite_service_record') doc = 'termite_monitoring';
+    doc = doc || previous.preferredDocumentType || '';
+    if (doc === 'termite_action_plan' || doc === 'termite_certificate') return '';
+    return doc;
+  },
+
   async raiseNextVisit(previousId, { scheduledAt = null, scheduledDurationMins = null } = {}) {
     const previous = await this.getJob(previousId);
     if (!previous) return null;
@@ -446,11 +466,15 @@ const DB = {
       clientEmail: (client && client.email) || previous.clientEmail,
       clientId: previous.clientId || null,
       jobType: previous.jobType,
+      // v207 (Formitize comparison): the same kind of visit, booked for as
+      // long as the last one, unless the booking said otherwise.
+      preferredDocumentType: await this.nextVisitDocumentType(previous),
       recurringFromId: previous.id,
       scheduledAt: scheduledAt || null,
     });
     const extra = {};
-    if (scheduledDurationMins) extra.scheduledDurationMins = scheduledDurationMins;
+    const mins = scheduledDurationMins || previous.scheduledDurationMins;
+    if (mins) extra.scheduledDurationMins = mins;
     if (previous.recurrenceMonths) extra.recurrenceMonths = previous.recurrenceMonths;
     if (previous.assignedTo) extra.assignedTo = previous.assignedTo;
     if (Object.keys(extra).length) await this.updateJob(next.id, extra);
@@ -477,8 +501,14 @@ const DB = {
     if (existing) return existing;
 
     const from = job.inspectionEndedAt || job.scheduledAt || Date.now();
-    const due = new Date(from);
-    due.setMonth(due.getMonth() + job.recurrenceMonths);
+    // v207 review: the same day of the month, or that month's last day when
+    // it has fewer, as the report's due date does (report.js
+    // computeNextDueAt): 31 August + 6 months is 28 February, not 3 March.
+    const base = new Date(from);
+    const due = new Date(base.getFullYear(), base.getMonth() + Number(job.recurrenceMonths), 1,
+      base.getHours(), base.getMinutes(), base.getSeconds(), base.getMilliseconds());
+    const lastDay = new Date(due.getFullYear(), due.getMonth() + 1, 0).getDate();
+    due.setDate(Math.min(base.getDate(), lastDay));
 
     const next = await this.addJob({
       name: job.name,
@@ -489,6 +519,9 @@ const DB = {
       clientPhone: job.clientPhone,
       clientEmail: job.clientEmail,
       jobType: job.jobType,
+      // v207 (Formitize comparison): the same kind of visit, for as long.
+      preferredDocumentType: await this.nextVisitDocumentType(job),
+      scheduledDurationMins: typeof job.scheduledDurationMins === 'number' ? job.scheduledDurationMins : undefined,
       recurringFromId: job.id,
       // The plan travels with the series, or it would last exactly one hop.
       recurrenceMonths: job.recurrenceMonths,

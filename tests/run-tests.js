@@ -669,6 +669,32 @@
     assertEqual(harrington.address, '22 Fitzgibbon', 'named by the property, not the latest visit');
   });
 
+  // v207 review (Formitize comparison, group C): a visit booked through New
+  // Job has no recurringFromId; its register was carried by address
+  // (sections.stationsFrom), and the Assets screen used to start a second
+  // copy of the property for it.
+  test('Assets (v207 review, group C): a visit whose register was found by address joins the property it came from', () => {
+    const jobs = [
+      { id: 'first', name: 'Okafor', address: '6 Bait Rd' },
+      { id: 'hand', name: 'Okafor', address: '6 Bait Rd' },
+      { id: 'afterInspection', name: 'Okafor', address: '6 Bait Rd', recurringFromId: 'inspection' },
+      { id: 'inspection', name: 'Okafor', address: '6 Bait Rd' },
+    ];
+    const reports = [
+      asReport('first', avAt(2026, 1, 10), [{ id: 'a', assetId: 'B1', stationNumber: '1', status: 'No activity' }]),
+      { ...asReport('hand', avAt(2026, 4, 10), [{ id: 'b', assetId: 'B1', stationNumber: '1', status: 'Bait taken' }]),
+        sections: { monitoringStations: { stationRecords: [{ id: 'b', assetId: 'B1', stationNumber: '1', status: 'Bait taken' }] }, stationsFrom: { jobId: 'first' } } },
+      // Linked to an inspection (no register), with its register from the hand-booked visit.
+      { jobId: 'afterInspection', finalizedAt: avAt(2026, 7, 10),
+        sections: { monitoringStations: { stationRecords: [{ id: 'c', assetId: 'B1', stationNumber: '1', status: 'No activity' }] }, stationsFrom: { jobId: 'hand' } } },
+    ];
+    const properties = AS().propertiesWithStations({ jobs, reports });
+    assertEqual(properties.map((p) => p.propertyKey).join(','), 'first', 'one property, filed under the visit the stations first came from');
+    const [station] = AS().registerFor({ jobs, reports, propertyKey: 'first' });
+    assertEqual(station.history.map((h) => h.status).join(' / '), 'No activity / Bait taken / No activity', 'one history for the station, newest first');
+    assertEqual(AS().propertyKeyFor(jobs[1], { first: jobs[0], hand: jobs[1] }), 'hand', 'with no register sources given, a job is still its own root as before');
+  });
+
   test('Assets: stations sort the way somebody walks them', () => {
     const jobs = [{ id: 'j', name: 'P' }];
     const reports = [asReport('j', avAt(2026, 6, 1), [
@@ -753,6 +779,61 @@
     // saying what was in it.
     assertEqual(station.status, '', 'last visit\'s finding does not come across');
     assertEqual(station.action, '');
+  });
+
+  // v207 (Formitize comparison, group C): a monitoring visit booked by hand
+  // has no link back to the last one, so its register started empty.
+  test('Assets (v207, group C): a monitoring visit booked by hand starts from the last signed register at the same address', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const made = [];
+    try {
+      const older = await win.DB.addJob({ name: 'Hand Booked', address: '8 Register Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      const last = await win.DB.addJob({ name: 'Hand Booked', address: '8 Register Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      const draft = await win.DB.addJob({ name: 'Hand Booked', address: '8 Register Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      const elsewhere = await win.DB.addJob({ name: 'Hand Booked', address: '9 Register Rd, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      made.push(older, last, draft, elsewhere);
+      const save = (job, finalizedAt, rows) => win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', finalizedAt, sections: { stations: { stationRecords: rows } } });
+      await save(older, Date.now() - 86400000 * 200, [{ id: 'o1', assetId: 'OLD', stationNumber: '1', location: 'Front' }]);
+      await save(last, Date.now() - 86400000 * 90, [
+        { id: 'l1', assetId: 'KEEP-1', stationNumber: '1', location: 'Front', status: 'Termite activity', action: 'Bait replenished', note: 'live workings' },
+        { id: 'l2', assetId: 'KEEP-2', stationNumber: '2', location: 'Rear fence', status: 'No activity', action: 'Nothing required' },
+      ]);
+      await save(draft, null, [{ id: 'd1', assetId: 'UNSIGNED', stationNumber: '1' }]);
+      await save(elsewhere, Date.now() - 86400000 * 10, [{ id: 'e1', assetId: 'NEXT-DOOR', stationNumber: '1' }]);
+
+      // Typed again on New Job, a little differently, with no link back.
+      const visit = await win.DB.addJob({ name: 'Hand Booked', address: '8 register rd camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      made.push(visit);
+      await win.ReportUI.openReview(visit.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the monitoring report opens');
+      openReportSection(doc, 'The Stations');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.station-number').length === 2, 'the two stations of the last signed visit are listed');
+      doc.getElementById('section-save-btn').click();
+      // v207 review: the report already exists once openReview has made it,
+      // so wait for the save itself (the report screen coming back).
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      const saved = await win.DB.getReport(visit.id);
+      const rows = saved.sections.stations.stationRecords;
+      assertEqual(rows.map((r) => r.assetId).join(','), 'KEEP-1,KEEP-2', 'the same stations, by identity, from the newest signed visit here');
+      assertEqual(rows.map((r) => r.stationNumber).join(','), '1,2', 'with their numbers');
+      assertEqual(rows.map((r) => r.location).join(','), 'Front,Rear fence', 'and where they are');
+      assert(rows.every((r) => r.status === '' && r.action === '' && r.note === ''), 'and no finding from that visit');
+      assert(rows.every((r) => r.id !== 'l1' && r.id !== 'l2'), 'each a new row for this visit');
+      // v207 review: the Assets screen keeps one history for the property,
+      // following the visit the register came from.
+      assertEqual(saved.sections.stationsFrom && saved.sections.stationsFrom.jobId, last.id, 'which visit the register came from is kept');
+      const jobs = await win.DB.getJobs();
+      const reports = (await Promise.all(made.map((j) => win.DB.getReport(j.id)))).filter(Boolean);
+      const keys = win.Assets.propertiesWithStations({ jobs, reports }).map((p) => p.propertyKey);
+      assert(keys.includes(last.id) && !keys.includes(visit.id), 'this visit is filed under the property it came from, not as a second copy of it');
+      const register = win.Assets.registerFor({ jobs, reports, propertyKey: last.id });
+      const keep1 = register.find((a) => a.assetId === 'KEEP-1');
+      assertEqual(keep1 && keep1.history.length, 2, 'station 1 shows the last visit and this one in one history');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of made) await win.DB.deleteJob(j.id);
+    }
   });
 
   test('Pre-send: a blank ABN is caught before the report goes out, not after', async () => {
@@ -2232,6 +2313,25 @@
     assert(U.isFieldVisible(windSpeed, { appliedOutdoorsWithSpray: 'Yes' }), 'wind shown for outdoor spraying');
   });
 
+  // v207 (Formitize comparison): a photo cannot show the wind, the PPE the
+  // photographer is wearing, what was done about a risk, or which sprayer
+  // was used. They are the technician's own record.
+  test('AI (v207): the pest wind, temperature, PPE, actions and equipment are never offered to it', () => {
+    const win = frame.contentWindow;
+    const own = ['windSpeed', 'windDirection', 'temperature', 'ppeUsed', 'riskActions', 'equipmentUsed'];
+    assert(win.AIFields && typeof win.AIFields.fillable === 'function', 'the list the AI is sent can be read');
+    const offered = win.AIFields.fillable(undefined, 'pest_treatment').map((f) => f.fieldId);
+    assert(offered.includes('risksPresent') && offered.includes('treatmentMethods') && offered.includes('targetPests'),
+      `what a photo can show is still offered: ${offered.join(', ')}`);
+    for (const id of own) assert(!offered.includes(id), `${id} is not on the AI's list`);
+    assert(!win.AIFields.fillable('safety', 'pest_treatment').some((f) => own.includes(f.fieldId)), 'nor on the safety section\'s own list');
+    const fields = win.PEST_TREATMENT_SCHEMA.flatMap((s) => s.fields);
+    for (const id of own) {
+      const f = fields.find((x) => x.id === id);
+      assert(f && !f.aiFillable && f.technicianOnly, `${id} is marked as the technician's own, so an older AI draft cannot fill it either`);
+    }
+  });
+
   test('UI: report header names the actual document, not just the job type', async () => {
     // A termite job used to open as "Termite Inspection Report" whatever it
     // really was, conflating AS 4349.3 (timber pest inspection) with AS 3660.2
@@ -2464,7 +2564,9 @@
       const vals = win.ReportSchemaUtils.defaultValuesForSection(s);
       if (!s.softRequired) {
         for (const f of s.fields) {
-          if (!f.required) continue;
+          // v207: "What did you do about it?" is required once a risk is
+          // ticked (requiredWhenTicked), and this ticks the first risk.
+          if (!f.required && !f.requiredWhenTicked) continue;
           if (f.type === 'yesno') vals[f.id] = 'No';
           else if (f.type === 'select') vals[f.id] = f.options[0];
           else if (f.type === 'multiselect') vals[f.id] = [f.options[0]];
@@ -2539,6 +2641,329 @@
     assert(!after.reinspectionIntervalMonths, 'no interval to record either, for the same reason');
   });
 
+  test('Recurring (v207, Formitize comparison): every interval on the form gives a due date, 1 and 9 months included', () => {
+    const win = frame.contentWindow;
+    const field = win.REPORT_SCHEMA.find((s) => s.id === 'findings').fields.find((f) => f.id === 'reinspectionInterval');
+    assertEqual(field.options.join(), '1 month,3 months,6 months,9 months,12 months', 'the five intervals Tal used in Formitize');
+    assertEqual(field.default, '12 months', 'still twelve months to begin with');
+    const termite = { jobType: 'termite' };
+    const due = (interval, date) => win.ReportUI.nextDueFor(termite, { sections: { clientDetails: { inspectionDate: date }, findings: { reinspectionInterval: interval } } });
+    const day = (ms) => { const d = new win.Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+    const expected = { '1 month': '2026-02-15', '3 months': '2026-04-15', '6 months': '2026-07-15', '9 months': '2026-10-15', '12 months': '2027-01-15' };
+    for (const interval of field.options) {
+      const out = due(interval, '2026-01-15');
+      assertEqual(day(out.dueAt), expected[interval], `${interval} after 15 Jan 2026`);
+      assertEqual(out.intervalMonths, parseInt(interval, 10), `${interval}: the interval is kept with the date`);
+    }
+    assertEqual(day(due('6 months', '2026-08-31').dueAt), '2027-02-28', 'a day the month does not have becomes its last day, not a date in the month after');
+    assertEqual(due('', '2026-01-15').dueAt, null, 'no interval, no due date');
+    assertEqual(due('as required', '2026-01-15').dueAt, null, 'and nothing is guessed from words');
+  });
+
+  // v207 (Formitize comparison, group C): signing a monitoring visit, a
+  // certificate or an action plan set no due date, so the property never came
+  // back in Follow-ups.
+  const dueDay = (win, ms) => { const d = new win.Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+
+  test('Recurring (v207, group C): a monitoring visit is next due on its own "next monitoring visit" date, or its interval', () => {
+    const win = frame.contentWindow;
+    const termite = { jobType: 'termite' };
+    const monitoring = (recommendations) => win.ReportUI.nextDueFor(termite, {
+      documentType: 'termite_monitoring', sections: { clientDetails: { inspectionDate: '2026-01-15' }, recommendations },
+    });
+    let out = monitoring({ monitoringInterval: 'Every 3 months (the maximum)', nextServiceDue: '2026-04-20' });
+    assertEqual(dueDay(win, out.dueAt), '2026-04-20', 'the date on the report wins');
+    assertEqual(out.intervalMonths, 3, 'with the interval kept beside it');
+    out = monitoring({ monitoringInterval: 'Every 6 weeks', nextServiceDue: '' });
+    assertEqual(dueDay(win, out.dueAt), '2026-02-26', 'no date: six weeks from the visit');
+    assertEqual(out.intervalMonths, null, 'six weeks is not a whole number of months, so no month plan is made of it');
+    assertEqual(dueDay(win, monitoring({ monitoringInterval: 'Monthly — termites feeding' }).dueAt), '2026-02-15', 'monthly while feeding');
+    assertEqual(dueDay(win, monitoring({ monitoringInterval: 'Every 2 months' }).dueAt), '2026-03-15', 'every 2 months');
+    assertEqual(monitoring({}).dueAt, null, 'nothing to go on: no due date');
+    // A monitoring visit is no longer read as an inspection with no interval.
+    const asInspection = win.ReportUI.nextDueFor(termite, { documentType: 'termite_monitoring', sections: { clientDetails: { inspectionDate: '2026-01-15' }, findings: { reinspectionInterval: '12 months' } } });
+    assertEqual(asInspection.dueAt, null, 'an inspection field on a monitoring report is not what decides it');
+  });
+
+  test('Recurring (v207, group C): a certificate is next due on its "next inspection" date, and an action plan on its interval', () => {
+    const win = frame.contentWindow;
+    const termite = { jobType: 'termite' };
+    const cert = (warranty) => win.ReportUI.nextDueFor(termite, {
+      documentType: 'termite_certificate', sections: { clientDetails: { inspectionDate: '2026-03-10' }, warranty },
+    });
+    let out = cert({ reinspectionInterval: '12 months', nextInspectionDue: '2027-03-01' });
+    assertEqual(dueDay(win, out.dueAt), '2027-03-01', 'the certificate\'s own next inspection date');
+    assertEqual(out.intervalMonths, 12, 'a 12-month cycle, so the usual yearly reminder applies');
+    out = cert({ reinspectionInterval: '6 months' });
+    assertEqual(dueDay(win, out.dueAt), '2026-09-10', 'no date: the interval from the certificate\'s date');
+    const plan = win.ReportUI.nextDueFor(termite, {
+      documentType: 'termite_action_plan', sections: { clientDetails: { inspectionDate: '2026-03-10' }, warranty: { reinspectionInterval: '3 months' } },
+    });
+    assertEqual(dueDay(win, plan.dueAt), '2026-06-10', 'the plan\'s required inspection interval');
+    // v207 review: a plan is a quote. It brings the property back, but starts
+    // no repeat plan and no yearly reminder email before any work is done.
+    assertEqual(plan.intervalMonths, null, 'a plan starts no repeat plan and no reminder cycle');
+    const yearly = win.ReportUI.nextDueFor(termite, {
+      documentType: 'termite_action_plan', sections: { clientDetails: { inspectionDate: '2026-03-10' }, warranty: { reinspectionInterval: '12 months' } },
+    });
+    assertEqual(dueDay(win, yearly.dueAt), '2027-03-10', 'a 12-month plan is due in a year');
+    assertEqual(yearly.intervalMonths, null, 'and still sets off no yearly reminder email from the quote date');
+    assertEqual(win.ReportUI.nextDueFor(termite, { documentType: 'termite_action_plan', sections: { clientDetails: { inspectionDate: '2026-03-10' }, warranty: {} } }).dueAt,
+      null, 'a plan with no interval sets no date');
+  });
+
+  test('Recurring (v207, group C): signing a monitoring visit brings the property back on its next visit date', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Monitoring Due Job', address: '7 Station Due St', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    const sections = fillRequired(win, win.TERMITE_MONITORING_SCHEMA);
+    sections.clientDetails.inspectionDate = '2026-01-15';
+    sections.stations.stationRecords = [{ id: 's1', assetId: 'a1', stationNumber: '1', status: 'No activity', action: 'Nothing required' }];
+    sections.recommendations.monitoringInterval = 'Every 3 months (the maximum)';
+    sections.recommendations.nextServiceDue = '2026-04-15';
+    await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null });
+    await win.ReportUI.openReview(job.id);
+    await wait(200);
+    const originalConfirm = win.confirm;
+    win.confirm = () => true;
+    try {
+      doc.getElementById('finalize-report-btn').click();
+      await waitFor(async () => (await win.DB.getJob(job.id)).status === 'completed', 'the visit is signed');
+    } finally {
+      win.confirm = originalConfirm;
+      win.hideAllAppViews();
+    }
+    const after = await win.DB.getJob(job.id);
+    assertEqual(dueDay(win, after.nextDueAt), '2026-04-15', 'due again on the date the report gives');
+    assertEqual(after.reinspectionIntervalMonths, 3, 'from a 3-monthly cycle');
+    await win.DB.deleteJob(job.id);
+  });
+
+  // v207 review (group C): signs a report already saved for a job, through
+  // the screen, the way the tests above do.
+  async function signThroughScreen(win, doc, jobId) {
+    await win.ReportUI.openReview(jobId);
+    await wait(200);
+    const originalConfirm = win.confirm;
+    win.confirm = () => true;
+    try {
+      await waitFor(() => !doc.getElementById('finalize-report-btn').disabled, 'the report can be signed');
+      doc.getElementById('finalize-report-btn').click();
+      await waitFor(async () => (await win.DB.getJob(jobId)).status === 'completed', 'the report is signed');
+      await wait(150);
+    } finally {
+      win.confirm = originalConfirm;
+      win.hideAllAppViews();
+    }
+  }
+  // A signed visit at an address, still waiting on its due date.
+  async function signedVisit(win, { name, address, documentType, inspectionDate, nextDueAt, recurrenceMonths, clientId }) {
+    const job = await win.DB.addJob({ name, address, jobType: 'termite', clientId, preferredDocumentType: documentType });
+    await win.DB.saveReport({ jobId: job.id, documentType, finalizedAt: Date.now() - 86400000, sections: { clientDetails: { inspectionDate } } });
+    await win.DB.updateJob(job.id, { status: 'completed', nextDueAt, recurrenceMonths: recurrenceMonths || null });
+    return job;
+  }
+
+  // v207 review (group C): only "Book next visit" cleared the last visit's
+  // due date. Now that monitoring visits set one, each visit booked through
+  // New Job left an overdue copy of the property in Follow-ups.
+  test('Recurring (v207 review, group C): signing a visit booked by hand clears the last visit\'s due date, and nothing else', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const made = [];
+    try {
+      const overdue = Date.now() - 86400000 * 5;
+      const lastVisit = await signedVisit(win, { name: 'Cycle Client', address: '11 Cycle St, Camden', documentType: 'termite_monitoring', inspectionDate: '2026-01-15', nextDueAt: overdue, recurrenceMonths: 3 });
+      const inspection = await signedVisit(win, { name: 'Cycle Client', address: '11 Cycle St, Camden', documentType: 'timber_pest_inspection', inspectionDate: '2026-01-10', nextDueAt: overdue + 1000 });
+      const later = await signedVisit(win, { name: 'Cycle Client', address: '11 Cycle St, Camden', documentType: 'termite_monitoring', inspectionDate: '2026-06-01', nextDueAt: overdue + 2000 });
+      const nextDoor = await signedVisit(win, { name: 'Cycle Client', address: '13 Cycle St, Camden', documentType: 'termite_monitoring', inspectionDate: '2026-01-15', nextDueAt: overdue + 3000 });
+      const otherClient = await signedVisit(win, { name: 'New Owner', address: '11 Cycle St, Camden', documentType: 'termite_monitoring', inspectionDate: '2026-01-15', nextDueAt: overdue + 4000, clientId: 'cycle-other' });
+      made.push(lastVisit, inspection, later, nextDoor, otherClient);
+
+      // Booked through New Job: no link back.
+      const visit = await win.DB.addJob({ name: 'Cycle Client', address: '11 Cycle St, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring', clientId: 'cycle-client' });
+      made.push(visit);
+      const sections = fillRequired(win, win.TERMITE_MONITORING_SCHEMA);
+      sections.clientDetails.inspectionDate = '2026-04-15';
+      sections.stations.stationRecords = [{ id: 's1', assetId: 'a1', stationNumber: '1', status: 'No activity', action: 'Nothing required' }];
+      sections.recommendations.monitoringInterval = 'Every 3 months (the maximum)';
+      sections.recommendations.nextServiceDue = '2026-07-15';
+      await win.DB.saveReport({ jobId: visit.id, documentType: 'termite_monitoring', sections, finalizedAt: null });
+      await signThroughScreen(win, doc, visit.id);
+
+      const job = async (j) => win.DB.getJob(j.id);
+      assertEqual((await job(lastVisit)).nextDueAt, null, 'the last monitoring visit here is no longer due');
+      assertEqual(dueDay(win, (await job(visit)).nextDueAt), '2026-07-15', 'this visit carries the date now');
+      assertEqual((await job(visit)).recurringFromId, lastVisit.id, 'and is linked back to the visit it follows, as "Book next visit" would');
+      assertEqual((await job(inspection)).nextDueAt, overdue + 1000, 'an inspection\'s due date is a different cycle and stays');
+      assertEqual((await job(later)).nextDueAt, overdue + 2000, 'a later visit signed earlier keeps its date');
+      assertEqual((await job(nextDoor)).nextDueAt, overdue + 3000, 'next door is not this property');
+      assertEqual((await job(otherClient)).nextDueAt, overdue + 4000, 'nor is another client at the same address');
+      // The last visit is on a 3-monthly plan. With no date it must not raise
+      // a second next visit by itself: this visit is the one after it.
+      const raised = await win.DB.ensureNextOccurrence(await job(lastVisit));
+      assertEqual(raised && raised.id, visit.id, 'the plan sees this visit as the next one and raises nothing new');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of made) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  // v207 review (group C): a plan is a quote. Signing one started a 12-month
+  // plan and its yearly email from the quote date, and the certificate after
+  // the work then put a second due date on the same property.
+  test('Recurring (v207 review, group C): a signed plan leaves the inspection\'s due date in charge, and the certificate replaces both', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const made = [];
+    try {
+      const due = Date.now() + 86400000 * 300;
+      const inspection = await signedVisit(win, { name: 'Quote Client', address: '15 Quote St, Camden', documentType: 'timber_pest_inspection', inspectionDate: '2026-02-01', nextDueAt: due });
+      await win.DB.updateJob(inspection.id, { reinspectionIntervalMonths: 12 });
+      made.push(inspection);
+
+      const planJob = await win.DB.addJob({ name: 'Quote Client', address: '15 Quote St, Camden', jobType: 'termite', preferredDocumentType: 'termite_action_plan' });
+      made.push(planJob);
+      const plan = fillRequired(win, win.TERMITE_ACTION_PLAN_SCHEMA);
+      plan.clientDetails.inspectionDate = '2026-02-05';
+      plan.warranty.reinspectionInterval = '12 months';
+      await win.DB.saveReport({ jobId: planJob.id, documentType: 'termite_action_plan', sections: plan, finalizedAt: null });
+      await signThroughScreen(win, doc, planJob.id);
+      let planAfter = await win.DB.getJob(planJob.id);
+      assertEqual(planAfter.nextDueAt, null, 'the plan adds no second due date while the inspection\'s stands');
+      assert(!planAfter.recurrenceMonths, 'it starts no repeat plan');
+      assert(!planAfter.reinspectionIntervalMonths, 'and no yearly reminder email');
+      assertEqual((await win.DB.getJob(inspection.id)).nextDueAt, due, 'the inspection\'s date and reminder stay in charge');
+
+      const certJob = await win.DB.addJob({ name: 'Quote Client', address: '15 Quote St, Camden', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+      made.push(certJob);
+      const cert = fillRequired(win, win.TERMITE_CERTIFICATE_SCHEMA);
+      cert.clientDetails.inspectionDate = '2026-03-01';
+      cert.warranty.warrantyStart = '2026-03-01';
+      cert.warranty.reinspectionInterval = '12 months';
+      cert.warranty.nextInspectionDue = '2027-03-01';
+      cert.installation.productsUsed = [{ id: 'p1', productName: 'Termidor SC', activeConstituent: 'Fipronil 100 g/L', areaApplied: ['External'], concentrateUsed: '60 mL', totalMixApplied: '10 L' }];
+      await win.DB.saveReport({ jobId: certJob.id, documentType: 'termite_certificate', sections: cert, finalizedAt: null });
+      await signThroughScreen(win, doc, certJob.id);
+      assertEqual(dueDay(win, (await win.DB.getJob(certJob.id)).nextDueAt), '2027-03-01', 'the certificate\'s next inspection is the date now');
+      assertEqual((await win.DB.getJob(inspection.id)).nextDueAt, null, 'and the inspection\'s date is cleared: the property shows once in Follow-ups');
+
+      // A plan with no earlier date standing still brings the property back.
+      const lonePlan = await win.DB.addJob({ name: 'Quote Alone', address: '17 Quote St, Camden', jobType: 'termite', preferredDocumentType: 'termite_action_plan' });
+      made.push(lonePlan);
+      const alone = fillRequired(win, win.TERMITE_ACTION_PLAN_SCHEMA);
+      alone.clientDetails.inspectionDate = '2026-02-05';
+      alone.warranty.reinspectionInterval = '12 months';
+      await win.DB.saveReport({ jobId: lonePlan.id, documentType: 'termite_action_plan', sections: alone, finalizedAt: null });
+      await signThroughScreen(win, doc, lonePlan.id);
+      planAfter = await win.DB.getJob(lonePlan.id);
+      assertEqual(dueDay(win, planAfter.nextDueAt), '2027-02-05', 'on its own interval');
+      assert(!planAfter.recurrenceMonths && !planAfter.reinspectionIntervalMonths, 'still with no repeat plan or reminder email');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of made) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  test('Monitoring (v207, group C): the next visit date is worked out from the interval, and follows a new interval until one is typed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Next Due Job', address: '4 Due St', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    await win.DB.updateJob(job.id, { inspectionDate: '2026-01-15' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the monitoring report is open');
+      openReportSection(doc, 'Recommendations & Next Visit');
+      const row = () => doc.querySelector('[data-field-row="nextServiceDue"]');
+      const dateInput = () => doc.querySelector('[data-field-row="nextServiceDue"] input');
+      await waitFor(() => sectionEditorUp(doc) && dateInput(), 'the next visit row is up');
+      assertEqual(dateInput().value, '2026-04-15', 'every 3 months from 15 Jan 2026, with nothing typed');
+      assert(/Worked out from the interval/.test(row().textContent), `and it says where the date came from: ${row().textContent}`);
+      const interval = doc.querySelector('[data-field-row="monitoringInterval"] select');
+      interval.value = 'Every 6 weeks';
+      interval.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => dateInput().value === '2026-02-26', `a new interval moves it: ${dateInput().value}`);
+      setTextInput(win, dateInput(), '2026-03-02');
+      interval.value = 'Monthly — termites feeding';
+      interval.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await wait(100);
+      assertEqual(dateInput().value, '2026-03-02', 'a date somebody typed is left alone');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      const saved = await win.DB.getReport(job.id);
+      assertEqual(saved.sections.recommendations.nextServiceDue, '2026-03-02', 'the typed date is the one kept');
+
+      // A certificate starts with its next inspection worked out the same way.
+      const certJob = await win.DB.addJob({ name: 'Next Due Cert', address: '5 Due St', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+      await win.DB.updateJob(certJob.id, { inspectionDate: '2026-01-15' });
+      await win.ReportUI.openReview(certJob.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'Warranty & Next Inspection');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('[data-field-row="nextInspectionDue"] input'), 'the next inspection row is up');
+      assertEqual(doc.querySelector('[data-field-row="nextInspectionDue"] input').value, '2027-01-15', '12 months from the certificate\'s date');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      win.hideAllAppViews();
+      await win.DB.deleteJob(certJob.id);
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  // v207 review (group C): the next visit date counts from the report's own
+  // date. Changing that date left the worked-out next date behind, and the
+  // "Worked out from the interval" line vanished, so it looked typed.
+  test('Monitoring (v207 review, group C): changing the report\'s date moves a worked-out next visit date, never a typed one', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Date Move Job', address: '6 Date Move St', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    await win.DB.updateJob(job.id, { inspectionDate: '2026-01-15' });
+    const changeDate = async (iso) => {
+      openReportSection(doc, 'Client & Property');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('[data-field-row="inspectionDate"] input'), 'the report date is up');
+      setTextInput(win, doc.querySelector('[data-field-row="inspectionDate"] input'), iso);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+    };
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the monitoring report is open');
+      // It opens with the next visit worked out as 15 Apr (3 months from 15 Jan).
+      await changeDate('2026-02-01');
+      let report = await win.DB.getReport(job.id);
+      assertEqual(report.sections.recommendations.nextServiceDue, '2026-05-01', 'the next visit moves with the report date');
+      const logged = report.auditLog.find((e) => e.event === 'field-changed' && e.fieldId === 'nextServiceDue');
+      assert(logged && logged.from === '2026-04-15' && logged.to === '2026-05-01', 'and the move is in the audit trail');
+      openReportSection(doc, 'Recommendations & Next Visit');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('[data-field-row="nextServiceDue"] input'), 'the next visit row is up');
+      assert(/Worked out from the interval/.test(doc.querySelector('[data-field-row="nextServiceDue"]').textContent), 'it still says it was worked out');
+      setTextInput(win, doc.querySelector('[data-field-row="nextServiceDue"] input'), '2026-06-10');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      await changeDate('2026-02-10');
+      report = await win.DB.getReport(job.id);
+      assertEqual(report.sections.recommendations.nextServiceDue, '2026-06-10', 'a date somebody typed stays where they put it');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Property and finding choices (v207, Formitize comparison): the ones Tal could pick in Formitize, with the old answers kept', () => {
+    const win = frame.contentWindow;
+    const field = (s, id) => win.REPORT_SCHEMA.find((x) => x.id === s).fields.find((f) => f.id === id);
+    const has = (s, id, values) => { for (const v of values) assert((field(s, id).options || field(s, id).quickPicks).includes(v), `${id}: "${v}"`); };
+    has('property', 'floorType', ['Infill Concrete Slab', 'Timber Floor', 'Concrete Slab', 'Suspended Concrete', 'Mixed Timber/Concrete']);
+    has('property', 'structureHeight', ['Split Level', 'Single Storey', 'Double Storey', 'Triple Storey or more']);
+    has('property', 'structureType', ['Villa', 'Flat', 'Detached house', 'Unit/Apartment']);
+    has('property', 'topography', ['Falls to the North East', 'Falls to the South East', 'Falls to the South West', 'Falls to the North West',
+      'Falls to the North', 'Falls to the South', 'Falls to the East', 'Falls to the West', 'Relatively Flat']);
+    has('clientDetails', 'weather', ['Prolonged dry period', 'Prolonged wet period', 'Fine']);
+    has('findings', 'termiteSpecies', ['Microcerotermes', 'Mastotermes', 'Porotermes', 'Coptotermes', 'Not determinable']);
+    assertEqual(field('property', 'floorType').default, 'Concrete Slab', 'the description defaults are unchanged');
+  });
+
   test('Recurring: rebooking carries the client across and clears the old due date', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
@@ -2558,6 +2983,10 @@
     await wait(250);
 
     assert(!doc.getElementById('due-callout').classList.contains('hidden'), 'due callout should show');
+    // v207 review (group C): monitoring jobs come back too, so the button
+    // books the next visit, whatever kind of visit it is.
+    assertEqual(doc.getElementById('rebook-job-btn').textContent, '📅 Book the next visit');
+    assert(/^Re-inspection overdue/.test(doc.getElementById('due-callout-title').textContent), 'an inspection client is due a re-inspection');
     doc.getElementById('rebook-job-btn').click();
     // v164: it asks for the day and time first, suggesting tomorrow 9am.
     await waitFor(() => doc.querySelector('.booking-edit [data-action="booking-edit-save"]'), 'asks when to book the next visit');
@@ -2576,6 +3005,23 @@
     doc.querySelector('.status-filter-chip[data-status="all"]').click();
     await wait(100);
     assert(next.scheduledAt > Date.now(), 'an overdue rebook lands tomorrow, never in the past (v162)');
+  });
+
+  test('Recurring (v207 review, group C): a monitoring client that is due is offered the next visit, not a re-inspection', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Monitoring Callout', address: '5 Callout St', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    await win.DB.updateJob(job.id, { status: 'completed', nextDueAt: Date.now() - 86400000 * 3 });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => !doc.getElementById('due-callout').classList.contains('hidden'), 'the due callout shows');
+      const title = doc.getElementById('due-callout-title').textContent;
+      assert(/^Next visit overdue/.test(title), `it says the next visit is due: ${title}`);
+      assertEqual(doc.getElementById('rebook-job-btn').textContent, '📅 Book the next visit');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
   });
 
   test('Follow-ups: who is due, who is overdue, and who is already in hand (v162)', () => {
@@ -4066,6 +4512,13 @@
     li.click();
   }
 
+  // The section editor is on screen. An earlier test's editor stays in the
+  // page while hidden, buttons and all, until the next section opens.
+  function sectionEditorUp(doc) {
+    const view = doc.getElementById('view-report-section');
+    return !!view && !view.classList.contains('hidden');
+  }
+
   function setTextInput(win, input, value) {
     const proto = input.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
@@ -4334,6 +4787,8 @@
 
   const SAFE_SAFETY = {
     risksPresent: ['People / children'],
+    // v207: with a risk ticked, what was done about it is required.
+    riskActions: ['Informed people/children to vacate the area'],
     ppeUsed: ['Gloves'],
     safeToCommence: 'Yes',
     reEntryPeriod: '2 hours',
@@ -4420,6 +4875,10 @@
     assert(Array.isArray(window.PEST_PRODUCTS) && window.PEST_PRODUCTS.length > 30, 'the product library is loaded');
     for (const product of window.PEST_PRODUCTS) {
       assert(product.name && product.name.length > 2, 'product has a name');
+      // v207 (group C): a few of Tal's termite products are listed with the
+      // active left blank until it is confirmed from the label, rather than
+      // guessed. They say so (`labelUnchecked`), and the report asks for it.
+      if (product.labelUnchecked) { assertEqual(product.active, '', `${product.name}: blank, not a guess`); continue; }
       assert(product.active && /\d/.test(product.active), `${product.name} has a concentration in its active constituent`);
       assert(product.form, `${product.name} declares a formulation`);
     }
@@ -4428,10 +4887,106 @@
     assertEqual(window.PestProducts.isReadyToUse('Temprid 75'), false, 'a concentrate is not');
   });
 
+  test('Products (v207, group C): Tal\'s termite products are on the list, with their actives where they are known', () => {
+    const P = window.PestProducts;
+    const names = window.PEST_PRODUCTS.map((p) => p.name);
+    for (const name of ['Requiem Termite Bait', 'Trelona Termite Bait', 'Altriset', 'Premise 200 SC', 'Fipforce Dust',
+      'Magnathor Dust', 'Prothor', 'Termidor SC', 'Biflex Ultra Low']) {
+      assert(names.includes(name), `${name} is on the list`);
+    }
+    assertEqual(P.activeFor('Requiem Termite Bait'), 'Chlorfluazuron 1.0 g/kg');
+    assertEqual(P.activeFor('Trelona Termite Bait'), 'Novaluron 5 g/kg');
+    assertEqual(P.activeFor('Altriset'), 'Chlorantraniliprole 200 g/L');
+    assertEqual(P.activeFor('Premise 200 SC'), 'Imidacloprid 200 g/L');
+    assertEqual(P.activeFor('Termidor SC'), 'Fipronil 100 g/L');
+    assertEqual(P.activeFor('Fipforce Dust'), '', 'not confirmed: left blank, not guessed');
+    assertEqual(P.productLabel(window.PEST_PRODUCTS.find((p) => p.name === 'Fipforce Dust')), 'Fipforce Dust', 'and the list shows no empty brackets');
+    assertEqual(P.isReadyToUse('Requiem Termite Bait'), true, 'a bait gives an amount');
+    assertEqual(P.needsConcentrate('Altriset'), true, 'a concentrate gives its concentrate figure');
+    assertEqual(P.needsConcentrate('Prothor'), false, 'one whose formulation is not known is not made to');
+    const sorted = names.slice().sort((a, b) => a.localeCompare(b));
+    assertEqual(names.join('|'), sorted.join('|'), 'the list stays in alphabetical order');
+  });
+
+  test('Products (v207, group C): "Other product" lets the name and active be typed, and asks for an amount, not a concentrate', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    const chemicals = win.PEST_TREATMENT_SCHEMA.find((s) => s.id === 'chemicals');
+    const typed = U.sectionValidationErrors(chemicals, {
+      products: [{ id: 'p1', otherProduct: true, productName: 'Some New Gel', activeConstituent: 'Something 1 g/kg', areaApplied: ['Internal'], totalMixApplied: '20 g' }],
+    }).filter((e) => e.fieldId === 'products');
+    assertEqual(typed.length, 0, `a typed-in product with an amount is complete: ${typed.map((e) => e.message).join(' ')}`);
+    const noAmount = U.sectionValidationErrors(chemicals, {
+      products: [{ id: 'p1', otherProduct: true, productName: 'Some New Gel', areaApplied: ['Internal'] }],
+    });
+    assert(noAmount.some((e) => /amount applied is blank/.test(e.message)), 'it still needs the amount applied');
+
+    const job = await win.DB.addJob({ name: 'Other Product Job', jobType: 'pest_treatment' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Chemicals / Products Used');
+      await waitFor(() => sectionEditorUp(doc) && Array.from(doc.querySelectorAll('button')).some((b) => b.textContent === '+ Add Product'), 'the products screen is up');
+      Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === '+ Add Product').click();
+      await waitFor(() => doc.querySelector('.product-card select'), 'a product row');
+      const select = doc.querySelector('.product-card select');
+      const other = Array.from(select.options).find((o) => /Other product/.test(o.textContent));
+      assert(other, 'the picker offers "Other product"');
+      assert(Array.from(select.options).some((o) => o.value === 'Requiem Termite Bait'), 'and the termite products');
+      select.value = other.value;
+      select.dispatchEvent(new win.Event('change', { bubbles: true }));
+      const field = (label) => Array.from(doc.querySelectorAll('.product-card .product-card-field'))
+        .find((r) => r.querySelector('label') && r.querySelector('label').textContent === label);
+      await waitFor(() => field('Product name *'), 'a box for the product name');
+      setTextInput(win, field('Product name *').querySelector('input'), 'Some New Gel');
+      setTextInput(win, field('Active constituent').querySelector('input'), 'Something 1 g/kg');
+      assert(field('Amount applied *') && field('Concentrate used (if diluted)'), 'an amount, and the concentrate only if it was diluted');
+      setTextInput(win, field('Amount applied *').querySelector('input'), '20 g');
+      Array.from(doc.querySelectorAll('.product-area-chip')).find((b) => b.textContent === 'Internal').click();
+      await waitFor(() => doc.querySelector('.product-card select').value === other.value, 'still the typed-in product after a redraw');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      const [row] = (await win.DB.getReport(job.id)).sections.chemicals.products;
+      assertEqual(row.productName, 'Some New Gel', 'the typed name is the product');
+      assertEqual(row.activeConstituent, 'Something 1 g/kg', 'with the typed active');
+      assertEqual(row.totalMixApplied, '20 g');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
   test('Validation: a clean report reports nothing outstanding', () => {
     const U = window.ReportSchemaUtils;
     const errors = U.sectionValidationErrors(pestSection('safety'), SAFE_SAFETY);
     assertEqual(errors.length, 0, 'a properly filled safety section is clean');
+  });
+
+  // v207 (Formitize comparison): the guided steps asked what was present and
+  // never what was done about it, so most guided reports went out with no
+  // action. Formitize always had the question on the page.
+  test('Validation (v207): what was done about a risk is needed, unless nothing of concern was there', () => {
+    const U = window.ReportSchemaUtils;
+    const safety = pestSection('safety');
+    const missing = (vals) => U.sectionValidationErrors(safety, vals).filter((e) => e.fieldId === 'riskActions');
+    assertEqual(missing({ ...SAFE_SAFETY, risksPresent: ['Dog(s)'], riskActions: [] }).length, 1, 'a dog with nothing done about it is not finished');
+    assert(/What did you do about it/.test(missing({ ...SAFE_SAFETY, risksPresent: ['Dog(s)'], riskActions: [] })[0].message), 'and the message names the question');
+    assertEqual(missing({ ...SAFE_SAFETY, risksPresent: ['Nothing of concern'], riskActions: [] }).length, 0, 'nothing of concern needs no action');
+    assertEqual(missing({ ...SAFE_SAFETY, risksPresent: ['Nothing of concern', 'Pool'], riskActions: [] }).length, 1, 'but nothing of concern and a pool does');
+    assertEqual(missing({ ...SAFE_SAFETY, risksPresent: [], riskActions: [] }).length, 0, 'nothing ticked yet asks for the risks first, not the actions');
+    assertEqual(missing({ ...SAFE_SAFETY, risksPresent: ['Pool'], riskActions: ['Kept product clear of the pool and stormwater'] }).length, 0, 'one action is enough');
+
+    // In the Finish step the two are one screen, and one question.
+    const F = frame.contentWindow.FinishStep;
+    assertEqual(F.ownerOf(safety, 'riskActions').id, 'risksPresent', 'the actions are asked with the risks');
+    assertEqual(F.screenFields(safety, 'risksPresent').map((f) => f.id).join(), 'risksPresent,riskActions', 'on the same screen');
+    const sections = { safety: { ...SAFE_SAFETY, risksPresent: ['Dog(s)'], riskActions: [] } };
+    const qs = F.questions(window.PEST_TREATMENT_SCHEMA, { sections }).filter((q) => q.sectionId === 'safety');
+    assertEqual(qs.map((q) => q.key).join(), 'safety.risksPresent', 'a risk with no action keeps the question open');
+    assertEqual(qs[0].missing.map((m) => m.fieldId).join(), 'riskActions', 'for the action');
+    sections.safety.risksPresent = ['Nothing of concern'];
+    assert(!F.questions(window.PEST_TREATMENT_SCHEMA, { sections }).some((q) => q.sectionId === 'safety'), 'and "Nothing of concern" closes it with no action');
   });
 
   // ---------- Document types ----------
@@ -4682,6 +5237,10 @@
         assert(f, `${item.id}: ${r.set.join('.')} is a field of the report`);
         const options = f.type === 'yesno' ? ['Yes', 'No'] : f.options;
         assert(options.includes(r.ok) && options.includes(r.issue), `${item.id}: OK and Issue are answers that field offers`);
+        // v207: so is what N/A writes ("No weep holes").
+        if (r.notHere) assert(options.includes(r.notHere), `${item.id}: "${r.notHere}" is an answer that field offers`);
+        // v207 review: and what a slab writes ("Not applicable").
+        if (r.noSubfloor) assert(options.includes(r.noSubfloor), `${item.id}: "${r.noSubfloor}" is an answer that field offers`);
         if (r.details) assert(field(r.set[0], r.details), `${item.id}: its details box exists`);
         if (r.photos) assert(field(r.set[0], r.photos).type === 'photos', `${item.id}: its photo field exists`);
         if (r.present) assert(field(r.present[0], r.present[1]), `${item.id}: its "is there one" question exists`);
@@ -4758,6 +5317,114 @@
     assertEqual(t('inWetWalls', { r: 'issue' }), 'moisturePhotos', 'a high moisture reading to its own photos');
   });
 
+  test('Walk roll-up (v207, Formitize comparison): a spot that may not be here says nothing until ticked, and N/A on weep holes or the slab edge is an answer', () => {
+    const win = frame.contentWindow;
+    const R = win.WalkRollup;
+    const C = win.PhotoChecklists;
+    const items = C.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const byId = (id) => items.find((i) => i.id === id);
+    const outside = items.filter((i) => i.area === 'outside' && !i.hidden).map((i) => i.id);
+    const run = (state, sections) => R.compute({ items, activeIds: outside, state, sections: sections || {}, defaults: {}, wrote: {} });
+    const to = (out, f) => { const c = out.changes.find((x) => x.fieldId === f); return c ? c.to : undefined; };
+    const changed = (out, f) => out.changes.some((x) => x.fieldId === f);
+
+    for (const id of ['waterTank', 'baitStations', 'sheds', 'hotWater', 'airCon']) assert(C.maybeAbsent(byId(id), {}), `${id} may not be at a property`);
+    assert(!C.maybeAbsent(byId('slabEdge'), {}) && C.maybeAbsent(byId('slabEdge'), { subfloor: 'yes' }), 'the slab edge only once the house is found to have a subfloor');
+    assert(!C.maybeAbsent(byId('subfloorVents'), {}) && C.maybeAbsent(byId('subfloorVents'), { subfloor: 'no' }), 'subfloor vents only once it is a slab');
+    assert(!C.maybeAbsent(byId('outsideTaps'), {}) && !C.maybeAbsent(byId('weepHoles'), {}), 'the rest are at every house');
+
+    // What "Rest are OK" now does: every outside spot OK except those (and the meter box).
+    const swept = {};
+    for (const id of outside) if (id !== 'meterBox' && !C.maybeAbsent(byId(id), {})) swept[id] = { r: 'ok', at: 1, swept: true };
+    let out = run({ results: swept, skipped: [], answers: {} });
+    assert(!changed(out, 'waterTankPresent') && !changed(out, 'tankDrainageWorkNeeded'), 'no tank ticked: nothing about a tank is written');
+    assertEqual(to(out, 'waterLeaksFound'), 'No', 'the leak question is still answered from the spots that were ticked');
+    out = run({ results: { ...swept, waterTank: { r: 'ok', at: 2 } }, skipped: [], answers: {} });
+    assertEqual(to(out, 'waterTankPresent'), 'Yes', 'a tank ticked OK on purpose still says there is one');
+    assertEqual(to(out, 'tankDrainageWorkNeeded'), 'No', 'and that its overflow needs no work');
+
+    // N/A is an answer for these two.
+    const noWeep = { ...swept };
+    delete noWeep.weepHoles;
+    out = run({ results: noWeep, skipped: ['weepHoles'], answers: {} });
+    assertEqual(to(out, 'weepHolesClear'), 'No weep holes', 'N/A on weep holes says there are none');
+    const noSlab = { ...swept };
+    delete noSlab.slabEdge;
+    out = run({ results: noSlab, skipped: ['slabEdge'], answers: {} });
+    assertEqual(to(out, 'slabEdgeComplies'), 'Not applicable - no slab', 'N/A on the slab edge says there is no slab');
+
+    // A subfloor on a timber floor: the sweep's OK on the slab edge is no answer.
+    out = run({ results: swept, skipped: [], answers: { subfloor: 'yes' } }, { property: { floorType: 'Timber Floor' } });
+    assertEqual(to(out, 'slabEdgeComplies'), 'Not applicable - no slab', 'a timber floor over a subfloor has no slab edge to report on');
+    // v207 review: a subfloor and a slab extension. The sweep's OK on the
+    // slab edge still counts, as it did in v206.
+    out = run({ results: swept, skipped: [], answers: { subfloor: 'yes' } }, { property: { floorType: 'Mixed Timber/Concrete' } });
+    assertEqual(to(out, 'slabEdgeComplies'), 'Yes', 'a mixed floor keeps the slab edge the sweep ticked');
+    out = run({ results: { ...swept, slabEdge: { r: 'ok', at: 2 } }, skipped: [], answers: { subfloor: 'yes' } }, { property: { floorType: 'Timber Floor' } });
+    assertEqual(to(out, 'slabEdgeComplies'), 'Yes', 'a slab edge ticked OK on purpose still counts');
+    assert(!C.sweptAway(byId('slabEdge'), swept.slabEdge, { subfloor: 'yes' }), 'the walk alone (no floor type) never drops the slab edge');
+    assert(C.sweptAway(byId('slabEdge'), swept.slabEdge, { subfloor: 'yes' }, { floorType: 'Timber Floor' }), 'the report\'s timber floor does');
+    // A slab: the sweep's OK on subfloor vents is no answer, and the three
+    // subfloor answers are not applicable (v207 review: written by the roll-up).
+    out = run({ results: swept, skipped: [], answers: { subfloor: 'no' } });
+    assertEqual(to(out, 'ventilation'), 'Not applicable', 'vents the sweep ticked on a slab: ventilation is not applicable');
+    assertEqual(to(out, 'subfloorDrainage'), 'Not applicable', 'and subfloor drainage');
+    assertEqual(to(out, 'antCappingCondition'), 'Not applicable', 'and ant capping');
+  });
+
+  // v207 review: the slab's "Not applicable" and the defaults taken away in
+  // v207, against answers the technician gave.
+  test('Walk roll-up (v207 review): a slab never overwrites a chosen answer, an Issue on the vents still counts, and an old report\'s untouched default can still be replaced', () => {
+    const win = frame.contentWindow;
+    const R = win.WalkRollup;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const outside = items.filter((i) => i.area === 'outside' && !i.hidden).map((i) => i.id);
+    const subfloor = items.filter((i) => i.area === 'subfloor' && !i.hidden).map((i) => i.id);
+    const run = (activeIds, state, sections, wrote, formerDefaults) => R.compute({ items, activeIds, state, sections: sections || {}, defaults: {}, wrote: wrote || {}, formerDefaults });
+    const to = (out, f) => { const c = out.changes.find((x) => x.fieldId === f); return c ? c.to : undefined; };
+    const changed = (out, f) => out.changes.some((x) => x.fieldId === f);
+    const slab = { results: {}, skipped: [], answers: { subfloor: 'no' } };
+
+    // A damp bathroom: ventilation "Inadequate", chosen in the report.
+    let out = run(outside, slab, { conducive: { ventilation: 'Inadequate' } });
+    assert(!changed(out, 'ventilation'), 'a slab does not overwrite a ventilation answer the technician chose');
+    assertEqual(to(out, 'antCappingCondition'), 'Not applicable', 'the blank ones are still not applicable');
+
+    // An Issue tapped on the vents, before or after the slab answer.
+    out = run(outside, { ...slab, results: { subfloorVents: { r: 'issue', at: 1, note: 'Vents buried by the garden bed' } } });
+    assertEqual(to(out, 'ventilation'), 'Inadequate', 'an Issue tapped on the vents says inadequate, slab or not');
+    const naWrote = run(outside, slab).wrote;
+    out = run(outside, { ...slab, results: { subfloorVents: { r: 'issue', at: 2 } } },
+      { conducive: { ventilation: 'Not applicable', subfloorDrainage: 'Not applicable', antCappingCondition: 'Not applicable' } }, naWrote);
+    assertEqual(to(out, 'ventilation'), 'Inadequate', 'and replaces the walk\'s own "Not applicable"');
+
+    // A subfloor after all: only the walk's own N/A is taken back.
+    out = run([...outside, ...subfloor], { results: {}, skipped: [], answers: { subfloor: 'yes' } },
+      { conducive: { ventilation: 'Not applicable', subfloorDrainage: 'Not applicable', antCappingCondition: 'Not applicable' } },
+      { 'conducive.ventilation': 'Not applicable', 'conducive.antCappingCondition': 'Not applicable' });
+    assert(changed(out, 'ventilation') && to(out, 'ventilation') === undefined, 'the walk\'s N/A on ventilation goes back to blank');
+    assert(changed(out, 'antCappingCondition') && to(out, 'antCappingCondition') === undefined, 'and on ant capping');
+    assert(!changed(out, 'subfloorDrainage'), 'a "Not applicable" the technician chose stays');
+
+    // A report started before v207 still holds the old defaults.
+    const old = { 'conducive.siteDrainage': 'Adequate', 'conducive.weepHolesClear': 'Yes', 'conducive.ventilation': 'Adequate',
+      'conducive.subfloorDrainage': 'Adequate', 'conducive.antCappingCondition': 'Adequate' };
+    const oldValues = { conducive: { siteDrainage: 'Adequate', weepHolesClear: 'Yes', ventilation: 'Adequate', subfloorDrainage: 'Adequate', antCappingCondition: 'Adequate' } };
+    const issues = { results: { weepHoles: { r: 'issue', at: 1, note: 'Buried by paving' }, siteDrainage: { r: 'issue', at: 1 } }, skipped: [], answers: { subfloor: 'no' } };
+    out = run(outside, issues, oldValues, {}, old);
+    assertEqual(to(out, 'weepHolesClear'), 'No', 'an old untouched "Yes" on weep holes becomes the Issue\'s "No"');
+    assertEqual(to(out, 'weepHoleDetails'), 'Weep Holes: Buried by paving', 'with the note shown under it');
+    assertEqual(to(out, 'siteDrainage'), 'Inadequate', 'an old untouched "Adequate" becomes "Inadequate"');
+    assertEqual(to(out, 'ventilation'), 'Not applicable', 'and on a slab the old "Adequate" ventilation is not applicable');
+    out = run(outside, issues, oldValues, {}, {});
+    assert(!changed(out, 'weepHolesClear') && !changed(out, 'siteDrainage'), 'on a report started since v207 the same "Yes" and "Adequate" were chosen, and stay');
+    // Released, a former default is never put back.
+    const wroteIssue = run(outside, issues, oldValues, {}, old).wrote;
+    out = run(outside, { results: {}, skipped: [], answers: { subfloor: 'no' } },
+      { conducive: { siteDrainage: 'Inadequate' } }, wroteIssue, old);
+    assert(changed(out, 'siteDrainage') && to(out, 'siteDrainage') === undefined, 'taking the Issue back leaves it blank, not "Adequate"');
+  });
+
   test('Walk roll-up: ticks on the walk fill the report, logged; "none found" is recorded only when the technician confirms it', async () => {
     const win = frame.contentWindow;
     const job = await win.DB.addJob({ name: 'Rollup Job', jobType: 'termite' });
@@ -4831,7 +5498,10 @@
       row('waterTank').querySelector('[data-result="nothere"]').click();
       assert(saved.skipped.includes('waterTank'), 'N/A marks an item as not at this property');
       box.querySelector('[data-action="all-ok"]').click();
-      assertEqual(saved.results.hotWater.r, 'ok', 'Rest are OK ticks what is left');
+      // v207 (Formitize comparison): the hot water unit is one that may not be
+      // there, so the sweep leaves it; a tap still answers.
+      assertEqual(saved.results.outsideTaps.r, 'ok', 'Rest are OK ticks what is left');
+      assert(!saved.results.hotWater, 'except a spot that may not be at this property');
       assertEqual(saved.results.trees.r, 'issue', 'without touching the issues');
       assert(!saved.results.waterTank, 'or what is not here');
       assert(!saved.results.meterBox, 'and never answers the durable notice, which is answered on purpose');
@@ -4843,6 +5513,86 @@
       walk.destroy();
       box.remove();
       try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+    }
+  });
+
+  test('Photo walk (v207, Formitize comparison): "Rest are OK" leaves a tank, stations, sheds, hot water and air con blank, and blank is never reported as checked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const box = doc.createElement('div');
+    doc.body.appendChild(box);
+    const jobId = 'maybe-absent-' + Date.now();
+    let saved = null;
+    const walk = win.PhotoWalk.mount({
+      container: box, jobId, items, done: () => new Set(), setZone: () => {},
+      saveNotes: async () => true, saveAnswer: async () => true, saveResults: (st) => { saved = st; },
+    });
+    const row = (id) => box.querySelector(`.walk-check[data-item="${id}"]`);
+    const next = () => Array.from(box.querySelectorAll('button')).find((b) => /^Next/.test(b.textContent));
+    const MAYBE = ['hotWater', 'airCon', 'waterTank', 'sheds', 'baitStations'];
+    const job = await win.DB.addJob({ name: 'Maybe Absent Job', jobType: 'termite' });
+    const tjob = { id: job.id, jobType: 'termite' };
+    try {
+      walk.start();
+      for (const id of MAYBE) assert(row(id).dataset.maybe === '1' && /Tick only if it is here/.test(row(id).textContent), `${id}: the row says to tick it only if it is here`);
+      box.querySelector('[data-action="all-ok"]').click();
+      for (const id of MAYBE) assert(!saved.results[id] && !saved.skipped.includes(id), `${id}: left blank by the sweep`);
+      assertEqual(saved.results.outsideTaps.r, 'ok', 'the spots every house has are ticked');
+      assert(saved.results.outsideTaps.swept, 'and kept as the sweep\'s, not a tap');
+      assert(/Left blank: .*Water Tank.*Tick any that are here\./.test(box.querySelector('.walk-undo').textContent), 'the screen says what it left blank');
+      row('meterBox').querySelector('[data-result="issue"]').click(); // "No notice"
+      assert(!next().disabled, 'the blank ones do not hold the walk up');
+
+      // Into the report: no tank, and none listed as checked.
+      await win.ReportUI.recordWalkState(job.id, saved);
+      let report = await win.DB.getReport(job.id);
+      assert(report.sections.conducive.waterTankPresent !== 'Yes', 'no tank ticked: the report does not say a tank was located');
+      let html = win.ReportPrint.buildWalkHtml(tjob, report);
+      assert(html.includes('Outside Taps'), 'What we inspected lists the spots that were checked');
+      for (const label of ['Water Tank', 'Bait / Monitoring Stations', 'Hot Water System', 'Air Con Unit', 'Sheds &amp; Detached Garage']) {
+        assert(!html.includes(label), `and leaves out one left blank: ${label}`);
+      }
+
+      // Ticked OK on purpose, it counts as before.
+      row('waterTank').querySelector('[data-result="ok"]').click();
+      assertEqual(saved.results.waterTank.r, 'ok', 'the tank is ticked');
+      assert(!saved.results.waterTank.swept, 'by a tap');
+      await win.ReportUI.recordWalkState(job.id, saved);
+      report = await win.DB.getReport(job.id);
+      assertEqual(report.sections.conducive.waterTankPresent, 'Yes', 'a tank ticked OK is a tank located');
+      html = win.ReportPrint.buildWalkHtml(tjob, report);
+      assert(html.includes('Water Tank') && html.includes('No leak or overflow against the building was seen.'), 'and it is listed with what was seen');
+
+      // A slab after all: the vents the sweep ticked are taken back; what was tapped stays.
+      // v207 review: so does the slab edge's swept OK. Only the report's
+      // floor type can say there is no slab (a house with a subfloor can
+      // have a slab extension), so the walk itself never drops it.
+      assertEqual(saved.results.subfloorVents.r, 'ok', 'the sweep ticked the vents before the subfloor question');
+      assertEqual(saved.results.slabEdge.r, 'ok', 'and the slab edge');
+      Array.from(box.querySelectorAll('.walk-area')).find((b) => /Subfloor/.test(b.textContent)).click();
+      box.querySelector('[data-answer="no"]').click();
+      await waitFor(() => saved.answers.subfloor === 'no', 'the subfloor answer is saved');
+      assert(!saved.results.subfloorVents, 'a slab has no subfloor vents: the swept OK is gone');
+      assertEqual(saved.results.slabEdge.r, 'ok', 'the slab edge keeps its OK');
+      assertEqual(saved.results.outsideTaps.r, 'ok', 'the other swept answers stay');
+      assertEqual(saved.results.waterTank.r, 'ok', 'and so does the tank, which was tapped');
+      assert(!win.PhotoWalk.outstanding(items, saved, new Set()).some((t) => t.area === 'outside'), 'and the outside is still finished');
+
+      // In the report: the swept slab edge prints on a mixed floor, and not
+      // on a timber floor, which has no slab edge.
+      const sweptEdge = { ...saved, answers: { subfloor: 'yes', roof: 'yes' } };
+      await win.ReportUI.recordWalkState(job.id, sweptEdge);
+      report = await win.DB.getReport(job.id);
+      report.sections.property = { ...(report.sections.property || {}), floorType: 'Mixed Timber/Concrete' };
+      assert(win.ReportPrint.buildWalkHtml(tjob, report).includes('Slab Edge'), 'a mixed floor: the slab edge is listed as checked');
+      report.sections.property.floorType = 'Timber Floor';
+      assert(!win.ReportPrint.buildWalkHtml(tjob, report).includes('Slab Edge'), 'a timber floor: the sweep\'s OK on it is not listed');
+    } finally {
+      walk.destroy();
+      box.remove();
+      try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+      await win.DB.deleteJob(job.id);
     }
   });
 
@@ -5176,11 +5926,16 @@
     let s = await get();
     assertEqual(s.property.floorType, 'Concrete Slab', 'a slab sets the floor type');
     assertEqual(s.conducive.subfloorDrainage, 'Not applicable', 'and subfloor drainage is not applicable');
+    // v207 (Formitize comparison): so are ventilation and ant capping, which
+    // used to keep the form's "Adequate" on a slab.
+    assertEqual(s.conducive.ventilation, 'Not applicable', 'and ventilation');
+    assertEqual(s.conducive.antCappingCondition, 'Not applicable', 'and ant capping');
 
     await win.ReportUI.recordAccessAnswer(job.id, 'subfloor', 'yes');
     s = await get();
     assertEqual(s.property.floorType, 'Timber Floor', 'a subfloor changes a slab to a timber floor');
     assert(!('subfloorDrainage' in s.conducive), 'and drainage goes back to its default, not a guess');
+    assert(!('ventilation' in s.conducive) && !('antCappingCondition' in s.conducive), 'and so do ventilation and ant capping (v207)');
 
     const report = await win.DB.getReport(job.id);
     report.sections.property.floorType = 'Suspended Concrete';
@@ -5225,6 +5980,130 @@
     r2.finalizedAt = Date.now();
     await win.DB.saveReport(r2);
     assertEqual(await win.ReportUI.recordAccessAnswer(job2.id, 'roof', 'blocked'), false, 'a finalized report is not changed');
+  });
+
+  test('Findings start blank (v207, Formitize comparison): no default drainage, ventilation, ant capping or weep holes, and the walk still answers them on a clean slab house', async () => {
+    const win = frame.contentWindow;
+    const conducive = win.REPORT_SCHEMA.find((s) => s.id === 'conducive');
+    const f = (id) => conducive.fields.find((x) => x.id === id);
+    const defaults = win.ReportSchemaUtils.defaultValuesForSection(conducive);
+    for (const id of ['siteDrainage', 'subfloorDrainage', 'ventilation', 'antCappingCondition', 'weepHolesClear']) {
+      assertEqual(f(id).default, undefined, `${id}: no answer before anyone has looked`);
+      assert(!(id in defaults), `${id}: a new report starts it blank`);
+      assert(!f(id).required, `${id}: not required, so the Finish step asks nothing new`);
+    }
+    for (const v of ['Yes', 'No', 'No weep holes']) assert(f('weepHolesClear').options.includes(v), `weep holes: "${v}" is an answer`);
+    for (const v of ['Yes', 'No', 'Not applicable - no slab']) assert(f('slabEdgeComplies').options.includes(v), `slab edge: "${v}" is an answer`);
+    for (const id of ['subfloorDrainage', 'ventilation', 'antCappingCondition']) assert(f(id).options.includes('Not applicable'), `${id}: can be not applicable`);
+
+    // A clean slab house walked in the usual order: outside swept first, then "No, it's a slab".
+    const job = await win.DB.addJob({ name: 'Clean Slab Job', jobType: 'termite' });
+    try {
+      const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+      const results = {};
+      for (const i of items) {
+        if (i.area === 'outside' && !i.hidden && i.id !== 'meterBox' && !win.PhotoChecklists.maybeAbsent(i, {})) results[i.id] = { r: 'ok', at: 1, swept: true };
+      }
+      await win.ReportUI.recordAccessAnswer(job.id, 'subfloor', 'no');
+      await win.ReportUI.recordWalkState(job.id, { results, skipped: [], answers: { subfloor: 'no', roof: 'yes' } });
+      const c = (await win.DB.getReport(job.id)).sections.conducive;
+      assertEqual(c.siteDrainage, 'Adequate', 'site drainage from the ground levels tick');
+      assertEqual(c.weepHolesClear, 'Yes', 'weep holes from their tick');
+      assertEqual(c.slabEdgeComplies, 'Yes', 'the slab edge from its tick');
+      assertEqual(c.subfloorDrainage, 'Not applicable', 'subfloor drainage: not applicable on a slab');
+      assertEqual(c.ventilation, 'Not applicable', 'ventilation: not applicable, though the sweep ticked the vents before the slab answer');
+      assertEqual(c.antCappingCondition, 'Not applicable', 'ant capping: not applicable');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  // v207 review: the slab's "Not applicable" is now written by the walk's
+  // roll-up, so it never overwrites a chosen answer; and a report started
+  // before v207 still holds the old defaults, which the walk must still be
+  // able to turn into a finding.
+  test('Findings start blank (v207 review): in the order the phone saves a walk, and on a report started before v207', async () => {
+    const win = frame.contentWindow;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const results = {};
+    for (const i of items) {
+      if (i.area === 'outside' && !i.hidden && i.id !== 'meterBox' && !win.PhotoChecklists.maybeAbsent(i, {})) results[i.id] = { r: 'ok', at: 1, swept: true };
+    }
+    const conducive = async (id) => (await win.DB.getReport(id)).sections.conducive || {};
+    const made = [];
+    const newJob = async (name) => { const j = await win.DB.addJob({ name, jobType: 'termite' }); made.push(j.id); return j; };
+    try {
+      // The outside is saved first, then the slab answer, then the walk with
+      // the vents' swept OK taken back.
+      const job = await newJob('Slab In Order Job');
+      await win.ReportUI.recordWalkState(job.id, { results, skipped: [], answers: {} });
+      let c = await conducive(job.id);
+      assertEqual(c.siteDrainage, 'Adequate', 'the swept outside is in the report');
+      assert(!c.ventilation, 'ventilation waits for the subfloor answer');
+      await win.ReportUI.recordAccessAnswer(job.id, 'subfloor', 'no');
+      c = await conducive(job.id);
+      assertEqual(c.ventilation, 'Not applicable', 'the slab answer makes it not applicable straight away');
+      assertEqual(c.subfloorDrainage, 'Not applicable', 'and subfloor drainage');
+      assertEqual(c.antCappingCondition, 'Not applicable', 'and ant capping');
+      const dropped = { ...results };
+      delete dropped.subfloorVents;
+      await win.ReportUI.recordWalkState(job.id, { results: dropped, skipped: [], answers: { subfloor: 'no', roof: 'yes' } });
+      assertEqual((await conducive(job.id)).ventilation, 'Not applicable', 'and the walk saved after it keeps it so');
+      // Vents buried after all: an Issue tapped on them still counts.
+      await win.ReportUI.recordWalkState(job.id, { results: { ...dropped, subfloorVents: { r: 'issue', at: 2, note: 'Vents buried by paving' } }, skipped: [], answers: { subfloor: 'no', roof: 'yes' } });
+      c = await conducive(job.id);
+      assertEqual(c.ventilation, 'Inadequate', 'an Issue on the vents replaces the walk\'s own "Not applicable"');
+      // A subfloor after all: only the walk's N/A goes back to blank.
+      await win.ReportUI.recordAccessAnswer(job.id, 'subfloor', 'yes');
+      c = await conducive(job.id);
+      assert(!('subfloorDrainage' in c) && !('antCappingCondition' in c), 'its "Not applicable" on drainage and ant capping goes back to blank');
+      assertEqual(c.ventilation, 'Inadequate', 'and the vents\' Issue stays');
+
+      // A ventilation answer chosen in the report is kept by a slab answer.
+      const chosen = await newJob('Slab Chosen Answer Job');
+      await win.ReportUI.recordWalkState(chosen.id, { results: {}, skipped: [], answers: {} });
+      const r1 = await win.DB.getReport(chosen.id);
+      r1.sections.conducive = { ...(r1.sections.conducive || {}), ventilation: 'Inadequate', ventilationDetails: 'Bathroom has no exhaust fan.' };
+      await win.DB.saveReport(r1);
+      await win.ReportUI.recordAccessAnswer(chosen.id, 'subfloor', 'no');
+      c = await conducive(chosen.id);
+      assertEqual(c.ventilation, 'Inadequate', 'a slab does not overwrite ventilation the technician chose');
+      assertEqual(c.antCappingCondition, 'Not applicable', 'the blank ones are still not applicable');
+
+      // Started before v207: the old defaults, untouched.
+      const oldDefaults = { siteDrainage: 'Adequate', subfloorDrainage: 'Adequate', ventilation: 'Adequate', antCappingCondition: 'Adequate', weepHolesClear: 'Yes' };
+      const ticks = { weepHoles: { r: 'issue', at: 1, note: 'Weep holes buried by the garden bed' }, siteDrainage: { r: 'issue', at: 1, note: 'Ground falls to the back wall' } };
+      const old = await newJob('Old Report Job');
+      await win.DB.saveReport({ jobId: old.id, schemaVersion: 10, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [],
+        sections: { conducive: { ...oldDefaults }, property: { floorType: 'Concrete Slab' } } });
+      await win.ReportUI.recordWalkState(old.id, { results: ticks, skipped: [], answers: {} });
+      c = await conducive(old.id);
+      assertEqual(c.weepHolesClear, 'No', 'an Issue on the weep holes still turns the old "Yes" into "No"');
+      assertEqual(c.weepHoleDetails, 'Weep Holes: Weep holes buried by the garden bed', 'with what was typed');
+      assertEqual(c.siteDrainage, 'Inadequate', 'and the old "Adequate" drainage into "Inadequate"');
+      await win.ReportUI.recordAccessAnswer(old.id, 'subfloor', 'no');
+      c = await conducive(old.id);
+      for (const f of ['subfloorDrainage', 'ventilation', 'antCappingCondition']) assertEqual(c[f], 'Not applicable', `${f}: the old "Adequate" is not applicable on a slab`);
+      // The slab answer of v206 wrote subfloor drainage N/A without keeping
+      // track of it; "yes" still takes it back.
+      const v206 = await newJob('Old Slab Answer Job');
+      await win.DB.saveReport({ jobId: v206.id, schemaVersion: 10, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [],
+        sections: { conducive: { ...oldDefaults, subfloorDrainage: 'Not applicable' }, property: { floorType: 'Concrete Slab' },
+          walkthrough: { results: {}, skipped: [], answers: { subfloor: 'no' }, wrote: {} } } });
+      await win.ReportUI.recordAccessAnswer(v206.id, 'subfloor', 'yes');
+      assert(!('subfloorDrainage' in (await conducive(v206.id))), 'the old slab answer\'s "Not applicable" is taken back on "yes"');
+
+      // Started since v207: the same values were chosen, and the walk keeps them.
+      const fresh = await newJob('New Report Job');
+      await win.DB.saveReport({ jobId: fresh.id, schemaVersion: 11, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [],
+        sections: { conducive: { ...oldDefaults }, property: { floorType: 'Concrete Slab' } } });
+      await win.ReportUI.recordWalkState(fresh.id, { results: ticks, skipped: [], answers: {} });
+      c = await conducive(fresh.id);
+      assertEqual(c.weepHolesClear, 'Yes', 'a "Yes" chosen on a new report is the technician\'s, and stays');
+      assertEqual(c.siteDrainage, 'Adequate', 'and so does "Adequate"');
+    } finally {
+      for (const id of made) await win.DB.deleteJob(id);
+    }
   });
 
   test('Photo walk: the inside ticks are exactly options of the report\'s Interior Obstructions field', () => {
@@ -5326,7 +6205,8 @@
       assert(!button(/^Next/).disabled, 'Rest are OK ticks what is left');
       let st = win.PhotoWalk.loadState(job.id);
       assertEqual(st.results.weepHoles.r, 'issue', 'keeping the issue');
-      assertEqual(st.results.hotWater.r, 'ok', 'marking the others OK');
+      // v207: the hot water unit may not be there, so the sweep leaves it blank.
+      assertEqual(st.results.outsideTaps.r, 'ok', 'marking the others OK');
       assert(st.skipped.includes('slabEdge') && !st.results.slabEdge, 'and leaving what is not here alone');
       assert(row('weepHoles').querySelector('[data-need="photo"]'), 'the issue still asks for its photo');
 
@@ -5547,6 +6427,82 @@
     assertEqual(filled.length, 0, 'one recorded station satisfies it');
   });
 
+  // v207 review (Formitize comparison, group C): a register carried from the
+  // last visit arrives with every finding blank. "Required" was met by the
+  // list alone, so signing without looking at the stations printed "8
+  // stations inspected, all clear", a finding nobody made.
+  test('Stations (v207 review, group C): a station with nothing marked stops the report being signed, and never prints as clear', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    for (const [name, schema, sectionId] of [
+      ['monitoring', win.TERMITE_MONITORING_SCHEMA, 'stations'],
+      ['rodent', win.PEST_TREATMENT_SCHEMA, 'rodentStations'],
+    ]) {
+      const field = schema.find((s) => s.id === sectionId).fields.find((f) => f.id === 'stationRecords');
+      const errors = U.fieldValidationErrors(field, { stationRecords: [
+        { id: 'a', stationNumber: '1', status: field.statusOptions ? field.statusOptions[0] : 'No activity' },
+        { id: 'b', stationNumber: '7', status: '' },
+        { id: 'c', stationNumber: '', status: '' },
+      ] });
+      assertEqual(errors.map((e) => e.message).join(' | '), 'Station 7: nothing marked under Found. | Station 3: nothing marked under Found.',
+        `${name}: each unmarked station is named`);
+    }
+
+    // Through the screen: a carried register, nothing marked, cannot be signed.
+    const job = await win.DB.addJob({ name: 'Unmarked Stations', address: '3 Unmarked St', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    try {
+      const sections = fillRequired(win, win.TERMITE_MONITORING_SCHEMA);
+      sections.stations.stationRecords = [
+        { id: 's1', assetId: 'a1', stationNumber: '1', location: 'Front', status: '', action: '', note: '' },
+        { id: 's2', assetId: 'a2', stationNumber: '2', location: 'Rear', status: '', action: '', note: '' },
+      ];
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the visit is open');
+      await wait(200);
+      assert(doc.getElementById('finalize-report-btn').disabled, 'it cannot be signed with the stations unmarked');
+      // The print, if a draft or an older report is printed: not recorded, not clear.
+      const report = await win.DB.getReport(job.id);
+      const html = win.ReportPrint.buildBodyHtml(await win.DB.getJob(job.id), report, []);
+      assert(html.includes('No stations inspected. 2 stations not recorded.'), 'the tally says nothing was inspected');
+      assert(!/all clear/.test(html), 'and never "all clear"');
+      assert((html.match(/<td>Not recorded<\/td>/g) || []).length === 2, 'each unmarked station prints as not recorded');
+      // Marked (one tap), it can be signed.
+      openReportSection(doc, 'The Stations');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.station-card').length === 2, 'the stations are up');
+      Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === 'All checked, no activity').click();
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      await waitFor(() => !doc.getElementById('finalize-report-btn').disabled, 'with every station marked it can be signed');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Stations (v207 review, group C): a station that could not be reached is not counted as inspected', async () => {
+    const win = frame.contentWindow;
+    const job = await win.DB.addJob({ name: 'Unreached Station', address: '4 Unreached St', jobType: 'termite' });
+    try {
+      const report = (rows) => ({ jobId: job.id, documentType: 'termite_monitoring', sections: { stations: { stationRecords: rows } } });
+      const tally = (rows) => {
+        const html = win.ReportPrint.buildBodyHtml(job, report(rows), []);
+        const m = /(?:\d+ stations? inspected|No stations inspected)[^<]*/.exec(html);
+        return m ? m[0] : '';
+      };
+      const row = (n, status) => ({ id: `r${n}`, stationNumber: String(n), status });
+      const eight = [1, 2, 3, 4, 5, 6, 7].map((n) => row(n, 'No activity'));
+      assertEqual(tally([...eight, row(8, 'Inaccessible')]), '7 stations inspected, all clear. 1 station could not be reached.');
+      assertEqual(tally([...eight.slice(0, 6), row(7, 'Bait taken'), row(8, 'Inaccessible')]),
+        '7 stations inspected, 1 requiring attention. 1 station could not be reached.', 'an unreached station is not one "requiring attention" either');
+      assertEqual(tally([row(1, 'Inaccessible'), row(2, 'Inaccessible')]), 'No stations inspected. 2 stations could not be reached.');
+      assertEqual(tally([row(1, 'No activity')]), '1 station inspected, all clear.', 'a clean register reads as it always did');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
   test('Documents: the action plan requires what cannot be treated', () => {
     // A management plan that quietly omits its own gaps is the one that gets
     // argued about later.
@@ -5562,6 +6518,80 @@
     });
     assert(errors.some((e) => e.fieldId === 'untreatableAreas'),
       'the plan must state what it cannot cover');
+  });
+
+  // v207 (Formitize comparison, group C): a plan could not be signed until
+  // each proposed product had a made-up "concentrate used" and "total mix
+  // applied" for work not yet done.
+  test('Documents (v207, group C): a proposed product needs only the product, on the plan and on the inspection', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    for (const [name, section] of [
+      ['plan', win.TERMITE_ACTION_PLAN_SCHEMA.find((s) => s.id === 'proposedWorks')],
+      ['inspection', win.REPORT_SCHEMA.find((s) => s.id === 'proposedWorks')],
+    ]) {
+      const field = section.fields.find((f) => f.id === 'productsProposed');
+      assert(field.proposed, `${name}: the proposed products are marked as a proposal`);
+      const rowErrors = (rows) => U.fieldValidationErrors(field, { productsProposed: rows });
+      assertEqual(rowErrors([{ id: 'p1', productName: 'Termidor SC' }]).length, 0, `${name}: the product alone is enough`);
+      assertEqual(rowErrors([{ id: 'p1', productName: 'Termidor SC', note: 'around the whole perimeter' }]).length, 0, `${name}: with a note if wanted`);
+      assert(rowErrors([{ id: 'p1' }]).some((e) => /no product chosen/.test(e.message)), `${name}: a row still needs its product`);
+      assert(rowErrors([]).some((e) => e.kind === 'missing'), `${name}: and at least one product is still asked for`);
+    }
+    // Products actually used are still recorded in full.
+    const used = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'installation').fields.find((f) => f.id === 'productsUsed');
+    assert(U.fieldValidationErrors(used, { productsUsed: [{ id: 'p1', productName: 'Termidor SC', areaApplied: ['External'] }] })
+      .some((e) => /concentrate used is blank/.test(e.message)), 'what was applied still needs its concentrate');
+
+    // On screen: the product, its active, and a note. Nothing about quantities.
+    const job = await win.DB.addJob({ name: 'Proposed Product Job', address: '1 Proposal Pl', jobType: 'termite', preferredDocumentType: 'termite_action_plan' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      openReportSection(doc, 'Proposed Management');
+      await waitFor(() => sectionEditorUp(doc) && Array.from(doc.querySelectorAll('button')).some((b) => b.textContent === '+ Add Product'), 'the proposal is up');
+      Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === '+ Add Product').click();
+      await waitFor(() => doc.querySelector('.product-card select'), 'a product row');
+      const select = doc.querySelector('.product-card select');
+      select.value = 'Termidor SC';
+      select.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => /Fipronil 100 g\/L/.test(doc.querySelector('.product-card').textContent), 'its active is shown');
+      const labels = Array.from(doc.querySelectorAll('.product-card label')).map((l) => l.textContent);
+      assert(labels.includes('Note (optional)'), `a note: ${labels.join(' | ')}`);
+      assert(!labels.some((l) => /Concentrate|Total mix|Amount applied|Applied to|Batch/.test(l)), 'and no quantities, areas or batch for work not done');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      const report = await win.DB.getReport(job.id);
+      const html = win.ReportPrint.buildBodyHtml(await win.DB.getJob(job.id), report, []);
+      assert(/<th>Product<\/th><th>Active constituent<\/th><th>Note<\/th>/.test(html), 'the printed plan lists product, active and note');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  // v207 review (group C): an inspection signed before v207 can hold figures
+  // on a proposed product. Reprinted, they went into the note with no names
+  // ("External; 60 mL; 8 L"), and the dilution rate and batch were dropped.
+  test('Documents (v207 review, group C): figures an older proposed product holds print with their names, and none is dropped', async () => {
+    const win = frame.contentWindow;
+    const job = await win.DB.addJob({ name: 'Old Proposal Job', address: '2 Old Proposal Pl', jobType: 'termite' });
+    try {
+      const report = {
+        jobId: job.id, documentType: 'termite_action_plan',
+        sections: { proposedWorks: { productsProposed: [{
+          id: 'p1', productName: 'Termidor SC', activeConstituent: 'Fipronil 100 g/L', note: 'Whole perimeter',
+          areaApplied: ['External', 'Subfloor'], concentrateUsed: '60 mL', dilutionRate: '6 mL / L', totalMixApplied: '8 L', batchNumber: 'B-77',
+        }, { id: 'p2', productName: 'Requiem Termite Bait', activeConstituent: 'Chlorfluazuron 1.0 g/kg' }] } },
+      };
+      const html = win.ReportPrint.buildBodyHtml(job, report, []);
+      assert(html.includes('<td>Whole perimeter; Areas: External, Subfloor; Concentrate 60 mL; Dilution rate 6 mL / L; Total mix 8 L; Batch B-77</td>'),
+        'each figure says what it is, the note first');
+      assert(/<td>Requiem Termite Bait<\/td><td>Chlorfluazuron 1.0 g\/kg<\/td><td><\/td>/.test(html), 'a proposal with nothing more has an empty note');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
   });
 
   test('Documents: the certificate requires the durable notice to be evidenced', () => {
@@ -5674,10 +6704,16 @@
     out = run(outside, { results: noBeds, skipped: ['gardenBeds'] });
     assertEqual(to(out, 'gardenBedsAgainstWall'), 'No', 'Not here answers No');
     // And only to these: a house with no weep holes has not been found to have clear ones.
+    // v207 (Formitize comparison): it is recorded as having none instead
+    // ("No weep holes"), the answer Formitize offered. Never as clear.
     const noWeep = { ...allOk };
     delete noWeep.weepHoles;
     out = run(outside, { results: noWeep, skipped: ['weepHoles'] });
-    assert(!change(out, 'weepHolesClear'), 'Not here still leaves the other questions alone');
+    assertEqual(to(out, 'weepHolesClear'), 'No weep holes', 'Not here on weep holes says there are none, not that they are clear');
+    const noDrain = { ...allOk };
+    delete noDrain.siteDrainage;
+    out = run(outside, { results: noDrain, skipped: ['siteDrainage'] });
+    assert(!change(out, 'siteDrainage'), 'Not here still leaves the other questions alone');
 
     // An Issue is a Yes, and its note says what.
     out = run(outside, { results: { ...allOk, bridging: { r: 'issue', at: 2, note: 'Deck bolted to the wall, no gap' } }, skipped: [] });
@@ -5800,11 +6836,15 @@
     const win = frame.contentWindow;
     const P = win.ReportPrint;
     const NOW = win.REPORT_SCHEMA_VERSION;
+    // v207 (Formitize comparison): the version went up again without adding a
+    // termite question, so "before" is the version just before the questions
+    // this test names arrived, not simply today's version less one.
+    const BEFORE = win.REPORT_SCHEMA.find((s) => s.id === 'conducive').fields.find((f) => f.id === 'bridgingFound').since - 1;
     const job = { id: 'since-1', jobType: 'termite', name: 'Since House', address: '1 Since St' };
     const sections = fillRequired(win, win.REPORT_SCHEMA);
     // As a report signed under the previous questions holds it: none of the newer answers.
     for (const s of win.REPORT_SCHEMA) for (const f of s.fields) if (f.since) delete sections[s.id][f.id];
-    const older = { jobId: job.id, documentType: 'timber_pest_inspection', sections, auditLog: [], finalizedAt: Date.now(), schemaVersion: NOW - 1 };
+    const older = { jobId: job.id, documentType: 'timber_pest_inspection', sections, auditLog: [], finalizedAt: Date.now(), schemaVersion: BEFORE };
 
     let html = P.buildBodyHtml(job, older, []);
     assert(!/bridging the inspection zone/.test(html) && !/Garden beds, mulch/.test(html) && !/Inspection tools carried/.test(html) && !/invasive inspection carried out/.test(html),
@@ -5833,7 +6873,7 @@
     const planSections = fillRequired(win, win.TERMITE_ACTION_PLAN_SCHEMA);
     delete planSections.riskAssessment;
     delete planSections.outcome;
-    const oldPlan = { jobId: planJob.id, documentType: 'termite_action_plan', sections: planSections, auditLog: [], finalizedAt: Date.now(), schemaVersion: NOW - 1 };
+    const oldPlan = { jobId: planJob.id, documentType: 'termite_action_plan', sections: planSections, auditLog: [], finalizedAt: Date.now(), schemaVersion: BEFORE };
     html = P.buildBodyHtml(planJob, oldPlan, []);
     assert(!/Risk Assessment/.test(html) && !/Anticipated Outcome/.test(html), 'a section added after the signature is left out');
     const numbers = Array.from(html.matchAll(/<h2>(\d+)\. /g)).map((m) => Number(m[1]));
@@ -6125,6 +7165,60 @@
       .find((r) => /evidence of termite workings/i.test(r.textContent));
     assert(row, 'the workings question is still on screen');
     assert(/Yes/.test(row.textContent), 'and now carries the accepted answer');
+  });
+
+  // v207 review: v207 took away the 'Adequate' / weep holes 'Yes' defaults.
+  // A report started before then still holds them, untouched, and an AI
+  // suggestion could no longer replace them. And weep holes and the slab
+  // edge, now three answers each, stay one tap rather than a drop-down.
+  test('Report (v207 review): an AI suggestion replaces an old report\'s untouched "Adequate" but never one chosen since, and weep holes are one tap', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    // Two jobs, one per schema version, so nothing from opening the first
+    // (its address look-up saves later) can land on the second.
+    const oldJob = await win.DB.addJob({ name: 'AI old default test', jobType: 'termite' });
+    const job = await win.DB.addJob({ name: 'AI new report test', jobType: 'termite' });
+    const save = (jobId, schemaVersion) => win.DB.saveReport({
+      jobId, schemaVersion, finalizedAt: null, documentType: 'timber_pest_inspection', auditLog: [],
+      sections: { conducive: { ventilation: 'Adequate', weepHolesClear: 'Yes' } },
+      aiDraft: { draftFields: { conducive: { ventilation: 'Inadequate', weepHolesClear: 'No' } }, fieldReasons: { conducive: {} }, frameNotes: [] },
+    });
+    const row = (id) => doc.querySelector(`#report-section-fields [data-field-row="${id}"]`);
+    const open = async (jobId) => {
+      await win.ReportUI.openReview(jobId);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Conducive Conditions');
+      // The editor view is shown only once its fields are drawn; the rows
+      // of the report opened before are still in the page until then.
+      await waitFor(() => !doc.getElementById('view-report-section').classList.contains('hidden')
+        && row('ventilation') && row('ventilation').querySelector('select') && row('weepHolesClear'), 'the conducive conditions');
+    };
+    const tapped = (id) => { const b = row(id).querySelector('.choice-button.active'); return b ? b.dataset.value : ''; };
+    try {
+      await save(oldJob.id, 10);
+      await save(job.id, 11);
+      await open(oldJob.id);
+      assertEqual(row('ventilation').querySelector('select').value, 'Inadequate', 'started before v207: the old "Adequate" was nobody\'s answer, so the suggestion fills it');
+      assertEqual(tapped('weepHolesClear'), 'No', 'and the old weep holes "Yes" too');
+      win.hideAllAppViews();
+
+      await open(job.id);
+      assertEqual(row('ventilation').querySelector('select').value, 'Adequate', 'started since v207: "Adequate" was chosen, so it stays');
+      assertEqual(tapped('weepHolesClear'), 'Yes', 'and so does "Yes"');
+
+      // One tap, as Yes/No always was.
+      for (const id of ['weepHolesClear', 'slabEdgeComplies']) {
+        assert(!row(id).querySelector('select'), `${id}: not a drop-down`);
+        assertEqual(row(id).querySelectorAll('.choice-button').length, 3, `${id}: its three answers are buttons`);
+      }
+      row('weepHolesClear').querySelector('.choice-button[data-value="No weep holes"]').click();
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => (await win.DB.getReport(job.id)).sections.conducive.weepHolesClear === 'No weep holes', 'one tap answers "No weep holes"');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(oldJob.id);
+      await win.DB.deleteJob(job.id);
+    }
   });
 
   test('Report: declining an AI answer is recorded, because that is the useful signal', async () => {
@@ -6669,7 +7763,10 @@
       .find((el) => /Rodent Bait Stations/.test(el.textContent));
     assert(li, 'the second visit shows the station register');
     li.click();
-    await waitFor(() => doc.querySelectorAll('.station-number').length > 0,
+    // v207 review: an earlier test's station editor stays in the page while
+    // hidden, chips and all, so wait for this section's own editor.
+    await waitFor(() => sectionEditorUp(doc) && /Rodent Bait Stations/.test(doc.getElementById('section-title').textContent)
+      && doc.querySelectorAll('.station-number').length > 0,
       'the carried-forward stations render');
 
     const numbers = Array.from(doc.querySelectorAll('.station-number')).map((i) => i.value);
@@ -7816,6 +8913,53 @@
       'a property already carrying a due date must not be raised a second time');
   });
 
+  // v207 (Formitize comparison, group C): a monitoring client's next visit
+  // used to open as a Timber Pest Inspection, booked for an hour.
+  test('Plans (v207, group C): the next visit is the same kind of visit, booked for as long', async () => {
+    const win = frame.contentWindow;
+    const made = [];
+    try {
+      const mon = await win.DB.addJob({ name: 'Next Kind Mon', address: '1 Kind St', jobType: 'termite', preferredDocumentType: 'termite_monitoring', scheduledDurationMins: 30 });
+      made.push(mon);
+      await win.DB.updateJob(mon.id, { status: 'completed' });
+      const raised = await win.DB.raiseNextVisit(mon.id, { scheduledAt: Date.now() + 86400000 * 5 });
+      made.push(raised);
+      assertEqual(raised.preferredDocumentType, 'termite_monitoring', 'raised from Book next visit: still a monitoring visit');
+      assertEqual(raised.scheduledDurationMins, 30, 'booked for as long as the last one');
+      assertEqual(win.ReportUI.documentTypeOf(null, raised).id, 'termite_monitoring', 'and it opens as one');
+      const asked = await win.DB.raiseNextVisit(mon.id, { scheduledAt: Date.now() + 86400000 * 6, scheduledDurationMins: 90 });
+      made.push(asked);
+      assertEqual(asked.scheduledDurationMins, 90, 'a length picked when booking still wins');
+
+      // Booked as an inspection, written up as monitoring on the job screen:
+      // the report says what the visit was.
+      const switched = await win.DB.addJob({ name: 'Next Kind Switched', address: '2 Kind St', jobType: 'termite' });
+      made.push(switched);
+      await win.DB.saveReport({ jobId: switched.id, documentType: 'termite_monitoring', sections: {}, finalizedAt: Date.now() });
+      const fromReport = await win.DB.raiseNextVisit(switched.id, {});
+      made.push(fromReport);
+      assertEqual(fromReport.preferredDocumentType, 'termite_monitoring', 'the finished report decides');
+
+      // A plan or a certificate is followed by an inspection.
+      const cert = await win.DB.addJob({ name: 'Next Kind Cert', address: '3 Kind St', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+      made.push(cert);
+      const afterCert = await win.DB.raiseNextVisit(cert.id, {});
+      made.push(afterCert);
+      assertEqual(win.ReportUI.documentTypeOf(null, afterCert).id, 'timber_pest_inspection', 'after a certificate, the next visit is an inspection');
+
+      // The safety net for a plan with no paperwork does the same.
+      const planned = await win.DB.addJob({ name: 'Next Kind Planned', address: '4 Kind St', jobType: 'termite', preferredDocumentType: 'termite_monitoring', scheduledDurationMins: 45 });
+      made.push(planned);
+      await win.DB.updateJob(planned.id, { status: 'completed', recurrenceMonths: 3, inspectionEndedAt: Date.now() });
+      const net = await win.DB.ensureNextOccurrence(await win.DB.getJob(planned.id));
+      made.push(net);
+      assertEqual(net.preferredDocumentType, 'termite_monitoring', 'a recurring plan raises a monitoring visit');
+      assertEqual(net.scheduledDurationMins, 45, 'for as long as the last one');
+    } finally {
+      for (const j of made) if (j) await win.DB.deleteJob(j.id);
+    }
+  });
+
   test('Plans: a series that stopped repairs itself on the next sweep', async () => {
     const win = frame.contentWindow;
     // Exactly the historical case: completed months ago, on a plan, and the
@@ -7848,6 +8992,33 @@
     expected.setMonth(expected.getMonth() + 12);
     const driftDays = Math.abs(next.nextDueAt - expected.getTime()) / 86400000;
     assert(driftDays < 1, `due date should follow the visit, drifted ${driftDays.toFixed(1)} days`);
+  });
+
+  // v207 review: plans of 1 and 9 months come from the report's interval now.
+  test('Plans (v207 review): any interval reads in plain words, and the next visit falls on a day the month has', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Plan Month End' });
+    try {
+      const ended = new win.Date(2026, 7, 31, 10, 30).getTime(); // 31 August 2026, 10:30
+      await win.DB.updateJob(job.id, { status: 'completed', recurrenceMonths: 6, inspectionEndedAt: ended });
+      const next = await win.DB.ensureNextOccurrence(await win.DB.getJob(job.id));
+      const d = new win.Date(next.nextDueAt);
+      assertEqual(`${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`, '2027-2-28', '31 August + 6 months is the last day of February, as the report\'s due date says, not 3 March');
+      assertEqual(`${d.getHours()}:${d.getMinutes()}`, '10:30', 'at the same time of day');
+      await win.DB.deleteJob(next.id);
+
+      for (const [months, words] of [[9, 'every 9 months'], [1, 'every month'], [12, 'every 12 months']]) {
+        await win.DB.updateJob(job.id, { recurrenceMonths: months });
+        win.showJobViewById(job.id);
+        await waitFor(() => doc.getElementById('plan-text').textContent.includes(words), `a ${months} month plan says "${words}"`);
+        assert(!/-monthly/.test(doc.getElementById('plan-text').textContent), 'not "9-monthly"');
+      }
+    } finally {
+      win.hideAllAppViews();
+      for (const j of (await win.DB.getJobs()).filter((x) => x.recurringFromId === job.id)) await win.DB.deleteJob(j.id);
+      await win.DB.deleteJob(job.id);
+    }
   });
 
   // ---------- Travel time between jobs ----------
@@ -10839,6 +12010,36 @@
     for (const t of types) assert(S.DOCUMENT_TITLES[t.id], `a file title for ${t.id}`);
   });
 
+  // v207 (Formitize comparison): every report PDF was called the same thing
+  // ("general-pest-treatment-report.pdf"), so an agent with twenty of them
+  // could not tell them apart.
+  test('Email (v207): the subject and the PDF name say which property and which day', async () => {
+    const N = await import('../supabase/functions/_shared/report-email-names.js');
+    const title = 'General Pest Treatment Report';
+    const at = { title, address: '12 Example St, Camden NSW 2570', clientName: 'Faye Swain', serviceDate: '2026-12-02' };
+    // v207 review: the subject still names the client, so Tal can find a
+    // client's reports in his sent mail.
+    assertEqual(N.reportEmailSubject(at), 'General Pest Treatment Report - Faye Swain - 12 Example St Camden - 2 Dec 2026', 'the subject: the client, the place and the day');
+    assertEqual(N.reportEmailSubject({ ...at, address: '' }), 'General Pest Treatment Report - Faye Swain - 2 Dec 2026', 'no address: the client and the day');
+    assertEqual(N.reportEmailSubject({ ...at, clientName: '' }), 'General Pest Treatment Report - 12 Example St Camden - 2 Dec 2026', 'no client name: the place and the day');
+    assertEqual(N.reportEmailSubject({ ...at, clientName: '12 Example St Camden' }), 'General Pest Treatment Report - 12 Example St Camden - 2 Dec 2026', 'a client named by the address is not said twice');
+    assertEqual(N.reportAttachmentName(at), 'General Pest Treatment Report - 12 Example St Camden - 2026-12-02.pdf', 'the file, dated year first so a folder sorts');
+    assertEqual(N.reportAttachmentName({ ...at, address: '' }), 'General Pest Treatment Report - Faye Swain - 2026-12-02.pdf', 'the client stands in for a missing address');
+    assertEqual(N.reportAttachmentName({ ...at, address: 'Unit 3/14 Smith St: "Rear"', serviceDate: '' }), 'General Pest Treatment Report - Unit 3 14 Smith St Rear.pdf',
+      'characters a file name cannot hold are taken out, and no date is guessed');
+    assertEqual(N.reportEmailSubject({ ...at, serviceDate: '02/12/2026' }), 'General Pest Treatment Report - Faye Swain - 12 Example St Camden', 'a date that is not a real ISO date is left out');
+    assertEqual(N.reportAttachmentName({}), 'Report.pdf', 'never an empty name');
+    assert(N.reportAttachmentName({ ...at, address: 'x'.repeat(400) }).length <= 160, 'and bounded');
+
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes("from '../_shared/report-email-names.js'") && /: reportEmailSubject\(naming\)/.test(fn) && /: reportAttachmentName\(naming\)/.test(fn),
+      'the server names the email and the PDF with it');
+    const app = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(/propertyAddress: clientDetails\.propertyAddress \|\| job\.address/.test(app) && /serviceDate: clientDetails\.inspectionDate/.test(app), 'the app sends the address and the service date');
+    const mail = await (await fetch('../email.js', { cache: 'reload' })).text();
+    assert(/propertyAddress, serviceDate, pdfBase64/.test(mail), 'and the email client passes them on');
+  });
+
   test('SharePoint: the copier is signed-in only, limited to your own business, and silent until set up', async () => {
     const src = await (await fetch('../supabase/functions/sharepoint-files/index.ts', { cache: 'reload' })).text();
     const cfg = await (await fetch('../supabase/config.toml', { cache: 'reload' })).text();
@@ -12067,30 +13268,99 @@
     }
   });
 
-  test('Monitoring: "All checked, no activity" asks before replacing stations already entered', async () => {
+  // v207 (Formitize comparison, group C): with stations already listed, "All
+  // checked, no activity" used to offer to "Replace them" with a fresh list
+  // under new identities, losing each station's history and its place.
+  test('Monitoring (v207, group C): "All checked, no activity" marks the stations already listed and keeps them', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const job = await win.DB.addJob({ name: 'Station Keep Job', jobType: 'termite' });
     try {
+      await win.DB.saveReport({
+        jobId: job.id, documentType: 'termite_monitoring', finalizedAt: null,
+        sections: { stations: { stationRecords: [
+          { id: 'r1', assetId: 'A1', stationNumber: '1', location: 'Front', status: '', action: '', note: '' },
+          { id: 'r2', assetId: 'A2', stationNumber: '2', location: 'Garage', status: 'Missing', action: '', note: 'not found' },
+          { id: 'r3', assetId: 'A3', stationNumber: '3', location: 'Rear', status: '', action: 'Bait replenished', note: '' },
+        ] } },
+      });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the monitoring report is open');
+      openReportSection(doc, 'The Stations');
+      await waitFor(() => sectionEditorUp(doc) && Array.from(doc.querySelectorAll('button')).some((b) => b.textContent === '+ Add Station'), 'the stations screen is up');
+      const button = (text) => Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === text);
+      const realPrompt = win.prompt;
+      let prompted = false;
+      win.prompt = () => { prompted = true; return null; };
+      try {
+        button('All checked, no activity').click();
+        await waitFor(() => doc.querySelectorAll('.station-card').length === 3
+          && Array.from(doc.querySelectorAll('.station-chip-row .station-chip.active')).some((b) => b.textContent === 'No activity'), 'marked');
+      } finally { win.prompt = realPrompt; }
+      assert(!prompted, 'no count is asked: the stations are already listed');
+      assert(!doc.querySelector('.app-dialog'), 'and nothing is asked about replacing them');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      const rows = (await win.DB.getReport(job.id)).sections.stations.stationRecords;
+      assertEqual(rows.map((r) => r.assetId).join(','), 'A1,A2,A3', 'the same stations, by identity');
+      assertEqual(rows.map((r) => r.stationNumber).join(','), '1,2,3', 'with their numbers');
+      assertEqual(rows.map((r) => r.location).join(','), 'Front,Garage,Rear', 'and their places');
+      assertEqual(rows[0].status + ' / ' + rows[0].action, 'No activity / Nothing required', 'an unmarked station is marked clear');
+      assertEqual(rows[1].status, 'Missing', 'one already marked Missing stays Missing');
+      assertEqual(rows[2].status + ' / ' + rows[2].action, 'No activity / Bait replenished', 'what was done is kept');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Monitoring (v207, group C): each station has a place box with quick picks, an Inaccessible chip, and its place prints', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Station Place Job', jobType: 'termite' });
+    try {
       await win.ReportUI.openReview(job.id, 'termite_monitoring');
       await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the monitoring report is open');
       openReportSection(doc, 'The Stations');
-      await waitFor(() => Array.from(doc.querySelectorAll('button')).some((b) => b.textContent === '+ Add Station'), 'the stations screen is up');
+      // The editor of an earlier test stays in the page while hidden, so its
+      // buttons are only told apart by the editor being on screen.
+      await waitFor(() => sectionEditorUp(doc) && Array.from(doc.querySelectorAll('button')).some((b) => b.textContent === '+ Add Station'), 'the stations screen is up');
       const button = (text) => Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === text);
       button('+ Add Station').click();
-      await wait(100);
-      const cards = () => doc.querySelectorAll('.station-chip-row').length;
-      const before = cards();
-      assert(before > 0, 'one station is entered');
-      const kept = expectQuestion(win, doc, 'Keep them', false);
-      button('All checked, no activity').click();
-      await kept();
-      await wait(150);
-      assertEqual(cards(), before, 'Keep them keeps them');
-      assert(!doc.querySelector('.app-dialog'), 'and nothing else is asked');
-      // Saved, so no half-edited section is left for the next test's Back press to ask about.
+      button('+ Add Station').click();
+      await waitFor(() => doc.querySelectorAll('.station-location-input').length === 2, 'each station has a place box');
+      const picks = Array.from(doc.querySelectorAll('.station-card')[0].querySelectorAll('.station-place')).map((b) => b.textContent);
+      assertEqual(picks.join(','), 'Front,Rear,Left side,Right side,Garage', 'with the usual places one tap away');
+      doc.querySelectorAll('.station-card')[0].querySelector('.station-place[data-pick="Rear"]').click();
+      assertEqual(doc.querySelectorAll('.station-location-input')[0].value, 'Rear', 'a tap fills the box');
+      // v207 review: the quick picks show only while the box is empty, so a
+      // long register is not two extra lines a station on a phone.
+      const placesOf = (i) => doc.querySelectorAll('.station-card')[i].querySelector('.station-places');
+      const drawn = (el) => win.getComputedStyle(el).display !== 'none';
+      assert(!drawn(placesOf(0)), 'with a place in the box, its quick picks are put away');
+      assert(drawn(placesOf(1)), 'an empty box still shows them');
+      setTextInput(win, doc.querySelectorAll('.station-location-input')[0], '');
+      assert(drawn(placesOf(0)), 'clearing the box brings them back');
+      placesOf(0).querySelector('.station-place[data-pick="Rear"]').click();
+      setTextInput(win, doc.querySelectorAll('.station-location-input')[1], 'Under the side gate');
+      assert(!drawn(placesOf(1)), 'typing a place puts them away too');
+      const second = doc.querySelectorAll('.station-card')[1];
+      const inaccessible = Array.from(second.querySelectorAll('.station-chip-row .station-chip')).find((b) => b.textContent === 'Inaccessible');
+      assert(inaccessible, 'a station that could not be reached can say so');
+      inaccessible.click();
       doc.getElementById('section-save-btn').click();
       await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      const report = await win.DB.getReport(job.id);
+      const rows = report.sections.stations.stationRecords;
+      assertEqual(rows.map((r) => r.location).join('|'), 'Rear|Under the side gate', 'the places are kept');
+      assertEqual(rows[1].status, 'Inaccessible');
+      const html = win.ReportPrint.buildBodyHtml(await win.DB.getJob(job.id), report, []);
+      assert(/<th>Station<\/th><th>Where<\/th>/.test(html), 'the printed register has a Where column');
+      assert(html.includes('<td>Under the side gate</td>'), 'with each station\'s place');
+      const plain = win.ReportPrint.buildBodyHtml(await win.DB.getJob(job.id), {
+        ...report, sections: { ...report.sections, stations: { stationRecords: [{ id: 'x', stationNumber: '1', status: 'No activity' }] } },
+      }, []);
+      assert(!/<th>Where<\/th>/.test(plain), 'a register with no places keeps its four columns');
     } finally {
       win.hideAllAppViews();
       await win.DB.deleteJob(job.id);
@@ -14683,6 +15953,43 @@
     assertEqual(P.FIXED_TERMS_HTML, win.ReportPrint.FIXED_TERMS_HTML, 'the screen and the print share one copy of the terms');
   });
 
+  // v207 (Formitize comparison): "Internal notes (not shown to the client)"
+  // printed on the client's PDF, under that very label.
+  test('Print (v207): an internal note never reaches the client, in the report or its amendments', async () => {
+    const win = frame.contentWindow;
+    const P = win.ReportPrint;
+    const job = await win.DB.addJob({ name: 'Internal Note Job', jobType: 'pest_treatment', address: '3 Office St' });
+    try {
+      const report = {
+        jobId: job.id, documentType: 'general_pest', finalizedAt: null, auditLog: [],
+        sections: {
+          recommendations: { followUpRequired: 'No', generalRecommendations: 'Keep the bins closed', additionalNotes: 'Dog bites, ring first QZX1' },
+        },
+      };
+      const html = P.buildBodyHtml(job, report, []);
+      assert(html.includes('Keep the bins closed'), 'what the client should know is printed');
+      assert(!html.includes('QZX1'), 'the internal note is not');
+      assert(!html.includes('Internal notes'), 'nor its label');
+
+      report.finalizedAt = Date.now() - 1000;
+      const change = (fieldId, label, to) => ({ event: 'field-changed', afterFinalize: true, at: Date.now(), sectionId: 'recommendations',
+        fieldId, sectionTitle: 'Recommendations & Follow-Up', label, from: '', to, reason: 'Office update', userEmail: 'tal@example.com' });
+      report.auditLog.push(change('additionalNotes', 'Internal notes (not shown to the client)', 'Slow payer QZX2'));
+      report.auditLog.push(change('generalRecommendations', 'Anything else the client should know', 'Close the bins QZX3'));
+      const amended = P.buildBodyHtml(job, report, []);
+      assert(!amended.includes('QZX2'), 'a change to it after signing is not listed either');
+      assert(amended.includes('QZX3'), 'other amendments still are');
+      assert(!P.buildAmendmentsAppendixHtml(report).includes('QZX2'), 'even when the appendix is drawn without the job (the client layout)');
+
+      // Any field on any form that says it is not for the client is marked so.
+      for (const schema of [win.REPORT_SCHEMA, win.PEST_TREATMENT_SCHEMA, win.TERMITE_ACTION_PLAN_SCHEMA, win.TERMITE_CERTIFICATE_SCHEMA, win.TERMITE_MONITORING_SCHEMA]) {
+        for (const s of schema || []) for (const f of s.fields || []) {
+          if (/internal notes|not shown to the client|office only|office use/i.test(f.label || '')) assert(f.internal === true, `${s.id}.${f.id} is marked internal`);
+        }
+      }
+    } finally { await win.DB.deleteJob(job.id); }
+  });
+
   // ---------- Every script parses (v128) ----------
   test('Scripts: every file the page loads is valid JavaScript', async () => {
     // A syntax error does not fail loudly: the one file simply never runs and
@@ -15954,12 +17261,128 @@
     await win.DB.deleteJob(job.id);
   });
 
+  test('Signing (v207, Formitize comparison): the date fills itself when the inspector or the client signs, and the client\'s name is ready for them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new win.Date();
+    const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const job = await win.DB.addJob({ name: 'Signing Dates Job', jobType: 'termite' });
+    const sections = fillRequired(win, win.REPORT_SCHEMA);
+    sections.clientDetails.clientName = 'Jo Client';
+    sections.inspector = { inspectorName: 'Sam Rivera', inspectorLicence: 'L-1' }; // not signed, no date
+    await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [] });
+    const input = (id) => doc.querySelector(`#report-section-fields [data-field-row="${id}"] input`);
+    const pad1 = (id) => doc.querySelector(`#report-section-fields [data-field-row="${id}"] canvas`);
+    const save = async () => {
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+    };
+    const stored = async (id) => (await win.DB.getReport(job.id)).sections[id] || {};
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+
+      // The inspector signs: the date fills itself.
+      openReportSection(doc, 'Inspector Details');
+      await waitFor(() => editorOpen(doc) && pad1('inspectorSignature') && input('signatureDate'), 'the pad');
+      assertEqual(input('signatureDate').value, '', 'no date before signing');
+      signPad(win, pad1('inspectorSignature'));
+      assertEqual(input('signatureDate').value, today, 'signing fills in today');
+      await save();
+      assertEqual((await stored('inspector')).signatureDate, today, 'and it is saved with the signature');
+
+      // The agreement opens with the client's name and today's date, kept only once the client signs.
+      openReportSection(doc, 'About Our Agreement');
+      await waitFor(() => editorOpen(doc) && input('agreementAcceptedBy') && pad1('agreementSignature'), 'the agreement');
+      assertEqual(input('agreementAcceptedBy').value, 'Jo Client', 'the client\'s name is filled in');
+      assertEqual(input('agreementAcceptedAt').value, today, 'and today\'s date');
+      // v207 review: the phone locking here (or the app being closed) keeps
+      // no unsaved-work draft of a name and date nobody typed, so they never
+      // come back without a signature.
+      fireVisibility(win, true);
+      await wait(200);
+      fireVisibility(win, false);
+      assert(!(await win.DB.getSectionDraft(job.id, 'agreement')), 'no draft of the name and date filled in for signing');
+      await save();
+      let a = await stored('agreement');
+      assert(!a.agreementAcceptedBy && !a.agreementAcceptedAt, 'saved with no signature, neither is kept: no date for an agreement nobody signed');
+      openReportSection(doc, 'About Our Agreement');
+      await waitFor(() => editorOpen(doc) && input('agreementAcceptedBy') && pad1('agreementSignature'), 'the agreement again');
+      signPad(win, pad1('agreementSignature'));
+      // Signed but not yet saved: a draft cannot keep the signature, so it
+      // keeps neither the name nor the date either.
+      fireVisibility(win, true);
+      await wait(200);
+      fireVisibility(win, false);
+      const signedDraft = await win.DB.getSectionDraft(job.id, 'agreement');
+      assert(!signedDraft || (!('agreementAcceptedBy' in signedDraft.values) && !('agreementAcceptedAt' in signedDraft.values)), 'a draft never holds the filled-in name and date');
+      await save();
+      a = await stored('agreement');
+      assert(a.agreementSignature, 'the client signed');
+      assertEqual(a.agreementAcceptedBy, 'Jo Client', 'so the name is kept');
+      assertEqual(a.agreementAcceptedAt, today, 'and the date');
+
+      // The acknowledgement: the name is ready, and the date comes with the signature.
+      openReportSection(doc, 'Client Acknowledgement');
+      await waitFor(() => editorOpen(doc) && input('clientAckName') && pad1('clientSignature'), 'the acknowledgement');
+      assertEqual(input('clientAckName').value, 'Jo Client', 'the client\'s name is filled in');
+      assertEqual(input('clientAckDate').value, '', 'the date waits for the signature');
+      signPad(win, pad1('clientSignature'));
+      assertEqual(input('clientAckDate').value, today, 'which fills it in');
+      await save();
+      const k = await stored('acknowledgement');
+      assertEqual(k.clientAckName, 'Jo Client', 'both are saved');
+      assertEqual(k.clientAckDate, today, 'with the day the client signed');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  // v207 review: a job is sometimes named by its address, and the client's
+  // name starts as the job's name. An address is not a name to sign under.
+  test('Signing (v207 review): a client "name" that is the property address is not filled in for the client to sign under', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new win.Date();
+    const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const address = '12 Example Street, Camden NSW 2570';
+    const job = await win.DB.addJob({ name: address, address, jobType: 'termite' });
+    const sections = fillRequired(win, win.REPORT_SCHEMA);
+    sections.clientDetails = { ...sections.clientDetails, clientName: address, propertyAddress: address.toUpperCase() };
+    await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [] });
+    const input = (id) => doc.querySelector(`#report-section-fields [data-field-row="${id}"] input`);
+    const pad1 = (id) => doc.querySelector(`#report-section-fields [data-field-row="${id}"] canvas`);
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'About Our Agreement');
+      await waitFor(() => editorOpen(doc) && input('agreementAcceptedBy') && pad1('agreementSignature'), 'the agreement');
+      assertEqual(input('agreementAcceptedBy').value, '', 'the address is not put in as the client\'s name');
+      assertEqual(input('agreementAcceptedAt').value, today, 'the date is still ready');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !editorOpen(doc), 'back to the report');
+      openReportSection(doc, 'Client Acknowledgement');
+      await waitFor(() => editorOpen(doc) && input('clientAckName') && pad1('clientSignature'), 'the acknowledgement');
+      assertEqual(input('clientAckName').value, '', 'nor here');
+      signPad(win, pad1('clientSignature'));
+      assertEqual(input('clientAckName').value, '', 'signing does not put it in either');
+      assertEqual(input('clientAckDate').value, today, 'but the date fills in');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
   test('Weather: required, one tap for the usual answers, and anything can still be typed', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const field = win.REPORT_SCHEMA.find((s) => s.id === 'clientDetails').fields.find((f) => f.id === 'weather');
     assert(field.required === true, 'the weather must be recorded');
-    assertEqual(field.quickPicks.join(), 'Fine,Overcast,Light rain,Heavy rain,Windy', 'five usual answers');
+    // v207 (Formitize comparison): plus the prolonged dry and wet spells.
+    assertEqual(field.quickPicks.join(), 'Fine,Overcast,Light rain,Heavy rain,Windy,Prolonged dry period,Prolonged wet period', 'seven usual answers');
     assertEqual(field.type, 'text', 'still text, so the looked-up line and older answers read as written');
 
     const job = await win.DB.addJob({ name: 'Weather Job', address: '2 Weather St', jobType: 'termite' });
@@ -16075,6 +17498,23 @@
     await win.DB.deleteJob(job.id);
   }
 
+  // v207 (Formitize comparison, group C): Start read only the report, so a
+  // job booked as a Monitoring Station Visit with no report yet got the full
+  // inspection walk.
+  test('Walk (v207, group C): a job booked as a monitoring visit starts on the station checklist, not the inspection walk', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Walk Monitoring Job', address: '6 Walk St', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    assert(!(await win.DB.getReport(job.id)), 'no report yet');
+    await openInspection(win, doc, job, { guided: false });
+    const modal = walkModal(doc);
+    assert(!modal.classList.contains('walk-mode'), 'not the guided inspection walk');
+    const chips = Array.from(doc.querySelectorAll('#inspection-checklist-row .inspection-checklist-chip')).map((c) => c.textContent);
+    assert(chips.some((t) => /Station \/ Bait Condition/.test(t)), `the monitoring checklist: ${chips.join(' | ')}`);
+    assert(!chips.some((t) => /Weep Holes|Subfloor/.test(t)), 'with nothing from the inspection walk');
+    await closeInspection(win, doc, job);
+  });
+
   test('Walk screen: the checklist has the screen, and the zone label, chips and zone box are gone', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
@@ -16160,6 +17600,178 @@
     assert(isShown(win, doc.getElementById('inspection-checklist-row')), 'and so are the chips');
     assert(doc.getElementById('inspection-last-photo').parentNode.classList.contains('inspection-stage'), 'the last photo shows large, as before');
     await closeInspection(win, doc, job);
+  });
+
+  // v207 (Formitize comparison): the wind and temperature on a general pest
+  // report were typed by hand on every outdoor spray, and a job typed in
+  // without picking an address suggestion got no weather at all. The finish
+  // time was never filled, though the moment Finish was tapped is known.
+  test('Weather (v207): one reading gives the sentence, the temperature, the wind speed and an 8-point direction', async () => {
+    const win = frame.contentWindow;
+    const G = win.Geo;
+    const points = [[0, 'N'], [22, 'N'], [23, 'NE'], [90, 'E'], [135, 'SE'], [180, 'S'], [225, 'SW'], [270, 'W'], [315, 'NW'], [359, 'N'], [-45, 'NW'], [720, 'N']];
+    for (const [deg, want] of points) assertEqual(G.compassPoint(deg), want, `${deg} degrees is ${want}`);
+    assertEqual(G.compassPoint(null), '', 'no reading, no direction');
+    assertEqual(G.compassPoint('x'), '', 'and nothing made up');
+    const realFetch = win.fetch;
+    let reply = { temperature: 23.4, windspeed: 11.6, winddirection: 225, weathercode: 1 };
+    win.fetch = async (url, ...rest) => {
+      if (/api\.open-meteo\.com\/v1\/forecast/.test(String(url))) {
+        return new win.Response(JSON.stringify({ current_weather: reply }), { status: 200 });
+      }
+      return realFetch.call(win, url, ...rest);
+    };
+    try {
+      const r = await G.fetchWeatherReading(-34.05, 150.7);
+      assertEqual(r.text, 'Mainly clear, 23°C, wind 12 km/h', 'the sentence the Weather field always had');
+      assertEqual(r.temperatureC, 23, 'the temperature in degrees');
+      assertEqual(r.windKmh, 12, 'the wind in km/h');
+      assertEqual(r.windDirection, 'SW', 'the direction, as one of the eight the report offers');
+      assertEqual(await G.fetchCurrentWeather(-34.05, 150.7), r.text, 'the old call still gives the sentence');
+      const directions = win.PEST_TREATMENT_SCHEMA.find((s) => s.id === 'safety').fields.find((f) => f.id === 'windDirection').options;
+      for (const [, want] of points) assert(directions.includes(want), `${want} is an answer the report accepts`);
+      // v207 review: a reply missing a reading. Number(null) is 0, and "0"
+      // was about to go in the report as the temperature and the wind.
+      reply = { temperature: null, winddirection: null, weathercode: 1 };
+      const part = await G.fetchWeatherReading(-34.05, 150.7);
+      assertEqual(part.temperatureC, null, 'no temperature, not 0');
+      assertEqual(part.windKmh, null, 'no wind speed, not 0');
+      assertEqual(part.windDirection, '', 'no direction, not north');
+      assertEqual(part.text, 'Mainly clear', 'the sentence says only what came back');
+      reply = { temperature: '18', windspeed: 9, winddirection: '90', weathercode: 1 };
+      const odd = await G.fetchWeatherReading(-34.05, 150.7);
+      assert(odd.temperatureC === null && odd.windDirection === '' && odd.windKmh === 9, 'only real numbers are taken');
+    } finally { win.fetch = realFetch; }
+  });
+
+  test('Start and Finish (v207): a general pest report gets the wind, the temperature and both times filled, and nothing is overwritten', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realFetch = win.fetch;
+    const realEnsure = win.Geo.ensureJobCoords;
+    let looked = 0;
+    let geocoded = 0;
+    win.Geo.ensureJobCoords = async (j) => { geocoded++; return j && j.address === '5 Breeze St' ? { lat: -34.05, lng: 150.7 } : null; };
+    win.fetch = async (url, ...rest) => {
+      if (/api\.open-meteo\.com\/v1\/forecast/.test(String(url))) {
+        looked++;
+        return new win.Response(JSON.stringify({ current_weather: { temperature: 19.6, windspeed: 7.4, winddirection: 92, weathercode: 3 } }), { status: 200 });
+      }
+      return realFetch.call(win, url, ...rest);
+    };
+    // The phone's own location is never asked for.
+    const geo = win.navigator.geolocation;
+    const realPosition = geo && geo.getCurrentPosition;
+    let askedPhone = 0;
+    try { if (geo) geo.getCurrentPosition = () => { askedPhone++; }; } catch (e) { /* not replaceable here */ }
+    const job = await win.DB.addJob({ name: 'Breeze Job', address: '5 Breeze St', jobType: 'pest_treatment' });
+    // v207 review: tests never reach the real services from Start, unless a
+    // test turns it on with them stubbed, as here.
+    win.Geo.lookupAtStartInTests = true;
+    try {
+      assert(typeof job.addressLat !== 'number', 'typed in without picking a suggestion: no coordinates');
+      await openInspection(win, doc, job, { guided: false });
+      await waitFor(async () => {
+        const r = await win.DB.getReport(job.id);
+        return r && r.sections.safety && r.sections.safety.windSpeed === '7';
+      }, 'the wind is filled from the weather service', 6000);
+      let rep = await win.DB.getReport(job.id);
+      assertEqual(geocoded, 1, 'the address itself was looked up');
+      assertEqual(looked, 1, 'and the weather for it');
+      assertEqual(askedPhone, 0, 'not the phone\'s location');
+      assertEqual(rep.sections.clientDetails.weather, 'Overcast, 20°C, wind 7 km/h', 'the sentence goes in Weather, as before');
+      assertEqual(rep.sections.safety.windDirection, 'E', 'the direction, as one of the eight');
+      assertEqual(rep.sections.safety.temperature, '20', 'the temperature');
+      assert(rep.sections.weatherLookup && rep.sections.weatherLookup.windSpeed === '7', 'what was looked up is kept, so the row can say where it came from');
+      assert(/^\d\d:\d\d$/.test(rep.sections.clientDetails.inspectionTime), 'the start time, as before');
+      assert(!rep.sections.clientDetails.applicationFinishTime, 'no finish time until Finish is tapped');
+
+      doc.getElementById('inspection-finish-btn').click();
+      await waitFor(() => walkModal(doc).classList.contains('hidden') && !doc.getElementById('view-report').classList.contains('hidden'), 'the inspection closes onto the report', 10000);
+      const ended = (await win.DB.getJob(job.id)).inspectionEndedAt;
+      rep = await win.DB.getReport(job.id);
+      assertEqual(rep.sections.clientDetails.applicationFinishTime, new win.Date(ended).toTimeString().slice(0, 5), 'the finish time is the moment Finish was tapped');
+      win.hideAllAppViews();
+
+      // v207 review: coming back to the job later (it is in review now) keeps
+      // the first start time, so the weather then is not the weather at the
+      // start. Only the Weather sentence is filled on a resume, as before.
+      assertEqual((await win.DB.getJob(job.id)).status, 'review', 'the job is in review');
+      rep.sections.safety.windSpeed = '';
+      rep.sections.safety.temperature = '';
+      rep.sections.clientDetails.weather = '';
+      await win.DB.saveReport(rep);
+      await win.showJobViewById(job.id);
+      await waitFor(() => isShown(win, doc.getElementById('resume-inspection-btn')), 'the job offers a way back in');
+      doc.getElementById('resume-inspection-btn').click();
+      await waitFor(() => !walkModal(doc).classList.contains('hidden'), 'the camera opens again', 8000);
+      await waitFor(async () => (await win.DB.getReport(job.id)).sections.clientDetails.weather === 'Overcast, 20°C, wind 7 km/h',
+        'the Weather sentence is filled again', 6000);
+      assertEqual(looked, 2, 'from a second lookup');
+      rep = await win.DB.getReport(job.id);
+      assertEqual(rep.sections.safety.windSpeed, '', 'but not the wind speed: that would be later weather against the first start time');
+      assertEqual(rep.sections.safety.temperature, '', 'nor the temperature');
+      doc.getElementById('inspection-finish-btn').click();
+      await waitFor(() => walkModal(doc).classList.contains('hidden') && !doc.getElementById('view-report').classList.contains('hidden'), 'the inspection closes onto the report again', 10000);
+      win.hideAllAppViews();
+      rep = await win.DB.getReport(job.id);
+
+      // Filled only where blank: a changed answer is never written over, on
+      // this report or by a second lookup.
+      rep.sections.safety.windSpeed = '15';
+      rep.sections.clientDetails.applicationFinishTime = '16:45';
+      await win.DB.saveReport(rep);
+      await win.ReportUI.prefillWeather(job.id, { text: 'Fine, 30°C, wind 40 km/h', temperatureC: 30, windKmh: 40, windDirection: 'N' });
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'applicationFinishTime', '09:00');
+      rep = await win.DB.getReport(job.id);
+      assertEqual(rep.sections.safety.windSpeed, '15', 'the wind speed the technician changed stays');
+      assertEqual(rep.sections.safety.windDirection, 'E', 'and nothing else is replaced');
+      assertEqual(rep.sections.clientDetails.applicationFinishTime, '16:45', 'and the finish time stays');
+      // v207 review: the second lookup filled only the blank temperature, and
+      // the first lookup's direction keeps its note.
+      assertEqual(rep.sections.safety.temperature, '30', 'the blank temperature was filled');
+      assert(rep.sections.weatherLookup.temperature === '30' && rep.sections.weatherLookup.windDirection === 'E',
+        `what each lookup wrote is kept: ${JSON.stringify(rep.sections.weatherLookup)}`);
+      rep.finalizedAt = Date.now();
+      rep.sections.safety.temperature = '';
+      await win.DB.saveReport(rep);
+      await win.ReportUI.prefillWeather(job.id, { text: 'Fine', temperatureC: 30, windKmh: 40, windDirection: 'N' });
+      assertEqual((await win.DB.getReport(job.id)).sections.safety.temperature, '', 'a signed report is never changed by a lookup');
+    } finally {
+      delete win.Geo.lookupAtStartInTests;
+      win.fetch = realFetch;
+      win.Geo.ensureJobCoords = realEnsure;
+      try { if (geo && realPosition) delete geo.getCurrentPosition; } catch (e) { /* nothing to put back */ }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+    // Without it turned on, Start in a test looks nothing up.
+    const quiet = await win.DB.addJob({ name: 'Breeze Quiet Job', address: '7 Breeze St', jobType: 'pest_treatment' });
+    let reached = 0;
+    win.Geo.ensureJobCoords = async () => { reached++; return { lat: -34.05, lng: 150.7 }; };
+    win.fetch = async (url, ...rest) => {
+      if (/api\.open-meteo\.com/.test(String(url))) { reached++; return new win.Response('{}', { status: 200 }); }
+      return realFetch.call(win, url, ...rest);
+    };
+    try {
+      await openInspection(win, doc, quiet, { guided: false });
+      await wait(400);
+      assertEqual(reached, 0, 'no address or weather lookup from a test\'s Start');
+      await closeInspection(win, doc, quiet);
+    } finally {
+      win.fetch = realFetch;
+      win.Geo.ensureJobCoords = realEnsure;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(quiet.id).catch(() => {});
+    }
+    // A termite inspection gets the sentence only: it has no wind questions.
+    const termite = await win.DB.addJob({ name: 'Breeze Termite Job', address: '6 Breeze St', jobType: 'termite' });
+    try {
+      await win.ReportUI.prefillWeather(termite.id, { text: 'Fine, 25°C, wind 5 km/h', temperatureC: 25, windKmh: 5, windDirection: 'S' });
+      const r = await win.DB.getReport(termite.id);
+      assertEqual(r.sections.clientDetails.weather, 'Fine, 25°C, wind 5 km/h', 'the weather sentence');
+      assert(!(r.sections.safety && r.sections.safety.windSpeed) && !r.sections.weatherLookup, 'and nothing else');
+    } finally { await win.DB.deleteJob(termite.id); }
   });
 
   // v178. Found by Tal on 24 Nov 2026 ("Walk-through: 7 still to do"): a report
@@ -16845,11 +18457,29 @@
     assertEqual(value('riskLevel', 'select'), 'HIGH', 'and the susceptibility given');
     doc.getElementById('section-save-btn').click();
     await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
-    assert(!carriedNote(doc), 'reading and saving the basis clears the note');
+    // v207 review (group C): the note also covers the proposal and the
+    // warranty filled from the inspection, so saving the basis alone no
+    // longer clears it. "Read it" walks on to each part still unread.
+    await waitFor(() => carriedNote(doc) && /Still to read: Proposed Management and Warranty\./.test(carriedNote(doc).textContent),
+      `the note stays, saying what is left: ${carriedNote(doc) && carriedNote(doc).textContent}`);
+    assert(!(await win.DB.getReport(planJob.id)).sections.carried.checkedAt, 'and nothing is recorded as read yet');
+    doc.getElementById('carried-check-btn').click();
+    await waitFor(() => sectionEditorUp(doc) && doc.querySelector('[data-field-row="managementMethod"]'), '"Read it" now opens Proposed Management');
+    doc.getElementById('section-save-btn').click();
+    await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+    await waitFor(() => carriedNote(doc) && /Still to read: Warranty\./.test(carriedNote(doc).textContent), 'then only the warranty is left');
+    doc.getElementById('carried-check-btn').click();
+    await waitFor(() => sectionEditorUp(doc) && doc.querySelector('[data-field-row="warrantyOffered"]'), 'and "Read it" opens the warranty');
+    doc.getElementById('section-save-btn').click();
+    await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+    await waitFor(() => !carriedNote(doc), 'with every part read and saved, the note goes');
     const plan = await win.DB.getReport(planJob.id);
     assert(plan.sections.carried.checkedAt && plan.sections.carried.sectionId === 'basis', 'and that is recorded against the basis');
+    assertEqual((plan.sections.carried.seen || []).join(), 'basis,proposedWorks,warranty', 'having read each part');
     assert(plan.auditLog.some((e) => e.event === 'carried-forward' && e.sectionId === 'basis'), 'the fill is in the audit trail');
-    assert(!plan.sections.proposedWorks || !plan.sections.proposedWorks.managementMethod || !plan.sections.proposedWorks.managementMethod.length, 'nothing about the proposal itself is filled in');
+    // v207 (group C): what the inspection proposed now comes across too (see
+    // the next tests); here the inspection proposed a chemical zone.
+    assertEqual((plan.sections.proposedWorks.managementMethod || []).join(), 'Chemical soil treated zone (AS 3660.2)', 'the method the inspection proposed');
     win.hideAllAppViews();
     await win.DB.deleteJob(planJob.id);
     await win.DB.deleteJob(inspected.id);
@@ -16872,6 +18502,95 @@
     assert(!carriedNote(doc), 'with no inspection at this address there is nothing to fill from, and no note');
     win.hideAllAppViews();
     await win.DB.deleteJob(planJob.id);
+  });
+
+  // v207 (Formitize comparison, group C): the inspection already said what
+  // was proposed; the plan asked it all again.
+  test('Plan (v207, group C): its proposal and warranty are filled from what the inspection proposed, and have to be read', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const inspected = await finishedInspection(win, 'Proposal Client', '14 Proposal St, Camden', {});
+    const stored = await win.DB.getReport(inspected.id);
+    stored.sections.findings = { ...stored.sections.findings, managementSystemStatus: 'None present — management plan proposed' };
+    stored.sections.proposedWorks = {
+      managementMethod: ['Termite baiting system', 'Combination — see notes'],
+      treatmentExtent: 'Complete perimeter',
+      areasToTreat: ['External perimeter', 'Trees and stumps', 'Landscaping timbers'],
+      drillingRequired: 'Yes', drillingDetail: 'Drill the rear patio and fill with grey mortar.',
+      productsProposed: [{ id: 'old', productName: 'Requiem Termite Bait', activeConstituent: 'Chlorfluazuron 1.0 g/kg', areaApplied: ['External'] }],
+      untreatableAreas: 'Under the rear deck: no access.', systemLimitations: 'Baiting depends on termites finding the stations.',
+      estimatedDuration: 'Half a day', occupantRequirements: 'Keep pets inside.',
+    };
+    stored.sections.worksWarranty = {
+      warrantyPeriod: '2 years', warrantyConditions: ['Do not disturb the treated zone', 'Keep stations clear of mulch and debris'],
+      reinspectionAfterWorks: '3 months',
+    };
+    await win.DB.saveReport(stored);
+
+    const planJob = await win.DB.addJob({ name: 'Proposal Client', address: '14 Proposal St, Camden', jobType: 'termite', preferredDocumentType: 'termite_action_plan' });
+    try {
+      await win.ReportUI.openReview(planJob.id, 'termite_action_plan');
+      await waitFor(() => carriedNote(doc), 'the plan says what was filled');
+      const said = carriedNote(doc).textContent;
+      assert(/basis of this plan was filled from the inspection of 12 Nov 2025\. So were parts of Proposed Management and Warranty\./.test(said), `it names the proposal and the warranty: ${said}`);
+      assert(/Read it through before you sign/.test(said), 'and asks for it to be read before signing');
+      doc.getElementById('carried-ok-btn').click();
+      await waitFor(() => !carriedNote(doc), 'read and confirmed');
+      const plan = await win.DB.getReport(planJob.id);
+      const works = plan.sections.proposedWorks;
+      assertEqual(works.managementMethod.join(), 'Termite baiting system', 'a method the plan offers comes across; one it does not is left out');
+      assertEqual(works.treatmentExtent, 'Complete perimeter');
+      assertEqual(works.areasToTreat.join(), 'External perimeter,Trees / stumps', 'areas, in the plan\'s own words where they differ');
+      assertEqual(works.drillingRequired, 'Yes');
+      assertEqual(works.drillingDetail, 'Drill the rear patio and fill with grey mortar.');
+      assertEqual(works.untreatableAreas, 'Under the rear deck: no access.');
+      assertEqual(works.estimatedDuration, 'Half a day');
+      assertEqual(works.productsProposed.length, 1, 'the proposed product');
+      assertEqual(works.productsProposed[0].productName, 'Requiem Termite Bait');
+      assert(works.productsProposed[0].id !== 'old' && !works.productsProposed[0].areaApplied, 'as a new row of its own, product and active only');
+      assertEqual(works.durableNoticeCommitted, 'Yes', 'the plan\'s own starting answer is left as it was');
+      assert(!works.optionsConsidered && !works.preWorksRequired, 'what the inspection never asked is still for the technician to write');
+      const warranty = plan.sections.warranty;
+      assertEqual(warranty.warrantyPeriod, '2 years', 'the warranty period');
+      assertEqual(warranty.warrantyConditions.join(), 'Treated zone must not be disturbed or breached', 'conditions the plan offers, in its words');
+      assert(!warranty.quotedAmount, 'nothing about price is made up');
+      const events = plan.auditLog.filter((e) => e.event === 'carried-forward').map((e) => e.sectionId);
+      assertEqual(events.join(), 'basis,proposedWorks,warranty', 'each fill is in the audit trail');
+      assert(plan.sections.carried.checkedAt, 'and the reading is recorded');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(planJob.id);
+      await win.DB.deleteJob(inspected.id);
+    }
+
+    // Only into answers still blank, and nothing from a proposal the inspection did not show.
+    const inspection = { sections: { findings: { managementSystemStatus: 'None present — management plan proposed' },
+      proposedWorks: { treatmentExtent: 'Complete perimeter', estimatedDuration: '2 days' }, worksWarranty: {} } };
+    const report = { sections: { proposedWorks: { treatmentExtent: 'Localised / spot treatment only' }, warranty: {} } };
+    const filled = win.ReportUI.planProposalFrom(inspection, report);
+    assertEqual(report.sections.proposedWorks.treatmentExtent, 'Localised / spot treatment only', 'an answer already given is never replaced');
+    assertEqual(report.sections.proposedWorks.estimatedDuration, '2 days', 'a blank one is filled');
+    assertEqual(filled.map((f) => f.sectionId).join(), 'proposedWorks');
+    const adequate = { sections: { findings: { managementSystemStatus: 'Adequate' }, proposedWorks: { treatmentExtent: 'Complete perimeter' } } };
+    const untouched = { sections: { proposedWorks: {}, warranty: {} } };
+    assertEqual(win.ReportUI.planProposalFrom(adequate, untouched).length, 0, 'an inspection that proposed nothing gives nothing');
+    assert(!untouched.sections.proposedWorks.treatmentExtent, 'even where an old hidden answer is still stored');
+
+    // v207 review (group C): "No warranty offered" is not one of the plan's
+    // periods, so the plan kept its starting "Warranty offered? Yes".
+    const noWarranty = { sections: { findings: { managementSystemStatus: 'None present — management plan proposed' }, proposedWorks: {},
+      worksWarranty: { warrantyPeriod: 'No warranty offered', warrantyConditions: ['Do not disturb the treated zone'] } } };
+    const freshPlan = { sections: { proposedWorks: {}, warranty: { warrantyOffered: 'Yes', reinspectionInterval: '12 months' } } };
+    const fromNone = win.ReportUI.planProposalFrom(noWarranty, freshPlan);
+    assertEqual(freshPlan.sections.warranty.warrantyOffered, 'No', 'the plan says no warranty is offered, as the inspection did');
+    assert(!freshPlan.sections.warranty.warrantyConditions && !freshPlan.sections.warranty.warrantyPeriod, 'with no period or conditions left in questions it then hides');
+    assertEqual(fromNone.map((f) => `${f.sectionId}:${f.ids.join('+')}`).join(), 'warranty:warrantyOffered', 'and that is what the note and audit trail name');
+    const typedNo = { sections: { proposedWorks: {}, warranty: { warrantyOffered: 'No' } } };
+    assertEqual(win.ReportUI.planProposalFrom(noWarranty, typedNo).length, 0, 'a No already there is not filled again');
+    const offeredOne = { sections: { findings: { managementSystemStatus: 'None present — management plan proposed' }, proposedWorks: {}, worksWarranty: { warrantyPeriod: '2 years' } } };
+    const yesPlan = { sections: { proposedWorks: {}, warranty: { warrantyOffered: 'Yes' } } };
+    win.ReportUI.planProposalFrom(offeredOne, yesPlan);
+    assertEqual(yesPlan.sections.warranty.warrantyOffered + ' / ' + yesPlan.sections.warranty.warrantyPeriod, 'Yes / 2 years', 'a warranty offered stays offered, with its period');
   });
 
   // =====================================================================
@@ -17204,6 +18923,314 @@
     assert(tKeys.includes('clientDetails.inspectionTime') && !tKeys.includes('clientDetails.applicationFinishTime'), 'the start and finish times are one question');
     const client = win.PEST_TREATMENT_SCHEMA.find((s) => s.id === 'clientDetails');
     assertEqual(F.screenFields(client, 'inspectionTime').map((f) => f.id).join(), 'inspectionTime,applicationFinishTime', 'with both on its screen');
+  });
+
+  // ---------- The general pest Finish step (v207, Formitize comparison) ----------
+  // A general pest report with everything answered, for these tests to take
+  // answers back out of. The one product gives nothing to tick from (a foam,
+  // on the bin area), so nothing is ticked unless a test says so.
+  function pestFilled(win) {
+    const s = fillRequired(win, win.PEST_TREATMENT_SCHEMA);
+    s.chemicals.products = [{ id: 'p1', productName: 'Termidor Foam Termiticide & Insecticide', areaApplied: ['Bin area'], totalMixApplied: '1 can' }];
+    return s;
+  }
+  const finishTicked = (doc, fieldId) => Array.from(doc.querySelectorAll(`#report-section-fields [data-field-row="${fieldId}"] .checkbox-chip input`))
+    .filter((c) => c.checked).map((c) => c.parentNode.textContent.trim());
+  const finishChip = (doc, fieldId, text) => {
+    const chip = Array.from(doc.querySelectorAll(`#report-section-fields [data-field-row="${fieldId}"] .checkbox-chip`)).find((c) => c.textContent.trim() === text);
+    assert(chip, `"${text}" is a tick under ${fieldId}`);
+    chip.querySelector('input').click();
+  };
+
+  test('Finish step (v207): an AI suggestion is used only on the screen it is shown on', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Finish Screen AI Job', jobType: 'pest_treatment' });
+    const sections = pestFilled(win);
+    sections.treatmentDetails.treatmentMethods = [];
+    sections.treatmentDetails.areasTreated = [];
+    sections.safety.risksPresent = [];
+    sections.safety.riskActions = [];
+    sections.safety.ppeUsed = [];
+    delete sections.safety.windSpeed;
+    await win.DB.saveReport({
+      jobId: job.id, documentType: 'general_pest', sections, finalizedAt: null, auditLog: [],
+      aiDraft: {
+        draftFields: {
+          treatmentDetails: { treatmentMethods: ['Spray'], areasTreated: ['Interior'] },
+          // An older draft could still hold these: the PPE, the wind and an
+          // action are never the AI's to fill (technicianOnly).
+          safety: { risksPresent: ['Dog(s)'], ppeUsed: ['Nitrile Gloves'], windSpeed: '30', riskActions: ['Treated after hours'] },
+        },
+        fieldReasons: {}, frameNotes: [],
+      },
+    });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('report-next-btn').classList.contains('hidden'), 'there are questions to answer');
+      doc.getElementById('report-next-btn').click();
+      await waitFor(() => editorOpen(doc) && finishRows(doc)[0] === 'treatmentMethods', 'the treatment methods first');
+      assertEqual(finishRows(doc).join(), 'treatmentMethods', 'alone on its screen');
+      assertEqual(finishTicked(doc, 'treatmentMethods').join(), 'Spray', 'with the AI suggestion ticked for checking');
+      doc.getElementById('finish-next-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'areasTreated', 'then the areas: still asked');
+      let saved = (await win.DB.getReport(job.id)).sections.treatmentDetails;
+      assertEqual(saved.treatmentMethods.join(), 'Spray', 'the answer on screen was saved');
+      assertEqual((saved.areasTreated || []).length, 0, 'the suggestion for a question that was not on screen was not saved with it');
+
+      assertEqual(finishTicked(doc, 'areasTreated').join(), 'Interior', 'the areas screen has its AI suggestion ticked');
+      doc.getElementById('finish-skip-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'risksPresent', 'the risks');
+      // v207 review: Skip is not an answer, so the untouched suggestion is not saved.
+      saved = (await win.DB.getReport(job.id)).sections.treatmentDetails;
+      assertEqual((saved.areasTreated || []).length, 0, 'Skip did not save the AI suggestion it was shown');
+      assert(win.ReportUI.finishQuestions().some((q) => q.key === 'treatmentDetails.areasTreated'), 'so the areas are still to answer');
+      assertEqual(finishRows(doc).join(), 'risksPresent,riskActions', 'with what was done about them, on the same screen');
+      assertEqual(finishTicked(doc, 'risksPresent').join(), 'Dog(s)', 'the AI may suggest what a photo shows');
+      assertEqual(finishTicked(doc, 'riskActions').length, 0, 'but never what the technician did');
+      await waitFor(() => {
+        doc.getElementById('finish-next-btn').click();
+        const said = (doc.querySelector('.toast') || {}).textContent || '';
+        return /What did you do about it/.test(said);
+      }, 'Next with no action says what is missing');
+      await wait(300);
+      assert(finishRows(doc).includes('riskActions'), 'and stays');
+      finishChip(doc, 'riskActions', 'Moved animals to an unaffected part of the property');
+      doc.getElementById('finish-next-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'ppeUsed', 'then the PPE: still asked');
+      saved = (await win.DB.getReport(job.id)).sections.safety;
+      assertEqual(saved.risksPresent.join(), 'Dog(s)', 'the risk was saved');
+      assertEqual(saved.riskActions.join(), 'Moved animals to an unaffected part of the property', 'with the action ticked by hand');
+      assertEqual((saved.ppeUsed || []).length, 0, 'the PPE suggestion was not saved with it');
+      assert(!saved.windSpeed, 'nor the wind');
+      assertEqual(finishTicked(doc, 'ppeUsed').length, 0, 'and the PPE screen is blank: a photo cannot show what the photographer wore');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Finish step (v207): the methods, areas and outdoor spraying are ticked from today\'s products, for a check', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PestProducts;
+    const rows = [
+      { id: 'a', productName: 'Temprid 75', areaApplied: ['Internal', 'External'], concentrateUsed: '60 mL', totalMixApplied: '8 L' },
+      { id: 'b', productName: 'Maxforce Gold Cockroach Gel', areaApplied: ['Internal'], totalMixApplied: '30 g' },
+      { id: 'c', productName: 'Coopex Dusting Powder', areaApplied: ['Roof Void'], totalMixApplied: '100 g' },
+      { id: 'd', productName: 'Contrac Blox', areaApplied: ['Bin area'], totalMixApplied: '350 g' },
+    ];
+    const d = P.treatmentFromProducts(rows);
+    assertEqual(d.treatmentMethods.join(), 'Spray,Gel Bait,Dust,Bait Stations', 'each product gives its method');
+    assertEqual(d.areasTreated.join(), 'Interior,Exterior Perimeter,Roof Void', 'every area the products went on, once each');
+    assert(d.sprayedOutdoors, 'a concentrate applied External is outdoor spraying');
+    assert(!P.treatmentFromProducts([rows[1], { ...rows[3], areaApplied: ['External'] }]).sprayedOutdoors, 'a gel or a bait outside is not');
+    assertEqual(P.treatmentFromProducts([]).treatmentMethods.length, 0, 'no products, nothing to tick');
+
+    // In the Finish step the products come first, so there is something to tick from.
+    const F = win.FinishStep;
+    const base = pestFilled(win);
+    const order = F.questions(win.PEST_TREATMENT_SCHEMA, { sections: { ...base, chemicals: { products: [] }, treatmentDetails: {}, safety: { ...base.safety, risksPresent: [] } } }).map((q) => q.key);
+    const at = (k) => order.indexOf(k);
+    assert(at('chemicals.products') > -1 && at('chemicals.products') < at('treatmentDetails.treatmentMethods'),
+      `the products are asked before the methods: ${order.join(' > ')}`);
+    assert(at('treatmentDetails.areasTreated') > -1 && at('treatmentDetails.areasTreated') < at('safety.risksPresent'), 'and the treatment details still before the safety questions');
+    for (let i = 1; i < order.length; i++) {
+      const [a, b] = [order[i - 1], order[i]].map((k) => k.split('.'));
+      assert(F.position(win.PEST_TREATMENT_SCHEMA, a[0], a[1]) < F.position(win.PEST_TREATMENT_SCHEMA, b[0], b[1]), 'each question comes after the one before it');
+    }
+
+    const job = await win.DB.addJob({ name: 'Finish Products Job', jobType: 'pest_treatment' });
+    const second = await win.DB.addJob({ name: 'Finish Products Job 2', jobType: 'pest_treatment', recurringFromId: job.id });
+    const sections = pestFilled(win);
+    sections.chemicals.products = rows.slice(0, 2);
+    sections.treatmentDetails.treatmentMethods = [];
+    sections.treatmentDetails.areasTreated = [];
+    delete sections.safety.appliedOutdoorsWithSpray;
+    await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', sections, finalizedAt: null, auditLog: [] });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('report-next-btn').classList.contains('hidden'), 'there are questions to answer');
+      assertEqual(win.ReportUI.finishQuestions().map((q) => q.key).join(), 'treatmentDetails.treatmentMethods,treatmentDetails.areasTreated,safety.appliedOutdoorsWithSpray',
+        'they are still questions: nothing is written into the report for the technician');
+      doc.getElementById('report-next-btn').click();
+      await waitFor(() => editorOpen(doc) && finishRows(doc)[0] === 'treatmentMethods', 'the methods');
+      assertEqual(finishTicked(doc, 'treatmentMethods').join(), 'Spray,Gel Bait', 'ticked from the spray and the gel');
+      assert(/Ticked from today's products/.test(doc.querySelector('[data-field-row="treatmentMethods"]').textContent), 'and the row says where the ticks came from');
+      doc.getElementById('finish-next-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'areasTreated', 'the areas');
+      assertEqual(finishTicked(doc, 'areasTreated').join(), 'Interior,Exterior Perimeter', 'ticked from where the products went');
+      finishChip(doc, 'areasTreated', 'Kitchen'); // the technician's change is kept
+      doc.getElementById('finish-next-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'appliedOutdoorsWithSpray', 'the outdoor spray question');
+      const active = doc.querySelector('[data-field-row="appliedOutdoorsWithSpray"] .yesno-btn.active');
+      assert(active && active.textContent.trim() === 'Yes', 'answered Yes, from the concentrate that went External');
+      const dir = doc.querySelector('#report-section-fields [data-field-row="windDirection"]');
+      assert(dir && !dir.classList.contains('hidden'), 'so the wind questions show');
+      assertEqual(dir.querySelectorAll('.choice-button').length, 8, 'and all eight wind directions are one-tap buttons');
+      assert(dir.querySelector('.choice-buttons').classList.contains('choice-grid'), 'set out in a grid');
+      Array.from(dir.querySelectorAll('.choice-button')).find((b) => b.textContent.trim() === 'NE').click();
+      setTextInput(win, doc.querySelector('#report-section-fields [data-field-row="windSpeed"] input'), '10');
+      doc.getElementById('finish-next-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'every question answered');
+      const saved = (await win.DB.getReport(job.id)).sections;
+      assertEqual(saved.treatmentDetails.treatmentMethods.join(), 'Spray,Gel Bait', 'saved as checked');
+      assertEqual(saved.treatmentDetails.areasTreated.join(), 'Interior,Exterior Perimeter,Kitchen', 'with the area added by hand');
+      assertEqual(saved.safety.appliedOutdoorsWithSpray, 'Yes', 'the outdoor spraying');
+      assertEqual(saved.safety.windDirection, 'NE', 'the wind direction, one tap');
+      assertEqual(saved.safety.windSpeed, '10', 'and its speed');
+      win.hideAllAppViews();
+
+      // Today's answers only: the next visit has no products yet, and gets no ticks.
+      await win.ReportUI.openReview(second.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the next visit is open');
+      openReportSection(doc, 'Treatment Details');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('[data-field-row="treatmentMethods"]'), 'its treatment details');
+      assertEqual(finishTicked(doc, 'treatmentMethods').length + finishTicked(doc, 'areasTreated').length, 0, 'nothing is carried from the last visit');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(second.id);
+    }
+  });
+
+  // v207 review: the ticks from today's products are shown for checking.
+  // Until somebody checks them they are not the technician's answer: Skip and
+  // the back arrow do not save them, opening a section and leaving it asks
+  // nothing, the unsaved-work net does not keep them, and the whole section
+  // still offers the ones held back while one question showed.
+  test('Finish step (v207 review): a tick from today\'s products is not saved until it is checked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Unchecked Ticks Job', jobType: 'pest_treatment' });
+    const sections = pestFilled(win);
+    sections.chemicals.products = [
+      { id: 'a', productName: 'Temprid 75', areaApplied: ['Internal', 'External'], concentrateUsed: '60 mL', totalMixApplied: '8 L' },
+      { id: 'b', productName: 'Maxforce Gold Cockroach Gel', areaApplied: ['Internal'], totalMixApplied: '30 g' },
+    ];
+    sections.treatmentDetails.treatmentMethods = [];
+    sections.treatmentDetails.areasTreated = [];
+    sections.safety.risksPresent = ['Nothing of concern'];
+    sections.safety.riskActions = [];
+    await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', sections, finalizedAt: null, auditLog: [] });
+    const realConfirm = win.confirm;
+    let asked = 0;
+    win.confirm = () => { asked++; return true; };
+    const backToReport = () => doc.getElementById('view-report-section').classList.contains('hidden');
+    const treatment = async () => (await win.DB.getReport(job.id)).sections.treatmentDetails;
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('report-next-btn').classList.contains('hidden'), 'there are questions to answer');
+
+      // Opened from the report and left alone: nothing to discard or restore.
+      openReportSection(doc, 'Treatment Details');
+      await waitFor(() => editorOpen(doc) && finishTicked(doc, 'treatmentMethods').length, 'the methods are ticked from the products');
+      fireVisibility(win, true);
+      await wait(200);
+      fireVisibility(win, false);
+      assert(!(await win.DB.getSectionDraft(job.id, 'treatmentDetails')), 'no unsaved-work draft of ticks nobody touched');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(backToReport, 'Back goes straight back to the report');
+      assertEqual(asked, 0, 'without asking to discard changes nobody made');
+      // A real change is still protected.
+      openReportSection(doc, 'Treatment Details');
+      await waitFor(() => editorOpen(doc) && finishTicked(doc, 'treatmentMethods').length, 'open again');
+      finishChip(doc, 'treatmentMethods', 'Gel Bait');
+      fireVisibility(win, true);
+      await wait(200);
+      fireVisibility(win, false);
+      assert(await win.DB.getSectionDraft(job.id, 'treatmentDetails'), 'a tick the technician changed is kept by the unsaved-work net');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(backToReport, 'Back, after a real change');
+      assertEqual(asked, 1, 'asks before throwing it away');
+
+      // An AI suggestion for a question that is not on the methods screen.
+      const withAi = await win.DB.getReport(job.id);
+      withAi.aiDraft = { draftFields: { treatmentDetails: { treatmentNotes: 'Cockroach droppings under the sink.' } }, fieldReasons: {}, frameNotes: [] };
+      await win.DB.saveReport(withAi);
+      win.hideAllAppViews();
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('report-next-btn').classList.contains('hidden'), 'the report, with the AI suggestion');
+
+      // Skip and the back arrow in the Finish step save no unchecked ticks.
+      doc.getElementById('report-next-btn').click();
+      await waitFor(() => editorOpen(doc) && finishRows(doc)[0] === 'treatmentMethods', 'the methods first');
+      assertEqual(finishTicked(doc, 'treatmentMethods').join(), 'Spray,Gel Bait', 'ticked for checking');
+      doc.getElementById('finish-skip-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'areasTreated', 'Skip goes on to the areas');
+      assertEqual(((await treatment()).treatmentMethods || []).length, 0, 'Skip did not save the ticks it was shown');
+      assert(/1 skipped/.test(doc.getElementById('section-subtitle').textContent), 'the question counts as skipped');
+      assertEqual(finishTicked(doc, 'areasTreated').join(), 'Interior,Exterior Perimeter', 'the areas are ticked for checking');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'treatmentMethods', 'the back arrow goes back to the methods');
+      assertEqual(((await treatment()).areasTreated || []).length, 0, 'and did not save the area ticks');
+      assertEqual(finishTicked(doc, 'treatmentMethods').join(), 'Spray,Gel Bait', 'the methods are offered again, still for checking');
+
+      // The whole section offers the ticks held back while one question showed.
+      doc.getElementById('finish-whole-btn').click();
+      await waitFor(() => !doc.getElementById('finish-whole-btn') && doc.querySelector('#report-section-fields [data-field-row="areasTreated"]'), 'the whole section opens');
+      assertEqual(finishTicked(doc, 'areasTreated').join(), 'Interior,Exterior Perimeter', 'with the areas ticked from the products as well');
+      for (const id of ['treatmentMethods', 'areasTreated']) {
+        assert(/Ticked from today's products/.test(doc.querySelector(`#report-section-fields [data-field-row="${id}"]`).textContent), `${id} says where its ticks came from`);
+      }
+      const notes = doc.querySelector('#report-section-fields [data-field-row="treatmentNotes"]');
+      assertEqual(notes.querySelector('textarea').value, 'Cockroach droppings under the sink.', 'and the AI suggestion for the notes');
+      assert(notes.classList.contains('ai-suggested-value'), 'marked as the AI\'s');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => ((await treatment()).areasTreated || []).length > 0, 'Save keeps what was looked at');
+      const saved = await treatment();
+      assertEqual(saved.treatmentMethods.join(), 'Spray,Gel Bait', 'the methods');
+      assertEqual(saved.areasTreated.join(), 'Interior,Exterior Perimeter', 'and the areas');
+      assertEqual(saved.treatmentNotes, 'Cockroach droppings under the sink.', 'and the notes');
+      assertEqual(asked, 1, 'nothing else was asked');
+      win.hideAllAppViews();
+
+      // The asterisk on "What did you do about it?" follows the risks ticked.
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report again');
+      openReportSection(doc, 'Risk Assessment');
+      const dot = () => doc.querySelector('#report-section-fields [data-field-row="riskActions"] .field-label .required-dot');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="riskActions"]'), 'the risks section opens');
+      assert(!dot(), 'no asterisk while the only risk is "Nothing of concern"');
+      finishChip(doc, 'risksPresent', 'Dog(s)');
+      assert(dot(), 'an asterisk once a real risk is ticked');
+      finishChip(doc, 'risksPresent', 'Dog(s)');
+      assert(!dot(), 'and gone again when it is unticked');
+      finishChip(doc, 'risksPresent', 'Pool');
+      assert(dot(), 'any real risk asks for it');
+      doc.getElementById('section-back-btn').click(); // discarded (confirm says yes), which stops the autosave timer
+      await waitFor(backToReport, 'back out of the risks');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Finish step (v207): a general pest report does not ask for the client signature, and it can still be opened', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const F = win.FinishStep;
+    const fresh = {};
+    for (const s of win.PEST_TREATMENT_SCHEMA) fresh[s.id] = win.ReportSchemaUtils.defaultValuesForSection(s);
+    const keys = F.questions(win.PEST_TREATMENT_SCHEMA, { sections: fresh }).map((q) => q.key);
+    assert(!keys.some((k) => k.startsWith('acknowledgement.')), `no client signature question: ${keys.join(', ')}`);
+    assert(F.questions(win.REPORT_SCHEMA, { sections: freshSections(win) }).some((q) => q.key === 'acknowledgement.ackStatus'),
+      'a timber pest inspection still asks for the client acknowledgement');
+    const job = await win.DB.addJob({ name: 'No Client Signature Job', jobType: 'pest_treatment' });
+    try {
+      await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', sections: pestFilled(win), finalizedAt: null, auditLog: [] });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.getElementById('report-progress-text').textContent === 'Every question is answered',
+        'nothing left to ask, with the client signature still blank');
+      assert(doc.getElementById('report-next-btn').classList.contains('hidden'), 'so nothing is offered to answer');
+      openReportSection(doc, 'Client Acknowledgement');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="clientSignature"] canvas'),
+        'the client signature is still there, opened from the report');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
   });
 
   test('Subcontractors: the migration adds to the wall and loosens nothing', async () => {
@@ -17901,6 +19928,14 @@
         await wait(350);
       }
       await waitFor(onAgreement, 'the agreement screen, with three things to give');
+      // v207 (Formitize comparison): the agreement now opens with the client's
+      // name (the job's name) and today's date filled in. Cleared here by hand
+      // so all three are missing again, which is what this test is about.
+      const shown = (id) => Array.from(doc.querySelectorAll(`#view-report-section [data-field-row="${id}"] input`)).find((el) => el.getClientRects().length);
+      assertEqual(shown('agreementAcceptedBy').value, 'Name Them All Job', 'the client\'s name is ready');
+      assert(/^\d{4}-\d\d-\d\d$/.test(shown('agreementAcceptedAt').value), 'and today\'s date');
+      setTextInput(win, shown('agreementAcceptedBy'), '');
+      setTextInput(win, shown('agreementAcceptedAt'), '');
       let said = '';
       try {
         await waitFor(() => {
@@ -18308,11 +20343,12 @@
       // The mis-tap: an Issue open, kind not yet ticked, and the bar below it tapped.
       row('trees').querySelector('[data-result="issue"]').click();
       box.querySelector('[data-action="all-ok"]').click();
-      assertEqual(saved.results.hotWater.r, 'ok', 'the sweep ticked what was left');
+      // v207: outside taps, not the hot water unit, which the sweep now leaves.
+      assertEqual(saved.results.outsideTaps.r, 'ok', 'the sweep ticked what was left');
       const undo = box.querySelector('[data-action="undo-sweep"]');
       assert(undo && /marked OK/.test(box.querySelector('.walk-undo').textContent), 'it says what it did, with a way back');
       undo.click();
-      assert(!saved.results.hotWater, 'Undo takes the sweep back out of the report');
+      assert(!saved.results.outsideTaps, 'Undo takes the sweep back out of the report');
       assertEqual(saved.results.trees.r, 'issue', 'and leaves the issue that was there');
       assert(box.querySelector('.walk-issue') && box.querySelector('[data-kind]'), 'with its box open again, to tick what kind');
       assert(!box.querySelector('[data-action="undo-sweep"]'), 'and the Undo is gone once used');
@@ -18728,6 +20764,51 @@
     assert(R.supports(job, report), 'the timber pest inspection is laid out this way');
     assert(!R.supports({ jobType: 'pest_treatment' }, report), 'a treatment record keeps the current print for now');
     assert(!R.supports(job, { documentType: 'termite_certificate', sections: {} }), 'and so do the other termite documents');
+  });
+
+  test('Client report (v207, Formitize comparison): the AS 3660.2 answers Scope asks for are printed where they belong', () => {
+    const win = frame.contentWindow;
+    const R = win.ReportClient;
+    const job = { id: 'cr-as', jobType: 'termite', name: 'Standard House' };
+    const SPECIAL = 'Special inspection (elevated risk — up to every 6 months)';
+    const answered = clientReport({
+      clientDetails: { inspectionClassification: SPECIAL, specialInspectionPurpose: 'Checking the effect of termite control or risk reduction works',
+        specialInspectionExclusions: 'Roof void: covered by the regular inspection in March.' },
+      findings: { liveTermitesFound: 'Yes', liveTermitesAreas: ['Subfloor'], termiteSpecies: 'Coptotermes', riskOfAssociatedDamage: 'High', samplesCollected: 'Yes',
+        workingsFound: 'Yes', workingsAreas: ['Subfloor'], evidenceDetails: 'Mud leads on a bearer.', damageSeverity: 'Moderate', workingsDamagePotential: 'High',
+        priorTreatmentEvidence: 'Yes', priorTreatmentDescription: ['Drill holes in slab or paving'], priorTreatmentProtectionPeriod: '8 years, expired in 2024' },
+      access: { hinderedObstructions: 'No', restrictedAccess: 'No', invasivePerformed: 'Yes', invasivePermission: 'Yes — written',
+        invasivePermissionBy: 'The owner, Jo Smith. We patch the plaster.', toolsUsed: ['Torch', 'Moisture meter', 'Thermal imaging camera'],
+        specialistToolsRecommended: 'Yes', specialistToolsDetails: 'High moisture behind the shower with no cause found.' },
+    });
+    const html = R.buildHtml(job, answered, {});
+    const box = (heading) => { const at = html.indexOf(`<h3>${heading}</h3>`); return at === -1 ? '' : html.slice(at, html.indexOf('</div>', at)); };
+    const row = (label, value) => html.includes(`<tr><th>${label}</th><td>${value}</td></tr>`);
+    assert(box('Termite workings or damage').includes('<th>Potential for hidden damage</th><td>High</td>'), 'the potential for hidden damage, beside the workings');
+    assert(box('Previous termite treatment').includes('<th>Protection period of the past treatment</th><td>8 years, expired in 2024</td>'), 'the protection period, beside the previous treatment');
+    assert(box('Live termites').includes('<th>Samples collected for identification</th><td>Yes</td>'), 'samples, beside the live termites');
+    assert(row('Purpose of this special inspection', 'Checking the effect of termite control or risk reduction works'), 'the special inspection\'s purpose');
+    assert(row('What this special inspection left out', 'Roof void: covered by the regular inspection in March.'), 'and what it left out');
+    assert(row('Invasive inspection carried out', 'Yes') && row('Owner&#39;s permission for the invasive work', 'Yes — written')
+      && row('Permission given by, and making good', 'The owner, Jo Smith. We patch the plaster.'), 'invasive work, with the owner\'s permission');
+    assert(row('Inspection tools carried, and used where needed', 'Torch, Moisture meter, Thermal imaging camera'), 'the tools');
+    assert(row('Specialist inspection recommended (thermal camera, termite radar or detector dog)', 'Yes. High moisture behind the shower with no cause found.'), 'and a specialist inspection, in the could-not-inspect part');
+    const limits = html.slice(html.indexOf('<h2>What we could not inspect</h2>'));
+    assert(/^<h2>What we could not inspect<\/h2><p>No obstructions or restricted areas were recorded\.<\/p>/.test(limits), 'a specialist recommendation does not make it read as if something was blocked');
+
+    // Left out when not answered, or when the question it hangs off was answered the other way.
+    const quiet = R.buildHtml(job, clientReport({
+      clientDetails: { inspectionClassification: 'Regular inspection (recommended at least every 12 months)', specialInspectionPurpose: 'Works in progress' },
+      findings: { liveTermitesFound: 'No', workingsFound: 'No', workingsDamagePotential: 'High' },
+      access: { invasivePerformed: 'No', invasivePermission: 'Yes — verbal' },
+    }), {});
+    // Everything before the terms, which have wording of their own.
+    const quietBody = quiet.slice(0, quiet.indexOf('<h2>Terms and conditions</h2>'));
+    assert(quietBody.length > 500, 'the report body is read');
+    for (const label of ['Potential for hidden damage', 'Protection period', 'Samples collected', 'Purpose of this special inspection', 'What this special inspection left out',
+      'Invasive inspection carried out', 'permission for the invasive work', 'Inspection tools', 'Specialist inspection']) {
+      assert(!quietBody.includes(label), `not printed when it was not asked or not answered: ${label}`);
+    }
   });
 
   test('Client report: live for the timber pest inspection since v205; the preview buttons are gone, the other documents keep the current print', async () => {

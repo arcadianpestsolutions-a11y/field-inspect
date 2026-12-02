@@ -113,6 +113,8 @@
         if (TIPS.includes(r.ai)) results[id].ai = r.ai;
         // Why an Issue (or a found notice) has no photo (v151).
         if (typeof r.noPhoto === 'string' && r.noPhoto.trim()) results[id].noPhoto = r.noPhoto.trim().slice(0, 300);
+        // v207: an OK given by "Rest are OK" rather than tapped (see dropSweptAway).
+        if (r.r === 'ok' && r.swept === true) results[id].swept = true;
       }
     }
     return {
@@ -154,6 +156,35 @@
     }
     out.notesSaved = a.notesSaved || b.notesSaved;
     return out;
+  }
+
+  // v207 (Formitize comparison): a spot that may not be at this property
+  // (photo-checklists.js `maybeAbsent`: a water tank, bait stations, a hot
+  // water unit...) is left blank by "Rest are OK", and blank does not hold
+  // the walk up. "Rest are OK" used to tick them all, so a house with no tank
+  // printed that its tank was checked and fine.
+  function optional(item, state) {
+    const C = window.PhotoChecklists;
+    return !!(C && C.maybeAbsent && C.maybeAbsent(item, (state && state.answers) || {}));
+  }
+  // Still needs a tick: not answered, not N/A, and not a may-not-be-here spot.
+  function stillToTick(item, state) {
+    return !state.results[item.id] && !state.skipped.includes(item.id) && !optional(item, state);
+  }
+  // The outside is walked before the subfloor question. Once the answer says
+  // the house is a slab (no subfloor vents), an OK that "Rest are OK" gave
+  // the vents is taken back out. One the technician tapped stays: they saw it.
+  // v207 review: the slab edge's swept OK is kept here. A house with a
+  // subfloor can still have a slab (an extension), and only the report's
+  // floor type can tell: walk-rollup.js and report-print.js ignore it on a
+  // timber floor (PhotoChecklists.sweptAway `sweptAwayWhen`).
+  function dropSweptAway(items, state) {
+    const C = window.PhotoChecklists;
+    if (!C || !C.sweptAway) return;
+    for (const item of items) {
+      const r = state.results[item.id];
+      if (C.sweptAway(item, r, state.answers || {})) delete state.results[item.id];
+    }
   }
 
   // The ordered steps for this job as things stand. The front photo is left
@@ -216,7 +247,7 @@
     if (step.kind === 'checks') {
       return step.items.every((i) => {
         if (state.skipped.includes(i.id)) return true;
-        if (!results[i.id]) return false;
+        if (!results[i.id]) return optional(i, state);
         return !needsPhoto(i, results[i.id]) || done.has(i.label);
       });
     }
@@ -245,7 +276,7 @@
       } else if (step.kind === 'question') {
         out.push({ area: step.area, areaTitle: step.areaTitle, kind: 'question', id: step.area, label: step.ask, need: 'answer' });
       } else if (step.kind === 'checks') {
-        const left = step.items.filter((i) => !st.results[i.id] && !st.skipped.includes(i.id));
+        const left = step.items.filter((i) => stillToTick(i, st));
         if (left.length) {
           out.push({ area: step.area, areaTitle: step.areaTitle, kind: 'checks', id: 'checks',
             label: left.length === 1 ? left[0].label : `${left.length} ${step.area === 'inside' ? 'rooms and checks' : 'items'}`, need: 'tick OK or Issue' });
@@ -380,6 +411,7 @@
         if (saveAnswer) { try { ok = await saveAnswer(area.id, 'yes'); } catch (e) { ok = false; } }
         if (!ok) { saving = false; render(); return; }
         state.answers[area.id] = 'yes';
+        dropSweptAway(items, state);
         persist();
         rebuild();
       }
@@ -545,6 +577,7 @@
       saving = false;
       if (!ok) { render(); return; }
       state.answers[step.area] = value;
+      dropSweptAway(items, state);
       persist();
       rebuild(step);
       next();
@@ -560,11 +593,13 @@
       next();
     }
 
-    function setResult(id, r, note, kinds) {
+    // `swept` (v207): the OK came from "Rest are OK", not a tap on the row.
+    function setResult(id, r, note, kinds, swept) {
       const before = state.results[id];
       // A reason for no photo belongs to the answer it was given for.
       const prevNoPhoto = before && before.r === r ? before.noPhoto : null;
       state.results[id] = { r, at: Date.now() };
+      if (swept && r === 'ok') state.results[id].swept = true;
       const tip = tipFor(id);
       if (tip && r !== 'nophoto') state.results[id].ai = tip.verdict;
       if (note && note.trim()) state.results[id].note = note.trim().slice(0, 300);
@@ -694,7 +729,8 @@
         // v178: once most of the list is ticked, say which rows are not.
         // "Rest are OK" never answers the meter box, so Next stayed grey with
         // every other row green and nothing on the screen saying why.
-        const stillOpen = step.items.filter((i) => !state.results[i.id] && !state.skipped.includes(i.id));
+        // v207: a may-not-be-here spot left blank is not "left to tick".
+        const stillOpen = step.items.filter((i) => stillToTick(i, state));
         const nearlyDone = stillOpen.length > 0 && stillOpen.length <= 3 && stillOpen.length < step.items.length;
         const leftLine = () => {
           const names = stillOpen.map((i) => i.label).join(', ');
@@ -718,6 +754,11 @@
           const text = el('div', 'walk-check-text');
           text.appendChild(el('div', 'walk-check-label', item.label));
           if (inside && item.hint) text.appendChild(el('div', 'walk-check-hint', item.hint));
+          // v207: says why "Rest are OK" leaves this row blank.
+          if (!gone && !result && optional(item, state)) {
+            row.dataset.maybe = '1';
+            text.appendChild(el('div', 'walk-check-hint walk-check-maybe', 'Tick only if it is here'));
+          }
           if (!gone && needsPhoto(item, result) && !doneSet.has(item.label)) {
             const need = el('div', 'walk-check-need', 'Needs a photo');
             need.dataset.need = 'photo';
@@ -831,14 +872,18 @@
           }
         }
         container.appendChild(list);
-        const unanswered = step.items.filter((i) => !state.results[i.id] && !state.skipped.includes(i.id));
+        // v207: nor a spot that may not be at this property (a water tank,
+        // bait stations): those are left blank unless ticked on purpose.
+        const unanswered = step.items.filter((i) => stillToTick(i, state));
         // "Rest are OK" never answers an item whose OK needs a photo (the
         // durable notice): that one is answered on purpose.
         const sweep = unanswered.filter((i) => i.photoWhen !== 'ok');
         // The sweep just made, with a way back (v198).
         if (lastSweep && lastSweep.step === index && lastSweep.ids.length) {
           const undoRow = el('div', 'walk-undo');
-          undoRow.appendChild(el('span', 'walk-undo-text', `✓ ${lastSweep.ids.length} marked OK.`));
+          const blankLeft = step.items.filter((i) => !state.results[i.id] && !state.skipped.includes(i.id) && optional(i, state));
+          undoRow.appendChild(el('span', 'walk-undo-text', `✓ ${lastSweep.ids.length} marked OK.`
+            + (blankLeft.length ? ` Left blank: ${blankLeft.map((i) => i.label).join(', ')}. Tick any that are here.` : '')));
           const undo = btn('Undo', 'walk-undo-btn', () => {
             const s = lastSweep;
             lastSweep = null;
@@ -857,7 +902,7 @@
           const all = btn(sweep.length === step.items.length ? 'All OK' : 'Rest are OK', 'walk-secondary', () => {
             commitDraft();
             lastSweep = { step: index, ids: sweep.map((i) => i.id), reopen: noteOpenFor, draft: draft ? { ...draft, kinds: (draft.kinds || []).slice() } : null };
-            for (const i of sweep) setResult(i.id, 'ok');
+            for (const i of sweep) setResult(i.id, 'ok', '', null, true);
             noteOpenFor = null;
             draft = null;
             setZone(zoneFor(step));
@@ -944,7 +989,7 @@
       let target = null;
       if (what === 'open') {
         const step = steps[index];
-        const first = step && step.items ? step.items.find((i) => !state.results[i.id] && !state.skipped.includes(i.id)) : null;
+        const first = step && step.items ? step.items.find((i) => stillToTick(i, state)) : null;
         target = first ? container.querySelector(`.walk-check[data-item="${first.id}"]`) : null;
         if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'center' });
         return;

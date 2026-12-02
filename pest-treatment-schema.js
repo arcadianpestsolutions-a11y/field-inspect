@@ -223,6 +223,12 @@ const PEST_TREATMENT_SCHEMA = [
     subtitle: 'The method and areas of treatment carried out.',
     icon: '🧪',
     color: '#0369a1',
+    // v207 (Formitize comparison): in the one-at-a-time Finish step these
+    // are asked AFTER the products (finish-step.js position()). The methods
+    // and areas are then ticked from today's product rows for a check
+    // (report.js productDerivedAnswers), instead of asked from scratch.
+    // The printed order of the sections does not change.
+    askAfter: 'chemicals',
     fields: [
       { id: 'treatmentPhotos', label: 'Photos of Treatment Areas', type: 'photos', triggersAiFill: true },
       {
@@ -235,8 +241,11 @@ const PEST_TREATMENT_SCHEMA = [
         options: ['Interior', 'Exterior Perimeter', 'Roof Void', 'Subfloor', 'Garden/Landscape',
           'Kitchen', 'Bathroom', 'Roof/Eaves', 'Drainage/Stormwater', 'Other'],
       },
+      // v207 (Formitize comparison): not offered to the AI. A photo cannot
+      // show which sprayer was used; it is the technician's own record.
+      // `technicianOnly` also stops an AI draft saved before v207 filling it.
       {
-        id: 'equipmentUsed', label: 'Application Equipment', type: 'multiselect', aiFillable: true,
+        id: 'equipmentUsed', label: 'Application Equipment', type: 'multiselect', technicianOnly: true,
         options: ['Power Rig / Vehicle-Mounted Sprayer', 'Backpack Sprayer', 'Hand Compression Sprayer',
           'Indoor Aerosol/ULV Fogger (if applicable)', 'Dust Applicator / Hand Duster', 'Gel Bait Gun',
           'Lockable Rodent Bait Stations', 'Bait Key', 'Flashlight/Headlamp', 'Tracking Powder Applicator', 'Other'],
@@ -276,6 +285,10 @@ const PEST_TREATMENT_SCHEMA = [
           'Other animals', 'Vegetable garden', "Child's play area", 'Clothes line', 'Pool',
           'Waterways / stormwater', 'A/C unit', 'Food preparation area', 'Nothing of concern'],
         aiFillable: true,
+        // v207 (Formitize comparison): what was done about it is asked on the
+        // same Finish screen. It used to be left out of the guided steps, so
+        // most guided reports went out with no action recorded.
+        askWith: ['riskActions'],
       },
       {
         id: 'riskActions',
@@ -285,7 +298,13 @@ const PEST_TREATMENT_SCHEMA = [
           'Covered or removed caged birds', 'Covered fish tank / turned off pump', 'Used low-toxicity product internally',
           'All rodent bait placed in tamper-proof stations', 'Treated after hours', 'Removed obstacles from the area',
           'Covered food preparation surfaces', 'Kept product clear of the pool and stormwater'],
-        aiFillable: true,
+        // v207 (Formitize comparison): needed once anything is ticked above,
+        // except when the only thing ticked is "Nothing of concern"
+        // (report-schema.js fieldValidationErrors). Not offered to the AI:
+        // a photo cannot show what the technician did.
+        requiredWhenTicked: { field: 'risksPresent', except: ['Nothing of concern'] },
+        help: 'Tick at least one, unless the only thing present was "Nothing of concern".',
+        technicianOnly: true,
         // Reversed dependency, deliberately: the action is the field the
         // technician reaches for, so the prompt fires there rather than on a
         // field they have already skipped past.
@@ -303,7 +322,10 @@ const PEST_TREATMENT_SCHEMA = [
         options: ['Nitrile Gloves', 'Chemical-Resistant Nitrile Gloves', 'Heavy-Duty Rubber/Nitrile Gloves',
           'Eye Protection (Safety Glasses/Goggles)', 'Respirator/Mask', 'Half-Face Respirator (A1P2 Filter)',
           'Dust Mask / P2 Respirator', 'Enclosed Footwear', 'Long Sleeves/Pants', 'Disposable Coveralls',
-          'Shoe Covers', 'Other'], aiFillable: true },
+          'Shoe Covers', 'Other'],
+        // v207 (Formitize comparison): not offered to the AI. The person
+        // taking the photos is the one wearing the PPE.
+        technicianOnly: true },
       { id: 'firstAidOnSite', label: 'First aid kit on site?', type: 'yesno', default: 'Yes' },
       {
         id: 'safeToCommence', label: 'Was it safe to commence work?', type: 'yesno',
@@ -325,19 +347,25 @@ const PEST_TREATMENT_SCHEMA = [
         label: 'Was any pesticide applied outdoors using spray equipment?',
         type: 'yesno', required: true,
       },
+      // v207 (Formitize comparison): the wind and the temperature are filled
+      // from the weather service when Start is tapped (app.js, geo.js
+      // fetchWeatherReading), only if blank, and can be changed. They are
+      // no longer offered to the AI: a photo cannot show the wind.
       {
         id: 'windSpeed', label: 'Wind speed at start of application (km/h)', type: 'text',
         showIf: { field: 'appliedOutdoorsWithSpray', equals: 'Yes' }, required: true,
-        // Auto-filled from the weather lookup at Start Inspection; the range
-        // exists for the times it is typed by hand.
+        // The range exists for the times it is typed by hand.
         range: { min: 0, max: 90, unit: 'km/h' },
-        aiFillable: true,
+        technicianOnly: true,
       },
       {
         id: 'windDirection', label: 'Wind direction at start of application', type: 'select',
         options: ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'],
         showIf: { field: 'appliedOutdoorsWithSpray', equals: 'Yes' }, required: true,
-        aiFillable: true,
+        // v207: all eight directions are one-tap buttons in the Finish step
+        // (finish-step.js allows 7 unless a field says otherwise).
+        maxTapChoices: 8,
+        technicianOnly: true,
       },
       {
         id: 'temperature', label: 'Temperature (°C)', type: 'text',
@@ -345,7 +373,7 @@ const PEST_TREATMENT_SCHEMA = [
         // A service report went to a client reading "Temperature: 222". The
         // range is what stops the next one.
         range: { min: -10, max: 55, unit: '°C' },
-        aiFillable: true,
+        technicianOnly: true,
       },
       {
         id: 'windChanges', label: 'Significant wind change during application (time + new speed/direction)',
@@ -399,7 +427,10 @@ const PEST_TREATMENT_SCHEMA = [
       { id: 'followUpDate', label: 'Recommended Follow-up Date', type: 'date', required: true, future: true, showIf: { field: 'followUpRequired', equals: 'Yes' } },
       { id: 'treatmentLimitations', label: 'Treatment limitations / warranty conditions', type: 'textarea' },
       { id: 'generalRecommendations', label: 'Anything else the client should know', type: 'textarea', aiFillable: true },
-      { id: 'additionalNotes', label: 'Internal notes (not shown to the client)', type: 'textarea' },
+      // v207 (Formitize comparison): `internal` keeps it off the client's
+      // copy. It said "not shown to the client" and printed on the PDF.
+      // report-print.js leaves out every field marked internal.
+      { id: 'additionalNotes', label: 'Internal notes (not shown to the client)', type: 'textarea', internal: true },
     ],
   },
   {
@@ -439,6 +470,11 @@ const PEST_TREATMENT_SCHEMA = [
     // Yellow until signed, but never blocks finalizing — the occupier is often
     // not on site when a treatment finishes. See computeSectionStatus.
     softRequired: true,
+    // v207 (Formitize comparison): not one of the one-at-a-time Finish
+    // questions. Formitize's service report had no client signature, and
+    // Alex tapped Skip on every spray where nobody was home. Open the
+    // section from the report to get a signature.
+    inFinishStep: false,
     fields: [
       { id: 'clientAckName', label: 'Client Name', type: 'text' },
       { id: 'clientSignature', label: 'Signature', type: 'signature', required: true },

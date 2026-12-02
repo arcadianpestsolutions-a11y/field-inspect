@@ -70,22 +70,35 @@
   // slab home has no subfloor spots). state: the walk. sections: the report's
   // sections as they stand. defaults: { 'section.field': default } from the
   // schema. wrote: what the walk wrote last time.
+  // formerDefaults (v207 review): { 'section.field': value } for a default
+  // the schema has since taken away, on a report started while it was there
+  // (ReportSchemaUtils.formerDefaultFor). That report holds the value
+  // whether or not anyone looked, so the walk may still replace it, as it
+  // could the default; it is never put back.
   // Returns { changes: [{sectionId, fieldId, to}], wrote }.
-  function compute({ items, activeIds, state, sections, defaults, wrote }) {
+  function compute({ items, activeIds, state, sections, defaults, wrote, formerDefaults }) {
     const results = (state && state.results) || {};
     const skipped = new Set((state && state.skipped) || []);
+    const answers = (state && state.answers) || {};
+    const C = window.PhotoChecklists;
+    // What the report says that the walk does not know (v207 review).
+    const facts = { floorType: ((sections || {}).property || {}).floorType };
+    const optional = (item) => !!(C && C.maybeAbsent && C.maybeAbsent(item, answers));
+    const sweptAway = (item) => !!(C && C.sweptAway && C.sweptAway(item, results[item.id], answers, facts));
     const active = new Set(activeIds || []);
     const prev = wrote || {};
     const nextWrote = {};
     const changes = [];
     const cur = (s, f) => ((sections || {})[s] || {})[f];
     const def = (s, f) => (defaults || {})[s + '.' + f];
+    const former = (s, f) => (formerDefaults || {})[s + '.' + f];
 
     // May the walk write this field? Only if nobody else has.
     function mine(s, f) {
       const v = cur(s, f);
       const key = s + '.' + f;
-      return blank(v) || same(v, def(s, f)) || (key in prev && same(v, prev[key]));
+      return blank(v) || same(v, def(s, f)) || (former(s, f) !== undefined && same(v, former(s, f)))
+        || (key in prev && same(v, prev[key]));
     }
     function write(s, f, to) {
       const key = s + '.' + f;
@@ -94,7 +107,8 @@
       if (!same(cur(s, f), to)) changes.push({ sectionId: s, fieldId: f, to });
     }
     // The walk no longer has a view: put back the default, if it was the
-    // walk's value sitting there.
+    // walk's value sitting there. (Only the default the schema has now: a
+    // removed one, `formerDefaults`, is never put back. v207 review.)
     function release(s, f) {
       const key = s + '.' + f;
       if (!(key in prev) || !same(cur(s, f), prev[key])) return;
@@ -114,10 +128,15 @@
     }
     function verdict(item) {
       if (!active.has(item.id)) return null;
-      const r = results[item.id];
+      // v207 (Formitize comparison): a spot that may not be at this property
+      // (a water tank, a hot water unit) and was not ticked says nothing at
+      // all. It used to count as still open, or, after "Rest are OK", as a
+      // tank that was there and fine.
+      const r = sweptAway(item) ? null : results[item.id];
       if (r && r.r === 'issue') return 'issue';
       if (r && r.r === 'ok') return 'ok';
       if (skipped.has(item.id)) return 'nothere';
+      if (!r && optional(item)) return null;
       return 'open'; // not dealt with yet (or could not be photographed)
     }
     const noteLine = (item) => {
@@ -144,8 +163,25 @@
       // a house with no weep holes has not been found to have clear ones.
       const anyOk = verdicts.some(([, v]) => v === 'ok' || (rollup.notHereIsOk && v === 'nothere'));
       const anyOpen = verdicts.some(([, v]) => v === 'open');
+      // v207 (Formitize comparison): `notHere` is the answer N/A gives
+      // ("No weep holes", "Not applicable - no slab"): the technician said it
+      // is not there, which is an answer. `noSlabOnTimberFloor`: the walk
+      // found a subfloor and the report says timber floor, and the slab edge
+      // was not ticked, so there is no slab edge to report on.
+      const allNotHere = verdicts.length > 0 && verdicts.every(([, v]) => v === 'nothere');
+      const timberNoSlab = !!rollup.noSlabOnTimberFloor && !verdicts.length && facts.floorType === 'Timber Floor'
+        && (answers.subfloor === 'yes' || answers.subfloor === 'blocked');
+      // v207 review: no subfloor (a slab), and nothing ticked says otherwise:
+      // subfloor drainage, ventilation and ant capping are "Not applicable".
+      // Written here rather than by the slab answer itself, so it goes
+      // through mine(): a ventilation answer the technician chose (a damp
+      // bathroom) is kept, an Issue tapped on the vents still says
+      // "Inadequate", and a subfloor after all takes back only this N/A.
+      const slab = !!rollup.noSubfloor && answers.subfloor === 'no';
       if (issues.length) write(s, f, rollup.issue);
       else if (anyOk && !anyOpen) write(s, f, rollup.ok);
+      else if (rollup.notHere && (allNotHere || timberNoSlab)) write(s, f, rollup.notHere);
+      else if (slab) write(s, f, rollup.noSubfloor);
       else release(s, f);
       if (rollup.details) {
         const text = issues.map(noteLine).filter(Boolean).join('\n');

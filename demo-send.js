@@ -82,15 +82,18 @@
     return panel;
   }
 
-  async function reportEmail({ job, title }) {
+  async function reportEmail({ job, title, address, serviceDate }) {
     const biz = business();
     const label = title || 'Termite Inspection Report';
     const emailShell = await frame();
     const html = emailShell({ business: biz, bodyHtml: bodyFor('report', { recipientName: job && job.name, label, bizName: biz.name }) });
+    // v207: the subject and the PDF's name, as send-report-email makes them.
+    const names = await import('./supabase/functions/_shared/report-email-names.js');
+    const naming = { title: label, address: address || (job && job.address) || '', clientName: (job && job.name) || '', serviceDate: serviceDate || '' };
     return showPanel({
-      subject: `${label}${job && job.name ? ' — ' + job.name : ''}`,
+      subject: names.reportEmailSubject(naming),
       to: job && job.clientEmail,
-      attachment: `${label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'report'}.pdf`,
+      attachment: names.reportAttachmentName(naming),
       html,
     });
   }

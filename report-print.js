@@ -228,6 +228,10 @@
       } else {
         for (const field of section.fields) {
           if (!isFieldVisible(field, values)) continue;
+          // v207 (Formitize comparison): office-only notes stay off the
+          // client's copy. "Internal notes (not shown to the client)" was
+          // printing on the PDF under that very label.
+          if (field.internal) continue;
           const val = values[field.id];
           if (field.type === 'sketchData') continue; // marker data, not printable
           if (predates(field) && isBlank(val)) continue; // never asked on this report
@@ -260,6 +264,31 @@
             // part a regulator or an insurer reads, and it should look like a
             // record rather than a form dump.
             html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div>`;
+            // v207 (Formitize comparison, group C): a proposal is the product
+            // and a note, with nothing applied yet. Figures a report started
+            // before this still holds go in the note column, so nothing that
+            // was written disappears from it.
+            if (field.proposed) {
+              html += `<table class="product-pdf-table"><thead><tr>`
+                + `<th>Product</th><th>Active constituent</th><th>Note</th>`
+                + `</tr></thead><tbody>`;
+              // v207 review (group C): each older figure says what it is, and
+              // the dilution rate and batch number are kept as well.
+              const labelled = (label, v) => { const t = String(v || '').trim(); return t ? `${label} ${t}` : ''; };
+              for (const p of products) {
+                const areas = Array.isArray(p.areaApplied) ? p.areaApplied.join(', ') : (p.areaApplied || '');
+                const note = [String(p.note || '').trim(), labelled('Areas:', areas), labelled('Concentrate', p.concentrateUsed),
+                  labelled('Dilution rate', p.dilutionRate), labelled('Total mix', p.totalMixApplied), labelled('Batch', p.batchNumber)]
+                  .filter(Boolean).join('; ');
+                html += `<tr>`
+                  + `<td>${escapeHtml(p.productName || '')}</td>`
+                  + `<td>${escapeHtml(p.activeConstituent || '')}</td>`
+                  + `<td>${escapeHtml(note)}</td>`
+                  + `</tr>`;
+              }
+              html += `</tbody></table></div>`;
+              continue;
+            }
             html += `<table class="product-pdf-table"><thead><tr>`
               + `<th>Product</th><th>Active constituent</th><th>Applied to</th>`
               + `<th>Concentrate</th><th>Total applied</th><th>Batch</th>`
@@ -279,17 +308,40 @@
           } else if (field.type === 'stationList') {
             const stations = val || [];
             if (!stations.length) continue;
-            const notable = stations.filter((s) => s.status && s.status !== 'No activity').length;
+            // The first choice of the field's list is the clean result
+            // ('No activity', or 'Untouched' for rodent stations).
+            const clear = (field.statusOptions && field.statusOptions[0]) || 'No activity';
+            // v207 review (Formitize comparison, group C): only a station
+            // with something marked was inspected. One that could not be
+            // reached is counted on its own, and one with nothing marked
+            // (an older report, or a draft) prints as "Not recorded" and is
+            // never part of an "all clear".
+            const marked = (s) => !!String(s.status || '').trim();
+            const unreached = (s) => s.status === 'Inaccessible';
+            const notRecorded = stations.filter((s) => !marked(s)).length;
+            const inaccessible = stations.filter(unreached).length;
+            const inspected = stations.length - notRecorded - inaccessible;
+            const notable = stations.filter((s) => marked(s) && !unreached(s) && s.status !== clear).length;
+            const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+            let tally = inspected
+              ? `${plural(inspected, 'station', 'stations')} inspected${notable ? `, ${notable} requiring attention` : ', all clear'}.`
+              : 'No stations inspected.';
+            if (inaccessible) tally += ` ${plural(inaccessible, 'station', 'stations')} could not be reached.`;
+            if (notRecorded) tally += ` ${plural(notRecorded, 'station', 'stations')} not recorded.`;
+            // v207 (Formitize comparison, group C): where each station is,
+            // when any of them says. A register with no places keeps its
+            // four columns.
+            const withPlace = stations.some((s) => String(s.location || '').trim());
             html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div>`;
-            html += `<div class="field-value">${stations.length} station${stations.length === 1 ? '' : 's'} inspected`
-              + (notable ? `, ${notable} requiring attention` : ', all clear') + `.</div>`;
+            html += `<div class="field-value">${escapeHtml(tally)}</div>`;
             html += `<table class="product-pdf-table"><thead><tr>`
-              + `<th>Station</th><th>Found</th><th>Action taken</th><th>Notes</th>`
+              + `<th>Station</th>${withPlace ? '<th>Where</th>' : ''}<th>Found</th><th>Action taken</th><th>Notes</th>`
               + `</tr></thead><tbody>`;
             for (const s of stations) {
               html += `<tr>`
                 + `<td>${escapeHtml(s.stationNumber || '')}</td>`
-                + `<td>${escapeHtml(s.status || '')}</td>`
+                + (withPlace ? `<td>${escapeHtml(s.location || '')}</td>` : '')
+                + `<td>${escapeHtml(marked(s) ? s.status : 'Not recorded')}</td>`
                 + `<td>${escapeHtml(s.action || '')}</td>`
                 + `<td>${escapeHtml(s.note || '')}</td>`
                 + `</tr>`;
@@ -315,7 +367,7 @@
       // v146: straight after what could NOT be inspected, what was.
       if (section.id === 'access' && !isPestTreatment) html += buildWalkHtml(job, report);
     }
-    html += buildAmendmentsAppendixHtml(report);
+    html += buildAmendmentsAppendixHtml(report, job);
     html += '</div>'; // closes .report-body (the brand wrapper opened at the top)
     return html;
   }
@@ -377,7 +429,19 @@
     // An item added to the walk after this report was signed, and so never
     // dealt with on it, is left out rather than printed as "Not recorded".
     const predates = predatesFor(report);
-    const onThisWalk = (i) => !(predates(i) && !results[i.id] && !skipped.has(i.id));
+    // v207 (Formitize comparison): a spot that may not be at this property
+    // (a water tank, bait stations) and was not ticked is left out too. It
+    // was never checked, so it is not listed as if it had been.
+    // v207 review: so is an OK "Rest are OK" gave to one that is not there
+    // after all (vents on a slab, a slab edge on a timber floor). The floor
+    // type is the report's, so a slab extension on a house with a subfloor
+    // keeps its slab edge.
+    const C = window.PhotoChecklists;
+    const facts = { floorType: ((report.sections || {}).property || {}).floorType };
+    const blankMaybe = (i) => !!C && !skipped.has(i.id)
+      && ((!results[i.id] && !!(C.maybeAbsent && C.maybeAbsent(i, answers)))
+        || !!(C.sweptAway && C.sweptAway(i, results[i.id], answers, facts)));
+    const onThisWalk = (i) => !(predates(i) && !results[i.id] && !skipped.has(i.id)) && !blankMaybe(i);
 
     // An Issue (or a found notice) with no photograph says why (v151).
     function noPhotoText(r) { return r && r.noPhoto ? ' No photograph was taken: ' + r.noPhoto : ''; }
@@ -436,8 +500,24 @@
   // Only post-finalization amendments appear. Ordinary edits made while the
   // report was still being written are working notes, not amendments, and
   // printing them would bury the ones that matter.
-  function buildAmendmentsAppendixHtml(report) {
-    const amendments = ((report && report.auditLog) || []).filter((e) => e.afterFinalize && e.event === 'field-changed');
+  // v207: a change to an office-only field (`internal`) is not listed: the
+  // appendix would print the note's old and new wording. `job` is optional;
+  // without it the schema is found from the report's own document type.
+  function isInternalField(job, report, sectionId, fieldId) {
+    if (!schemaFor) return false;
+    const schemas = job ? [schemaFor(job.jobType, report)]
+      : [schemaFor('termite', report), schemaFor('pest_treatment', report)];
+    return schemas.some((schema) => {
+      const section = (schema || []).find((s) => s.id === sectionId);
+      const field = section && (section.fields || []).find((f) => f.id === fieldId);
+      return !!(field && field.internal);
+    });
+  }
+
+  function buildAmendmentsAppendixHtml(report, job) {
+    const amendments = ((report && report.auditLog) || [])
+      .filter((e) => e.afterFinalize && e.event === 'field-changed')
+      .filter((e) => !isInternalField(job, report, e.sectionId, e.fieldId));
     if (!amendments.length) return '';
 
     const rows = amendments

@@ -88,6 +88,35 @@
 
   window.AIMessages = { humanError, edgeErrorMessage };
 
+  // Builds the compact field-schema description the Edge Function's prompt
+  // needs, straight from the single source of truth in report-schema.js (or
+  // pest-treatment-schema.js for jobType 'pest_treatment') — never
+  // duplicated/hand-maintained separately. Pass a sectionId to scope it to
+  // just that section's aiFillable fields.
+  //
+  // v207: above the Supabase guards and exported as window.AIFields, so the
+  // suite can check what the AI is offered (the pest wind, temperature, PPE,
+  // actions and equipment no longer are: a photo cannot show them).
+  function buildAiFillableFieldSchema(onlySectionId, jobType) {
+    const schema = (jobType === 'pest_treatment' ? window.PEST_TREATMENT_SCHEMA : window.REPORT_SCHEMA) || [];
+    const fields = [];
+    for (const section of schema) {
+      if (onlySectionId && section.id !== onlySectionId) continue;
+      for (const field of section.fields || []) {
+        if (!field.aiFillable || field.technicianOnly) continue;
+        fields.push({
+          sectionId: section.id,
+          fieldId: field.id,
+          label: field.label,
+          type: field.type,
+          options: field.options || undefined,
+        });
+      }
+    }
+    return fields;
+  }
+  window.AIFields = { fillable: buildAiFillableFieldSchema };
+
   if (!window.supabase || !window.SUPABASE_URL || !window.SUPABASE_PUBLISHABLE_KEY) {
     console.warn('[ai] Supabase not configured — AI features unavailable.');
     return;
@@ -139,30 +168,6 @@
         + `(${text.slice(0, 24) || 'empty'}…). Try retaking it.`);
     }
     return { mediaType: match[1], base64: match[2] };
-  }
-
-  // Builds the compact field-schema description the Edge Function's prompt
-  // needs, straight from the single source of truth in report-schema.js (or
-  // pest-treatment-schema.js for jobType 'pest_treatment') — never
-  // duplicated/hand-maintained separately. Pass a sectionId to scope it to
-  // just that section's aiFillable fields.
-  function buildAiFillableFieldSchema(onlySectionId, jobType) {
-    const schema = (jobType === 'pest_treatment' ? window.PEST_TREATMENT_SCHEMA : window.REPORT_SCHEMA) || [];
-    const fields = [];
-    for (const section of schema) {
-      if (onlySectionId && section.id !== onlySectionId) continue;
-      for (const field of section.fields || []) {
-        if (!field.aiFillable) continue;
-        fields.push({
-          sectionId: section.id,
-          fieldId: field.id,
-          label: field.label,
-          type: field.type,
-          options: field.options || undefined,
-        });
-      }
-    }
-    return fields;
   }
 
   // Samples JPEG stills from a recorded video Blob at roughly evenly-spaced

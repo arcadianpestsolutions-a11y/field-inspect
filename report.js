@@ -724,6 +724,23 @@
     return out;
   }
 
+  // v207 review: the defaults taken away in v207 ('Adequate', weep holes
+  // 'Yes'), on a report started before then, which still holds them. Without
+  // this an Issue ticked on the walk could no longer turn them into
+  // "Inadequate" / "No", and the finding was lost from the report.
+  function walkFormerDefaults(report) {
+    const out = {};
+    const U = window.ReportSchemaUtils;
+    if (!U || !U.formerDefaultFor) return out;
+    for (const section of window.REPORT_SCHEMA || []) {
+      for (const field of section.fields || []) {
+        const v = U.formerDefaultFor(field, report);
+        if (v !== undefined) out[section.id + '.' + field.id] = v;
+      }
+    }
+    return out;
+  }
+
   // Mutates report.sections (audited); the caller saves. True if it changed.
   async function applyWalkRollup(job, report) {
     const items = walkItemsFor(job, report);
@@ -736,6 +753,7 @@
     }
     const { changes, wrote } = window.WalkRollup.compute({
       items, activeIds, state: walk, sections: report.sections, defaults: walkSchemaDefaults(), wrote: walk.wrote || {},
+      formerDefaults: walkFormerDefaults(report),
     });
     const changed = applyWalkChanges(report, changes);
     report.sections.walkthrough = { ...report.sections.walkthrough, wrote };
@@ -916,6 +934,9 @@
       schemaVersion: window.REPORT_SCHEMA_VERSION || null,
       auditLog: [],
     };
+    // v207 (Formitize comparison, group C): the next visit date, worked out
+    // from the interval and the visit date rather than typed. Editable.
+    fillWorkedOutNextDue(report);
     await carryForwardStations(job, report);
     appendAudit(report, { event: 'created' });
     await carryForwardDescriptions(job, report);
@@ -958,6 +979,28 @@
       if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
       const r = await DB.getReport(other.id).catch(() => null);
       if (usable(r) && (!best || r.finalizedAt > best.finalizedAt)) best = r;
+    }
+    return best;
+  }
+
+  // v207 (Formitize comparison, group C): the last signed monitoring report
+  // at this address, found the same way as the last inspection above. Its
+  // station register (numbers, places and identities, never findings) is
+  // what a monitoring visit booked by hand starts from.
+  function isMonitoringReport(r) {
+    const doc = r && r.documentType;
+    return doc === 'termite_monitoring' || doc === 'termite_service_record';
+  }
+  async function previousMonitoringFor(job) {
+    if (!job || job.jobType !== 'termite' || !job.address) return null;
+    const jobs = await DB.getJobs().catch(() => []);
+    let best = null;
+    for (const other of jobs) {
+      if (other.id === job.id || other.jobType !== 'termite' || !sameAddress(other.address, job.address)) continue;
+      if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
+      const r = await DB.getReport(other.id).catch(() => null);
+      if (!r || !r.finalizedAt || !r.sections || !isMonitoringReport(r)) continue;
+      if (!best || r.finalizedAt > best.finalizedAt) best = r;
     }
     return best;
   }
@@ -1063,10 +1106,124 @@
     if (f.liveTermitesFound === 'Yes' || f.liveTermitesFound === 'No') put('termiteActivity', f.liveTermitesFound, 'Live activity present at inspection');
     if (f.liveTermitesFound === 'Yes') put('termiteSpecies', String(f.termiteSpecies || '').trim(), 'Termite species');
     if (['LOW', 'MODERATE', 'HIGH'].includes(f.susceptibility)) put('riskLevel', f.susceptibility, 'Risk of further attack');
-    if (!filled.length) return;
-    report.sections.basis = basis;
-    report.sections.carried = { sectionId: 'basis', fromJobId: inspection.jobId, inspectionDate, fields: filled.map(([id]) => id), at: Date.now(), checkedAt: null };
-    appendAudit(report, { event: 'carried-forward', sectionId: 'basis', to: filled.map(([, label]) => label).join(', '), basis: inspectionDate });
+    // v207 (Formitize comparison, group C): what the inspection proposed.
+    const proposal = fillPlanProposalFromInspection(inspection, report);
+    if (!filled.length && !proposal.length) return;
+    if (filled.length) report.sections.basis = basis;
+    report.sections.carried = {
+      sectionId: filled.length ? 'basis' : proposal[0].sectionId,
+      fromJobId: inspection.jobId, inspectionDate, fields: filled.map(([id]) => id),
+      // The other sections filled, for the note: "So were parts of ...".
+      also: proposal.filter((p) => filled.length || p !== proposal[0]).map((p) => ({ sectionId: p.sectionId, fields: p.ids })),
+      at: Date.now(), checkedAt: null,
+    };
+    if (filled.length) appendAudit(report, { event: 'carried-forward', sectionId: 'basis', to: filled.map(([, label]) => label).join(', '), basis: inspectionDate });
+    for (const p of proposal) appendAudit(report, { event: 'carried-forward', sectionId: p.sectionId, to: p.labels.join(', '), basis: inspectionDate });
+  }
+
+  // ---------- The plan's proposal fills from the inspection too (v207, group C) ----------
+  // Formitize comparison. An inspection of a house with no adequate system
+  // already says what is proposed: the method, the extent, the areas, the
+  // products, the warranty. The Action Plan asked all of it again. It is now
+  // filled from that signed inspection, field by field where both ask the
+  // same question (the same field id), only into answers still blank, and
+  // only with choices the plan's own question offers. These are proposals,
+  // not findings, and the note on the report screen asks for the plan to be
+  // read before it is signed. Nothing is taken from a proposal section the
+  // inspection did not show (its system was adequate).
+  const PLAN_PROPOSAL_FROM = [
+    { from: 'proposedWorks', to: 'proposedWorks' },
+    { from: 'worksWarranty', to: 'warranty' },
+  ];
+  // The same choice in the plan's words, where the two forms word it
+  // differently.
+  // What the report screen's note and the audit trail call them.
+  const PLAN_SECTION_NAMES = { proposedWorks: 'Proposed Management', warranty: 'Warranty' };
+  const PLAN_CHOICE_SAME_AS = {
+    'Patio / paved areas': 'Patio / paving',
+    'Trees and stumps': 'Trees / stumps',
+    'Do not disturb the treated zone': 'Treated zone must not be disturbed or breached',
+  };
+
+  function fillPlanProposalFromInspection(inspection, report) {
+    const out = [];
+    const U = window.ReportSchemaUtils;
+    const inspSchema = window.REPORT_SCHEMA || [];
+    const planSchema = window.TERMITE_ACTION_PLAN_SCHEMA || [];
+    const blank = (v) => v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length);
+    for (const { from, to } of PLAN_PROPOSAL_FROM) {
+      const fromSection = inspSchema.find((s) => s.id === from);
+      const toSection = planSchema.find((s) => s.id === to);
+      if (!fromSection || !toSection) continue;
+      if (U && U.isSectionVisible && !U.isSectionVisible(fromSection, inspection)) continue;
+      const theirs = (inspection.sections && inspection.sections[from]) || {};
+      const mine = { ...(report.sections[to] || {}) };
+      const ids = [];
+      const labels = [];
+      for (const field of toSection.fields) {
+        const source = fromSection.fields.find((x) => x.id === field.id);
+        if (!source || !blank(mine[field.id])) continue;
+        if (U && U.isFieldVisible && !U.isFieldVisible(source, theirs)) continue;
+        const value = planValueFrom(field, theirs[field.id]);
+        if (blank(value)) continue;
+        mine[field.id] = value;
+        ids.push(field.id);
+        labels.push(field.label);
+      }
+      // v207 review (group C): "No warranty offered" is not one of the
+      // plan's periods, so it never came across, and the plan's "Warranty
+      // offered?" stayed at its starting Yes: the plan would offer a
+      // warranty the inspection said there was none of. It now says No,
+      // while that answer is still the plan's untouched starting one.
+      const offered = to === 'warranty' ? toSection.fields.find((f) => f.id === 'warrantyOffered') : null;
+      if (offered && theirs.warrantyPeriod === 'No warranty offered'
+        && (blank(mine.warrantyOffered) || mine.warrantyOffered === offered.default) && mine.warrantyOffered !== 'No') {
+        mine.warrantyOffered = 'No';
+        ids.push(offered.id);
+        labels.push(offered.label);
+      }
+      // Nothing is left in a question the plan then hides (the period and
+      // conditions of a warranty not offered).
+      for (let i = ids.length - 1; i >= 0; i--) {
+        const f = toSection.fields.find((x) => x.id === ids[i]);
+        if (f && U && U.isFieldVisible && !U.isFieldVisible(f, mine)) {
+          delete mine[f.id];
+          ids.splice(i, 1);
+          labels.splice(i, 1);
+        }
+      }
+      if (!ids.length) continue;
+      report.sections[to] = mine;
+      out.push({ sectionId: to, ids, labels });
+    }
+    return out;
+  }
+
+  // The inspection's answer as the plan's question would take it, or
+  // undefined when the plan does not offer it.
+  function planValueFrom(field, value) {
+    const same = (v) => PLAN_CHOICE_SAME_AS[v] || v;
+    if (field.type === 'select') {
+      const v = same(value);
+      return Array.isArray(field.options) && field.options.includes(v) ? v : undefined;
+    }
+    if (field.type === 'multiselect') {
+      const picked = (Array.isArray(value) ? value : []).map(same);
+      return (field.options || []).filter((o) => picked.includes(o));
+    }
+    if (field.type === 'yesno') return value === 'Yes' || value === 'No' ? value : undefined;
+    if (field.type === 'productList') {
+      return (Array.isArray(value) ? value : []).filter((row) => row && row.productName).map((row) => {
+        const copy = { id: DB.uid(), productName: row.productName, activeConstituent: row.activeConstituent || '' };
+        if (row.otherProduct) copy.otherProduct = true;
+        if (row.note) copy.note = row.note;
+        return copy;
+      });
+    }
+    if (field.type === 'text' || field.type === 'textarea') {
+      return typeof value === 'string' && value.trim() ? value : undefined;
+    }
+    return undefined;
   }
 
   function carriedDate(iso) {
@@ -1093,10 +1250,23 @@
     text.className = 'carried-note-text';
     const when = carriedDate(carried.inspectionDate);
     const fromWhat = when ? `the inspection of ${when}` : 'the last inspection here';
-    const forPlan = carried.sectionId === 'basis';
-    text.textContent = forPlan
-      ? `The basis of this plan was filled from ${fromWhat}. Read it through before you sign.`
-      : `The property details are from ${fromWhat}. Change anything that is different.`;
+    // v207 (group C): the plan's proposal and warranty can be filled too.
+    const also = (Array.isArray(carried.also) ? carried.also : []).map((a) => PLAN_SECTION_NAMES[a.sectionId]).filter(Boolean);
+    const proposalOnly = PLAN_SECTION_NAMES[carried.sectionId];
+    const forPlan = carried.sectionId === 'basis' || !!proposalOnly;
+    const andList = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0]);
+    text.textContent = !forPlan
+      ? `The property details are from ${fromWhat}. Change anything that is different.`
+      : (carried.sectionId === 'basis'
+        ? `The basis of this plan was filled from ${fromWhat}.${also.length ? ` So were parts of ${andList(also)}.` : ''}`
+        : `Parts of ${andList([proposalOnly, ...also])} were filled from ${fromWhat}.`)
+        + ' Read it through before you sign.';
+    // v207 review (group C): what is left to read once some of it has been.
+    const unread = carriedUnread(carried);
+    if (forPlan && Array.isArray(carried.seen) && carried.seen.length && unread.length) {
+      const titleOf = (id) => PLAN_SECTION_NAMES[id] || ((findSection(id) || {}).title) || id;
+      text.textContent += ` Still to read: ${andList(unread.map(titleOf))}.`;
+    }
     const row = document.createElement('div');
     row.className = 'row gap';
     const check = document.createElement('button');
@@ -1104,7 +1274,9 @@
     check.id = 'carried-check-btn';
     check.className = 'btn btn-outline flex1';
     check.textContent = forPlan ? 'Read it' : 'Check them';
-    check.addEventListener('click', () => openSectionEditor(forPlan ? 'basis' : 'property'));
+    // v207 review (group C): the next part not read yet, so each tap of
+    // "Read it" walks through what was filled.
+    check.addEventListener('click', () => openSectionEditor(unread[0] || carried.sectionId || 'property'));
     const ok = document.createElement('button');
     ok.type = 'button';
     ok.id = 'carried-ok-btn';
@@ -1130,6 +1302,32 @@
     appendAudit(currentReport, { event: 'carried-checked', sectionId: carried.sectionId || 'property', basis: carried.inspectionDate || '' });
   }
 
+  // v207 review (group C): every section the carried answers went into, on
+  // screen in this report. A plan's note covers its basis, its proposal and
+  // its warranty; saving the basis alone used to clear it.
+  function carriedSectionIds(carried) {
+    if (!carried) return [];
+    const ids = [carried.sectionId || 'property', ...(Array.isArray(carried.also) ? carried.also.map((a) => a && a.sectionId) : [])].filter(Boolean);
+    const shown = currentReport ? new Set(visibleSchema(currentSchema(), currentReport).map((s) => s.id)) : null;
+    return Array.from(new Set(ids)).filter((id) => !shown || shown.has(id));
+  }
+  // The ones not opened and saved yet, in order.
+  function carriedUnread(carried) {
+    const seen = carried && Array.isArray(carried.seen) ? carried.seen : [];
+    return carriedSectionIds(carried).filter((id) => !seen.includes(id));
+  }
+  // Saving a section counts as having read it; the note goes once all of
+  // them have been read (or "It reads right" is tapped).
+  function noteCarriedSectionSaved(sectionId) {
+    const carried = currentReport && currentReport.sections ? currentReport.sections.carried : null;
+    if (!carried || carried.checkedAt) return;
+    const ids = carriedSectionIds(carried);
+    if (!ids.includes(sectionId)) return;
+    const seen = Array.from(new Set([...(Array.isArray(carried.seen) ? carried.seen : []), sectionId]));
+    currentReport.sections.carried = { ...carried, seen };
+    if (ids.every((id) => seen.includes(id))) markCarriedChecked();
+  }
+
   // Brings the station register forward from the previous visit.
   //
   // A property on a standing programme has the same stations in the same
@@ -1143,10 +1341,29 @@
   // mean a technician who skipped a station still produces a report saying
   // what was in it.
   async function carryForwardStations(job, report) {
-    if (!job || !job.recurringFromId) return;
+    if (!job) return;
     try {
-      const previous = await DB.getReport(job.recurringFromId);
+      let previous = job.recurringFromId ? await DB.getReport(job.recurringFromId).catch(() => null) : null;
+      // v207 (Formitize comparison, group C): a monitoring visit booked by
+      // hand (New Job, not "Book next visit") has no link back, so its
+      // register started empty and each station got a new identity. It now
+      // comes from the last signed monitoring report at the same address.
+      // Also when the linked visit was not a monitoring visit (an
+      // inspection), which has no register to give.
+      const linkedIsMonitoring = !!previous && isMonitoringReport(previous);
+      let foundByAddress = false;
+      if (report.documentType === 'termite_monitoring' && !linkedIsMonitoring) {
+        previous = await previousMonitoringFor(job);
+        foundByAddress = !!previous;
+      }
       if (!previous || !previous.sections) return;
+      // v207 review (group C): which visit the register came from, when it
+      // was found by address rather than by the job's link. The Assets
+      // screen follows it (assets.js propertyKeyFor), so the stations keep
+      // one history instead of starting a second copy of the property. Kept
+      // under sections, like `carried`, because sections are what sync; no
+      // schema has a section called this, so nothing prints it.
+      if (foundByAddress && previous.jobId) report.sections.stationsFrom = { jobId: previous.jobId, at: Date.now() };
       for (const [sectionId, values] of Object.entries(previous.sections)) {
         const stations = values && values.stationRecords;
         if (!Array.isArray(stations) || !stations.length) continue;
@@ -1619,11 +1836,61 @@
     async prefillFieldValue(jobId, sectionId, fieldId, value) {
       if (value === undefined || value === null || value === '') return;
       const report = await loadOrCreateReport(jobId);
+      // v207: a signed report is never changed from the camera screen.
+      if (report.finalizedAt) return;
       const current = report.sections[sectionId] && report.sections[sectionId][fieldId];
       if (current !== undefined && current !== null && current !== '') return;
       report.sections[sectionId] = { ...(report.sections[sectionId] || {}), [fieldId]: value };
       await DB.saveReport(report);
       if (currentJobId === jobId) currentReport = report;
+    },
+    // v207 (Formitize comparison): the weather looked up when Start is
+    // tapped (Geo.fetchWeatherReading). The sentence goes in "Weather" as
+    // before. On a general pest report the wind speed, wind direction and
+    // temperature also go in their own fields, each only if still blank, and
+    // each can be changed: they used to be typed by hand on every outdoor
+    // spray. What was written is kept under sections.weatherLookup (not a
+    // section of any schema, so it never prints; sections are what sync), so
+    // those rows can say the weather service filled them. One save, so it
+    // cannot overwrite another prefill landing at the same moment.
+    //
+    // v207 review: { sentenceOnly } on a resumed walk (app.js
+    // prefillWeatherAtStart): the wind and temperature then would be later
+    // weather recorded against the first start time.
+    async prefillWeather(jobId, reading, { sentenceOnly } = {}) {
+      if (!reading || !reading.text) return false;
+      const job = await DB.getJob(jobId);
+      if (!job) return false; // deleted while the lookup was out
+      const report = await loadOrCreateReport(jobId);
+      if (report.finalizedAt) return false;
+      const blank = (v) => v === undefined || v === null || v === '';
+      const put = (sectionId, fieldId, value) => {
+        if (blank(value)) return false;
+        const current = report.sections[sectionId] && report.sections[sectionId][fieldId];
+        if (!blank(current)) return false;
+        report.sections[sectionId] = { ...(report.sections[sectionId] || {}), [fieldId]: value };
+        return true;
+      };
+      let changed = put('clientDetails', 'weather', reading.text);
+      if (job.jobType === 'pest_treatment' && !sentenceOnly) {
+        const looked = {
+          windSpeed: Number.isFinite(reading.windKmh) ? String(reading.windKmh) : '',
+          windDirection: reading.windDirection || '',
+          temperature: Number.isFinite(reading.temperatureC) ? String(reading.temperatureC) : '',
+        };
+        const written = {};
+        for (const [fieldId, value] of Object.entries(looked)) if (put('safety', fieldId, value)) written[fieldId] = value;
+        if (Object.keys(written).length) {
+          // v207 review: added to, not replaced, so a row an earlier lookup
+          // filled keeps its note.
+          report.sections.weatherLookup = { ...(report.sections.weatherLookup || {}), at: Date.now(), ...written };
+          changed = true;
+        }
+      }
+      if (!changed) return false;
+      await DB.saveReport(report);
+      if (currentJobId === jobId) currentReport = report;
+      return true;
     },
     // The inside step of the photo walk (photo-walk.js): what blocked the view
     // indoors, ticked by the technician, written into Areas We Were Unable to
@@ -1691,9 +1958,15 @@
     // What the walk still needs for a job: [] when finished, null when this
     // job has no walk (not a timber pest inspection) or it was never started.
     walkOutstanding: (jobId) => walkOutstandingFor(jobId),
+    // When a finalized report makes the property due again (v207: read by
+    // the tests, which check every interval on the form gives a date).
+    nextDueFor: (job, report) => computeNextDueAt(job, report),
     confirmWalkNoneFound: (jobId) => confirmWalkNoneFound(jobId),
     // The Finish step (v169): what is left on the open report, and the way in.
     planBasisSummary: (inspection) => planBasisSummary(inspection),
+    // v207 (group C): the plan's proposal filled from an inspection, on a
+    // copy of a report (read by the tests).
+    planProposalFrom: (inspection, report) => fillPlanProposalFromInspection(inspection, report),
     finishQuestions: () => finishQuestions(),
     startFinish: () => startFinish(),
     // The subfloor and roof void questions of the photo walk. Each has three
@@ -1703,69 +1976,22 @@
     //
     //   subfloor yes      floor type Timber Floor (if it was blank or slab)
     //   subfloor blocked  the same, plus a restricted-access line
-    //   subfloor no       floor type Concrete Slab, subfloor drainage N/A
+    //   subfloor no       floor type Concrete Slab; subfloor drainage,
+    //                     ventilation and ant capping N/A (v207, by the
+    //                     walk's roll-up: see below)
     //   roof blocked      a restricted-access line
     //   roof yes / no     no restricted-access line
     //
     // The restricted-access lines are fixed sentences, so changing the answer
     // takes back exactly the line this wrote and nothing a technician typed.
     // Same rules as the inside notes: logged, refused on a finalized report.
-    async recordAccessAnswer(jobId, area, answer) {
-      if (!['subfloor', 'roof'].includes(area) || !['yes', 'blocked', 'no'].includes(answer)) return false;
-      const report = await loadOrCreateReport(jobId);
-      if (report.finalizedAt) return false;
-      const property = report.sections.property || {};
-      const conducive = report.sections.conducive || {};
-      const access = report.sections.access || {};
-      const changes = [];
-      if (area === 'subfloor') {
-        if (answer === 'no') {
-          changes.push({ sectionId: 'property', fieldId: 'floorType', to: 'Concrete Slab' });
-          changes.push({ sectionId: 'conducive', fieldId: 'subfloorDrainage', to: 'Not applicable' });
-        } else {
-          if (!property.floorType || property.floorType === 'Concrete Slab') {
-            changes.push({ sectionId: 'property', fieldId: 'floorType', to: 'Timber Floor' });
-          }
-          // Back to the schema default rather than a guess.
-          if (conducive.subfloorDrainage === 'Not applicable') {
-            changes.push({ sectionId: 'conducive', fieldId: 'subfloorDrainage', to: undefined });
-          }
-        }
-      }
-      const line = WALK_RESTRICTED_LINES[area];
-      const walkLines = [line, WALK_RESTRICTED_LINES_OLD[area]];
-      const lines = String(access.restrictedAccessDetails || '').split('\n').filter((l) => l.trim() && !walkLines.includes(l.trim()));
-      if (answer === 'blocked') lines.push(line);
-      const details = lines.join('\n');
-      if (details !== String(access.restrictedAccessDetails || '')) {
-        changes.push({ sectionId: 'access', fieldId: 'restrictedAccessDetails', to: details || undefined });
-      }
-      // v198: a roof void or subfloor that could not be entered is a place
-      // termites could be that nobody saw, so "high risk areas needing
-      // access" is pre-answered Yes when nobody has answered it yet. It is an
-      // answer the technician can change; it was simply never carried over.
-      const walk = report.sections.walkthrough || {};
-      if (answer === 'blocked' && (access.highRiskAreas === undefined || access.highRiskAreas === null || access.highRiskAreas === '')) {
-        changes.push({ sectionId: 'access', fieldId: 'highRiskAreas', to: 'Yes' });
-        report.sections.walkthrough = { ...walk, highRiskFromWalk: true };
-      } else if (answer !== 'blocked' && walk.highRiskFromWalk && !details && access.highRiskAreas === 'Yes' && !String(access.highRiskDetails || '').trim()) {
-        // Taken back only if it was the walk's own answer and nothing else
-        // is still blocked or written about it.
-        changes.push({ sectionId: 'access', fieldId: 'highRiskAreas', to: undefined });
-        report.sections.walkthrough = { ...walk, highRiskFromWalk: false };
-      }
-      if (answer === 'blocked') {
-        changes.push({ sectionId: 'access', fieldId: 'restrictedAccess', to: 'Yes' });
-      } else if (!details && access.restrictedAccess === 'Yes'
-        && String(access.restrictedAccessDetails || '').split('\n').some((l) => walkLines.includes(l.trim()))) {
-        // The only restriction recorded was the one this walk wrote.
-        changes.push({ sectionId: 'access', fieldId: 'restrictedAccess', to: undefined });
-      }
-      if (applyWalkChanges(report, changes)) {
-        await DB.saveReport(report);
-        if (currentJobId === jobId) currentReport = report;
-      }
-      return true;
+    // v207 review: queued with the walk's own saves (recordWalkState), since
+    // both now write the walk's record and its answers.
+    recordAccessAnswer(jobId, area, answer) {
+      if (!['subfloor', 'roof'].includes(area) || !['yes', 'blocked', 'no'].includes(answer)) return Promise.resolve(false);
+      const run = () => recordAccessAnswerNow(jobId, area, answer);
+      walkStateQueue = walkStateQueue.then(run, run);
+      return walkStateQueue;
     },
     // Generates a real PDF Blob for a job's report (for emailing — see
     // email.js) — jobId defaults to whichever report is currently open.
@@ -1776,6 +2002,95 @@
       return generateReportPdfBlob(job, report);
     },
   };
+
+  // ReportUI.recordAccessAnswer, run in its turn on the walk's queue.
+  async function recordAccessAnswerNow(jobId, area, answer) {
+    const report = await loadOrCreateReport(jobId);
+    if (report.finalizedAt) return false;
+    const property = report.sections.property || {};
+    const conducive = report.sections.conducive || {};
+    const access = report.sections.access || {};
+    const changes = [];
+    // v207 (Formitize comparison): a slab has no subfloor ventilation and no
+    // piers to cap either, so those two are "Not applicable" as well as the
+    // drainage (they used to keep the form's "Adequate").
+    // v207 review: those three are now written by the walk's roll-up
+    // (walk-rollup.js `noSubfloor`), run below with this answer, instead of
+    // here regardless of what they held: a ventilation answer the technician
+    // chose stays, an Issue tapped on the vents can still say "Inadequate",
+    // and "yes" takes back only the N/A the walk wrote.
+    if (area === 'subfloor') {
+      if (answer === 'no') {
+        // An infill slab chosen by the technician is a slab too: kept.
+        if (property.floorType !== 'Infill Concrete Slab') changes.push({ sectionId: 'property', fieldId: 'floorType', to: 'Concrete Slab' });
+      } else {
+        if (!property.floorType || property.floorType === 'Concrete Slab') {
+          changes.push({ sectionId: 'property', fieldId: 'floorType', to: 'Timber Floor' });
+        }
+        // A report started before v207 may hold the subfloor drainage N/A
+        // the slab answer wrote then, which nothing kept track of. It is
+        // taken back as it was then.
+        const wroteBefore = ((report.sections.walkthrough || {}).wrote || {})['conducive.subfloorDrainage'];
+        if (conducive.subfloorDrainage === 'Not applicable' && wroteBefore !== 'Not applicable'
+          && walkFormerDefaults(report)['conducive.subfloorDrainage'] !== undefined) {
+          changes.push({ sectionId: 'conducive', fieldId: 'subfloorDrainage', to: undefined });
+        }
+      }
+    }
+    const line = WALK_RESTRICTED_LINES[area];
+    const walkLines = [line, WALK_RESTRICTED_LINES_OLD[area]];
+    const lines = String(access.restrictedAccessDetails || '').split('\n').filter((l) => l.trim() && !walkLines.includes(l.trim()));
+    if (answer === 'blocked') lines.push(line);
+    const details = lines.join('\n');
+    if (details !== String(access.restrictedAccessDetails || '')) {
+      changes.push({ sectionId: 'access', fieldId: 'restrictedAccessDetails', to: details || undefined });
+    }
+    // v198: a roof void or subfloor that could not be entered is a place
+    // termites could be that nobody saw, so "high risk areas needing access"
+    // is pre-answered Yes when nobody has answered it yet. It is an answer
+    // the technician can change; it was simply never carried over.
+    const walk = report.sections.walkthrough || {};
+    if (answer === 'blocked' && (access.highRiskAreas === undefined || access.highRiskAreas === null || access.highRiskAreas === '')) {
+      changes.push({ sectionId: 'access', fieldId: 'highRiskAreas', to: 'Yes' });
+      report.sections.walkthrough = { ...walk, highRiskFromWalk: true };
+    } else if (answer !== 'blocked' && walk.highRiskFromWalk && !details && access.highRiskAreas === 'Yes' && !String(access.highRiskDetails || '').trim()) {
+      // Taken back only if it was the walk's own answer and nothing else is
+      // still blocked or written about it.
+      changes.push({ sectionId: 'access', fieldId: 'highRiskAreas', to: undefined });
+      report.sections.walkthrough = { ...walk, highRiskFromWalk: false };
+    }
+    if (answer === 'blocked') {
+      changes.push({ sectionId: 'access', fieldId: 'restrictedAccess', to: 'Yes' });
+    } else if (!details && access.restrictedAccess === 'Yes'
+      && String(access.restrictedAccessDetails || '').split('\n').some((l) => walkLines.includes(l.trim()))) {
+      // The only restriction recorded was the one this walk wrote.
+      changes.push({ sectionId: 'access', fieldId: 'restrictedAccess', to: undefined });
+    }
+    let changed = applyWalkChanges(report, changes);
+    // v207 review: the subfloor answer goes into the walk's record and the
+    // roll-up runs with it, which is what makes the subfloor answers "Not
+    // applicable" on a slab (and takes its own N/A back on "yes"). The walk
+    // saves the same answer straight after (recordWalkState); this way the
+    // report is right as soon as the answer is given.
+    if (area === 'subfloor') {
+      const job = await DB.getJob(jobId);
+      if (walkItemsFor(job, report)) {
+        const w = report.sections.walkthrough || {};
+        report.sections.walkthrough = {
+          results: {}, skipped: [], ...w,
+          answers: { ...(w.answers || {}), subfloor: answer },
+          wrote: w.wrote || {},
+        };
+        await applyWalkRollup(job, report);
+        changed = true;
+      }
+    }
+    if (changed) {
+      await DB.saveReport(report);
+      if (currentJobId === jobId) currentReport = report;
+    }
+    return true;
+  }
 
   // Puts the finalised report PDF in the same private bucket the photographs
   // go to, at a path the client-portal function knows how to sign.
@@ -2111,9 +2426,12 @@
       const of = carriedDate(entry.basis);
       const plan = entry.sectionId === 'basis';
       const sketch = entry.sectionId === 'siteSketch';
-      const head = plan ? 'Basis of the plan filled' : (sketch ? 'Started from last visit\'s sketch' : 'Property details carried forward');
+      // v207 (group C): the plan's proposal, filled from what the inspection proposed.
+      const proposal = PLAN_SECTION_NAMES[entry.sectionId];
+      const head = plan ? 'Basis of the plan filled' : (proposal ? `${proposal} filled` : (sketch ? 'Started from last visit\'s sketch' : 'Property details carried forward'));
       const meta = plan ? 'The findings of that signed report, restated.'
-        : (sketch ? 'Taken by a tap on the sketch pad, with that visit\'s markers, to be drawn over.' : 'Descriptions only: no finding is carried.');
+        : (proposal ? 'What that signed report proposed, to be read before signing.'
+          : (sketch ? 'Taken by a tap on the sketch pad, with that visit\'s markers, to be drawn over.' : 'Descriptions only: no finding is carried.'));
       return `<strong>${head}</strong>${of ? ` from the inspection of ${escapeHtml(of)}` : ''}<br>`
         + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
         + `<span class="audit-meta">${when}. ${meta}</span>`;
@@ -3020,7 +3338,14 @@
     if (window.REPORT_SCHEMA_VERSION) currentReport.schemaVersion = window.REPORT_SCHEMA_VERSION;
     currentReport.finalizedAt = Date.now();
     await DB.saveReport(currentReport);
-    const { dueAt, intervalMonths } = computeNextDueAt(currentJob, currentReport);
+    let { dueAt, intervalMonths } = computeNextDueAt(currentJob, currentReport);
+    // v207 review (group C): the same property's earlier visits that are
+    // still waiting on a due date. See supersedeOlderDueDates.
+    const olderDue = dueAt ? await olderDueVisits(currentJobId, currentReport).catch(() => []) : [];
+    // A plan (a quote) does not replace a due date already standing for the
+    // property: that earlier visit's date and reminder stay in charge, and
+    // the property shows once in Follow-ups, not twice.
+    if (olderDue.length && currentReport.documentType === 'termite_action_plan') { dueAt = null; intervalMonths = null; }
     // A recommended re-inspection interval IS a standing plan — the property
     // needs seeing again every N months whether or not anyone remembers to
     // rebook it. Adopting it here means the series continues by itself from
@@ -3034,6 +3359,13 @@
       reinspectionIntervalMonths: intervalMonths,
       ...planUpdate,
     });
+    // Not from a subcontractor's phone: the other visits are the business's
+    // records, and the business signs the report off from its own.
+    if (dueAt && olderDue.length && !asSub) {
+      try { await supersedeOlderDueDates(currentJobId, olderDue); } catch (e) {
+        console.warn('[report] could not clear the earlier due date:', e.message || e);
+      }
+    }
     // Nothing else happens here on purpose. A finalized report already sets
     // the due date and the existing backlog and rebook flow take it from
     // there — that works, and raising a second job now would show the same
@@ -3089,16 +3421,256 @@
       return { dueAt: Number.isFinite(due) ? due : null, intervalMonths: null };
     }
 
-    const months = { '3 months': 3, '6 months': 6, '12 months': 12 }[(sections.findings || {}).reinspectionInterval];
+    // v207 (Formitize comparison, group C): a monitoring visit, a certificate
+    // and an action plan each say when the property is next due, in their
+    // own fields. Only the inspection's interval used to be read, so signing
+    // any of the other three set no due date and the property never came
+    // back in Follow-ups. The date typed (or worked out) on the document
+    // wins; failing that, its interval counted from the visit date.
+    const docId = documentTypeOf(report, { jobType: job && job.jobType }).id;
+    const own = NEXT_DUE_FIELDS[docId];
+    if (own) {
+      const values = sections[own.section] || {};
+      const span = intervalSpanOf(values[own.interval]);
+      // v207 review (group C): an action plan is a proposal. Its interval
+      // still brings the property back in Follow-ups, but it starts no
+      // repeat plan and no yearly reminder email counted from a quote,
+      // before any work is done. The certificate signed after the work owns
+      // the cycle (and clears the plan's date: supersedeOlderDueDates).
+      const months = own.startsPlan !== false && span && span.months ? span.months : null;
+      const typed = own.date && values[own.date] ? Date.parse(values[own.date] + 'T09:00:00') : NaN;
+      if (Number.isFinite(typed)) return { dueAt: typed, intervalMonths: months };
+      const dueIso = span ? dueDateAfter(baseDateFor(report, own), span) : '';
+      if (!dueIso) return { dueAt: null, intervalMonths: null };
+      return { dueAt: Date.parse(dueIso + 'T09:00:00'), intervalMonths: months };
+    }
+
+    // v207 (Formitize comparison): any "N month(s)" is read, not only 3, 6
+    // and 12, so the 1 and 9 month intervals give a due date too.
+    const months = intervalMonthsOf((sections.findings || {}).reinspectionInterval);
     if (!months) return { dueAt: null, intervalMonths: null };
     // Count forward from the inspection date rather than today, so finalizing
     // a report late doesn't quietly push the whole schedule out.
     const client = sections.clientDetails || {};
     const base = client.inspectionDate ? new Date(client.inspectionDate + 'T09:00:00') : new Date();
     if (!Number.isFinite(base.getTime())) return { dueAt: null, intervalMonths: null };
-    const due = new Date(base);
-    due.setMonth(due.getMonth() + months);
+    // v207: the same day of the month, or that month's last day when it has
+    // fewer (31 August + 6 months is 28 February, not 3 March).
+    const due = addMonthsKeepingDay(base, months);
     return { dueAt: due.getTime(), intervalMonths: months };
+  }
+
+  // v207: the same day of the month, or that month's last day when it has
+  // fewer (31 August + 6 months is 28 February, not 3 March).
+  function addMonthsKeepingDay(base, months) {
+    const due = new Date(base.getFullYear(), base.getMonth() + months, 1, base.getHours(), base.getMinutes());
+    const lastDay = new Date(due.getFullYear(), due.getMonth() + 1, 0).getDate();
+    due.setDate(Math.min(base.getDate(), lastDay));
+    return due;
+  }
+
+  // ---------- A newer visit's due date replaces the older one (v207 review, group C) ----------
+  // Only "Book next visit" cleared the due date of the visit it followed. A
+  // visit booked through New Job left the last one's date standing, so once
+  // monitoring visits set a due date (v207), each 3-monthly visit left an
+  // overdue copy of the property in Follow-ups, and a certificate left the
+  // plan's and the inspection's dates beside its own. Signing a visit that
+  // sets a due date now clears the date on the same property's earlier
+  // visits of the same kind: same address, same client where both are
+  // named, and not a later visit that happened to be signed first.
+  //
+  // Which documents share one cycle: a monitoring visit follows the last
+  // monitoring visit; an inspection, a plan and a certificate all lead to the
+  // next inspection.
+  function dueFamilyOf(documentType) {
+    const doc = documentType || 'timber_pest_inspection';
+    if (doc === 'termite_monitoring' || doc === 'termite_service_record') return 'monitoring';
+    if (doc === 'timber_pest_inspection' || doc === 'termite_certificate' || doc === 'termite_action_plan') return 'inspection';
+    return '';
+  }
+
+  // The earlier signed visits to this property, of the same kind, whose due
+  // date is still standing. Newest signed first.
+  async function olderDueVisits(jobId, report) {
+    const job = await DB.getJob(jobId);
+    const family = dueFamilyOf(report && report.documentType);
+    if (!job || job.jobType !== 'termite' || !job.address || !family) return [];
+    const myDate = String(((report.sections || {}).clientDetails || {}).inspectionDate || '');
+    const out = [];
+    for (const other of await DB.getJobs()) {
+      if (other.id === job.id || other.jobType !== 'termite' || other.status !== 'completed' || !other.nextDueAt) continue;
+      if (!sameAddress(other.address, job.address)) continue;
+      if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
+      const r = await DB.getReport(other.id).catch(() => null);
+      if (!r || !r.finalizedAt || dueFamilyOf(r.documentType) !== family) continue;
+      // A later visit signed before this one keeps its own date.
+      const theirDate = String(((r.sections || {}).clientDetails || {}).inspectionDate || '');
+      if (myDate && theirDate && theirDate > myDate) continue;
+      out.push({ job: other, finalizedAt: r.finalizedAt });
+    }
+    return out.sort((a, b) => b.finalizedAt - a.finalizedAt);
+  }
+
+  // Clears those dates. A visit booked by hand is linked back to the one it
+  // follows (recurringFromId, as "Book next visit" does), so the station
+  // history, "Next visit booked" and the repeat plan all see one series. A
+  // visit on a repeat plan with nothing after it is never cleared: with no
+  // date and no next visit the plan would raise a second one by itself
+  // (DB.catchUpRecurringPlans).
+  async function supersedeOlderDueDates(jobId, older) {
+    const job = await DB.getJob(jobId);
+    if (!job || !older.length) return [];
+    const jobs = await DB.getJobs();
+    let linkedTo = job.recurringFromId || null;
+    const followed = (id) => linkedTo === id || jobs.some((j) => j.id !== job.id && j.recurringFromId === id);
+    if (!linkedTo) {
+      const target = older.find((o) => o.job.recurrenceMonths && !followed(o.job.id)) || older[0];
+      linkedTo = target.job.id;
+      await DB.updateJob(job.id, { recurringFromId: linkedTo });
+    }
+    const cleared = [];
+    for (const { job: other } of older) {
+      if (other.recurrenceMonths && !followed(other.id)) continue;
+      await DB.updateJob(other.id, { nextDueAt: null });
+      cleared.push(other.id);
+    }
+    return cleared;
+  }
+
+  // ---------- When the other termite documents are next due (v207, group C) ----------
+  // Where each document keeps its next date and interval. The interval
+  // counts from the report's own date (Client & Property), as the
+  // inspection's does.
+  const NEXT_DUE_FIELDS = {
+    termite_monitoring: { section: 'recommendations', date: 'nextServiceDue', interval: 'monitoringInterval' },
+    termite_certificate: { section: 'warranty', date: 'nextInspectionDue', interval: 'reinspectionInterval' },
+    termite_action_plan: { section: 'warranty', date: null, interval: 'reinspectionInterval', startsPlan: false },
+  };
+
+  // "Every 6 weeks" -> { days: 42 }; "Monthly — termites feeding" -> { months: 1 };
+  // "Every 3 months (the maximum)" or "12 months" -> { months: n }. null for
+  // anything else: better no date than an invented one.
+  function intervalSpanOf(interval) {
+    const text = String(interval == null ? '' : interval);
+    const weeks = /(\d{1,3})\s*weeks?\b/i.exec(text);
+    if (weeks && Number(weeks[1]) > 0) return { days: Number(weeks[1]) * 7 };
+    const months = /(\d{1,3})\s*months?\b/i.exec(text);
+    if (months && Number(months[1]) > 0) return { months: Number(months[1]) };
+    if (/\bmonthly\b/i.test(text)) return { months: 1 };
+    return null;
+  }
+
+  // The report date a document's interval counts from, as YYYY-MM-DD, or ''.
+  function baseDateFor(report) {
+    const sections = (report && report.sections) || {};
+    return String((sections.clientDetails || {}).inspectionDate || '');
+  }
+
+  // YYYY-MM-DD plus a span, as YYYY-MM-DD; '' when either is missing.
+  function dueDateAfter(baseIso, span) {
+    if (!baseIso || !span) return '';
+    const base = new Date(baseIso + 'T09:00:00');
+    if (!Number.isFinite(base.getTime())) return '';
+    let due;
+    if (span.days) { due = new Date(base); due.setDate(due.getDate() + span.days); } else due = addMonthsKeepingDay(base, span.months);
+    const m = String(due.getMonth() + 1).padStart(2, '0');
+    const d = String(due.getDate()).padStart(2, '0');
+    return `${due.getFullYear()}-${m}-${d}`;
+  }
+
+  // The next date a monitoring visit or certificate shows, worked out from
+  // its interval and its date, or '' when there is nothing to go on.
+  function workedOutNextDue(report) {
+    const own = NEXT_DUE_FIELDS[report && report.documentType];
+    if (!own || !own.date) return '';
+    const values = ((report.sections || {})[own.section]) || {};
+    return dueDateAfter(baseDateFor(report, own), intervalSpanOf(values[own.interval]));
+  }
+
+  // v207 (Formitize comparison, group C): the next visit date is worked out
+  // rather than typed. A new monitoring report or certificate starts with it
+  // filled from its interval and date (loadOrCreateReport), and picking a
+  // different interval moves it, until somebody types a date of their own.
+  function fillWorkedOutNextDue(report) {
+    const own = NEXT_DUE_FIELDS[report && report.documentType];
+    if (!own || !own.date) return;
+    const values = report.sections[own.section] || {};
+    if (values[own.date]) return;
+    const iso = workedOutNextDue(report);
+    if (iso) report.sections[own.section] = { ...values, [own.date]: iso };
+  }
+
+  // The interval the date on screen was worked out from, noted when the
+  // section opens, so a change of interval can tell a worked-out date (moved)
+  // from one somebody typed (left alone).
+  let nextDueIntervalAtOpen = null;
+  function currentNextDueField() {
+    const own = currentReport ? NEXT_DUE_FIELDS[currentReport.documentType] : null;
+    return own && own.date && own.section === currentSectionId ? own : null;
+  }
+  function noteNextDueInterval() {
+    const own = currentNextDueField();
+    nextDueIntervalAtOpen = own ? pendingSectionValues[own.interval] : null;
+  }
+  function followIntervalChange(field, value) {
+    const own = currentNextDueField();
+    if (!own || field.id !== own.interval || currentReport.finalizedAt) return;
+    const base = baseDateFor(currentReport, own);
+    const before = dueDateAfter(base, intervalSpanOf(nextDueIntervalAtOpen));
+    nextDueIntervalAtOpen = value;
+    const shown = pendingSectionValues[own.date];
+    if (shown && shown !== before) return;
+    const iso = dueDateAfter(base, intervalSpanOf(value));
+    if (iso) fillShown(own.date, iso);
+  }
+  // v207 review (group C): the report's own date (Client & Property) is what
+  // the next visit date counts from. When it changes, a next date that is
+  // still the worked-out one moves with it, and the change is in the audit
+  // trail like any other. A date somebody typed is left alone, and so is a
+  // signed report: an amendment changes only what it says it changes.
+  function followReportDateChange(before, after) {
+    if (currentSectionId !== 'clientDetails' || !currentReport || currentReport.finalizedAt) return;
+    const own = NEXT_DUE_FIELDS[currentReport.documentType];
+    if (!own || !own.date) return;
+    const oldIso = String((before || {}).inspectionDate || '');
+    const newIso = String((after || {}).inspectionDate || '');
+    if (!oldIso || !newIso || oldIso === newIso) return;
+    const values = currentReport.sections[own.section] || {};
+    const span = intervalSpanOf(values[own.interval]);
+    const shown = values[own.date];
+    if (!span || !shown || shown !== dueDateAfter(oldIso, span)) return;
+    const moved = dueDateAfter(newIso, span);
+    if (!moved || moved === shown) return;
+    currentReport.sections[own.section] = { ...values, [own.date]: moved };
+    const section = findSection(own.section);
+    const field = section && (section.fields || []).find((f) => f.id === own.date);
+    appendAudit(currentReport, {
+      event: 'field-changed',
+      sectionId: own.section,
+      sectionTitle: section ? section.title : own.section,
+      fieldId: own.date,
+      label: field ? field.label : own.date,
+      from: shown,
+      to: moved,
+      reason: 'Worked out again from the new report date.',
+    });
+  }
+
+  function nextDueNote(field) {
+    const own = currentNextDueField();
+    if (!own || field.id !== own.date || currentReport.finalizedAt) return '';
+    const shown = pendingSectionValues[own.date];
+    const iso = dueDateAfter(baseDateFor(currentReport, own), intervalSpanOf(pendingSectionValues[own.interval]));
+    if (!shown || shown !== iso) return '';
+    return 'Worked out from the interval and this report\'s date. Change it if needed.';
+  }
+
+  // '9 months' -> 9, '1 month' -> 1. null for anything else (blank, a typed
+  // "as required"): better no due date than an invented one.
+  function intervalMonthsOf(interval) {
+    const m = /^\s*(\d{1,3})\s*months?\s*$/i.exec(String(interval == null ? '' : interval));
+    const n = m ? Number(m[1]) : 0;
+    return n > 0 ? n : null;
   }
 
   // The technician decides when to actually send, via the "Send Report"
@@ -3128,7 +3700,8 @@
     if (window.IS_DEMO && window.DemoSend) {
       try {
         const job = await DB.getJob(jobId);
-        await window.DemoSend.reportEmail({ job, title: reportTitleFor(job.jobType, currentReport) });
+        const cd = (currentReport && currentReport.sections && currentReport.sections.clientDetails) || {};
+        await window.DemoSend.reportEmail({ job, title: reportTitleFor(job.jobType, currentReport), address: cd.propertyAddress || job.address, serviceDate: cd.inspectionDate });
       } catch (e) { toast('The sample email could not be shown.'); }
       return;
     }
@@ -3163,6 +3736,11 @@
           jobName: job.name,
           jobType: job.jobType,
           documentTitle: reportTitleFor(job.jobType, currentReport),
+          // v207 (Formitize comparison): the property and the service date
+          // go in the subject and the PDF's name, so an agent with twenty of
+          // these can tell them apart (supabase/functions/_shared/report-email-names.js).
+          propertyAddress: clientDetails.propertyAddress || job.address || '',
+          serviceDate: clientDetails.inspectionDate || '',
           pdfBlob,
         });
       } finally {
@@ -3251,13 +3829,28 @@
   // renderField can mark it. Shared by report-level AI Draft suggestions
   // (openSectionEditor) and single-section photo-triggered suggestions
   // (applySectionPhotoAiResults below).
-  function applyDraftFieldsToPending(section, draftFieldsForSection) {
+  //
+  // v207 (Formitize comparison): `onlyIds` limits it to the fields on the
+  // screen. In the one-at-a-time Finish step the screen shows one question,
+  // and Next saves the whole section: a suggestion for a question that was
+  // never shown (the PPE, the wind) was saved with it, and that question
+  // then stopped being asked. A field marked `technicianOnly` is never
+  // filled from a draft, including one saved before it was taken off the
+  // AI's list.
+  function applyDraftFieldsToPending(section, draftFieldsForSection, onlyIds) {
     for (const [fieldId, suggestedValue] of Object.entries(draftFieldsForSection || {})) {
+      if (onlyIds && !onlyIds.has(fieldId)) continue;
       const current = pendingSectionValues[fieldId];
       const fieldDef = section.fields.find((f) => f.id === fieldId);
+      if (fieldDef && fieldDef.technicianOnly) continue;
       const isEmpty = current === undefined || current === null || current === '' ||
         (Array.isArray(current) && current.length === 0);
-      const isUntouchedDefault = fieldDef && fieldDef.default !== undefined && current === fieldDef.default;
+      // v207 review: or a default since taken away, on a report started while
+      // it was there (ReportSchemaUtils.formerDefaultFor): nobody chose it.
+      const former = fieldDef && window.ReportSchemaUtils.formerDefaultFor
+        ? window.ReportSchemaUtils.formerDefaultFor(fieldDef, currentReport) : undefined;
+      const isUntouchedDefault = fieldDef && ((fieldDef.default !== undefined && current === fieldDef.default)
+        || (former !== undefined && current === former));
       if ((isEmpty || isUntouchedDefault) && suggestedValue !== undefined && suggestedValue !== null && suggestedValue !== '') {
         // confirmBeforeUse fields are OFFERED, never filled in.
         //
@@ -3286,6 +3879,96 @@
         aiSuggestedValues[fieldId] = suggestedValue;
       }
     }
+  }
+
+  // The fields on the Finish step's screen, or null when the whole section
+  // is open (v207): what may be filled in for the technician to check.
+  function finishScreenIds(section) {
+    if (!finishRun || !window.FinishStep || !section) return null;
+    return new Set(window.FinishStep.screenFields(section, finishRun.fieldId).map((f) => f.id));
+  }
+
+  // The wind and temperature looked up when Start was tapped (v207), while
+  // they still read what the weather service said.
+  const WEATHER_FIELDS = { windSpeed: 'windSpeed', windDirection: 'windDirection', temperature: 'temperature' };
+  function weatherLookupNote(field) {
+    const looked = currentReport && currentReport.sections && currentReport.sections.weatherLookup;
+    const key = field && WEATHER_FIELDS[field.id];
+    if (!looked || !key || currentSectionId !== 'safety') return '';
+    const now = pendingSectionValues[field.id];
+    if (now === undefined || now === null || now === '' || String(now) !== String(looked[key])) return '';
+    return 'From the weather service when Start was tapped. Change it if it was different on site.';
+  }
+
+  // ---------- Answers today's product rows already give (v207) ----------
+  // Formitize comparison. On a general pest report the methods and areas
+  // were ticked again after being ticked on every product, and "applied
+  // outdoors with spray?" asked when a concentrate had gone External. They
+  // are now ticked from TODAY'S product rows (PestProducts.
+  // treatmentFromProducts), only where still blank, and shown marked for
+  // the technician to check and change, like an AI suggestion. Never carried
+  // from another visit. Nothing is written to the report until it is saved.
+  // Emptied when a section opens (openSectionEditor); a field leaves it the
+  // moment the technician touches it.
+  let productDerivedFieldIds = new Set();
+  function applyProductDerivedAnswers(section, onlyIds) {
+    if (!section || !currentJob || currentJob.jobType !== 'pest_treatment' || !currentReport) return;
+    if (currentReport.finalizedAt || !window.PestProducts || !window.PestProducts.treatmentFromProducts) return;
+    const rows = ((currentReport.sections || {}).chemicals || {}).products;
+    const derived = window.PestProducts.treatmentFromProducts(rows);
+    const offer = (fieldId, value) => {
+      if (onlyIds && !onlyIds.has(fieldId)) return;
+      const field = section.fields.find((f) => f.id === fieldId);
+      if (!field) return;
+      const current = pendingSectionValues[fieldId];
+      const blank = current === undefined || current === null || current === '' || (Array.isArray(current) && !current.length);
+      if (!blank) return;
+      // In the order the question lists them, so it reads like a hand tick.
+      const ordered = Array.isArray(value) && Array.isArray(field.options)
+        ? field.options.filter((o) => value.includes(o)) : value;
+      if (Array.isArray(ordered) ? !ordered.length : !ordered) return;
+      pendingSectionValues[fieldId] = ordered;
+      productDerivedFieldIds.add(fieldId);
+    };
+    if (section.id === 'treatmentDetails') {
+      offer('treatmentMethods', derived.treatmentMethods);
+      offer('areasTreated', derived.areasTreated);
+    }
+    // Only ever a Yes: a report with no outdoor concentrate says nothing
+    // about whether something else was sprayed outside.
+    if (section.id === 'safety' && derived.sprayedOutdoors) offer('appliedOutdoorsWithSpray', 'Yes');
+  }
+
+  // v207 review: a tick from today's products that nobody has touched is not
+  // yet the technician's answer. Back and the unsaved-work net look at the
+  // section without it, so just opening Treatment Details no longer asks
+  // "Discard 2 unsaved changes?", and a restored draft never brings ticks
+  // back without the line saying where they came from.
+  function withoutUntouchedTicks(values) {
+    if (!productDerivedFieldIds.size) return values;
+    const committed = (currentReport && currentReport.sections[currentSectionId]) || {};
+    const out = { ...values };
+    for (const id of productDerivedFieldIds) {
+      if (Object.prototype.hasOwnProperty.call(committed, id)) out[id] = committed[id];
+      else delete out[id];
+    }
+    return out;
+  }
+
+  // v207 review: Skip, and the Finish step's back arrow, are not answers. A
+  // tick from today's products or an AI suggestion still untouched on the
+  // screen is taken back out before the save, so the question stays blank
+  // and is asked again. Anything the technician tapped or typed is kept.
+  function dropUncheckedFills() {
+    const committed = (currentReport && currentReport.sections[currentSectionId]) || {};
+    for (const id of new Set([...productDerivedFieldIds, ...aiAppliedFieldIds])) {
+      if (Object.prototype.hasOwnProperty.call(committed, id)) pendingSectionValues[id] = committed[id];
+      else delete pendingSectionValues[id];
+      // Not kept and not corrected either: it was never looked at.
+      delete aiSuggestedValues[id];
+    }
+    productDerivedFieldIds = new Set();
+    aiAppliedFieldIds = new Set();
   }
 
   // Re-renders the currently-open section's fields from the current
@@ -3319,7 +4002,17 @@
       whole.textContent = 'Open the whole section';
       whole.addEventListener('click', () => {
         // The same answers, every question of the section, the usual Save.
+        // v207 review: the ticks from today's products and the AI suggestions
+        // for the questions that were NOT on this screen were held back while
+        // one question showed; the whole section offers them, as it did
+        // before. The question that was on screen is left as the technician
+        // left it (unticking everything there must not tick it again).
+        const rest = new Set(section.fields.map((f) => f.id).filter((id) => !only.has(id)));
         finishRun = null;
+        applyProductDerivedAnswers(section, rest);
+        const draftFields = (currentReport.aiDraft && currentReport.aiDraft.draftFields
+          && currentReport.aiDraft.draftFields[section.id]) || {};
+        applyDraftFieldsToPending(section, draftFields, rest);
         applyFinishChrome();
         renderSectionHeader(section);
         renderCurrentSectionFields();
@@ -3341,7 +4034,7 @@
   async function applySectionPhotoAiResults(sectionId, draftFieldsForSection) {
     if (currentSectionId !== sectionId) return;
     const section = findSection(sectionId);
-    applyDraftFieldsToPending(section, draftFieldsForSection);
+    applyDraftFieldsToPending(section, draftFieldsForSection, finishScreenIds(section));
     renderCurrentSectionFields();
     toast('AI suggestions added below from your photos — review and adjust as needed');
   }
@@ -3401,7 +4094,9 @@
 
   async function autosaveDraftNow() {
     if (!currentReport || !currentSectionId) return;
-    const draft = draftableValues(pendingSectionValues);
+    // v207 review: untouched ticks from today's products are not unsaved work,
+    // nor is a client name or date filled in for signing.
+    const draft = draftableValues(withoutUnsignedPrefill(withoutUntouchedTicks(pendingSectionValues), { forDraft: true }));
     if (!Object.keys(draft).length) return;
     // Nothing unsaved means nothing to preserve. Writing a draft identical to
     // what is already committed is not just wasted work: it is how a draft the
@@ -3485,6 +4180,11 @@
         }
       }
     }
+    // v207: the client's name (and on the agreement, today's date) ready for
+    // the client to sign. Not saved unless they do (withoutUnsignedPrefill).
+    prefillBeforeSigning(section);
+    // v207 (group C): which interval the next visit date was worked out from.
+    noteNextDueInterval();
 
     // Pre-fill any AI-suggested value for fields the technician hasn't
     // genuinely answered yet — either still empty, or still sitting at the
@@ -3497,8 +4197,12 @@
     aiSuggestedValues = {};
     aiPendingSuggestions = {};
     aiDeclinedFieldIds = new Set();
+    productDerivedFieldIds = new Set();
+    // Today's product rows first (v207): they are the technician's own
+    // record, so a photo guess never gets in ahead of them.
+    applyProductDerivedAnswers(section, finishScreenIds(section));
     const aiFieldsForSection = (currentReport.aiDraft && currentReport.aiDraft.draftFields && currentReport.aiDraft.draftFields[sectionId]) || {};
-    applyDraftFieldsToPending(section, aiFieldsForSection);
+    applyDraftFieldsToPending(section, aiFieldsForSection, finishScreenIds(section));
 
     renderSectionHeader(section);
     applyFinishChrome();
@@ -3642,6 +4346,10 @@
     if (!finishRun || !window.FinishStep) return;
     const section = findSection(currentSectionId);
     const here = { sectionId: currentSectionId, fieldId: finishRun.fieldId };
+    // v207 review: Skip saved the ticks from today's products (and any AI
+    // suggestion) as if they had been checked, and the question was never
+    // marked skipped. Untouched ones come out first (dropUncheckedFills).
+    if (skip) dropUncheckedFills();
     const errors = window.FinishStep.screenErrors(section, pendingSectionValues, here.fieldId);
     if (errors.length && !skip) {
       finishRun.busy = false;
@@ -3664,7 +4372,12 @@
     }
     let saved = null;
     try { saved = await commitSection(); } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); }
-    if (!saved || !finishRun) { if (finishRun) finishRun.busy = false; return; }
+    if (!saved || !finishRun) {
+      if (finishRun) finishRun.busy = false;
+      // The screen shows what is now held, if Skip took a tick back out.
+      if (skip && finishRun) renderCurrentSectionFields();
+      return;
+    }
     announceSectionChanges(saved.sectionsBefore, saved.section);
     if (errors.length) finishRun.skipped.add(`${here.sectionId}.${here.fieldId}`);
     finishRun.history.push(here);
@@ -3674,9 +4387,11 @@
   // The header arrow in the Finish step: the question before this one, with
   // what was typed here kept. From the first question it leaves the step.
   async function finishBack() {
+    // v207 review: going back is not an answer either (see finishNext).
+    if (finishRun) dropUncheckedFills();
     let saved = null;
     try { saved = await commitSection(); } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); }
-    if (!saved || !finishRun) return;
+    if (!saved || !finishRun) { if (finishRun) renderCurrentSectionFields(); return; }
     const prev = finishRun.history.pop();
     if (prev) await finishShow(prev.sectionId, prev.fieldId);
     else leaveFinish(false);
@@ -3714,6 +4429,109 @@
     finishRun.busy = true;
     // Long enough to see the answer light up, short enough not to wait for.
     setTimeout(() => { if (finishRun && finishRun.busy) finishNext(); }, 220);
+  }
+
+  // ---------- Dates and names filled in at signing (v207) ----------
+  // Formitize comparison: the inspector's signature date was never filled
+  // in, so the "Signed" block of the client's PDF had no date; and on the day
+  // the technician typed the client's name and picked today's date for the
+  // agreement. Now, with no extra taps:
+  //   - a signature fills its section's date with today, and the client's
+  //     name where the section asks for one, when they are blank;
+  //   - the agreement opens with the client's name and today's date, and the
+  //     acknowledgement with the client's name, ready for the client to sign.
+  // All stay editable. A name or date filled in this way is never saved
+  // without the signature it was for (withoutUnsignedPrefill): a date with
+  // no signature would read as an agreement made on a day nobody signed.
+  const SIGNING_STAMPS = {
+    agreementSignature: { name: 'agreementAcceptedBy', date: 'agreementAcceptedAt', prefill: ['name', 'date'], off: ['agreementStatus', 'No client agreement'] },
+    clientSignature: { name: 'clientAckName', date: 'clientAckDate', prefill: ['name'], off: ['ackStatus', 'Client not on site'] },
+    inspectorSignature: { date: 'signatureDate' },
+  };
+  let signPrefill = null; // { sectionId, signatureId, values: { fieldId: value } }
+  const blankValue = (v) => v === undefined || v === null || String(v).trim() === '';
+  const sectionHas = (section, id) => !!id && ((section && section.fields) || []).some((f) => f.id === id);
+
+  // v207 review: the client's name starts as the job's name, and a job is
+  // sometimes named by its address. An address is not a name to sign under,
+  // so then nothing is filled in and the client types their own.
+  function reportClientName() {
+    const s = (currentReport && currentReport.sections) || {};
+    const cd = s.clientDetails || {};
+    const addresses = [cd.propertyAddress, cd.clientAddress, currentJob && currentJob.address];
+    const usable = (v) => !blankValue(v) && !addresses.some((a) => sameAddress(v, a));
+    if (!blankValue(cd.clientName)) return usable(cd.clientName) ? String(cd.clientName).trim() : '';
+    for (const v of Object.values(s)) if (v && typeof v === 'object' && usable(v.clientName)) return String(v.clientName).trim();
+    return '';
+  }
+
+  function rememberFill(sectionId, signatureId, fieldId, value) {
+    if (!signPrefill || signPrefill.sectionId !== sectionId) signPrefill = { sectionId, signatureId, values: {} };
+    signPrefill.values[fieldId] = value;
+  }
+
+  // Into the section being edited, and into its box if it is on screen.
+  function fillShown(fieldId, value) {
+    pendingSectionValues[fieldId] = value;
+    const input = sectionFieldsEl ? sectionFieldsEl.querySelector(`[data-field-row="${CSS.escape(fieldId)}"] input`) : null;
+    if (input) input.value = value;
+  }
+
+  // When a section opens: the agreement and the acknowledgement, unsigned.
+  function prefillBeforeSigning(section) {
+    signPrefill = null;
+    if (!section || !currentReport || currentReport.finalizedAt) return;
+    const sigField = (section.fields || []).find((f) => f.type === 'signature' && SIGNING_STAMPS[f.id] && SIGNING_STAMPS[f.id].prefill);
+    if (!sigField || !blankValue(pendingSectionValues[sigField.id])) return;
+    const stamp = SIGNING_STAMPS[sigField.id];
+    if (stamp.off && pendingSectionValues[stamp.off[0]] === stamp.off[1]) return;
+    const name = reportClientName();
+    if (stamp.prefill.includes('name') && name && sectionHas(section, stamp.name) && blankValue(pendingSectionValues[stamp.name])) {
+      pendingSectionValues[stamp.name] = name;
+      rememberFill(section.id, sigField.id, stamp.name, name);
+    }
+    if (stamp.prefill.includes('date') && sectionHas(section, stamp.date) && blankValue(pendingSectionValues[stamp.date])) {
+      const today = todayISO();
+      pendingSectionValues[stamp.date] = today;
+      rememberFill(section.id, sigField.id, stamp.date, today);
+    }
+  }
+
+  // When a signature is given (drawn, or "Sign as").
+  function stampOnSigning(field, value) {
+    const stamp = SIGNING_STAMPS[field.id];
+    if (!stamp || blankValue(value)) return;
+    const section = findSection(currentSectionId);
+    if (!sectionHas(section, field.id)) return;
+    if (sectionHas(section, stamp.date) && blankValue(pendingSectionValues[stamp.date])) {
+      const today = todayISO();
+      fillShown(stamp.date, today);
+      rememberFill(section.id, field.id, stamp.date, today);
+    }
+    const name = reportClientName();
+    if (name && sectionHas(section, stamp.name) && blankValue(pendingSectionValues[stamp.name])) {
+      fillShown(stamp.name, name);
+      rememberFill(section.id, field.id, stamp.name, name);
+    }
+  }
+
+  // `values` without what was filled in above, while it is still unsigned
+  // (or set to "no agreement" / "not on site") and still as it was filled.
+  // v207 review: `{ forDraft: true }` (the unsaved-work net) leaves it out
+  // even when signed: a draft never keeps the signature (draftableValues), so
+  // a restored draft would bring back the name and date without it.
+  function withoutUnsignedPrefill(values, { forDraft } = {}) {
+    if (!signPrefill || signPrefill.sectionId !== currentSectionId) return values;
+    const stamp = SIGNING_STAMPS[signPrefill.signatureId] || {};
+    const unsigned = forDraft || blankValue(values[signPrefill.signatureId]) || (stamp.off && values[stamp.off[0]] === stamp.off[1]);
+    if (!unsigned) return values;
+    const committed = (currentReport && currentReport.sections[currentSectionId]) || {};
+    const out = { ...values };
+    for (const [id, v] of Object.entries(signPrefill.values)) {
+      if (out[id] !== v) continue; // changed by hand: kept
+      if (Object.prototype.hasOwnProperty.call(committed, id)) out[id] = committed[id]; else delete out[id];
+    }
+    return out;
   }
 
   // ---------- The signature kept on this phone (v169) ----------
@@ -3850,6 +4668,10 @@
 
     onFieldChange: (field, value, how) => {
       if (field.id === 'jobCategory') applyJobCategoryPrefill(value);
+      // v207 (Formitize comparison): the date (and client name) of a signature.
+      if (field.type === 'signature') stampOnSigning(field, value);
+      // v207 (group C): a new interval moves a worked-out next visit date.
+      followIntervalChange(field, value);
       if (how === 'tap') finishTapped(field);
     },
 
@@ -3950,6 +4772,23 @@
       row.addEventListener('click', (e) => { if (e.target.closest('button, input[type="checkbox"]')) clearMark(); });
     }
 
+    // v207 (Formitize comparison): ticked from today's product rows, or
+    // filled from the weather service at Start. Said on the row, so it is
+    // checked rather than taken as the technician's own answer.
+    const fromWhere = productDerivedFieldIds.has(field.id)
+      ? 'Ticked from today\'s products. Check it and change it if needed.'
+      : (weatherLookupNote(field) || nextDueNote(field));
+    if (fromWhere) {
+      const note = document.createElement('span');
+      note.className = 'field-from-note';
+      note.textContent = fromWhere;
+      row.appendChild(note);
+      const clearNote = () => { productDerivedFieldIds.delete(field.id); note.remove(); };
+      row.addEventListener('input', clearNote, { once: true });
+      row.addEventListener('change', clearNote, { once: true });
+      row.addEventListener('click', (e) => { if (e.target.closest('button, input[type="checkbox"]')) clearNote(); });
+    }
+
     // An offered-but-unapplied suggestion, for the fields that assert
     // something about the property. Shown as what the AI would answer and why,
     // with the answer still blank until somebody agrees with it. Declining
@@ -4028,8 +4867,12 @@
   // rodent stations are the same shape of record but a different vocabulary,
   // and asking a technician whether a rodent station shows 'Termite activity'
   // is how a chip row stops being read and starts being tapped through.
-  const STATION_STATUS = ['No activity', 'Termite activity', 'Bait taken', 'Bait exhausted', 'Damaged', 'Missing', 'Buried'];
+  // v207 (Formitize comparison, group C): 'Inaccessible', for a station that
+  // could not be reached (a car parked over it, a locked gate).
+  const STATION_STATUS = ['No activity', 'Termite activity', 'Bait taken', 'Bait exhausted', 'Damaged', 'Missing', 'Buried', 'Inaccessible'];
   const STATION_ACTION = ['Nothing required', 'Bait replenished', 'Bait replaced', 'Station repaired', 'Station replaced', 'Station relocated', 'Cleared of debris'];
+  // v207 (group C): one-tap places for the station's location box.
+  const STATION_PLACES = ['Front', 'Rear', 'Left side', 'Right side', 'Garage'];
 
   function renderStationListField(field) {
     const wrap = document.createElement('div');
@@ -4039,6 +4882,12 @@
 
     const stations = pendingSectionValues[field.id] || [];
     pendingSectionValues[field.id] = stations;
+    // The first choice of each list is the clean result: 'No activity' and
+    // 'Nothing required' for termite stations, 'Untouched' for rodent ones.
+    const statusOptions = field.statusOptions || STATION_STATUS;
+    const actionOptions = field.actionOptions || STATION_ACTION;
+    const clearStatus = statusOptions[0];
+    const nothingDone = actionOptions[0];
 
     function chipRow(labelText, options, current, onPick) {
       const row = document.createElement('div');
@@ -4073,7 +4922,7 @@
         const card = document.createElement('div');
         // Anything that isn't a clean "no activity" is worth seeing at a
         // glance when scrolling back through twenty stations.
-        const notable = station.status && station.status !== 'No activity';
+        const notable = station.status && station.status !== clearStatus;
         card.className = 'station-card' + (notable ? ' station-notable' : '');
 
         const header = document.createElement('div');
@@ -4097,11 +4946,50 @@
         header.appendChild(removeBtn);
         card.appendChild(header);
 
-        card.appendChild(chipRow('Found', field.statusOptions || STATION_STATUS, station.status, (v) => {
+        // v207 (Formitize comparison, group C): where the station is, so the
+        // client and the next technician can find it. A short box with the
+        // usual places one tap away; it comes forward with the station
+        // (carryForwardStations) and prints as its own column.
+        const whereRow = document.createElement('div');
+        whereRow.className = 'product-card-field station-location';
+        whereRow.appendChild(Object.assign(document.createElement('label'), { textContent: 'Where' }));
+        const where = document.createElement('input');
+        where.type = 'text';
+        where.className = 'station-location-input';
+        where.maxLength = 80;
+        where.placeholder = 'e.g. Rear fence, by the tap';
+        where.setAttribute('aria-label', `Where station ${station.stationNumber || idx + 1} is`);
+        where.value = station.location || '';
+        const places = document.createElement('div');
+        places.className = 'station-chips station-places';
+        // v207 review (group C): the quick picks show only while the box is
+        // empty. Five chips on every card wrap to two lines on a phone, and a
+        // twenty-station register became a long scroll. Clearing the box
+        // brings them back.
+        const markPlaces = () => {
+          places.classList.toggle('hidden', !!where.value.trim());
+          places.querySelectorAll('.station-chip')
+            .forEach((b) => b.classList.toggle('active', b.dataset.pick === where.value));
+        };
+        for (const place of STATION_PLACES) {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'station-chip station-place';
+          chip.dataset.pick = place;
+          chip.textContent = place;
+          chip.addEventListener('click', () => { where.value = place; station.location = place; markPlaces(); });
+          places.appendChild(chip);
+        }
+        where.addEventListener('input', () => { station.location = where.value; markPlaces(); });
+        markPlaces();
+        whereRow.append(where, places);
+        card.appendChild(whereRow);
+
+        card.appendChild(chipRow('Found', statusOptions, station.status, (v) => {
           station.status = v;
           redraw();
         }));
-        card.appendChild(chipRow('Did', field.actionOptions || STATION_ACTION, station.action, (v) => {
+        card.appendChild(chipRow('Did', actionOptions, station.action, (v) => {
           station.action = v;
           redraw();
         }));
@@ -4183,20 +5071,35 @@
     allClearBtn.className = 'btn btn-secondary flex1';
     allClearBtn.textContent = 'All checked, no activity';
     allClearBtn.addEventListener('click', async () => {
-      // Stations already entered are asked about before they are replaced
-      // (overnight run, 29 Nov 2026: a station marked Missing vanished under
-      // a fresh "all clear" list with no word said).
-      if (stations.length && !(await askConfirm(
-        `The ${stations.length === 1 ? 'station' : `${stations.length} stations`} already entered will be replaced by a fresh list with no activity.`,
-        { title: 'Start the list again?', okLabel: 'Replace them', cancelLabel: 'Keep them' }))) return;
-      const raw = await askPrompt('How many stations are on this property?', String(stations.length || 8),
+      // v207 (Formitize comparison, group C): with stations already listed
+      // (carried from the last visit, or added), one tap marks each of them
+      // clear and keeps its number, place and identity. It used to offer to
+      // "Replace them" with a fresh list under new identities, which broke
+      // each station's history and lost where it was. A station already
+      // marked with something else (Missing, Termite activity) is kept as it
+      // was marked: the tap is about the ones not yet looked at.
+      if (stations.length) {
+        const kept = [];
+        stations.forEach((s, i) => {
+          if (s.status && s.status !== clearStatus) { kept.push(s.stationNumber || String(i + 1)); return; }
+          s.status = clearStatus;
+          if (!s.action) s.action = nothingDone;
+        });
+        redraw();
+        const marked = stations.length - kept.length;
+        toast(kept.length
+          ? `${marked} marked "${clearStatus}". Station${kept.length === 1 ? '' : 's'} ${kept.join(', ')} kept as you marked ${kept.length === 1 ? 'it' : 'them'}.`
+          : `All ${stations.length} station${stations.length === 1 ? '' : 's'} marked "${clearStatus}".`);
+        return;
+      }
+      const raw = await askPrompt('How many stations are on this property?', '8',
         { title: 'All checked, no activity', okLabel: 'Add stations', inputType: 'number' });
       if (raw === null) return;
       const count = Number(raw);
       if (!Number.isFinite(count) || count < 1 || count > 100) { toast('Enter how many stations there are, from 1 to 100.'); return; }
       stations.length = 0;
       for (let i = 1; i <= count; i++) {
-        stations.push({ id: DB.uid(), assetId: DB.uid(), stationNumber: String(i), status: 'No activity', action: 'Nothing required' });
+        stations.push({ id: DB.uid(), assetId: DB.uid(), stationNumber: String(i), status: clearStatus, action: nothingDone });
       }
       redraw();
     });
@@ -4223,6 +5126,9 @@
   // unsurprising when it was also being shown for gels and baits, where the
   // honest answer is "not applicable" — a field that can't be answered
   // truthfully teaches people to skip the ones next to it too.
+  // v207 (group C): the picker's "Other product (type it in)" choice.
+  const OTHER_PRODUCT = '__other__';
+
   function renderProductListField(field) {
     const wrap = document.createElement('div');
     wrap.className = 'product-list-field';
@@ -4244,7 +5150,12 @@
       }
 
       products.forEach((product, idx) => {
-        const readyToUse = window.PestProducts && window.PestProducts.isReadyToUse(product.productName);
+        const P = window.PestProducts;
+        const readyToUse = P && P.isReadyToUse(product.productName);
+        // v207 (Formitize comparison, group C): a product not on the list is
+        // typed in under "Other product", with its active constituent.
+        const listed = !!(P && P.isListed && P.isListed(product.productName));
+        const other = !!product.otherProduct || (!!product.productName && !listed);
         const card = document.createElement('div');
         card.className = 'product-card';
 
@@ -4271,10 +5182,24 @@
           const opt = document.createElement('option');
           opt.value = p.name;
           opt.textContent = window.PestProducts.productLabel(p);
-          if (product.productName === p.name) opt.selected = true;
+          if (!other && product.productName === p.name) opt.selected = true;
           select.appendChild(opt);
         }
+        const otherOpt = document.createElement('option');
+        otherOpt.value = OTHER_PRODUCT;
+        otherOpt.textContent = 'Other product (type it in)';
+        if (other) otherOpt.selected = true;
+        select.appendChild(otherOpt);
         select.addEventListener('change', () => {
+          if (select.value === OTHER_PRODUCT) {
+            // Typed in below, name and active constituent both.
+            product.otherProduct = true;
+            product.productName = '';
+            product.activeConstituent = '';
+            redraw();
+            return;
+          }
+          delete product.otherProduct;
           product.productName = select.value;
           // The chemistry travels with the product — never typed.
           product.activeConstituent = window.PestProducts.activeFor(select.value);
@@ -4284,11 +5209,26 @@
         pickRow.appendChild(select);
         card.appendChild(pickRow);
 
-        if (product.activeConstituent) {
+        // v207 (group C): typed from the label where the list does not carry
+        // it: a product typed in, or a listed one whose active constituent
+        // has not been confirmed (pest-products.js `labelUnchecked`).
+        const activeOnFile = listed ? P.activeFor(product.productName) : '';
+        if (other) textRow('Product name *', 'productName', 'as it is on the label');
+        if (other || (listed && !activeOnFile)) {
+          textRow('Active constituent', 'activeConstituent', 'from the label, e.g. Fipronil 100 g/L');
+        } else if (product.activeConstituent) {
           const active = document.createElement('p');
           active.className = 'product-active';
           active.textContent = 'Active constituent: ' + product.activeConstituent;
           card.appendChild(active);
+        }
+
+        // v207 (Formitize comparison, group C): a proposed product is for
+        // work not done yet, so only an optional note goes with it.
+        if (field.proposed) {
+          textRow('Note (optional)', 'note', 'e.g. around the whole perimeter');
+          cardsWrap.appendChild(card);
+          return;
         }
 
         // --- areas applied (multi) ---
@@ -4327,12 +5267,18 @@
           card.appendChild(row);
         }
 
-        if (!readyToUse) {
+        // v207 (group C): a product typed in, or one whose formulation is not
+        // known, gives an amount, and its concentrate only if it was diluted.
+        const diluted = P && P.needsConcentrate ? P.needsConcentrate(product.productName) : !readyToUse;
+        if (diluted || (!readyToUse && !other && !product.productName)) {
           textRow('Concentrate used *', 'concentrateUsed', 'e.g. 60 mL');
           textRow('Total mix applied *', 'totalMixApplied', 'e.g. 8 L');
           textRow('Dilution rate', 'dilutionRate', 'e.g. 8 mL / L');
-        } else {
+        } else if (readyToUse) {
           textRow('Amount applied *', 'totalMixApplied', 'e.g. 35 g, 14 stations');
+        } else {
+          textRow('Amount applied *', 'totalMixApplied', 'e.g. 8 L of mix, 35 g, 14 stations');
+          textRow('Concentrate used (if diluted)', 'concentrateUsed', 'e.g. 60 mL');
         }
         textRow('Batch / lot number', 'batchNumber', 'from the label');
 
@@ -4840,6 +5786,12 @@
   // "Save & Back to Report" and the Finish step (v169).
   async function commitSection() {
     const section = findSection(currentSectionId);
+    // v207: a name or date filled in for a signature nobody gave is not saved.
+    const signedOnly = withoutUnsignedPrefill(pendingSectionValues);
+    if (signedOnly !== pendingSectionValues) {
+      for (const id of Object.keys(pendingSectionValues)) if (!(id in signedOnly)) delete pendingSectionValues[id];
+      Object.assign(pendingSectionValues, signedOnly);
+    }
     const changes = diffSection(section, currentReport.sections[currentSectionId], pendingSectionValues);
 
     // Signed and submitted: it is with the business now (v166). The server
@@ -4898,9 +5850,13 @@
     // tapped. The cause and the effect were never shown together.
     const sectionsBefore = new Set(visibleSchema(currentSchema(), currentReport).map((s) => s.id));
 
+    // v207 review (group C): a new report date moves a worked-out next visit
+    // date with it (one somebody typed is left alone).
+    followReportDateChange(currentReport.sections[currentSectionId], pendingSectionValues);
     currentReport.sections[currentSectionId] = pendingSectionValues;
     // Saving the section the carried answers are in counts as having looked.
-    if (currentReport.sections.carried && currentSectionId === (currentReport.sections.carried.sectionId || 'property')) markCarriedChecked();
+    // v207 review (group C): every one of them, when they went into several.
+    if (currentReport.sections.carried) noteCarriedSectionSaved(currentSectionId);
     await DB.saveReport(currentReport);
     stopAutosave();
     DB.deleteSectionDraft(currentReport.jobId, currentSectionId).catch(() => {});
@@ -4999,7 +5955,10 @@
     // typed is thrown away by it.
     if (finishRun) { await finishBack(); return; }
     const section = findSection(currentSectionId);
-    const changes = diffSection(section, currentReport.sections[currentSectionId], pendingSectionValues);
+    // v207 review: ticks from today's products nobody touched are not
+    // changes to discard (withoutUntouchedTicks).
+    // v207: nor is a client name or date filled in for a signature not given.
+    const changes = diffSection(section, currentReport.sections[currentSectionId], withoutUnsignedPrefill(withoutUntouchedTicks(pendingSectionValues)));
     if (changes.length && !await askConfirm(
       `Discard ${changes.length} unsaved change${changes.length === 1 ? '' : 's'} to this section? `
       + 'Tap Cancel to go back and use "Save & Back to Report" instead.',

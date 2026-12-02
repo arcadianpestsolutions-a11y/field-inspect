@@ -32,6 +32,11 @@
   const fieldVisible = (field, values) => (window.ReportSchemaUtils
     ? window.ReportSchemaUtils.isFieldVisible(field, values)
     : true);
+  // v207 review: a question can be required only once another is ticked
+  // (requiredWhenTicked: "What did you do about it?" after a real risk). Its
+  // asterisk follows the ticks, as the check on Sign and finish does.
+  const requiredNow = (field, values) => !!field.required || !!(window.ReportSchemaUtils
+    && window.ReportSchemaUtils.requiredByTicks && window.ReportSchemaUtils.requiredByTicks(field, values));
 
   function create(opts) {
     const o = opts || {};
@@ -210,7 +215,17 @@
         const row = container.querySelector(`[data-field-row="${field.id}"]`);
         if (!row) continue;
         row.classList.toggle('hidden', !fieldVisible(field, values));
+        if (field.requiredWhenTicked) syncRequiredDot(row, field);
       }
+    }
+
+    function syncRequiredDot(row, field) {
+      const label = row.querySelector(':scope > .field-label');
+      if (!label) return;
+      const dot = label.querySelector('.required-dot');
+      const need = requiredNow(field, values);
+      if (need && !dot) label.insertAdjacentHTML('beforeend', ' <span class="required-dot">*</span>');
+      else if (!need && dot) dot.remove();
     }
 
     function fieldRowWrapper(field) {
@@ -224,7 +239,7 @@
       // request: it was on nearly every line and said nothing). What the AI
       // actually suggested is still marked by decorateRowWithAi in report.js.
       labelEl.innerHTML = escapeHtml(field.label)
-        + (field.required ? ' <span class="required-dot">*</span>' : '');
+        + (requiredNow(field, values) ? ' <span class="required-dot">*</span>' : '');
       row.appendChild(labelEl);
       // v198: a plain-words line under a question whose wording is the
       // Standard's or the trade's (field.help). For the technician only: the
@@ -525,9 +540,14 @@
         // The time it is, as one tap: a finish time is almost always "now".
         row.appendChild(stampChip(field, input, 'Now', localNow));
         row.appendChild(input);
-      } else if (field.type === 'select' && selectAsButtons && selectAsButtons(field)) {
+      } else if (field.type === 'select' && (field.buttons || (selectAsButtons && selectAsButtons(field)))) {
+        // v207 review: `buttons` on a field (weep holes, the slab edge) draws
+        // its few answers as buttons everywhere, as Yes/No always was, so
+        // turning a Yes/No into three answers did not make it a drop-down.
         const wrap = document.createElement('div');
-        wrap.className = 'choice-buttons';
+        // v207: very short answers (N, NE, E ...) sit in a grid of four, so
+        // eight of them fit on a phone screen without scrolling.
+        wrap.className = 'choice-buttons' + (field.options.length > 4 && field.options.every((o) => String(o).length <= 3) ? ' choice-grid' : '');
         wrap.setAttribute('role', 'radiogroup');
         for (const opt of field.options) {
           const btn = document.createElement('button');

@@ -759,10 +759,26 @@
     95: 'Thunderstorm', 96: 'Thunderstorm with slight hail', 99: 'Thunderstorm with heavy hail',
   };
 
+  // The eight points of the compass, from the degrees the weather service
+  // gives (the direction the wind blows FROM, 0 = north, clockwise). The same
+  // eight the pest treatment report's wind direction offers.
+  const COMPASS_8 = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  function compassPoint(degrees) {
+    const d = Number(degrees);
+    if (degrees === null || degrees === undefined || degrees === '' || !Number.isFinite(d)) return '';
+    return COMPASS_8[Math.round((((d % 360) + 360) % 360) / 45) % 8];
+  }
+
   // Real-time weather at the property's coordinates, via Open-Meteo — free,
   // keyless, no signup (same philosophy as Nominatim/Overpass elsewhere in
-  // this file). Returns a short human-readable string, or null on failure.
-  async function fetchCurrentWeather(lat, lng) {
+  // this file).
+  //
+  // v207 (Formitize comparison): the reading as well as the sentence:
+  //   { text, temperatureC, windKmh, windDirection }
+  // text is the sentence the Weather field has always had; the numbers fill
+  // a pest treatment's wind speed (km/h), wind direction (8-point compass)
+  // and temperature (°C), which used to be typed by hand. null on failure.
+  async function fetchWeatherReading(lat, lng) {
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
     try {
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current_weather=true`;
@@ -772,11 +788,28 @@
       const cw = data.current_weather;
       if (!cw) return null;
       const desc = WMO_WEATHER_DESCRIPTIONS[cw.weathercode] || 'Conditions unavailable';
-      return `${desc}, ${Math.round(cw.temperature)}°C, wind ${Math.round(cw.windspeed)} km/h`;
+      // v207 review: only a real number counts. Number(null) is 0, so a reply
+      // missing a reading would have put "0" °C or "0" km/h in the report.
+      const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null);
+      const temperatureC = num(cw.temperature);
+      const windKmh = num(cw.windspeed);
+      return {
+        text: [desc, temperatureC === null ? '' : `${temperatureC}°C`, windKmh === null ? '' : `wind ${windKmh} km/h`]
+          .filter(Boolean).join(', '),
+        temperatureC,
+        windKmh,
+        windDirection: num(cw.winddirection) === null ? '' : compassPoint(cw.winddirection),
+      };
     } catch (err) {
       console.warn('[geo] weather fetch failed:', err.message || err);
       return null;
     }
+  }
+
+  // The sentence alone, as it always was.
+  async function fetchCurrentWeather(lat, lng) {
+    const reading = await fetchWeatherReading(lat, lng);
+    return reading ? reading.text : null;
   }
 
   window.Geo = {
@@ -791,5 +824,7 @@
     facadeFromBearing,
     facadeFromHeading,
     fetchCurrentWeather,
+    fetchWeatherReading,
+    compassPoint,
   };
 })();
