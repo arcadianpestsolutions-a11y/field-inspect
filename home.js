@@ -11,7 +11,7 @@
 //           record (follow-ups.js does, which is fine for its own screen but
 //           not for a screen that opens every morning).
 // EXPOSES   window.Home = { build, searchIndex, search, jobTypeLabel, dayLabel,
-//           followUpsDue, ACTIVITY_DAYS, ACTIVITY_MAX, UNSENT_DAYS }
+//           followUpsDue, ownsJob, ACTIVITY_DAYS, ACTIVITY_MAX, UNSENT_DAYS }
 // DEPENDS   Pipeline (pipeline.js) for which enquiries need chasing,
 //           Invoicing (invoicing.js) for "paid". Both optional.
 // TESTS     tests/run-tests.js - "PC home (v208)" group.
@@ -64,6 +64,10 @@
   // never disagree about what is sent, unpaid or overdue.
   const isSent = (inv) => inv.status === 'sent' || !!inv.emailedAt || !!inv.xeroInvoiceId;
   const isVoided = (inv) => String(inv.xeroStatus || '').toUpperCase() === 'VOIDED';
+  const upper = (s) => String(s || '').toUpperCase();
+  // A Square copy that can still be paid (square.js has the same rule).
+  const SQUARE_ENDED = new Set(['CANCELED', 'FAILED', 'REFUNDED', 'PARTIALLY_REFUNDED', 'PAID']);
+  const squareLive = (inv) => !!inv.squareInvoiceId && !SQUARE_ENDED.has(upper(inv.squareStatus));
   const isBooked = (job) => typeof job.scheduledAt === 'number' && job.scheduledAt > 0 && job.status !== 'completed';
 
   function jobTypeLabel(job) {
@@ -104,15 +108,27 @@
     return out;
   }
 
+  // A job that is this person's to invoice: public.owns_job, the database's
+  // own rule (assigned to them, or to nobody yet), through invoicing.js.
+  function ownsJob(job, email) {
+    if (window.Invoicing && typeof window.Invoicing.ownsJob === 'function') return window.Invoicing.ownsJob(job, email);
+    const a = String((job && job.assignedTo) || '').trim().toLowerCase();
+    return !a || (!!email && a === String(email).trim().toLowerCase());
+  }
+
   // data: { jobs, reports, invoices, clients, leads }
   // opts: { followups, invoices, enquiries, clients, reminders (booleans:
-  //         which parts this person sees), hours (working hours for enquiries) }
+  //         which parts this person sees), hours (working hours for enquiries),
+  //         mine (a technician's email, v209: the invoice counts and lines
+  //         are only for their own jobs and those jobs' invoices) }
   function build(data, now, opts) {
     const o = opts || {};
     const d = data || {};
     const jobs = Array.isArray(d.jobs) ? d.jobs : [];
     const reports = Array.isArray(d.reports) ? d.reports : [];
-    const invoices = Array.isArray(d.invoices) ? d.invoices : [];
+    // A technician's own jobs (v209), for everything to do with invoices.
+    const ownIds = o.mine ? new Set(jobs.filter((j) => j && j.id && ownsJob(j, o.mine)).map((j) => j.id)) : null;
+    const invoices = (Array.isArray(d.invoices) ? d.invoices : []).filter((inv) => !ownIds || (inv && ownIds.has(inv.jobId)));
     const clients = Array.isArray(d.clients) ? d.clients : [];
     const leads = Array.isArray(d.leads) ? d.leads : [];
     const t = typeof now === 'number' ? now : Date.now();
@@ -139,6 +155,8 @@
     const invoiced = new Set();
     const unpaid = [];
     const drafts = [];
+    const notInSquare = [];
+    const squareWarnings = [];
     let overdueCount = 0;
     const todayMs = dayStart;
     for (const inv of invoices) {
@@ -166,7 +184,12 @@
         const overdue = due !== null && due < todayMs;
         if (overdue) overdueCount++;
         unpaid.push({ invoice: inv, overdue, dueMs: due });
+        // Square (v209 review): the owner sees which owed invoices are not
+        // in Square, so one that failed or waited is not missed.
+        if (o.square && !squareLive(inv) && upper(inv.squareStatus) !== 'PAID') notInSquare.push(inv);
       }
+      // Square took money that does not match, or took it as well as cash.
+      if (o.square && upper(inv.squareStatus) === 'PAID' && inv.squareError) squareWarnings.push(inv);
     }
 
     // ---- clients ----
@@ -200,7 +223,7 @@
       if (typeof at === 'number' && at >= dayStart && at < tomorrow) today.push(j);
       const ended = num(j.inspectionEndedAt);
       if (recent(ended)) events.push({ kind: 'job_done', at: ended, job: j });
-      if (o.invoices) {
+      if (o.invoices && (!ownIds || ownIds.has(j.id))) {
         const rep = reportByJob.get(j.id);
         const doneAt = ended || num(rep && rep.finalizedAt);
         if (doneAt && !invoiced.has(j.id)) notInvoiced.push({ job: j, doneAt });
@@ -312,8 +335,10 @@
         leadsToChase,
         drafts: drafts.length,
         reminders: reminders.length,
+        notInSquare: notInSquare.length,
+        squareWarnings: squareWarnings.length,
       },
-      lists: { followups, notInvoiced, unpaid, unsentReports, drafts, reminders },
+      lists: { followups, notInvoiced, unpaid, unsentReports, drafts, reminders, notInSquare, squareWarnings },
       jobsById,
       activity,
       activityMore: Math.max(0, grouped.length - shown.length),
@@ -431,5 +456,5 @@
     return out;
   }
 
-  window.Home = { build, searchIndex, search, jobTypeLabel, dayLabel, followUpsDue, placeKey, ACTIVITY_DAYS, ACTIVITY_MAX, UNSENT_DAYS };
+  window.Home = { build, searchIndex, search, jobTypeLabel, dayLabel, followUpsDue, placeKey, ownsJob, ACTIVITY_DAYS, ACTIVITY_MAX, UNSENT_DAYS };
 })();

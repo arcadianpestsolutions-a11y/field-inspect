@@ -478,3 +478,16 @@ verify_jwt = false
 # Verification off for the same reason as client-portal.
 [functions.subcontractor-join]
 verify_jwt = false
+
+# square-webhook receives Square's notice that an invoice copy was paid, part
+# paid or cancelled (v209). Square's servers have no Scope login to present,
+# so the credential is Square's own signature: the x-square-hmacsha256-signature
+# header, an HMAC of the notification URL and the exact raw body keyed with
+# SQUARE_WEBHOOK_SIGNATURE_KEY, checked in constant time BEFORE the body is
+# read as JSON. Without that key set the function refuses everything, so this
+# switch being off is not "open". Recorded here for the same reason as
+# sms-inbound: a missed dashboard toggle on redeploy would bounce every
+# payment notice with a 401 and Scope would never hear an invoice was paid.
+# (square-invoice, the function the app calls, keeps verify_jwt on.)
+[functions.square-webhook]
+verify_jwt = false

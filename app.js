@@ -312,6 +312,15 @@
     return !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
   }
 
+  // Who may invoice this job (v209, Tal: "Alex raises invoices on site"): the
+  // owner any job, a technician their own (the canEditJob rule, which is the
+  // database's), a subcontractor none. invoicing.js holds the one rule; the
+  // fallback is only for a stale cached invoicing.js without it.
+  function canInvoiceJob(job) {
+    if (window.Invoicing && typeof window.Invoicing.mayInvoiceJob === 'function') return window.Invoicing.mayInvoiceJob(job);
+    return isAdminUser() && !isSubUser();
+  }
+
   const { askConfirm, askPrompt } = window.Common;
 
   function fmtDate(ts) {
@@ -415,7 +424,13 @@
   const moreSheet = document.getElementById('more-sheet');
   const moreBtn = document.getElementById('open-more-btn');
   if (moreSheet && moreBtn) {
-    moreBtn.addEventListener('click', () => moreSheet.classList.remove('hidden'));
+    moreBtn.addEventListener('click', () => {
+      // Business figures are the owner's (v209): a technician now holds the
+      // invoices of their own jobs, and must not be shown money totals.
+      const figures = document.getElementById('open-business-btn');
+      if (figures) figures.classList.toggle('hidden', !isAdminUser() || isSubUser());
+      moreSheet.classList.remove('hidden');
+    });
     const closeMore = () => moreSheet.classList.add('hidden');
     const closeBtn = document.getElementById('more-close-btn');
     if (closeBtn) closeBtn.addEventListener('click', closeMore);
@@ -1235,13 +1250,13 @@
     }
 
     // Invoicing only makes sense once there's work to bill for, so it appears
-    // at the same point the report does — and only for an admin, since
-    // migration 016 makes invoices unreadable to a technician outright. The
-    // button would open an empty screen rather than fail loudly.
-    // The client link appears on the same condition as the invoice, for the
-    // same reason: there is nothing worth sending a client until the work is
-    // done, and an empty portal is a worse thing to hand somebody than no
-    // portal. The panel is closed whenever the job changes, so a link for one
+    // at the same point the report does. Since v209 a technician has it on
+    // their own jobs too (canInvoiceJob; migration 057 lets them store those
+    // invoices); a subcontractor never does.
+    // The client link appears at the same point, for the same reason: there
+    // is nothing worth sending a client until the work is done, and an empty
+    // portal is a worse thing to hand somebody than no portal. It stays the
+    // owner's. The panel is closed whenever the job changes, so a link for one
     // client can never be left on screen while another job is open.
     const clientLinkBtn = document.getElementById('client-link-btn');
     const clientLinkPanel = document.getElementById('client-link-panel');
@@ -1252,7 +1267,7 @@
     }
 
     if (viewInvoiceBtn) {
-      const billable = (job.status === 'review' || job.status === 'completed') && isAdminUser();
+      const billable = (job.status === 'review' || job.status === 'completed') && canInvoiceJob(job);
       viewInvoiceBtn.classList.toggle('hidden', !billable);
       if (billable) {
         DB.getInvoicesForJob(job.id).then((invoices) => {
@@ -1276,6 +1291,15 @@
     const job = await DB.getJob(jobId);
     if (job) renderInspectionControls(job);
   };
+
+  // What this login may do changed after the screens were drawn (sync.js,
+  // v209 review: a technician's first start after migration 057 kept the
+  // Invoice button hidden until something else redrew the job).
+  document.addEventListener('scope-access-changed', () => {
+    if (currentJobId) window.refreshJobViewStatus(currentJobId).catch(() => {});
+    if (window.Desk && typeof window.Desk.update === 'function') { try { window.Desk.update(); } catch (e) { /* drawn next time */ } }
+    if (window.HomeUI && typeof window.HomeUI.refresh === 'function') { try { window.HomeUI.refresh(); } catch (e) { /* drawn next time */ } }
+  });
 
   // ---------- Job list ----------
   // Runs once per session, not on every list render — repairing a series is
@@ -3194,6 +3218,15 @@
       card.appendChild(partsSection.node);
     }
 
+    // Square (v209 part B, square.js): copy issued invoices into Square. The
+    // owner's alone: the switch, whether the keys are in, and the webhook
+    // address. Not in the demo, which has no server to copy from.
+    let squareSection = null;
+    if (window.SquareCopy && isAdminUser() && !isSubUser() && !window.IS_DEMO) {
+      squareSection = window.SquareCopy.settingsSection(current);
+      card.appendChild(squareSection.node);
+    }
+
     // SharePoint copies (sharepoint.js). Says plainly whether it is set up,
     // and offers one button to copy every finalised job's files.
     if (window.SharePoint && window.supabaseClient && !window.IS_DEMO && !window.IS_TEST) {
@@ -3265,6 +3298,7 @@
         changes.referralCreditCents = Math.round(dollars * 100);
       }
       if (partsSection) changes.partsOff = partsSection.value();
+      if (squareSection && current.squareSupported) changes.squareOn = squareSection.value();
       if (!changes.name) { toast('A registered business name is required.'); save.disabled = false; return; }
       try {
         await window.Org.save(changes);

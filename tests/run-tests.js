@@ -203,6 +203,9 @@
       // the thing worth asserting about it (a photograph, where it would go,
       // and a tick the technician controls) only exists in the real modal.
       photoFiling: (rows) => win.__realDialog.photoFiling(rows),
+      // The same for a link to copy (v209 review): window.prompt has no Copy
+      // button, and the Copy button is the point.
+      copyText: (msg, text, opts) => win.__realDialog.copyText(msg, text, opts),
     };
   }
 
@@ -9859,7 +9862,7 @@
       isAdmin: () => false,
       role: () => 'technician',
       currentUser: () => ({ id: 'tech-1', email }),
-      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {},
+      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushInvoice: () => {},
     };
     try { await fn(); } finally { win.Sync = original; }
   }
@@ -9929,6 +9932,2325 @@
     await wait(200);
     assert(!doc.getElementById('job-readonly-notice'), 'an admin is never read-only');
     assert(!doc.getElementById('delete-job-btn').classList.contains('hidden'), 'and keeps delete');
+  });
+
+  // ---------- v209: technicians invoice their own jobs, one counter per business ----------
+  // The server is the lock (migration 057, rehearsed against the real
+  // database in a transaction that rolled back). These cover the app: where
+  // numbers come from, what a technician is offered, and that a refusal is
+  // neither retried for ever nor allowed to lose the invoice.
+
+  // Collects every toast said while fn runs.
+  async function catchToasts(win, fn) {
+    const said = [];
+    const real = win.appToast;
+    win.appToast = (m) => { said.push(String(m)); };
+    try { await fn(said); } finally { win.appToast = real; }
+    return said;
+  }
+
+  test('Invoice numbers (v209): every answer the counter can give is read the right way', () => {
+    const I = frame.contentWindow.Invoicing;
+    assertEqual(I.readCounterAnswer({ data: 'INV-2026-0503', error: null }).number, 'INV-2026-0503', 'a number');
+    assertEqual(I.readCounterAnswer({ data: 'INV-2026-10000', error: null }).number, 'INV-2026-10000', 'past 9999 it keeps counting, the same format');
+    assert(I.readCounterAnswer({ error: { code: 'PGRST202', message: 'Could not find the function public.next_invoice_number(p_year) in the schema cache' } }).missing,
+      'PostgREST: no such function = the database has no counter yet');
+    assert(I.readCounterAnswer({ error: { code: '42883', message: 'function public.next_invoice_number(integer) does not exist' } }).missing, 'Postgres says the same');
+    assert(I.readCounterAnswer({ error: { message: 'TypeError: Failed to fetch' } }).offline, 'no signal');
+    const refused = I.readCounterAnswer({ error: { code: '42501', message: 'Only the business owner or a technician can take an invoice number.' } });
+    assert(refused.failed && !refused.missing && !refused.offline, 'refused is neither missing nor offline, so the device count is not used');
+    for (const junk of [{ data: null }, { data: '' }, { data: '42' }, { data: 'INV-26-1' }, { data: '<html>' }, {}, null]) {
+      assert(I.readCounterAnswer(junk).failed, `no number from ${JSON.stringify(junk)}`);
+    }
+  });
+
+  test('Invoice numbers (v209): with the business counter a new invoice takes its number from it; without one in the database, the device count', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const I = win.Invoicing;
+    const year = new win.Date().getFullYear();
+    let answer = () => ({ number: `INV-${year}-0503` });
+    const asked = [];
+    I.setNumberSource(async (opts) => { asked.push(opts.year); return answer(opts); });
+    try {
+      assert(I.hasSharedNumbers(), 'the counter is plugged in');
+      let got = await I.assignNumber({ id: 'a', number: 'INV-2026-0009' }, []);
+      assertEqual(`${got.how} ${got.number}`, 'kept INV-2026-0009', 'one that has a number keeps it');
+      assertEqual(asked.length, 0, 'and the counter is not asked');
+      got = await I.assignNumber({ id: 'b', issueDate: `${year}-03-04` }, [{ number: `INV-${year}-0900` }]);
+      assertEqual(`${got.how} ${got.number}`, `shared INV-${year}-0503`, 'the counter\'s number, not this device\'s count');
+      assertEqual(asked.pop(), year, 'for the year of its issue date');
+      await I.assignNumber({ id: 'c', issueDate: `${year - 1}-12-31` }, []);
+      assertEqual(asked.pop(), year - 1, 'a draft dated last year asks for last year\'s');
+      answer = () => ({ missing: true });
+      got = await I.assignNumber({ id: 'd' }, [{ number: `INV-${year}-0007` }, null]);
+      assertEqual(`${got.how} ${got.number}`, `device INV-${year}-0008`, 'no counter in the database yet (no 057): the device count, as before');
+      answer = () => ({ offline: true });
+      got = await I.assignNumber({ id: 'e' }, [{ number: `INV-${year}-0007` }]);
+      assertEqual(`${got.how}|${got.number}`, 'later|', 'no signal: no number yet, never a guess');
+      answer = () => { throw new Error('boom'); };
+      got = await I.assignNumber({ id: 'f' }, []);
+      assertEqual(got.how, 'later', 'a counter that throws is the same as no signal');
+      answer = () => ({ failed: true });
+      got = await I.assignNumber({ id: 'g' }, []);
+      assertEqual(got.how, 'later', 'and so is one that said no');
+      assertEqual(I.buildDraftInvoice({ id: 'j1', name: 'Counter Draft' }, null, [{ number: `INV-${year}-0900` }]).number, '',
+        'with the counter, a draft is never given the device\'s count');
+
+      // The screen: a new invoice opens with the counter's number.
+      answer = () => ({ number: `INV-${year}-0503` });
+      const job = await win.DB.addJob({ name: 'Counter Number Job', address: '57 Counter St' });
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      // v209 review: saved and shown first, numbered just after.
+      await waitFor(async () => ((await win.DB.getInvoicesForJob(job.id))[0] || {}).number === `INV-${year}-0503`, 'numbered by the business counter');
+      const saved = await win.DB.getInvoicesForJob(job.id);
+      assertEqual(saved.length, 1, 'one invoice');
+      await waitFor(() => doc.getElementById('invoice-subtitle').textContent.startsWith(`INV-${year}-0503`), 'and the screen shows it');
+      await atJobList(win, doc);
+
+      // v209 review: a counter that never answers held the screen shut, and a
+      // second tap meanwhile made a second draft.
+      I.setNumberWait(300);
+      answer = () => new Promise(() => {});
+      const slowJob = await win.DB.addJob({ name: 'Counter Silent Job', address: '58 Counter St' });
+      await win.DB.updateJob(slowJob.id, { status: 'completed' });
+      const t0 = Date.now();
+      const first = win.InvoiceUI.open(slowJob.id);
+      const second = win.InvoiceUI.open(slowJob.id);
+      await Promise.all([first, second]);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the screen opens without waiting for the counter');
+      assert(Date.now() - t0 < 2000, `and straight away (${Date.now() - t0} ms)`);
+      assertEqual((await win.DB.getInvoicesForJob(slowJob.id)).length, 1, 'two quick taps: one draft');
+      await wait(500);
+      assertEqual(((await win.DB.getInvoicesForJob(slowJob.id))[0] || {}).number || '', '', 'the counter never answered: no number yet, never a guess');
+      assert(doc.getElementById('invoice-subtitle').classList.contains('invoice-number-later'), 'and the screen says the number comes later');
+      const late = await I.assignNumber({ id: 'late-1' }, []);
+      assertEqual(`${late.how}|${late.number}`, 'later|', 'given up on after the wait, like no signal');
+    } finally {
+      I.setNumberWait(5000);
+      I.setNumberSource(null);
+      await atJobList(win, doc);
+    }
+    assert(!I.hasSharedNumbers(), 'unplugged again');
+    assert(/^INV-\d{4}-\d{4}$/.test(I.buildDraftInvoice({ id: 'j2', name: 'Device Draft' }, null, []).number), 'with no counter at all (no cloud, the demo) the device numbers its own');
+  });
+
+  test('Invoice numbers (v209): a draft made with no signal has no number and says so, gets one once online, and nothing takes it away', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const I = win.Invoicing;
+    const year = new win.Date().getFullYear();
+    let online = false;
+    let calls = 0;
+    let slow = 0;
+    I.setNumberSource(async () => {
+      calls += 1;
+      if (slow) await wait(slow);
+      return online ? { number: `INV-${year}-0${600 + calls}` } : { offline: true };
+    });
+    const realES = win.EmailService;
+    const saves = [];
+    const onSaved = (e) => saves.push(e.detail);
+    win.document.addEventListener('scope-invoice-saved', onSaved);
+    try {
+      const job = await win.DB.addJob({ name: 'No Signal Job', address: '1 Gully Rd' });
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: 'No Signal Client', clientEmail: 'nosignal@example.com' } } });
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens with no signal');
+      const sub = doc.getElementById('invoice-subtitle');
+      let stored = (await win.DB.getInvoicesForJob(job.id))[0];
+      assert(stored, 'it is saved on the phone straight away');
+      assertEqual(stored.number, '', 'with no number: the counter could not be asked');
+      assert(sub.textContent.startsWith('Number given when online'), `the screen says where its number is: ${sub.textContent}`);
+      assert(sub.classList.contains('invoice-number-later'), 'marked as waiting');
+      assert(win.InvoiceUI.printableHtml().includes('Number given when online'), 'a copy printed now says so too, never a made-up number');
+
+      // Emailing it needs its number first, and says why not.
+      const amt = doc.querySelector('#invoice-lines .invoice-line input[inputmode=decimal]');
+      amt.value = '220';
+      amt.dispatchEvent(new win.Event('input'));
+      win.EmailService = { sendReportEmail: async () => { throw new Error('must not send'); } };
+      const said = await catchToasts(win, async (list) => {
+        doc.getElementById('invoice-email-btn').click();
+        await waitFor(() => list.length > 0, 'it answers');
+      });
+      assertEqual(said[0], 'This invoice gets its number once you are online. Try again when you have signal.', 'nothing is sent without a number');
+
+      // Signal back: it takes its number, once, and the screen shows it.
+      online = true;
+      stored = (await win.DB.getInvoicesForJob(job.id))[0];
+      const before = calls;
+      const numbered = await I.numberInvoice(stored);
+      assertEqual(calls, before + 1, 'the counter is asked once');
+      assert(/^INV-\d{4}-06\d\d$/.test(numbered.number), `numbered: ${numbered.number}`);
+      const kept = (await win.DB.getInvoicesForJob(job.id))[0];
+      assertEqual(kept.number, numbered.number, 'and the number is stored on the phone');
+      await waitFor(() => sub.textContent.startsWith(numbered.number), 'the open screen shows the number at once');
+      assert(!sub.classList.contains('invoice-number-later'), 'no longer waiting');
+      assertEqual((await I.numberInvoice(kept)).number, numbered.number, 'asked again: the same number');
+      assertEqual(calls, before + 1, 'without asking the counter again');
+
+      // The screen's older copy (no number) saved over it keeps the number.
+      saves.length = 0;
+      const resaved = await win.DB.saveInvoice({ ...stored, number: '' });
+      assertEqual(resaved.number, numbered.number, 'a number is never taken away');
+      assertEqual((await win.DB.getInvoice(stored.id)).number, numbered.number, 'not in storage either');
+      const told = saves.find((s) => s.invoice && s.invoice.id === stored.id && s.before && s.before.number === numbered.number);
+      assert(told, 'each save is announced (for the Square copy), with what it was before');
+      assertEqual(told.invoice.number, numbered.number, 'and what it is now');
+
+      // Two asking at the same moment (the screen and a sync) share one number.
+      const twin = await win.DB.saveInvoice({ ...stored, id: win.DB.uid(), number: '', createdAt: Date.now() - 5000 });
+      slow = 60;
+      const at = calls;
+      const [a, b] = await Promise.all([I.numberInvoice(twin), I.numberInvoice(twin)]);
+      assertEqual(calls, at + 1, 'one question to the counter');
+      assertEqual(a.number, b.number, 'one number for both');
+      assertEqual((await win.DB.getInvoice(twin.id)).number, a.number, 'stored');
+    } finally {
+      I.setNumberSource(null);
+      win.EmailService = realES;
+      win.document.removeEventListener('scope-invoice-saved', onSaved);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('Technician invoicing (v209): their own and unassigned jobs get Invoice, someone else\'s does not, and there is no delete', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const make = async (name, assignedTo) => {
+      const j = await win.DB.addJob({ name, address: `${name} St` });
+      await win.DB.updateJob(j.id, { status: 'completed', assignedTo });
+      return win.DB.getJob(j.id);
+    };
+    const own = await make('Tech Own Billable', 'Tech@Example.com');
+    const nobody = await make('Tech Unassigned Billable', '');
+    const other = await make('Tech Other Billable', 'someone.else@example.com');
+    const btnShown = async (job) => { await win.showJobViewById(job.id); await wait(150); return !doc.getElementById('view-invoice-btn').classList.contains('hidden'); };
+    try {
+      await asTechnician(win, 'tech@example.com', async () => {
+        const I = win.Invoicing;
+        const w = I.access();
+        assert(w.technician && !w.admin && !w.sub && w.invoicing, 'read as a technician who may invoice');
+        assert(await btnShown(own), 'their own job (assigned in any case) has the Invoice button');
+        assert(await btnShown(nobody), 'so does a job assigned to nobody yet (the database rule)');
+        assert(!(await btnShown(other)), 'someone else\'s job does not');
+
+        const said = await catchToasts(win, () => win.InvoiceUI.open(other.id));
+        assertEqual(said[0], 'This job is assigned to someone else, so its invoice is theirs.', 'forced open: refused in plain words');
+        assert(doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice screen stays shut');
+        assertEqual((await win.DB.getInvoicesForJob(other.id)).length, 0, 'and no invoice was made for it');
+
+        await win.showJobViewById(own.id);
+        await wait(100);
+        await win.InvoiceUI.open(own.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'their own job\'s invoice opens');
+        const mine = await win.DB.getInvoicesForJob(own.id);
+        assertEqual(mine.length, 1, 'and is saved');
+        assert(/^INV-\d{4}-\d{4}$/.test(mine[0].number), 'with a number');
+        assert(!doc.querySelector('#view-invoice [id*="delete"], #view-invoice [data-action="delete"]'), 'the invoice screen has no delete');
+        assertEqual(win.InvoiceUI.mayDelete(), false, 'and deleting invoices is not theirs');
+        assertEqual(I.mayDeleteInvoices(), false, 'the one rule says the same');
+
+        const theirs = I.visibleInvoices([{ id: 'v1', jobId: own.id }, { id: 'v2', jobId: other.id }, { id: 'v3', jobId: nobody.id }, null], [own, other, nobody]);
+        assertEqual(theirs.map((i) => i.id).join(), 'v1,v3', 'they see the invoices of their own jobs only');
+
+        // Before the server takes a technician's invoices (migration 057 not
+        // run), nothing is offered, so nothing is stranded on the phone.
+        win.Sync = { ...win.Sync, techInvoicingReady: () => false };
+        assert(!(await btnShown(own)), 'not switched on yet: no Invoice button, even on their own job');
+        const off = await catchToasts(win, () => win.InvoiceUI.open(own.id));
+        assertEqual(off[0], 'Invoicing from your login is not switched on yet. Ask the business owner.', 'and a forced open says why');
+      });
+      // The owner, as before: every job, and delete.
+      assert(await btnShown(other), 'the owner has Invoice on anyone\'s job');
+      assertEqual(win.InvoiceUI.mayDelete(), true, 'and may delete invoices');
+    } finally { await atJobList(win, doc); }
+  });
+
+  test('Technician invoicing (v209): no Business figures and no money totals for a technician', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    try {
+      await asTechnician(win, 'tech@example.com', async () => {
+        const said = await catchToasts(win, () => win.BusinessUI.open());
+        assert(doc.getElementById('view-business').classList.contains('hidden'), 'Business figures stay shut');
+        assertEqual(said[0], 'Business figures are for the business owner.', 'and it says why');
+        doc.getElementById('open-more-btn').click();
+        await wait(80);
+        assert(doc.getElementById('open-business-btn').classList.contains('hidden'), 'More has no Business figures for them');
+        doc.getElementById('more-close-btn').click();
+        await wait(80);
+      });
+      doc.getElementById('open-more-btn').click();
+      await wait(80);
+      assert(!doc.getElementById('open-business-btn').classList.contains('hidden'), 'the owner still has it');
+      doc.getElementById('more-close-btn').click();
+    } finally { await atJobList(win, doc); }
+  });
+
+  test('Technician invoicing (v209): a subcontractor is offered no invoice and cannot open one', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Sub Billable Job', address: '3 Sub St' });
+    await win.DB.updateJob(job.id, { status: 'completed', assignedTo: 'sub@example.com' });
+    try {
+      await asSubcontractor(win, {}, async () => {
+        const I = win.Invoicing;
+        const w = I.access();
+        assert(w.sub && !w.admin && !w.invoicing, 'read as a subcontractor, with no invoicing');
+        assertEqual(I.mayInvoiceJob(await win.DB.getJob(job.id)), false, 'not even on a job given to them');
+        assertEqual(I.visibleInvoices([{ id: 's1', jobId: job.id }], [await win.DB.getJob(job.id)]).length, 0, 'they see no invoices');
+        assertEqual(I.mayDeleteInvoices(), false, 'and delete none');
+        await win.showJobViewById(job.id);
+        await wait(150);
+        assert(doc.getElementById('view-invoice-btn').classList.contains('hidden'), 'their job has no Invoice button');
+        const said = await catchToasts(win, () => win.InvoiceUI.open(job.id));
+        assertEqual(said[0], 'Invoices are made by the business you work for.', 'a forced open is refused');
+        assertEqual((await win.DB.getInvoicesForJob(job.id)).length, 0, 'and makes nothing');
+      });
+    } finally { await atJobList(win, doc); }
+  });
+
+  test('Sync (v209): an invoice the server refuses stays on the phone, is not sent again until it changes, and a clash takes a new number', async () => {
+    const win = frame.contentWindow;
+    const SI = win.SyncInvoices;
+    assert(SI && typeof SI.pushInvoiceWith === 'function', 'the push is reachable without a cloud');
+    // A stand-in for the Supabase client: each upsert takes the next answer.
+    const fakeClient = (answers) => {
+      const sent = [];
+      return {
+        sent,
+        from: (table) => ({ upsert: (row) => ({ select: async () => { sent.push({ table, row }); return answers.length ? answers.shift() : { data: [{ id: row.id }], error: null }; } }) }),
+      };
+    };
+    const refusedTold = [];
+    const renumberTold = [];
+    const deps = (extra) => Object.assign({
+      toRow: (inv, cols) => ({ id: inv.id, number: inv.number, updated_at: inv.updatedAt, paid_method: cols.paidMethodMissing ? undefined : (inv.paidMethod || null) }),
+      numberInvoice: async (inv) => inv,
+      renumber: async (inv) => inv,
+      onRefused: (inv) => refusedTold.push(inv.id),
+      onRenumbered: (old, inv) => renumberTold.push(`${old}>${inv.number}`),
+    }, extra || {});
+    const rls = { data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "invoices"' } };
+    try {
+      win.localStorage.removeItem(SI.REFUSED_KEY);
+      // A real invoice on this phone, on a job since given to someone else.
+      const job = await win.DB.addJob({ name: 'Refused Invoice Job' });
+      const inv = await win.DB.saveInvoice({ id: win.DB.uid(), jobId: job.id, number: 'INV-2026-0042', clientName: 'Refused Client', lineItems: [], gstRegistered: true, status: 'draft', createdAt: Date.now() });
+      let client = fakeClient([rls]);
+      let r = await SI.pushInvoiceWith(client, inv, deps());
+      assertEqual(r.result, 'refused', 'the server said no');
+      assertEqual(refusedTold.join(), inv.id, 'the person is told, once');
+      assert(SI.refusedBefore(inv), 'and that version is remembered');
+      const still = await win.DB.getInvoice(inv.id);
+      assert(still && still.number === 'INV-2026-0042' && still.clientName === 'Refused Client', 'the invoice is still on the phone, untouched');
+      r = await SI.pushInvoiceWith(client, inv, deps());
+      assertEqual(r.result, 'skipped', 'next sync: not sent again');
+      assertEqual(client.sent.length, 1, 'no second request at all');
+      assertEqual(refusedTold.length, 1, 'and not told again');
+
+      // Through the real merge, as a full sync runs it: still one request.
+      const SR = win.SyncReconcile;
+      SR.reset();
+      for (let i = 0; i < 2; i++) {
+        await SR.reconcileTable({
+          table: 'invoices', remoteRows: [], localRows: [still],
+          remoteId: (row) => row.id, localId: (l) => l.id, toLocal: (row) => row,
+          putRaw: async () => {}, push: (l) => SI.pushInvoiceWith(client, l, deps()),
+        });
+      }
+      assertEqual(client.sent.length, 1, 'two full syncs later: still only the one request');
+
+      // Changed (say the job came back to them): tried again, and stored.
+      const edited = await win.DB.saveInvoice({ ...still, reference: 'Back with me' });
+      client = fakeClient([]);
+      r = await SI.pushInvoiceWith(client, edited, deps());
+      assertEqual(r.result, 'stored', 'a changed invoice is sent again, and stored');
+      assert(!SI.refusedBefore(edited) && !(win.localStorage.getItem(SI.REFUSED_KEY) || '').includes(inv.id), 'and the refusal is forgotten');
+
+      // An update the policy hides comes back as success with no rows.
+      client = fakeClient([{ data: [], error: null }]);
+      r = await SI.pushInvoiceWith(client, { ...edited, updatedAt: edited.updatedAt + 1 }, deps());
+      assertEqual(r.result, 'refused', 'no rows back is a refusal too, not a save');
+
+      // No number yet (made with no signal): never sent.
+      client = fakeClient([]);
+      r = await SI.pushInvoiceWith(client, { id: 'no-number', jobId: job.id, number: '', updatedAt: 5 }, deps());
+      assertEqual(r.result, 'waiting', 'it waits for its number');
+      assertEqual(client.sent.length, 0, 'and nothing is sent');
+      r = await SI.pushInvoiceWith(client, { id: 'gets-number', jobId: job.id, number: '', updatedAt: 6 }, deps({ numberInvoice: async (i) => ({ ...i, number: 'INV-2026-0610' }) }));
+      assertEqual(`${r.result} ${client.sent[0] && client.sent[0].row.number}`, 'stored INV-2026-0610', 'numbered on the way (signal back), then sent with it');
+
+      // The number is already used by another invoice of the business (a
+      // device count from before 057): a new one from the counter, sent again.
+      const clash = { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "invoices_org_number_unique"', details: 'Key (org_id, number)=(x, INV-2026-0007) already exists.' } };
+      client = fakeClient([clash]);
+      r = await SI.pushInvoiceWith(client, { id: 'clash', jobId: job.id, number: 'INV-2026-0007', updatedAt: 7 },
+        deps({ renumber: async (i) => ({ ...i, number: 'INV-2026-0611', updatedAt: 8 }) }));
+      assertEqual(r.result, 'renumbered', 'renumbered');
+      assertEqual(client.sent.map((s) => s.row.number).join(), 'INV-2026-0007,INV-2026-0611', 'sent again with the new number');
+      assertEqual(renumberTold.join(), 'INV-2026-0007>INV-2026-0611', 'and the person is told the new number');
+
+      // A column the database does not have yet: left off, and sent again.
+      client = fakeClient([{ data: null, error: { code: 'PGRST204', message: "Could not find the 'paid_method' column of 'invoices' in the schema cache" } }]);
+      r = await SI.pushInvoiceWith(client, { id: 'old-db', jobId: job.id, number: 'INV-2026-0612', updatedAt: 9, paidMethod: 'cash' }, deps());
+      assertEqual(r.result, 'stored', 'stored without it');
+      assertEqual(client.sent.length, 2, 'on the second try');
+      assert(!('paid_method' in client.sent[1].row) || client.sent[1].row.paid_method === undefined, 'with the column left off');
+
+      // Anything else (no signal, a server fault) is not a refusal: thrown, retried next sync.
+      client = fakeClient([{ data: null, error: { message: 'TypeError: Failed to fetch' } }]);
+      let threw = null;
+      try { await SI.pushInvoiceWith(client, { id: 'flaky', jobId: job.id, number: 'INV-2026-0613', updatedAt: 10 }, deps()); } catch (e) { threw = e; }
+      assert(threw, 'no signal is thrown, so the next sync tries again');
+      assert(!SI.refusedBefore({ id: 'flaky', updatedAt: 10 }), 'and is not remembered as a refusal');
+    } finally {
+      SI.invoiceColumns.paidMethodMissing = false;
+      SI.invoiceColumns.paidMissing = false;
+      SI.invoiceColumns.extraMissing = false;
+      win.localStorage.removeItem(SI.REFUSED_KEY);
+    }
+  });
+
+  test('Invoice email (v209): extra details for the email come from registered helpers, and a broken or slow one is skipped', async () => {
+    const I = frame.contentWindow.Invoicing;
+    const offs = [
+      I.addEmailExtra(async () => ({ payOnlineUrl: 'https://pay.example.test/abc' })),
+      I.addEmailExtra(() => { throw new Error('broken helper'); }),
+      I.addEmailExtra(() => new Promise((resolve) => setTimeout(() => resolve({ late: true }), 400))),
+    ];
+    try {
+      const extras = await I.emailExtras({ id: 'x' }, 100);
+      assertEqual(JSON.stringify(extras), '{"payOnlineUrl":"https://pay.example.test/abc"}', 'the good one is used; the broken and the slow ones cost only themselves');
+    } finally { offs.forEach((off) => off()); }
+    assertEqual(JSON.stringify(await I.emailExtras({ id: 'x' }, 100)), '{}', 'taken off again: nothing extra');
+    assert(I.isIssued({ number: 'INV-2026-0001', status: 'sent' }) && !I.isIssued({ number: '', status: 'sent' }) && !I.isIssued({ number: 'INV-2026-0002', status: 'draft' }),
+      'issued means numbered and gone to the client (or Xero, or paid)');
+  });
+
+  test('Migration 057 (v209): the technician rules and the counter carry their safety lines', async () => {
+    const sql = await (await fetch('../supabase-migration-057-technician-invoices.sql', { cache: 'reload' })).text();
+    const fn = (name) => {
+      const at = sql.indexOf(`create or replace function public.${name}(`);
+      assert(at >= 0, `${name} is defined`);
+      const end = sql.indexOf('$fn$;', at);
+      assert(end > at, `${name} has its body`);
+      return sql.slice(at, end + 5);
+    };
+    for (const name of ['tech_may_invoice_job', 'next_invoice_number']) {
+      const body = fn(name);
+      assert(/\bsecurity definer\b/.test(body), `${name} runs as its owner`);
+      assert(body.includes('set search_path = public, pg_temp'), `${name} pins its search path`);
+    }
+    assert(sql.includes('revoke all on function public.tech_may_invoice_job(text) from public, anon;'), 'the job check is not callable by anyone signed out');
+    assert(sql.includes('grant execute on function public.tech_may_invoice_job(text) to authenticated;'), 'and is granted to signed-in people explicitly');
+    assert(sql.includes('revoke all on function public.next_invoice_number(integer) from public, anon;'), 'the counter is not callable by anyone signed out');
+    assert(sql.includes('grant execute on function public.next_invoice_number(integer) to authenticated;'), 'and is granted explicitly');
+    assert(sql.includes('alter table public.invoice_counters enable row level security;'), 'the counter table has row-level security');
+    assert(sql.includes('revoke all on public.invoice_counters from public, anon, authenticated;'), 'and nobody signed in reads or writes it directly');
+    const techPolicies = sql.split(/create policy /i).slice(1).filter((p) => /^"org technician/i.test(p));
+    assertEqual(techPolicies.length, 3, 'three technician rules: read, add, change');
+    assert(techPolicies.every((p) => !/for\s+(delete|all)\b/i.test(p.split(';')[0])), 'none of them deletes: a technician never deletes an invoice');
+    assert(techPolicies.every((p) => p.split(';')[0].includes('public.tech_may_invoice_job(job_id)') && p.split(';')[0].includes('public.my_org_id()')),
+      'each is their own business and their own job');
+    assert(/role\s+in\s*\(\s*'admin'\s*,\s*'technician'\s*\)/.test(fn('next_invoice_number')), 'the counter is for the owner and technicians, not subcontractors');
+    assert(/for update/.test(fn('next_invoice_number')), 'and locks its row, so two people at once never get the same number');
+    assert(/create unique index invoices_org_number_unique/.test(sql), 'a backstop: one number, one invoice, per business');
+    assert(/drop policy if exists "org technician can read own job invoices"/.test(sql), 'safe to run twice');
+  });
+
+  // ---------- v209 part B: invoices copied into Square, and Square's paid back ----------
+  // Every rule is in supabase/functions/_shared/square-invoice.js, which the
+  // square-invoice and square-webhook Edge Functions share. It runs here
+  // against a stand-in Square (a stubbed fetch): no network, no keys. The
+  // phone side (square.js) runs against a stand-in server.
+  let __sq = null;
+  async function SQ() {
+    if (!__sq) __sq = await import('../supabase/functions/_shared/square-invoice.js');
+    return __sq;
+  }
+  const SQ_TOKEN = 'stub-token-for-tests';
+
+  // Enough of Square's API to copy an invoice end to end. It totals an order
+  // the way Square does when the tax is included in the prices: each line's
+  // amount times its quantity, less the discounts (opts.skew / skewCreate make
+  // it disagree). state.calls lists every request as "METHOD /path".
+  function fakeSquare(opts) {
+    const o = opts || {};
+    const state = { calls: [], bodies: [], headers: [], customers: [], orders: {}, invoices: {}, n: 0, base: '' };
+    const orderTotal = (order) => {
+      let t = 0;
+      for (const l of order.line_items || []) t += Number(l.base_price_money.amount) * Number(l.quantity);
+      for (const d of order.discounts || []) t -= Number(d.amount_money.amount);
+      return t;
+    };
+    const reply = (status, data) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+    const fetchFn = async (url, init) => {
+      const u = new URL(url);
+      const path = u.pathname.replace(/^\/v2/, '');
+      const method = init.method;
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      state.calls.push(`${method} ${path}`);
+      state.bodies.push(body);
+      state.headers.push(init.headers);
+      state.base = u.origin;
+      if (o.down) throw new TypeError('Failed to fetch');
+      let m;
+      if (method === 'GET' && path === '/locations') return reply(200, { locations: o.locations || [{ id: 'LOC1', status: 'ACTIVE', currency: 'AUD' }] });
+      if (method === 'POST' && path === '/customers/search') {
+        const f = body.query.filter;
+        const found = state.customers.filter((c) => (f.email_address && c.email_address === f.email_address.exact)
+          || (f.phone_number && c.phone_number === f.phone_number.exact));
+        return reply(200, found.length ? { customers: found } : {});
+      }
+      if (method === 'POST' && path === '/customers') {
+        const c = { id: `CUST${++state.n}`, ...body };
+        state.customers.push(c);
+        return reply(200, { customer: c });
+      }
+      if (method === 'GET' && (m = path.match(/^\/customers\/(.+)$/))) {
+        const c = state.customers.find((x) => x.id === m[1]);
+        return c ? reply(200, { customer: c }) : reply(404, { errors: [{ code: 'NOT_FOUND' }] });
+      }
+      if (method === 'POST' && path === '/orders/calculate') {
+        return reply(200, { order: { ...body.order, total_money: { amount: orderTotal(body.order) + (o.skew || 0), currency: 'AUD' } } });
+      }
+      if (method === 'POST' && path === '/orders') {
+        const id = `ORD${++state.n}`;
+        const ord = { ...body.order, id, version: 1, state: 'OPEN', total_money: { amount: orderTotal(body.order) + (o.skew || 0) + (o.skewCreate || 0), currency: 'AUD' } };
+        state.orders[id] = ord;
+        return reply(200, { order: ord });
+      }
+      if ((m = path.match(/^\/orders\/([^/]+)$/))) {
+        const ord = state.orders[m[1]];
+        if (!ord) return reply(404, { errors: [{ code: 'NOT_FOUND' }] });
+        if (method === 'GET') return reply(200, { order: ord });
+        if (method === 'PUT') { ord.state = body.order.state; ord.version += 1; return reply(200, { order: ord }); }
+      }
+      if (method === 'POST' && path === '/invoices') {
+        const id = `INV${++state.n}`;
+        const inv = { ...body.invoice, id, version: 0, status: 'DRAFT' };
+        state.invoices[id] = inv;
+        return reply(200, { invoice: inv });
+      }
+      if ((m = path.match(/^\/invoices\/([^/]+)\/publish$/))) {
+        if (o.publishFails) return reply(500, {});
+        const inv = state.invoices[m[1]];
+        inv.status = 'UNPAID';
+        inv.version += 1;
+        inv.public_url = o.publicUrl !== undefined ? o.publicUrl : `https://squareupsandbox.com/pay-invoice/${inv.id}`;
+        return reply(200, { invoice: inv });
+      }
+      if ((m = path.match(/^\/invoices\/([^/]+)\/cancel$/))) {
+        const inv = state.invoices[m[1]];
+        inv.status = 'CANCELED';
+        inv.version += 1;
+        delete inv.public_url;
+        return reply(200, { invoice: inv });
+      }
+      if ((m = path.match(/^\/invoices\/([^/]+)$/))) {
+        const inv = state.invoices[m[1]];
+        if (!inv) return reply(404, { errors: [{ code: 'NOT_FOUND' }] });
+        if (method === 'GET') return reply(200, { invoice: inv });
+        if (method === 'DELETE') { delete state.invoices[m[1]]; return reply(200, {}); }
+      }
+      return reply(400, { errors: [{ code: 'BAD_REQUEST', detail: `the stand-in has no ${method} ${path}` }] });
+    };
+    return { state, fetchFn, opts: o, orderTotal };
+  }
+
+  // An invoices row as the Edge Function reads it (snake case).
+  function sqRow(over) {
+    return {
+      id: 'inv-sq-1', org_id: 'org-1', job_id: 'job-1', number: 'INV-2026-0501', status: 'sent',
+      client_name: 'Sam Client', client_email: 'sam@example.com', property_address: '5 Test St, Camden NSW',
+      due_date: '2099-01-14', gst_registered: true, paid_at: null, paid_method: null,
+      line_items: [{ description: 'Termite inspection', quantity: 1, unitAmountCents: 30000 }],
+      square_copy: 0, ...(over || {}),
+    };
+  }
+  // The row in the database, and the customer map, as the Edge Function's store.
+  function sqStore(row, customers) {
+    const s = { row: { ...(row || {}) }, saves: [], customers: customers || {} };
+    s.api = {
+      save: async (patch) => { s.saves.push(patch); Object.assign(s.row, patch); },
+      getCustomer: async (key) => s.customers[key] || '',
+      saveCustomer: async (key, id) => { s.customers[key] = id; },
+    };
+    return s;
+  }
+  const sqApi = (S, fake, environment) => S.squareApi({ token: SQ_TOKEN, environment: environment === undefined ? 'sandbox' : environment, fetchFn: fake.fetchFn });
+  function sqPush(S, fake, store, more) {
+    return S.pushCopy({
+      env: { token: SQ_TOKEN, locationId: '' }, invoice: { ...store.row }, job: null, switchOn: true, issuing: false,
+      square: sqApi(S, fake), store: store.api, nowMs: Date.now(), ...(more || {}),
+    });
+  }
+  const sqLine = (unitAmountCents) => [{ description: 'Termite inspection', quantity: 1, unitAmountCents }];
+
+  test('Square (v209): the webhook signature is HMAC-SHA256 of the address and the exact body, and nothing else passes', async () => {
+    const S = await SQ();
+    assertEqual(await S.hmacBase64('Jefe', 'what do ya want for nothing?'), 'W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM=',
+      'RFC 4231 test case 2, in base64 as Square sends it');
+    const key = 'stub-signature-key';
+    const url = S.DEFAULT_WEBHOOK_URL;
+    assertEqual(url, 'https://aleadvxqoqmfxtqpiikd.supabase.co/functions/v1/square-webhook', 'the default address is this project\'s');
+    const body = JSON.stringify({ event_id: 'evt-1', type: 'invoice.payment_made', data: { object: { invoice: { id: 'SQ1', status: 'PAID' } } } });
+    const sig = await S.hmacBase64(key, url + body);
+    assert(await S.verifySignature({ signature: sig, url, body, key }), 'the right signature passes');
+    assert(await S.verifySignature({ signature: ` ${sig} `, url, body, key }), 'spaces around it do not matter');
+    assert(!(await S.verifySignature({ signature: sig, url, body: body.replace('PAID', 'PAIX'), key })), 'one letter of the body changed: refused');
+    assert(!(await S.verifySignature({ signature: sig, url, body: `${body} `, key })), 'a space added to the body: refused');
+    assert(!(await S.verifySignature({ signature: sig, url: url.replace('square-webhook', 'square-webhooks'), body, key })), 'signed for another address: refused');
+    assert(!(await S.verifySignature({ signature: sig, url, body, key: 'another-key' })), 'signed with another key: refused');
+    for (const bad of ['', null, undefined, sig.slice(0, -1), sig.toLowerCase(), 'x'.repeat(sig.length)]) {
+      assert(!(await S.verifySignature({ signature: bad, url, body, key })), `refused: ${JSON.stringify(bad)}`);
+    }
+    assert(!(await S.verifySignature({ signature: sig, url, body, key: '' })), 'no key set: nothing passes');
+    assert(!(await S.verifySignature({ signature: sig, url, body: JSON.parse(body), key })), 'only the raw text is checked, never a parsed copy');
+    assert(S.sameText('abc', 'abc') && !S.sameText('abc', 'abd') && !S.sameText('abc', 'ab'), 'the comparison itself');
+  });
+
+  function sqHookDb(row) {
+    const db = { seen: new Set(), row: { ...row }, updates: [], released: [], fail: false };
+    db.store = {
+      claim: async (id) => { if (db.seen.has(id)) return false; db.seen.add(id); return true; },
+      release: async (id) => { db.released.push(id); db.seen.delete(id); },
+      findBySquareId: async (sid) => (db.row.square_invoice_id === sid ? { ...db.row } : null),
+      update: async (r, patch) => { if (db.fail) throw new Error('database down'); db.updates.push(patch); Object.assign(db.row, patch); },
+    };
+    return db;
+  }
+  const sqHookRow = () => ({
+    id: 'inv-1', org_id: 'org-1', status: 'sent', paid_at: null, paid_method: null, square_invoice_id: 'SQ1',
+    square_status: 'UNPAID', square_version: 1, square_public_url: 'https://squareupsandbox.com/pay-invoice/SQ1',
+  });
+  const sqEvent = (eventId, status, version, more) => ({
+    merchant_id: 'MERCHANT', event_id: eventId, created_at: '2026-12-03T01:02:03Z',
+    type: status === 'PAID' ? 'invoice.payment_made' : (status === 'CANCELED' ? 'invoice.canceled' : 'invoice.updated'),
+    data: { type: 'invoice', id: 'SQ1', object: { invoice: { id: 'SQ1', version, status, public_url: 'https://squareupsandbox.com/pay-invoice/SQ1', ...(more || {}) } } },
+  });
+
+  test('Square (v209): a webhook is checked before it is read, a repeat is ignored, a payment marks the invoice paid and a part payment does not', async () => {
+    const S = await SQ();
+    const key = 'stub-signature-key';
+    const url = S.DEFAULT_WEBHOOK_URL;
+    const now = Date.parse('2026-12-03T01:05:00Z');
+    const db = sqHookDb(sqHookRow());
+    const send = async (event, opts) => {
+      const o = opts || {};
+      const raw = typeof event === 'string' ? event : JSON.stringify(event);
+      const signature = o.signature !== undefined ? o.signature : await S.hmacBase64(key, (o.url || url) + raw);
+      return S.handleWebhook({ rawBody: raw, signature, url, key: o.key !== undefined ? o.key : key, store: (o.db || db).store, nowMs: now });
+    };
+
+    let r = await send(sqEvent('e0', 'PAID', 3), { signature: '' });
+    assertEqual(r.status, 401, 'no signature: refused');
+    assertEqual(JSON.stringify(r.body), '{"error":"Not signed."}', 'and the refusal says nothing about why');
+    r = await send(sqEvent('e0', 'PAID', 3), { signature: 'bm90IGEgc2lnbmF0dXJl' });
+    assertEqual(r.status, 401, 'a wrong signature: refused');
+    r = await send(sqEvent('e0', 'PAID', 3), { url: 'https://example.test/functions/v1/square-webhook' });
+    assertEqual(r.status, 401, 'signed for another address: refused');
+    const signed = JSON.stringify(sqEvent('e0', 'PAID', 3));
+    const signedSig = await S.hmacBase64(key, url + signed);
+    r = await S.handleWebhook({ rawBody: signed.replace('"version":3', '"version":4'), signature: signedSig, url, key, store: db.store, nowMs: now });
+    assertEqual(r.status, 401, 'changed on the way: refused');
+    r = await send(sqEvent('e0', 'PAID', 3), { key: '' });
+    assertEqual(r.status, 503, 'no signature key set in Supabase: nothing is believed');
+    assertEqual(db.seen.size + db.updates.length, 0, 'none of those was recorded or changed anything');
+    r = await send('this is not JSON');
+    assertEqual(r.status, 400, 'signed but not JSON');
+
+    r = await send({ event_id: 'e-other', type: 'payment.updated', data: {} });
+    assertEqual(`${r.status} ${r.body.ignored}`, '200 true', 'an event Scope does not use: answered at once');
+    assertEqual(db.seen.size, 0, 'and not recorded');
+
+    r = await send(sqEvent('e1', 'PARTIALLY_PAID', 2));
+    assertEqual(r.status, 200, 'part paid');
+    assertEqual(db.row.square_status, 'PARTIALLY_PAID', 'Square\'s status is recorded');
+    assertEqual(db.row.paid_at, null, 'but a part payment does not mark it paid');
+    assertEqual(db.row.paid_method, null, 'nor its method');
+
+    r = await send(sqEvent('e2', 'PAID', 3));
+    assertEqual(r.body.reason, 'paid', 'paid');
+    assertEqual(db.row.paid_at, Date.parse('2026-12-03T01:02:03Z'), 'marked paid at the time Square says');
+    assertEqual(db.row.paid_method, 'Card (Square)', 'by card through Square');
+    assertEqual(db.row.square_status, 'PAID', 'Square\'s status');
+    assertEqual(db.row.square_public_url, null, 'and no pay link left to pay twice');
+    assertEqual(db.updates[db.updates.length - 1].updated_at, now, 'stamped, so every phone picks it up on its next sync');
+    const writes = db.updates.length;
+
+    r = await send(sqEvent('e2', 'PAID', 3));
+    assertEqual(r.body.duplicate, true, 'the same event again (Square retries for a day): a repeat');
+    assertEqual(db.updates.length, writes, 'and changes nothing');
+    r = await send(sqEvent('e3', 'UNPAID', 2));
+    assertEqual(`${r.body.action} ${r.body.reason}`, 'ignore older news', 'an older "updated" arriving late changes nothing');
+    assertEqual(db.row.square_status, 'PAID', 'paid stays paid');
+    r = await send({ ...sqEvent('e4', 'PAID', 1), data: { type: 'invoice', id: 'SQ-other', object: { invoice: { id: 'SQ-other', version: 1, status: 'PAID' } } } });
+    assertEqual(`${r.status} ${r.body.ignored}`, '200 true', 'an invoice that is not one of Scope\'s copies: ignored');
+
+    // The database fails: a 500, and the event is let go so Square's retry is not taken as a repeat.
+    const db2 = sqHookDb(sqHookRow());
+    db2.fail = true;
+    r = await send(sqEvent('e9', 'PAID', 3), { db: db2 });
+    assertEqual(r.status, 500, 'not recorded: Square is told to send it again');
+    assert(!db2.seen.has('e9') && db2.released.includes('e9'), 'let go again');
+    db2.fail = false;
+    r = await send(sqEvent('e9', 'PAID', 3), { db: db2 });
+    assertEqual(r.status, 200, 'the retry');
+    assertEqual(db2.row.paid_method, 'Card (Square)', 'is the one that marks it paid');
+  });
+
+  test('Square (v209): what each Square event means for the Scope invoice, whatever order they arrive in', async () => {
+    const S = await SQ();
+    const now = Date.parse('2026-12-03T02:00:00Z');
+    const row = sqHookRow();
+    const ch = (event, over) => S.eventChange(event, { ...row, ...(over || {}) }, now);
+
+    let c = ch(sqEvent('a', 'PAID', 2), { status: 'draft' });
+    assertEqual(c.patch.status, 'sent', 'paid in Square: a draft counts as sent');
+    c = ch(sqEvent('a', 'PAID', 2), { paid_at: 111, paid_method: 'Cash' });
+    assertEqual(c.action, 'update', 'paid in Square after cash here');
+    assertEqual(c.patch.square_status, 'PAID', 'records that Square was paid too');
+    assert(!('paid_at' in c.patch) && !('paid_method' in c.patch), 'but keeps the cash payment as it was');
+    c = ch(sqEvent('a', 'PAID', 1), { square_version: 5 });
+    assertEqual(c.action, 'update', 'paid is final, even when it arrives after newer news');
+    assert(!('square_version' in c.patch), 'without winding the version back');
+    c = ch({ ...sqEvent('a', 'PAID', 2), created_at: '2099-01-01T00:00:00Z' });
+    assertEqual(c.patch.paid_at, now, 'a payment time in the future is not believed');
+    c = ch(sqEvent('a', 'PAID', 3), { square_status: 'PAID', paid_at: 5 });
+    assertEqual(`${c.action} ${c.reason}`, 'ignore already paid', 'paid twice over: nothing to do');
+
+    c = ch(sqEvent('a', 'CANCELED', 2));
+    assertEqual(`${c.patch.square_status} ${c.patch.square_public_url}`, 'CANCELED null', 'cancelled in Square: recorded, the link gone');
+    assert(!('paid_at' in c.patch), 'and nothing about paid');
+    c = ch(sqEvent('a', 'UNPAID', 1));
+    assertEqual(`${c.action} ${c.reason}`, 'ignore nothing new', 'the same news again: nothing written');
+    c = ch(sqEvent('a', 'UNPAID', 2, { public_url: 'https://evil.example.test/pay' }));
+    assertEqual(c.action, 'update', 'a newer version is recorded');
+    assert(!('square_public_url' in c.patch), 'but a link that is not Square\'s is never kept');
+    c = ch(sqEvent('a', 'UNPAID', 2, { public_url: 'https://squareupsandbox.com/pay-invoice/SQ1-new' }));
+    assertEqual(c.patch.square_public_url, 'https://squareupsandbox.com/pay-invoice/SQ1-new', 'a fresh Square link is kept');
+    c = ch(sqEvent('a', 'CANCELED', 4), { square_status: 'PAID', paid_at: 5, square_version: 3 });
+    assertEqual(`${c.action} ${c.reason}`, 'ignore already paid', 'paid, then a "cancelled": paid stays paid');
+    c = ch(sqEvent('a', 'REFUNDED', 4), { square_status: 'PAID', paid_at: 5, square_version: 3 });
+    assertEqual(c.patch.square_status, 'REFUNDED', 'money given back in Square is recorded');
+    assert(!('paid_at' in c.patch), 'without touching when it was paid');
+    c = ch({ ...sqEvent('a', 'PAID', 2), data: { object: { invoice: { id: 'SQ-else', status: 'PAID', version: 2 } } } });
+    assertEqual(c.action, 'ignore', 'another invoice\'s event changes nothing here');
+  });
+
+  test('Square (v209): GST included, GST-free and not registered: the order Square is sent adds up to Scope\'s total to the cent', async () => {
+    const S = await SQ();
+    const I = frame.contentWindow.Invoicing;
+    const { orderTotal } = fakeSquare();
+    const lines = [
+      { description: 'Termite inspection', quantity: 1, unitAmountCents: 30000 },
+      { description: 'Bait stations', quantity: 3, unitAmountCents: 1000 },
+      { description: 'Odd price', quantity: 3, unitAmountCents: 1234 },
+      { description: 'Labour (hours)', quantity: 2.5, unitAmountCents: 8999 },
+      { description: 'Timber pest report copy', quantity: 1, unitAmountCents: 5000, taxExempt: true },
+      { description: 'Referral credit', quantity: 1, unitAmountCents: -2500 },
+      { description: 'Nothing', quantity: 0, unitAmountCents: 4000 },
+    ];
+    const reg = { number: 'INV-2026-0600', gst_registered: true, line_items: lines };
+    const t = S.scopeTotals(reg);
+    const app = I.computeTotals({ gstRegistered: true, lineItems: lines });
+    assertEqual(`${t.subtotalCents}/${t.gstCents}/${t.totalCents}`, `${app.subtotalCents}/${app.gstCents}/${app.totalCents}`, 'the same sums as the invoice screen');
+    assertEqual(app.totalCents, 67370, 'worked by hand: $617.00 + $56.70 GST');
+    const { order, totalCents } = S.buildOrder({ invoice: reg, locationId: 'LOC1', customerId: 'C1', referenceId: 'INV-2026-0600' });
+    assertEqual(totalCents, app.totalCents, 'the total it is checked against');
+    assertEqual(orderTotal(order), app.totalCents, 'what Square works out from the order is Scope\'s total');
+    assertEqual(JSON.stringify(order.taxes), JSON.stringify([{ uid: 'gst', name: 'GST', percentage: '10', type: 'INCLUSIVE', scope: 'LINE_ITEM' }]),
+      'GST is included in each line\'s price, so Square\'s rounding cannot move the total');
+    const line = (n) => order.line_items.find((l) => l.name.startsWith(n));
+    assertEqual(`${line('Termite inspection').quantity} ${line('Termite inspection').base_price_money.amount}`, '1 33000', 'a line at its price with GST');
+    assertEqual(`${line('Bait stations').quantity} ${line('Bait stations').base_price_money.amount}`, '3 1100', 'a whole quantity stays a quantity when it multiplies out exactly');
+    assertEqual(`${line('Odd price').name}|${line('Odd price').quantity}|${line('Odd price').base_price_money.amount}`, 'Odd price (qty 3)|1|4072',
+      'one that would come out a cent different by quantity goes in as one line at its total');
+    assertEqual(`${line('Labour').name}|${line('Labour').quantity}|${line('Labour').base_price_money.amount}`, 'Labour (hours) (qty 2.5)|1|24748', 'part quantities: one line, the quantity in its name');
+    assert(!line('Timber pest report copy').applied_taxes, 'a GST-free line carries no GST');
+    assertEqual(line('Termite inspection').applied_taxes.length, 1, 'a taxed line carries GST');
+    assert(!line('Nothing'), 'a line worth nothing is left out');
+    assertEqual(JSON.stringify(order.discounts), JSON.stringify([{ uid: 'd6', name: 'Referral credit', type: 'FIXED_AMOUNT', amount_money: { amount: 2750, currency: 'AUD' }, scope: 'ORDER' }]),
+      'money off is a discount of the same amount, GST and all');
+    assert(order.line_items.every((l) => typeof l.quantity === 'string' && Number.isInteger(l.base_price_money.amount) && l.base_price_money.currency === 'AUD'),
+      'quantities as text, whole cents, Australian dollars');
+    assertEqual(`${order.location_id} ${order.customer_id} ${order.reference_id}`, 'LOC1 C1 INV-2026-0600', 'the location, the client and Scope\'s number');
+
+    const appNot = I.computeTotals({ gstRegistered: false, lineItems: lines });
+    const not = S.buildOrder({ invoice: { ...reg, gst_registered: false }, locationId: 'LOC1' });
+    assertEqual(appNot.gstCents, 0, 'not registered: no GST on the invoice');
+    assertEqual(orderTotal(not.order), appNot.totalCents, 'and Square\'s total is the invoice\'s');
+    assert(!not.order.taxes && not.order.line_items.every((l) => !l.applied_taxes), 'with no tax anywhere in the order');
+    const free = S.buildOrder({ invoice: { gst_registered: true, line_items: [{ description: 'Exempt', quantity: 2, unitAmountCents: 4500, taxExempt: true }] }, locationId: 'L' });
+    assertEqual(orderTotal(free.order), 9000, 'all GST-free: the total');
+    assert(!free.order.taxes, 'and no GST in the order');
+    assertEqual(S.scopeTotals({ gstRegistered: false, lineItems: lines }).totalCents, appNot.totalCents, 'the app\'s own shape reads the same');
+
+    // Random invoices: the screen's sums and what Square would work out agree every time.
+    let seed = 20261203;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const qtys = [1, 1, 1, 2, 3, 7, 0.5, 2.5, 1.25, 12, 0];
+    for (let n = 0; n < 300; n++) {
+      const ls = [];
+      const count = 1 + Math.floor(rnd() * 6);
+      for (let k = 0; k < count; k++) {
+        ls.push({ description: `Line ${k}`, quantity: qtys[Math.floor(rnd() * qtys.length)], unitAmountCents: Math.floor(rnd() * 250000) - (rnd() < 0.1 ? 260000 : 0), taxExempt: rnd() < 0.2 });
+      }
+      const registered = rnd() < 0.8;
+      const a = I.computeTotals({ gstRegistered: registered, lineItems: ls });
+      const s = S.scopeTotals({ gst_registered: registered, line_items: ls });
+      assertEqual(`${s.subtotalCents}/${s.gstCents}/${s.totalCents}`, `${a.subtotalCents}/${a.gstCents}/${a.totalCents}`, `random invoice ${n}: the same sums`);
+      assertEqual(orderTotal(S.buildOrder({ invoice: { gst_registered: registered, line_items: ls }, locationId: 'L' }).order), a.totalCents, `random invoice ${n}: Square's total is the invoice's`);
+    }
+  });
+
+  test('Square (v209): a copy end to end against a stand-in Square: the client, the order, the invoice, published, and the link only ever Square\'s', async () => {
+    const S = await SQ();
+    const fake = fakeSquare();
+    const store = sqStore(sqRow());
+    const res = await sqPush(S, fake, store);
+    assertEqual(res.status, 200, JSON.stringify(res.body));
+    assert(res.body.ok && res.body.copied, 'copied');
+    const sqId = store.row.square_invoice_id;
+    assertEqual(fake.state.calls.join(' | '),
+      `GET /locations | POST /customers/search | POST /customers | POST /orders/calculate | POST /orders | POST /invoices | POST /invoices/${sqId}/publish`,
+      'find the location, find or add the client, check the total, make the order, make the invoice, send it out');
+    const sent = (call) => fake.state.bodies[fake.state.calls.indexOf(call)];
+    const cust = sent('POST /customers');
+    assertEqual(`${cust.given_name}|${cust.family_name}|${cust.email_address}`, 'Sam|Client|sam@example.com', 'a Square customer from the invoice');
+    assert(/^scope-[0-9a-f]{32}$/.test(cust.idempotency_key), 'with a key made from Scope\'s own ids');
+    const ord = sent('POST /orders');
+    assertEqual(ord.order.reference_id, 'INV-2026-0501', 'the order carries Scope\'s number');
+    assert(/^scope-[0-9a-f]{32}$/.test(ord.idempotency_key), 'and its own key');
+    const inv = sent('POST /invoices').invoice;
+    assertEqual(inv.invoice_number, 'INV-2026-0501', 'the Square invoice has Scope\'s number');
+    assertEqual(inv.delivery_method, 'SHARE_MANUALLY', 'Square sends the client nothing; Scope\'s own email carries the link');
+    assertEqual(`${inv.payment_requests[0].request_type} ${inv.payment_requests[0].due_date}`, 'BALANCE 2099-01-14', 'the whole amount, due when Scope says');
+    assertEqual(inv.primary_recipient.customer_id, store.customers['e:sam@example.com'], 'for that client');
+    assertEqual(inv.order_id, store.row.square_order_id, 'on that order');
+    assert(inv.accepted_payment_methods.card === true && !inv.accepted_payment_methods.bank_account, 'paid by card');
+    assertEqual(inv.description, 'Property: 5 Test St, Camden NSW', 'and it says which property');
+    assertEqual(fake.state.bodies[fake.state.bodies.length - 1].version, 0, 'sent out at the version Square made it');
+    const h = fake.state.headers[0];
+    assertEqual(`${h['Square-Version']} ${h.Authorization}`, `2026-11-18 Bearer ${SQ_TOKEN}`, 'Square\'s version header and the token');
+    assertEqual(fake.state.base, 'https://connect.squareupsandbox.com', 'SQUARE_ENVIRONMENT=sandbox goes to Square\'s test site');
+    await sqApi(S, fake, 'production')('GET', '/locations');
+    assertEqual(fake.state.base, 'https://connect.squareup.com', 'otherwise the real one');
+
+    assertEqual(store.saves[0].square_status, 'DRAFT', 'written down before it is sent out, so a failed send is finished next time rather than made twice');
+    assertEqual(`${store.row.square_status} ${store.row.square_number} ${store.row.square_copy}`, 'UNPAID INV-2026-0501 1', 'Square\'s answer is kept on the invoice');
+    assertEqual(store.row.square_public_url, `https://squareupsandbox.com/pay-invoice/${sqId}`, 'with the pay-online link');
+    assertEqual(res.body.square.squareStatus, 'UNPAID', 'the app is told in its own words');
+    assertEqual(res.body.square.squarePublicUrl, store.row.square_public_url, 'link and all');
+
+    let before = fake.state.calls.length;
+    const again = await sqPush(S, fake, store);
+    assert(again.body.ok && again.body.nothing, 'unchanged: nothing copied');
+    assertEqual(fake.state.calls.slice(before).join(' | '), `GET /locations | GET /invoices/${sqId}`, 'only a look at the copy already there');
+
+    const store2 = sqStore(sqRow({ id: 'inv-sq-2', number: 'INV-2026-0502' }), store.customers);
+    before = fake.state.calls.length;
+    const res2 = await sqPush(S, fake, store2);
+    assert(res2.body.copied, 'a second invoice for the same client');
+    assert(!fake.state.calls.slice(before).includes('POST /customers'), 'does not add the client to Square twice');
+    assert(fake.state.calls.slice(before).includes(`GET /customers/${store.customers['e:sam@example.com']}`), 'the one remembered is used');
+
+    const fake3 = fakeSquare({ publicUrl: 'https://evil.example.test/pay' });
+    const store3 = sqStore(sqRow({ id: 'inv-sq-3' }));
+    assert((await sqPush(S, fake3, store3)).body.copied, 'copied');
+    assertEqual(store3.row.square_public_url, null, 'a pay link that is not Square\'s is never kept');
+
+    for (const [u, ok] of [
+      ['https://squareup.com/pay-invoice/abc', true], ['https://app.squareupsandbox.com/pay-invoice/abc', true],
+      ['http://squareup.com/pay-invoice/abc', false], ['https://squareup.com.evil.test/x', false], ['https://evilsquareup.com/x', false],
+      ['https://user@squareup.com/x', false], ['https://squareup.com:8443/x', false], ['javascript:alert(1)', false], ['', false], [null, false],
+    ]) assertEqual(!!S.safePayUrl(u), ok, `pay link ${JSON.stringify(u)}`);
+  });
+
+  test('Square (v209): a total that does not match stops the copy before anything is sent out, and says both amounts', async () => {
+    const S = await SQ();
+    const fake = fakeSquare({ skew: 1 });
+    const store = sqStore(sqRow());
+    const res = await sqPush(S, fake, store);
+    assertEqual(`${res.status} ${res.body.code}`, '409 total-mismatch', 'refused');
+    assertEqual(res.body.error, 'Square worked out $330.01 but the invoice says $330.00, so it was not copied to Square.', 'in plain words, with both amounts');
+    assertEqual(`${res.body.squareCents} ${res.body.scopeCents}`, '33001 33000', 'and both in cents');
+    assert(!fake.state.calls.includes('POST /orders') && !fake.state.calls.includes('POST /invoices') && !fake.state.calls.some((c) => c.endsWith('/publish')),
+      'nothing made in Square and nothing sent out');
+    assertEqual(store.row.square_error, res.body.error, 'the reason is kept on the invoice for its screen');
+    assertEqual(res.body.square.squareError, res.body.error, 'and the phone is told');
+
+    const fake2 = fakeSquare({ skewCreate: -1 });
+    const store2 = sqStore(sqRow());
+    const res2 = await sqPush(S, fake2, store2);
+    assertEqual(res2.body.code, 'total-mismatch', 'the order Square made disagrees: refused too');
+    assert(fake2.state.calls.some((c) => /^PUT \/orders\//.test(c)), 'and that order is cancelled again');
+    assertEqual(Object.values(fake2.state.orders)[0].state, 'CANCELED', 'cancelled');
+    assert(!fake2.state.calls.includes('POST /invoices'), 'with no invoice made on it');
+
+    assert(!S.totalsMatch({ total_money: { amount: 33000, currency: 'USD' } }, 33000).ok, 'other dollars never match');
+    assertEqual(S.totalsMatch({}, 33000).message, 'Square worked out no total but the invoice says $330.00, so it was not copied to Square.', 'no total from Square');
+    assert(S.totalsMatch({ total_money: { amount: 33000, currency: 'AUD' } }, 33000).ok, 'the same to the cent matches');
+  });
+
+  test('Square (v209): no email or mobile, a draft, paid already, nothing to pay, or the switch off: nothing goes to Square', async () => {
+    const S = await SQ();
+    const W = S.WORDS;
+    assertEqual(W.needsContact, 'This client needs an email or mobile for Square.', 'the words');
+    assertEqual(W.notSetUp, 'Square isn\'t set up yet.', 'the words');
+    for (const [what, row, more, status, code, error] of [
+      ['no email or mobile', sqRow({ client_email: '' }), {}, 422, 'needs-contact', W.needsContact],
+      ['an email that is not one, and no mobile', sqRow({ client_email: 'sam at example' }), { job: { client_phone: '12' } }, 422, 'needs-contact', W.needsContact],
+      ['a draft', sqRow({ status: 'draft' }), {}, 409, 'draft', W.draft],
+      ['paid already by cash', sqRow({ paid_at: 1764720000000, paid_method: 'Cash' }), {}, 409, 'paid', W.paidElsewhere],
+      ['nothing to pay', sqRow({ line_items: sqLine(0) }), {}, 422, 'nothing-to-pay', W.nothingToPay],
+      ['the switch off', sqRow(), { switchOn: false }, 409, 'switched-off', W.switchedOff],
+      ['no number yet', sqRow({ number: '' }), {}, 409, 'no-number', W.noNumber],
+      ['not one the caller may read', sqRow(), { invoice: null }, 404, 'not-found', W.notFound],
+    ]) {
+      const fake = fakeSquare();
+      const res = await sqPush(S, fake, sqStore(row), more);
+      assertEqual(`${res.status} ${res.body.code}`, `${status} ${code}`, what);
+      assertEqual(res.body.error, error, `${what}: said plainly`);
+      assertEqual(fake.state.calls.length, 0, `${what}: not one request to Square`);
+    }
+    const store = sqStore(sqRow({ client_email: '' }));
+    await sqPush(S, fakeSquare(), store);
+    assertEqual(store.row.square_error, W.needsContact, 'no way to reach the client: the reason is kept on the invoice');
+
+    const fake = fakeSquare();
+    const phoned = sqStore(sqRow({ client_email: '' }));
+    const r = await sqPush(S, fake, phoned, { job: { client_phone: '0412 345 678', client_id: 'client-9' } });
+    assert(r.body.copied, 'a mobile on the job is enough');
+    const cust = fake.state.bodies[fake.state.calls.indexOf('POST /customers')];
+    assertEqual(`${cust.phone_number} ${cust.reference_id}`, '+61412345678 client-9', 'in the form Square wants, tied to Scope\'s client');
+    assertEqual(fake.state.bodies[fake.state.calls.indexOf('POST /customers/search')].query.filter.phone_number.exact, '+61412345678', 'looked for by that number first');
+
+    const issuing = await sqPush(S, fakeSquare(), sqStore(sqRow({ status: 'draft' })), { issuing: true });
+    assert(issuing.body.copied, 'a draft being sent right now (the email, or "Copy to Square") goes');
+  });
+
+  test('Square (v209): changed after copying, the old copy is cancelled and the new one carries "-2"; unchanged, nothing is copied twice', async () => {
+    const S = await SQ();
+    const fake = fakeSquare();
+    const store = sqStore(sqRow());
+    await sqPush(S, fake, store);
+    const first = store.row.square_invoice_id;
+    const firstKeys = fake.state.bodies.filter((b) => b && b.idempotency_key).map((b) => b.idempotency_key);
+    store.row.line_items = sqLine(35000);
+    let at = fake.state.calls.length;
+    const res = await sqPush(S, fake, store);
+    assert(res.body.copied, 'copied again');
+    const calls = fake.state.calls.slice(at);
+    assertEqual(calls.slice(0, 3).join(' | '), `GET /locations | GET /invoices/${first} | POST /invoices/${first}/cancel`, 'the old copy is cancelled first');
+    assertEqual(fake.state.invoices[first].status, 'CANCELED', 'so it cannot be paid');
+    assert(!calls.includes('POST /customers') && !calls.includes('POST /customers/search'), 'the client is the one already in Square');
+    assertEqual(`${store.row.square_number} ${store.row.square_copy}`, 'INV-2026-0501-2 2', 'the fresh copy is the second');
+    assert(store.row.square_invoice_id !== first, 'a new Square invoice');
+    const newInv = fake.state.bodies[at + calls.indexOf('POST /invoices')];
+    assertEqual(newInv.invoice.invoice_number, 'INV-2026-0501-2', 'with "-2" on the number, because Square keeps a number once it is used');
+    const newOrder = fake.state.bodies[at + calls.indexOf('POST /orders')];
+    assertEqual(newOrder.order.reference_id, 'INV-2026-0501-2', 'and on its order');
+    assertEqual(newOrder.order.line_items[0].base_price_money.amount, 38500, 'at the new amount');
+    assert(!firstKeys.includes(newInv.idempotency_key) && !firstKeys.includes(newOrder.idempotency_key), 'new keys, so Square does not hand back the old copy');
+
+    store.row.due_date = '2099-02-01';
+    await sqPush(S, fake, store);
+    assertEqual(store.row.square_number, 'INV-2026-0501-3', 'changed again: "-3"');
+    at = fake.state.calls.length;
+    const same = await sqPush(S, fake, store);
+    assert(same.body.nothing, 'unchanged: nothing copied');
+    assert(!fake.state.calls.slice(at).includes('POST /invoices'), 'no new invoice in Square');
+
+    // Made but not sent out (Square failed at the last step): finished next time, never made twice.
+    const fakeD = fakeSquare({ publishFails: true });
+    const sd = sqStore(sqRow({ id: 'inv-sq-d' }));
+    const r1 = await sqPush(S, fakeD, sd);
+    assertEqual(`${r1.status} ${r1.body.code} ${r1.body.retry}`, '502 publish true', 'Square would not send it out: tried again later');
+    assertEqual(sd.row.square_status, 'DRAFT', 'what was made is written down');
+    fakeD.opts.publishFails = false;
+    at = fakeD.state.calls.length;
+    const r2 = await sqPush(S, fakeD, sd);
+    assert(r2.body.copied, 'next time it is sent out');
+    assert(!fakeD.state.calls.slice(at).includes('POST /invoices') && !fakeD.state.calls.slice(at).includes('POST /orders'), 'the one already made, not a second');
+    assertEqual(sd.row.square_status, 'UNPAID', 'waiting for payment');
+
+    // Made but not sent out, then changed: deleted, its order cancelled, a fresh one made.
+    const fakeE = fakeSquare({ publishFails: true });
+    const se = sqStore(sqRow({ id: 'inv-sq-e' }));
+    await sqPush(S, fakeE, se);
+    const oldE = se.row.square_invoice_id;
+    fakeE.opts.publishFails = false;
+    se.row.line_items = sqLine(35000);
+    at = fakeE.state.calls.length;
+    assert((await sqPush(S, fakeE, se)).body.copied, 'copied');
+    const callsE = fakeE.state.calls.slice(at);
+    assert(callsE.includes(`DELETE /invoices/${oldE}`), 'the copy never sent out is deleted');
+    assert(callsE.some((c) => /^PUT \/orders\//.test(c)), 'and its order cancelled');
+
+    // Money already taken in Square: never copied again.
+    fake.state.invoices[store.row.square_invoice_id].status = 'PARTIALLY_PAID';
+    store.row.line_items = sqLine(40000);
+    const r4 = await sqPush(S, fake, store);
+    assertEqual(`${r4.status} ${r4.body.code}`, '409 money-taken', 'part paid in Square: refused');
+    assertEqual(r4.body.error, S.WORDS.moneyTaken, 'and it says to sort it out in Square');
+    // Paid in Square but Scope never heard (a missed webhook): copying again marks it paid instead.
+    fake.state.invoices[store.row.square_invoice_id].status = 'PAID';
+    const r5 = await sqPush(S, fake, store);
+    assert(r5.body.paid, 'Square says paid');
+    assertEqual(`${store.row.paid_method} ${store.row.square_status}`, 'Card (Square) PAID', 'so the invoice is marked paid by card through Square');
+    assert(store.row.paid_at > 0, 'with when');
+  });
+
+  test('Square (v209): paid by cash in Scope cancels the Square copy; paid in Square already, it says so and cancels nothing', async () => {
+    const S = await SQ();
+    const fake = fakeSquare();
+    const ctx = (store) => ({ env: { token: SQ_TOKEN }, invoice: { ...store.row, paid_at: Date.now(), paid_method: 'Cash' }, square: sqApi(S, fake), store: store.api, nowMs: Date.now() });
+    const store = sqStore(sqRow());
+    await sqPush(S, fake, store);
+    const id = store.row.square_invoice_id;
+    let at = fake.state.calls.length;
+    let r = await S.cancelCopy(ctx(store));
+    assert(r.body.cancelled, 'cancelled');
+    assertEqual(fake.state.calls.slice(at).join(' | '), `GET /invoices/${id} | POST /invoices/${id}/cancel`, 'Square is told to cancel it');
+    assertEqual(fake.state.invoices[id].status, 'CANCELED', 'so it cannot be paid twice');
+    assertEqual(`${store.row.square_status} ${store.row.square_public_url}`, 'CANCELED null', 'and the invoice says so, with no link');
+    at = fake.state.calls.length;
+    r = await S.cancelCopy(ctx(store));
+    assert(r.body.cancelled, 'asked again: still cancelled');
+    assertEqual(fake.state.calls.slice(at).join(' | '), `GET /invoices/${id}`, 'with nothing more sent');
+
+    const paid = sqStore(sqRow({ id: 'inv-sq-p' }));
+    await sqPush(S, fake, paid);
+    fake.state.invoices[paid.row.square_invoice_id].status = 'PAID';
+    at = fake.state.calls.length;
+    r = await S.cancelCopy(ctx(paid));
+    assertEqual(`${r.status} ${r.body.code}`, '409 paid-in-square', 'already paid in Square: not cancelled');
+    assertEqual(r.body.error, 'Square says this invoice was already paid there, so its copy was not cancelled. Check Square before giving any money back.', 'and it says so plainly');
+    assert(!fake.state.calls.slice(at).some((c) => c.endsWith('/cancel')), 'nothing cancelled');
+    assertEqual(paid.row.square_status, 'PAID', 'the invoice records Square was paid');
+
+    const part = sqStore(sqRow({ id: 'inv-sq-pp' }));
+    await sqPush(S, fake, part);
+    fake.state.invoices[part.row.square_invoice_id].status = 'PARTIALLY_PAID';
+    r = await S.cancelCopy(ctx(part));
+    assertEqual(r.body.code, 'paid-in-square', 'part paid in Square: not cancelled either');
+    assert(/part of the money/.test(r.body.error), 'and it says part was paid');
+
+    const fakeD = fakeSquare({ publishFails: true });
+    const draft = sqStore(sqRow({ id: 'inv-sq-dd' }));
+    await sqPush(S, fakeD, draft);
+    r = await S.cancelCopy({ ...ctx(draft), square: sqApi(S, fakeD) });
+    assert(r.body.cancelled && fakeD.state.calls.includes(`DELETE /invoices/${draft.row.square_invoice_id}`), 'a copy never sent out is deleted');
+
+    const gone = sqStore(sqRow({ id: 'inv-sq-g' }));
+    await sqPush(S, fake, gone);
+    delete fake.state.invoices[gone.row.square_invoice_id];
+    r = await S.cancelCopy(ctx(gone));
+    assert(r.body.cancelled && gone.row.square_status === 'CANCELED', 'gone from Square already: recorded as cancelled');
+
+    at = fake.state.calls.length;
+    r = await S.cancelCopy({ ...ctx(sqStore(sqRow({ id: 'inv-sq-n' }))) });
+    assert(r.body.ok && r.body.nothing, 'never copied: nothing to cancel');
+    assertEqual(fake.state.calls.length, at, 'and Square is not asked');
+  });
+
+  test('Square (v209): without SQUARE_ACCESS_TOKEN everything stays dormant, and the status gives booleans, never a secret', async () => {
+    const S = await SQ();
+    const fake = fakeSquare();
+    const square = S.squareApi({ token: '', environment: 'sandbox', fetchFn: fake.fetchFn });
+    const store = sqStore(sqRow({ square_invoice_id: 'SQ1', square_status: 'UNPAID' }));
+    for (const [name, fn] of [['copy', S.pushCopy], ['cancel', S.cancelCopy], ['refresh the link', S.refreshLink]]) {
+      for (const sq of [square, null]) {
+        const r = await fn({ env: { token: '' }, invoice: { ...store.row }, job: null, switchOn: true, issuing: true, square: sq, store: store.api, nowMs: Date.now() });
+        assertEqual(`${r.status} ${r.body.code}`, '503 not-set-up', `${name}: dormant`);
+        assertEqual(r.body.error, 'Square isn\'t set up yet.', `${name}: says so plainly`);
+      }
+    }
+    assertEqual(fake.state.calls.length, 0, 'not one request to Square');
+    assertEqual(store.saves.length, 0, 'and nothing written on the invoice');
+    const st = await S.statusReport({ env: { token: '', webhookKeySet: false, environment: 'production' }, square: null });
+    assertEqual(JSON.stringify([st.tokenSet, st.webhookKeySet, st.locationFound, st.problem]), JSON.stringify([false, false, false, 'Square isn\'t set up yet.']), 'Settings is told: not set up');
+    assertEqual(st.webhookUrl, S.DEFAULT_WEBHOOK_URL, 'and the address to give Square');
+    assertEqual((await S.sweepQueued({ env: { token: '' }, square: null, queue: { list: async () => [{ square_invoice_id: 'x' }], remove: async () => {} } })).done, 0, 'nothing swept');
+    const hook = await S.handleWebhook({ rawBody: '{}', signature: 'x', url: S.DEFAULT_WEBHOOK_URL, key: '', store: { claim: async () => { throw new Error('never reached'); } } });
+    assertEqual(hook.status, 503, 'the webhook believes nothing without its key');
+
+    const f2 = fakeSquare();
+    const sq2 = sqApi(S, f2);
+    const ready = await S.statusReport({ env: { token: SQ_TOKEN, webhookKeySet: true, environment: 'sandbox', webhookUrl: S.DEFAULT_WEBHOOK_URL }, square: sq2 });
+    assert(ready.tokenSet && ready.webhookKeySet && ready.sandbox && ready.locationFound && ready.problem === '', JSON.stringify(ready));
+    assert(!JSON.stringify(ready).includes(SQ_TOKEN), 'the token is never in the answer');
+    assertEqual(Object.keys(ready).sort().join(), 'location,locationFound,problem,sandbox,tokenSet,webhookKeySet,webhookUrl', 'only booleans, the location\'s state and the address');
+    const noKey = await S.statusReport({ env: { token: SQ_TOKEN, webhookKeySet: false }, square: sq2 });
+    assert(noKey.locationFound && /SQUARE_WEBHOOK_SIGNATURE_KEY/.test(noKey.problem), 'connected, but it says the webhook key is missing');
+    const many = fakeSquare({ locations: [{ id: 'A', status: 'ACTIVE', currency: 'AUD' }, { id: 'B', status: 'ACTIVE', currency: 'AUD' }, { id: 'C', status: 'INACTIVE' }] });
+    const m = await S.statusReport({ env: { token: SQ_TOKEN, webhookKeySet: true }, square: sqApi(S, many) });
+    assert(!m.locationFound && /SQUARE_LOCATION_ID/.test(m.problem), 'several locations: it names the secret that picks one');
+    assertEqual((await S.findLocation(sqApi(S, many), 'B')).id, 'B', 'SQUARE_LOCATION_ID picks it');
+    assertEqual((await S.findLocation(sqApi(S, many), 'C')).state, 'not-found', 'never an inactive one');
+    assertEqual((await S.findLocation(sqApi(S, fakeSquare({ locations: [{ id: 'U', status: 'ACTIVE', currency: 'USD' }] })), '')).state, 'currency', 'nor one in other dollars');
+  });
+
+  test('Square (v209): phone numbers, keys, numbers, due dates and Square\'s errors', async () => {
+    const S = await SQ();
+    for (const [raw, want] of [
+      ['0412 345 678', '+61412345678'], ['+61 412 345 678', '+61412345678'], ['61412345678', '+61412345678'], ['412345678', '+61412345678'],
+      ['0011 61 412 345 678', '+61412345678'], ['(02) 4655 1234', '+61246551234'], ['+61 (0)2 4655 1234', '+61246551234'],
+      ['1300 123 456', ''], ['12345', ''], ['+1 415 555 0100', ''], ['', ''], [null, ''], ['call me', ''],
+    ]) assertEqual(S.toE164AU(raw), want, `phone ${JSON.stringify(raw)}`);
+    let c = S.contactFor({ client_name: '  Sam   Client ', client_email: 'SAM@Example.COM' }, null);
+    assertEqual(`${c.name}|${c.email}|${c.key}`, 'Sam Client|sam@example.com|e:sam@example.com', 'an email first');
+    c = S.contactFor({ clientName: 'Pat', clientEmail: 'not an email' }, { clientPhone: '0298 765 432' });
+    assertEqual(`${c.email}|${c.phone}|${c.key}`, '|+61298765432|p:+61298765432', 'else the job\'s phone (the app\'s shape too)');
+    assertEqual(S.contactFor({ client_name: 'Nobody' }, { client_phone: '' }).key, '', 'no way to reach them');
+    assertEqual(S.buildCustomerCreate({ name: 'Cher', email: 'c@example.com', phone: '', key: 'e:c@example.com' }, 'k').given_name, 'Cher', 'one name');
+
+    assertEqual(S.squareNumber('INV-2026-0501', 1), 'INV-2026-0501', 'the first copy: Scope\'s number');
+    assertEqual(S.squareNumber('INV-2026-0501', 0), 'INV-2026-0501', 'not counted yet: the same');
+    assertEqual(S.squareNumber('INV-2026-0501', 3), 'INV-2026-0501-3', 'the third');
+    const k1 = await S.idempotencyKey('order', 'inv-1', 1, 'fp');
+    assertEqual(k1, await S.idempotencyKey('order', 'inv-1', 1, 'fp'), 'the same request, the same key (a retry never doubles up)');
+    assertEqual(k1.length, 38, 'short enough for every Square limit');
+    assert(k1 !== await S.idempotencyKey('order', 'inv-1', 2, 'fp') && k1 !== await S.idempotencyKey('invoice', 'inv-1', 1, 'fp'), 'another copy or another step: another key');
+    const row = sqRow();
+    const fp = await S.fingerprint(row);
+    assertEqual(fp, await S.fingerprint({ ...row, property_address: 'Somewhere else' }), 'what Square does not show does not count as a change');
+    for (const change of [{ line_items: sqLine(30001) }, { client_email: 'other@example.com' }, { due_date: '2099-01-15' }, { gst_registered: false }, { number: 'INV-2026-0502' }]) {
+      assert(fp !== await S.fingerprint({ ...row, ...change }), `a change: ${Object.keys(change)[0]}`);
+    }
+    assertEqual(S.dueDateFor('2020-01-01', '2026-12-03'), '2026-12-03', 'overdue: due today, as Square will not take a date gone by');
+    assertEqual(S.dueDateFor('2099-01-01', '2026-12-03'), '2099-01-01', 'otherwise Scope\'s date');
+    assertEqual(S.dueDateFor('next week', '2026-12-03'), '2026-12-03', 'no date: today');
+    assertEqual(S.sydneyToday(Date.parse('2026-12-03T14:30:00Z')), '2026-12-04', 'today is Sydney\'s today');
+    assertEqual(S.sydneyToday(Date.parse('2026-12-03T12:00:00Z')), '2026-12-03', 'and not a day early');
+
+    assertEqual(S.readSquareError({ errors: [{ code: 'UNAUTHORIZED' }] }, 401), S.WORDS.badToken, 'a token Square will not take');
+    assertEqual(S.readSquareError({ errors: [{ code: 'INSUFFICIENT_SCOPES' }] }, 403), S.WORDS.scopes, 'a token missing a permission');
+    assertEqual(S.readSquareError({}, 429), S.WORDS.busy, 'too many at once');
+    assertEqual(S.readSquareError({}, 503), S.WORDS.unreachable, 'Square down');
+    assertEqual(S.readSquareError({ errors: [{ code: 'INVALID_VALUE', detail: 'Invalid phone number.' }] }, 400), 'Square said: Invalid phone number.', 'anything else in Square\'s own words');
+    const down = await S.squareApi({ token: SQ_TOKEN, fetchFn: fakeSquare({ down: true }).fetchFn })('GET', '/locations');
+    assertEqual(`${down.ok} ${down.status} ${down.retry} ${down.message}`, `false 0 true ${S.WORDS.unreachable}`, 'no connection: tried again later');
+  });
+
+  // square.js against a stand-in server, with the business's switch from Org.
+  async function withSquareApp(win, opts, fn) {
+    const realGet = win.Org.get;
+    const realSync = win.Sync;
+    const st = { on: !!opts.on, asked: [], pushes: [], push: 'stored', answer: opts.answer || (() => ({ data: { ok: true } })) };
+    win.Org.get = () => ({ ...realGet(), squareSupported: true, squareOn: st.on });
+    win.Sync = {
+      ...(realSync || {}),
+      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushClient: () => {},
+      pushInvoice: async (inv) => { st.pushes.push(inv && inv.id); return { result: st.push, invoice: inv }; },
+    };
+    win.SquareCopy.setInvoker(async (body) => { st.asked.push(body); return st.answer(body); });
+    try { await fn(st); } finally {
+      win.SquareCopy.setInvoker(null);
+      win.Org.get = realGet;
+      win.Sync = realSync;
+      try { win.localStorage.removeItem(win.SquareCopy.QUEUE_KEY); } catch (e) { /* nothing queued */ }
+    }
+  }
+  // A completed job and its draft invoice, priced and addressed.
+  async function squareInvoice(win, name, over) {
+    const job = await win.DB.addJob({ name, address: `${name} St` });
+    await win.DB.updateJob(job.id, { status: 'completed' });
+    const draft = win.Invoicing.buildDraftInvoice(await win.DB.getJob(job.id), null, await win.DB.getAllInvoices());
+    return win.DB.saveInvoice({ ...draft, clientName: 'Sam Square', clientEmail: 'sam@example.com', lineItems: sqLine(30000).map((l) => ({ ...l, id: win.DB.uid() })), ...(over || {}) });
+  }
+  const squareCopied = (body) => ({ data: { ok: true, copied: true, square: {
+    squareInvoiceId: `SQ-${body.invoiceId}`, squareOrderId: 'ORD', squareCustomerId: 'CUST', squareVersion: 1, squareStatus: 'UNPAID',
+    squarePublicUrl: `https://squareupsandbox.com/pay-invoice/SQ-${body.invoiceId}`, squareNumber: '', squareSyncedAt: Date.now(), squareError: null,
+  } } });
+
+  test('Square (v209): the words on the invoice screen and in Settings', async () => {
+    const SC = frame.contentWindow.SquareCopy;
+    const S = await SQ();
+    const base = { id: 'd1', number: 'INV-2026-0700', status: 'sent' };
+    const d = (inv, st) => SC.describe({ ...base, ...inv }, { on: true, ...(st || {}) });
+    assertEqual(SC.describe({ ...base }, { on: false }).text, '', 'switched off and never copied: nothing at all');
+    assertEqual(`${d({}).text}|${d({}).copy}`, 'Not in Square yet.|Add to Square', 'issued, not in Square yet');
+    assertEqual(`${d({ status: 'draft' }).text}|${d({ status: 'draft' }).copy}`, 'Goes to Square once it is sent.|Add to Square', 'a draft');
+    const live = d({ squareInvoiceId: 'S', squareStatus: 'UNPAID', squareNumber: 'INV-2026-0700' });
+    assertEqual(`${live.text}|${live.link}|${live.copy}`, 'In Square: waiting for payment|true|', 'live: waiting, with the link');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'UNPAID', squareNumber: 'INV-2026-0700-2' }).text, 'In Square as INV-2026-0700-2: waiting for payment', 'a fresh copy says its number');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'PARTIALLY_PAID' }).text, 'In Square: part paid', 'part paid');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'PAID', paidAt: 1 }).text, 'In Square: paid', 'paid');
+    // v209 review: paid through Square is said once, on the Paid line above.
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'PAID', paidAt: 1, paidMethod: 'Card (Square)' }).text, '', 'paid through Square: the Paid line says it, the Square line steps aside');
+    const differs = d({ squareInvoiceId: 'S', squareStatus: 'PAID', squareError: 'Square took $330.00, but the invoice now says $440.00. Check it, then mark it paid here.' });
+    assertEqual(`${differs.text}|${differs.tone}`, 'In Square: paid. Square took $330.00, but the invoice now says $440.00. Check it, then mark it paid here.|warn', 'Square took a different amount: said, as a warning');
+    const twice = d({ squareInvoiceId: 'S', squareStatus: 'PAID', paidAt: 1, paidMethod: 'Cash', squareError: 'Square took a card payment too. If it was not the same payment, give one back in Square.' });
+    assertEqual(twice.tone, 'warn', 'paid here and in Square: a warning too');
+    const cancelled = d({ squareInvoiceId: 'S', squareStatus: 'CANCELED' });
+    assertEqual(`${cancelled.text}|${cancelled.copy}`, 'In Square: cancelled|Add to Square again', 'cancelled - add it again');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'CANCELED', paidAt: 1 }).copy, '', 'paid here: not offered again');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'CANCELED', paidAt: 1 }).text, 'In Square: cancelled, as it was paid here', 'and says why it was cancelled');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'REFUNDED' }).text, 'In Square: money given back', 'refunded');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'PARTIALLY_REFUNDED' }).text, 'In Square: some money given back', 'part refunded');
+    assertEqual(`${d({ squareInvoiceId: 'S', squareStatus: 'PAYMENT_PENDING' }).text}|${d({ squareInvoiceId: 'S', squareStatus: 'PAYMENT_PENDING' }).link}`, 'In Square: a payment is on the way|false', 'a payment on the way: no link to pay again');
+    const stale = d({ squareInvoiceId: 'S', squareStatus: 'UNPAID', squareError: 'This client needs an email or mobile for Square.' });
+    assertEqual(`${stale.text}|${stale.copy}`, 'In Square: waiting for payment. This client needs an email or mobile for Square.|Try again', 'a later change that did not go: said, even while the old copy is live');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'UNPAID', paidAt: 1, paidMethod: 'Cash' }).link, false, 'paid here: no pay-online link');
+    assertEqual(d({ squareInvoiceId: 'S', squareStatus: 'DRAFT' }).text, 'In Square: not sent out yet', 'made, not sent out');
+    assertEqual(d({}, { busy: true }).text, 'Sending to Square…', 'busy');
+    assertEqual(d({}, { queued: { op: 'push' } }).text, 'Square: waiting for signal.', 'no signal');
+    assertEqual(d({}, { queued: { op: 'push', why: 'retry' } }).text, 'Square: trying again shortly.', 'signal, but Square did not answer: it says it will try again');
+    assertEqual(d({}, { queued: { op: 'cancel' } }).text, 'Square: the copy is cancelled when you have signal.', 'no signal, cancelling');
+    assertEqual(d({ paidAt: 5 }).text, 'Not in Square (already paid).', 'paid before it was copied');
+    assertEqual(`${d({ squareError: 'No way to reach them.' }).text}|${d({ squareError: 'x' }).copy}`, 'Not in Square: No way to reach them.|Try again', 'refused: why, and try again');
+    assertEqual(SC.describe({ ...base, squareInvoiceId: 'S', squareStatus: 'UNPAID' }, { on: false }).text, 'In Square: waiting for payment', 'switched off later: a copy already there still shows');
+
+    assertEqual(SC.statusWords({ ok: false, code: 'no-cloud' }), 'Not set up yet.', 'no cloud');
+    assertEqual(SC.statusWords({ ok: true, tokenSet: false }), 'Not set up yet.', 'no token');
+    assertEqual(SC.statusWords({ ok: true, thisBusiness: null, orgSet: false, tokenSet: true }), 'Not set up yet: SQUARE_ORG_ID is not set (step 1).', 'no business named for the Square account');
+    assertEqual(SC.statusWords({ ok: true, thisBusiness: false }), 'Square is set up for another business.', 'another business');
+    assertEqual(SC.statusWords({ ok: true, tokenSet: true, locationFound: false, problem: 'Square has no active location.' }), 'Not working yet: Square has no active location.', 'a problem');
+    assertEqual(SC.statusWords({ ok: true, tokenSet: true, locationFound: true, webhookKeySet: false }),
+      'Connected to Square, but payments will not come back to Scope until SQUARE_WEBHOOK_SIGNATURE_KEY is set.', 'no webhook key');
+    assertEqual(SC.statusWords({ ok: true, tokenSet: true, locationFound: true, webhookKeySet: true, sandbox: true }), 'Connected to Square (Square\'s test site). Payments come back to Scope.', 'all set (test site)');
+    for (const u of ['https://squareup.com/pay-invoice/abc', 'https://x.squareupsandbox.com/a', 'http://squareup.com/a', 'https://squareup.com.evil.test/', 'https://a@squareup.com/', '']) {
+      assertEqual(SC.safePayUrl(u), S.safePayUrl(u), `the phone and the server agree on ${JSON.stringify(u)}`);
+    }
+  });
+
+  test('Square (v209): Settings > Square is the owner\'s alone, and the switch is saved with the rest', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { id: 'org-square-test', name: 'Square Co Pty Ltd', tradingName: 'Square Co', abn: '', licenceNumber: '', phone: '', email: '', address: '', website: '', squareSupported: true, squareOn: false };
+    let saved = null;
+    const asked = [];
+    let status = { ok: true, thisBusiness: true, orgSet: true, tokenSet: false, webhookKeySet: false, sandbox: false, locationFound: false, location: 'unknown', problem: 'Square isn\'t set up yet.', webhookUrl: 'https://aleadvxqoqmfxtqpiikd.supabase.co/functions/v1/square-webhook', switchOn: false, databaseReady: true };
+    win.SquareCopy.setInvoker(async (body) => {
+      asked.push(body);
+      return { data: { ...status } };
+    });
+    const saveBtn = () => Array.from(doc.querySelectorAll('#business-panel button')).find((b) => b.textContent === 'Save');
+    try {
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; return c; };
+      await win.openBusinessDetails();
+      const sec = doc.getElementById('business-square');
+      assert(sec, 'the owner has a Square part in Settings');
+      assertEqual(sec.querySelector('h3').textContent, 'Square', 'headed Square');
+      let toggle = doc.getElementById('business-squareOn');
+      assert(toggle && !toggle.checked, 'its switch, off until the owner turns it on');
+      assert(/Copy invoices to Square/.test(toggle.parentNode.textContent), 'labelled plainly');
+      await waitFor(() => doc.getElementById('business-square-state').textContent === 'Not set up yet.', 'the status line says plainly it is not set up');
+      assert(toggle.disabled, 'v209 review: it cannot be turned on before Square answers that it is set up');
+      assertEqual(asked[0].action, 'status', 'from the server, which answers in booleans');
+      assertEqual(doc.getElementById('business-square-org').value, 'org-square-test', 'the business id to set as SQUARE_ORG_ID is shown');
+      assert(doc.getElementById('business-square-org').readOnly && doc.getElementById('business-square-org-copy').textContent === 'Copy the business id', 'read-only, with a Copy button');
+      const hook = doc.getElementById('business-square-webhook');
+      assertEqual(hook.value, 'https://aleadvxqoqmfxtqpiikd.supabase.co/functions/v1/square-webhook', 'the webhook address to paste into Square');
+      assert(hook.readOnly, 'which cannot be typed over');
+      assertEqual(doc.getElementById('business-square-webhook-copy').textContent, 'Copy the webhook address', 'with a Copy button');
+      assertEqual(doc.querySelectorAll('#business-square-steps li').length, 4, 'four plain steps');
+      assertEqual(win.getComputedStyle(doc.getElementById('business-square-steps')).marginTop, '14px', 'with room between them and the Copy button above');
+      const orgCopyBox = doc.getElementById('business-square-org-copy').getBoundingClientRect();
+      const hookLabelBox = doc.getElementById('business-square-webhook').closest('label, .business-field').getBoundingClientRect();
+      assert(hookLabelBox.top - orgCopyBox.bottom >= 10, `room between "Copy the business id" and the webhook label (${Math.round(hookLabelBox.top - orgCopyBox.bottom)} px)`);
+      const stepsText = doc.getElementById('business-square-steps').textContent;
+      assert(stepsText.includes('Edge Functions > Secrets') && stepsText.includes('SQUARE_ORG_ID') && stepsText.includes('tap or click Save'), 'saying where the secrets go, the business id, and Save for a phone or a PC');
+      assert(!sec.querySelector('input[type=password]') && !/token\s*:/i.test(sec.textContent), 'no key is asked for or shown: Tal sets them in Supabase');
+      // Set up for this business: now it can be turned on.
+      status = { ...status, tokenSet: true, locationFound: true, webhookKeySet: true, problem: '' };
+      doc.getElementById('business-panel').remove();
+      await win.openBusinessDetails();
+      toggle = doc.getElementById('business-squareOn');
+      await waitFor(() => !toggle.disabled, 'Square answers it is set up for this business: the switch can be turned on');
+      assertEqual(doc.getElementById('business-square-state').textContent, 'Connected to Square. Payments come back to Scope.', 'and says so');
+      toggle.checked = true;
+      saveBtn().click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.squareOn, true, 'turned on with Save');
+      assertEqual(saved.name, 'Square Co Pty Ltd', 'along with the rest of Settings');
+      await waitFor(() => !doc.getElementById('business-panel'), 'and the screen closes');
+
+      profile.squareSupported = false;
+      saved = null;
+      asked.length = 0;
+      await win.openBusinessDetails();
+      assert(doc.getElementById('business-squareOn').disabled, 'a database without migration 058: it cannot be turned on');
+      assertEqual(doc.getElementById('business-square-state').textContent, 'Needs a Scope server update first. Ask whoever looks after Scope\'s server.', 'and says why, in words Tal can act on');
+      saveBtn().click();
+      await waitFor(() => saved, 'saved');
+      assert(!('squareOn' in saved), 'nothing about Square is sent');
+      assertEqual(asked.length, 0, 'and the server is not asked');
+      await waitFor(() => !doc.getElementById('business-panel'), 'closed');
+
+      // Another business in the same Scope: Square is not theirs at all.
+      profile.squareSupported = true;
+      status = { ok: true, thisBusiness: false };
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-square') && doc.getElementById('business-square').hidden, 'the Square account belongs to another business: the part is hidden');
+      doc.getElementById('business-panel').remove();
+
+      profile.squareSupported = true;
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.openBusinessDetails();
+        await wait(50);
+        assert(!doc.getElementById('business-square'), 'a technician has no Square part in Settings');
+      });
+      const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+      assert(/if \(org\.squareSupported && 'squareOn' in changes\) \{\s*row\.square_on = changes\.squareOn === true;/.test(org),
+        'the column is only written to a database that has it, or the whole save would fail');
+      assert(org.includes("squareSupported: Object.prototype.hasOwnProperty.call(orgRow, 'square_on')"), 'and whether it has it is read from the row');
+      const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+      assert(app.includes('if (window.SquareCopy && isAdminUser() && !isSubUser() && !window.IS_DEMO) {'), 'the owner only, never in the demo');
+    } finally {
+      win.SquareCopy.setInvoker(null);
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('Square (v209): with the switch off nothing goes to Square; on, an invoice goes once it is issued, waits for signal, and comes back marked', async () => {
+    const win = frame.contentWindow;
+    const SC = win.SquareCopy;
+    await withSquareApp(win, { on: false, answer: squareCopied }, async (st) => {
+      assert(!SC.on(), 'off');
+      const said = await catchToasts(win, async () => {
+        const inv = await squareInvoice(win, 'Square Off Job');
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(inv.id)), status: 'sent' });
+        await wait(250);
+        assertEqual((await SC.copyNow(inv.id, { issuing: true })).off, true, 'asked straight out: off');
+        assertEqual(JSON.stringify(await win.Invoicing.emailExtras(await win.DB.getInvoice(inv.id), 500)), '{}', 'the email asks for no button');
+      });
+      assertEqual(st.asked.length, 0, 'with the switch off nothing at all goes to Square');
+      assertEqual(said.filter((m) => /Square/.test(m)).length, 0, 'and nothing is said about it');
+
+      st.on = true;
+      const inv = await squareInvoice(win, 'Square On Job');
+      await wait(200);
+      assertEqual(st.asked.length, 0, 'a draft never goes');
+      let sent = null;
+      await catchToasts(win, async (heard) => {
+        sent = await win.DB.saveInvoice({ ...(await win.DB.getInvoice(inv.id)), status: 'sent' });
+        await waitFor(() => st.asked.length === 1, 'sent: copied to Square by itself');
+        await waitFor(() => heard.some((m) => m.startsWith('Added to Square')), 'and it says so');
+      });
+      assertEqual(JSON.stringify(st.asked[0]), JSON.stringify({ action: 'push', invoiceId: inv.id, issuing: false }), 'by invoice id only: the server reads the invoice itself');
+      assert(st.pushes.includes(inv.id), 'synced up first, so the server copies what the phone has');
+      const stored = await win.DB.getInvoice(inv.id);
+      assertEqual(`${stored.squareInvoiceId} ${stored.squareStatus}`, `SQ-${inv.id} UNPAID`, 'Square\'s answer is kept on the invoice');
+      assertEqual(stored.updatedAt, sent.updatedAt, 'without counting as an edit (no new stamp, nothing pushed again)');
+      await win.DB.saveInvoice({ ...stored });
+      await wait(250);
+      assertEqual(st.asked.length, 1, 'saved again with nothing changed: not copied again');
+
+      st.push = 'offline';
+      const inv2 = await squareInvoice(win, 'Square Queue Job');
+      await catchToasts(win, async (heard) => {
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(inv2.id)), status: 'sent' });
+        await waitFor(() => SC.queued(inv2.id), 'no signal: it waits');
+        await waitFor(() => heard.includes('Goes to Square when you have signal.'), 'and says so plainly');
+      });
+      assertEqual(st.asked.filter((a) => a.invoiceId === inv2.id).length, 0, 'the server is not asked yet');
+      assertEqual(SC.describe(await win.DB.getInvoice(inv2.id), { on: true, queued: SC.queued(inv2.id) }).text, 'Square: waiting for signal.', 'the screen says it is waiting');
+      st.push = 'stored';
+      await catchToasts(win, () => SC.processQueue());
+      assertEqual(SC.queued(inv2.id), null, 'signal back: sent, and off the waiting list');
+      assertEqual((await win.DB.getInvoice(inv2.id)).squareInvoiceId, `SQ-${inv2.id}`, 'and copied');
+
+      st.answer = () => ({ data: { error: 'Could not reach Square. Try again shortly.', code: 'square', retry: true } });
+      const inv4 = await squareInvoice(win, 'Square Busy Job');
+      await catchToasts(win, async () => {
+        const r = await SC.copyNow(inv4.id, { issuing: true });
+        assert(r.queued, 'Square not answering: kept to try again');
+      });
+      assert(SC.queued(inv4.id), 'on the waiting list');
+      // v209 review: with signal, "waiting for signal" was not true.
+      assertEqual(SC.queued(inv4.id).why, 'retry', 'kept as Square not answering, not as no signal');
+      assertEqual(SC.describe(await win.DB.getInvoice(inv4.id), { on: true, queued: SC.queued(inv4.id) }).text, 'Square: trying again shortly.', 'and the screen says so');
+      win.localStorage.removeItem(SC.QUEUE_KEY);
+
+      const why = 'This client needs an email or mobile for Square.';
+      st.answer = () => ({ data: { error: why, code: 'needs-contact', square: { squareError: why } } });
+      const inv3 = await squareInvoice(win, 'Square Refused Job', { clientEmail: '' });
+      await catchToasts(win, async (heard) => {
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(inv3.id)), status: 'sent' });
+        await waitFor(() => heard.includes(`Square: ${why}`), 'refused: said plainly');
+      });
+      const s3 = await win.DB.getInvoice(inv3.id);
+      assertEqual(s3.squareError, why, 'the reason is kept on the invoice');
+      assertEqual(SC.queued(inv3.id), null, 'and it is not tried for ever');
+      const shown = SC.describe(s3, { on: true });
+      assertEqual(`${shown.text}|${shown.copy}`, `Not in Square: ${why}|Try again`, 'the screen says why, and offers to try again');
+
+      st.answer = squareCopied;
+      const extras = await win.Invoicing.emailExtras(await win.DB.getInvoice(inv.id), 3000);
+      assertEqual(JSON.stringify(extras), JSON.stringify({ invoiceId: inv.id }), 'the email names the invoice for the button; never a link');
+      st.answer = () => ({ data: { ok: true, payable: true, url: 'https://evil.example.test/pay' } });
+      const link = await SC.refreshLink(inv.id);
+      assertEqual(link.url, `https://squareupsandbox.com/pay-invoice/SQ-${inv.id}`, 'a link that is not Square\'s is never used: the one held is');
+    });
+  });
+
+  test('Square (v209): marked paid by cash here cancels the live Square copy; changed after copying, it is copied again', async () => {
+    const win = frame.contentWindow;
+    const SC = win.SquareCopy;
+    await withSquareApp(win, { on: true }, async (st) => {
+      st.answer = (body) => (body.action === 'cancel'
+        ? { data: { ok: true, cancelled: true, square: { squareStatus: 'CANCELED', squarePublicUrl: null } } }
+        : squareCopied(body));
+      const liveCopy = async (name) => {
+        const d = await squareInvoice(win, name);
+        await win.DB.putInvoiceRaw({ ...d, status: 'sent', squareInvoiceId: `SQ-${d.id}`, squareStatus: 'UNPAID', squareVersion: 1, squarePublicUrl: `https://squareupsandbox.com/pay-invoice/SQ-${d.id}`, squareNumber: d.number });
+        return d;
+      };
+      const cash = await liveCopy('Square Cash Job');
+      st.on = false;
+      await catchToasts(win, async (heard) => {
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(cash.id)), paidAt: Date.now(), paidMethod: 'Cash' });
+        await waitFor(() => st.asked.length === 1, 'marked paid by cash: the Square copy is cancelled, even with the switch since turned off');
+        await waitFor(() => heard.includes('The Square copy is cancelled, so it cannot be paid twice.'), 'and it says so');
+      });
+      assertEqual(JSON.stringify(st.asked[0]), JSON.stringify({ action: 'cancel', invoiceId: cash.id }), 'by invoice id');
+      const after = await win.DB.getInvoice(cash.id);
+      assertEqual(`${after.squareStatus} ${after.paidMethod}`, 'CANCELED Cash', 'cancelled in Square, paid by cash here');
+      assertEqual(SC.describe(after, { on: true }).text, 'In Square: cancelled, as it was paid here', 'the screen says so');
+
+      const card = await liveCopy('Square Card Job');
+      const n = st.asked.length;
+      await win.DB.saveInvoice({ ...(await win.DB.getInvoice(card.id)), paidAt: Date.now(), paidMethod: 'Card (Square)' });
+      await wait(250);
+      assertEqual(st.asked.length, n, 'paid through Square: nothing to cancel');
+
+      st.on = true;
+      const edit = await liveCopy('Square Edit Job');
+      const m = st.asked.length;
+      await win.DB.saveInvoice({ ...(await win.DB.getInvoice(edit.id)), lineItems: sqLine(35000).map((l) => ({ ...l, id: win.DB.uid() })) });
+      await waitFor(() => st.asked.length === m + 1, 'changed after copying: copied again');
+      assertEqual(st.asked[m].action, 'push', 'a push (the server cancels the old copy and numbers the new one "-2")');
+      await win.DB.saveInvoice({ ...(await win.DB.getInvoice(edit.id)), reference: 'A note for the office' });
+      await wait(250);
+      assertEqual(st.asked.length, m + 1, 'a change Square does not show is not copied again');
+    });
+  });
+
+  test('Square (v209): the invoice screen shows where the copy is up to, and "Add to Square" sends a draft once', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await withSquareApp(win, { on: true, answer: squareCopied }, async (st) => {
+      const inv = await squareInvoice(win, 'Square Screen Job');
+      try {
+        await win.InvoiceUI.openById(inv.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+        await waitFor(() => doc.getElementById('invoice-square-row'), 'with a Square line');
+        const text = () => doc.getElementById('invoice-square-text').textContent;
+        const shown = (id) => !doc.getElementById(id).classList.contains('hidden');
+        assertEqual(text(), 'Goes to Square once it is sent.', 'a draft: says when it goes');
+        assert(shown('invoice-square-copy-btn') && doc.getElementById('invoice-square-copy-btn').textContent === 'Add to Square', 'and offers to send it now');
+        assert(!shown('invoice-square-link-btn'), 'no link yet');
+        await catchToasts(win, async (heard) => {
+          const answer = expectQuestion(win, doc, 'Add to Square', true);
+          doc.getElementById('invoice-square-copy-btn').click();
+          await answer();
+          await waitFor(() => heard.some((m) => m.startsWith('Added to Square')), 'added, and it says so');
+        });
+        assertEqual(st.asked.filter((a) => a.action === 'push').length, 1, 'asked once, not once for the save and again for the button');
+        assertEqual(st.asked[0].issuing, true, 'as being sent now');
+        assertEqual((await win.DB.getInvoice(inv.id)).status, 'sent', 'it counts as sent from now on');
+        await waitFor(() => text() === 'In Square: waiting for payment', `the line follows (${text()})`);
+        assert(shown('invoice-square-link-btn'), 'with the link button');
+        assertEqual(doc.getElementById('invoice-square-link-btn').textContent, 'Copy pay-online link', 'named plainly');
+        assert(!shown('invoice-square-copy-btn'), 'and no copy button while it is live');
+
+        const stored = await win.DB.getInvoice(inv.id);
+        await win.DB.putInvoiceRaw({ ...stored, squareStatus: 'PAID', squarePublicUrl: null, paidAt: Date.now(), paidMethod: 'Card (Square)' });
+        doc.dispatchEvent(new win.CustomEvent('scope-square-changed', { detail: { id: inv.id } }));
+        await waitFor(() => /Paid by card through Square/.test(doc.getElementById('invoice-paid-text').textContent), 'paid by card through Square');
+        assert(doc.getElementById('invoice-paid-btn').classList.contains('hidden'), 'no "Undo: not paid": any refund is made in Square');
+        assertEqual(doc.getElementById('invoice-locked-note').textContent, 'Paid through Square, so it is locked. Any refund is made in Square.', 'locked, and says why');
+        assert(doc.getElementById('invoice-square-row').classList.contains('hidden'), 'and the Square line steps aside: the Paid line says it once');
+      } finally { await atJobList(win, doc); }
+    });
+  });
+
+  test('Square (v209): paid through Square stays paid: an older copy on a phone, or one synced down, never undoes it', async () => {
+    const win = frame.contentWindow;
+    const SI = win.SyncInvoices;
+    assertEqual(SI.SQUARE_FIELDS.join(), win.SquareCopy.FIELDS.join(), 'the phone and sync agree on the server\'s fields');
+    assertEqual(JSON.stringify(SI.squareFieldsFromRow({ id: 'x', client_name: 'A' })), '{}', 'a database without migration 058: no Square fields at all');
+    const row = { id: 'x', square_invoice_id: 'SQ1', square_order_id: 'O1', square_customer_id: 'C1', square_version: 3, square_status: 'PAID', square_public_url: null, square_number: 'INV-1', square_synced_at: 5, square_error: null, square_fingerprint: 'fp1' };
+    const f = SI.squareFieldsFromRow(row);
+    assertEqual(`${Object.keys(f).length} ${f.squareInvoiceId} ${f.squareVersion} ${f.squareStatus} ${f.squareFingerprint}`, '10 SQ1 3 PAID fp1', 'with it, all ten come down (the fingerprint too, v209 review)');
+
+    const local = { id: 'x', updatedAt: 200, clientName: 'Edited on phone', paidAt: null, paidMethod: '', squareStatus: 'UNPAID', squareInvoiceId: 'SQ1' };
+    const remote = { id: 'x', updatedAt: 100, clientName: 'Old', paidAt: 150, paidMethod: 'Card (Square)', ...f };
+    const adopted = SI.adoptServerInvoiceFields(local, remote);
+    assertEqual(`${adopted.paidAt} ${adopted.paidMethod} ${adopted.squareStatus}`, '150 Card (Square) PAID', 'paid through Square comes down even onto a newer phone copy');
+    assertEqual(adopted.clientName, 'Edited on phone', 'what was typed on the phone is kept');
+    assert(adopted !== local && local.paidAt === null, 'a new record; the old one untouched');
+    assert(SI.adoptServerInvoiceFields(adopted, remote) === adopted, 'nothing new: the same record, nothing written');
+    const a2 = SI.adoptServerInvoiceFields({ ...local, paidAt: 300, paidMethod: 'Cash' }, { ...remote, squareStatus: 'CANCELED', paidAt: null, paidMethod: null });
+    assertEqual(`${a2.paidAt} ${a2.paidMethod} ${a2.squareStatus}`, '300 Cash CANCELED', 'paid by cash on the phone stays; the copy\'s state is the server\'s');
+    assert(SI.adoptServerInvoiceFields(local, { id: 'x', clientName: 'no Square columns' }) === local, 'no Square columns: nothing taken');
+
+    // Sync: a phone that never agreed a version with the cloud, holding a newer copy.
+    const written = [];
+    const pushed = [];
+    win.SyncReconcile.reset();
+    await win.SyncReconcile.reconcileTable({
+      table: 'invoices', remoteRows: [{ id: 'sq-never-agreed', updated_at: 2000 }],
+      localRows: [{ id: 'sq-never-agreed', updatedAt: 3000, clientName: 'Typed on the phone', paidAt: null, paidMethod: '', squareInvoiceId: 'SQ7', squareStatus: 'UNPAID' }],
+      remoteId: (r) => r.id, localId: (l) => l.id,
+      toLocal: () => ({ id: 'sq-never-agreed', updatedAt: 2000, clientName: 'Old', paidAt: 1500, paidMethod: 'Card (Square)', squareInvoiceId: 'SQ7', squareStatus: 'PAID', squarePublicUrl: null }),
+      putRaw: async (rec) => { written.push(rec); }, push: async (rec) => { pushed.push(rec); },
+      label: (i) => i.clientName, adopt: SI.adoptServerInvoiceFields,
+    });
+    const last = pushed[pushed.length - 1] || written[written.length - 1];
+    assert(last, 'something was kept');
+    assertEqual(`${last.paidAt} ${last.paidMethod} ${last.squareStatus}`, '1500 Card (Square) PAID', 'the newer phone copy does not send "unpaid" back over Square\'s payment');
+    assertEqual(last.clientName, 'Typed on the phone', 'and its own edit is kept');
+    assert(written.some((w) => w.squareStatus === 'PAID'), 'written on this phone first');
+
+    // db.js: an older screen's copy saved over a Square-paid invoice.
+    const job = await win.DB.addJob({ name: 'Square Paid Keep Job', address: '1 Keep St' });
+    const draft = win.Invoicing.buildDraftInvoice(await win.DB.getJob(job.id), null, await win.DB.getAllInvoices());
+    const base = await win.DB.saveInvoice({ ...draft, status: 'sent', lineItems: sqLine(30000) });
+    await win.DB.putInvoiceRaw({ ...base, squareInvoiceId: 'SQ-KEEP', squareStatus: 'PAID', squareNumber: base.number, paidAt: 777, paidMethod: 'Card (Square)' });
+    const saved = await win.DB.saveInvoice({ ...base, clientName: 'Typed on an old screen' });
+    assertEqual(`${saved.squareInvoiceId} ${saved.paidAt} ${saved.paidMethod}`, 'SQ-KEEP 777 Card (Square)', 'the Square copy and the payment are kept');
+    assertEqual(saved.clientName, 'Typed on an old screen', 'and the edit itself');
+    assertEqual((await win.DB.getInvoice(base.id)).paidAt, 777, 'as stored');
+
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const from = sync.indexOf('function localInvoiceToRemote');
+    const toRemote = sync.slice(from, sync.indexOf('\n  }\n', from));
+    assert(toRemote.length > 100 && !/square_/.test(toRemote), 'the phone never sends the Square columns up');
+    assert(sync.includes('adopt: adoptServerInvoiceFields'), 'and the invoice sync takes the server\'s fields as it reconciles');
+  });
+
+  test('Square (v209): the invoice email gets a "Pay online" button from the invoice row, never from a link the phone sends', async () => {
+    const S = await SQ();
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes("import { payButtonHtml, refreshLink, safePayUrl, squareApi } from '../_shared/square-invoice.js';"), 'the shared rules');
+    assert(fn.includes("const payHtml = isInvoice ? await payOnlineHtml(supabaseClient, admin, body.extras, biz.colour) : '';"), 'invoices only, read with the caller\'s own login');
+    assert(/userClient\.from\('invoices'\)\s*\.select\('[^']*square_public_url[^']*'\)\s*\.eq\('id', id\)/.test(fn), 'the link comes from the invoice row, found by its id');
+    // v209 final check: refreshLink can find the copy PAID and record it; with
+    // these columns missing, eventChange marked a "different amount" copy paid
+    // in full and cleared its warning whenever the invoice was emailed again.
+    const emailSelect = (/userClient\.from\('invoices'\)\s*\.select\('([^']*)'\)/.exec(fn) || [])[1] || '';
+    for (const col of ['paid_method', 'line_items', 'gst_registered', 'square_error']) assert(emailSelect.split(/,\s*/).includes(col), `the email reads ${col} for Square's paid rules`);
+    {
+      const lines = [{ description: 'Inspection', quantity: 1, unitAmountCents: 45000 }];
+      const paidEv = { data: { object: { invoice: { id: 'SQ-E', status: 'PAID', version: 3, payment_requests: [{ computed_amount_money: { amount: 33000, currency: 'AUD' } }] } } } };
+      const flagged = S.eventChange(paidEv, { square_invoice_id: 'SQ-E', square_status: 'PAID', square_version: 2, paid_at: null, status: 'sent', line_items: lines, gst_registered: true, square_error: 'Square took $330.00, but the invoice now says $495.00.' }, Date.now());
+      assertEqual(flagged.action, 'ignore', 'a copy already flagged as a different amount is left flagged, not marked paid');
+      const fresh = S.eventChange(paidEv, { square_invoice_id: 'SQ-E', square_status: 'UNPAID', square_version: 2, paid_at: null, status: 'sent', line_items: lines, gst_registered: true }, Date.now());
+      assert(fresh.reason === 'amount differs' && !('paid_at' in fresh.patch), 'and one found paid at a different amount is flagged, not marked paid');
+    }
+    assert(!/payOnlineUrl|extras\)\.url|extras\.url/.test(fn), 'never a link sent by the phone');
+    assertEqual(fn.split('${payHtml}').length - 1, 1, 'the button goes in one place');
+    assert(fn.indexOf('${payHtml}') > fn.indexOf('Please find attached your ${invoiceWord.toLowerCase()}'), 'in the invoice email\'s words, not the report\'s');
+
+    const html = S.payButtonHtml('https://squareupsandbox.com/pay-invoice/abc?x=1&y="2"', { colour: '#123456', ink: '#ffffff' });
+    assert(html.includes('href="https://squareupsandbox.com/pay-invoice/abc?x=1&amp;y=%222%22"'), `the link, made safe for the page: ${html}`);
+    assert(html.includes('>Pay online</a>') && html.includes('background:#123456'), 'a "Pay online" button in the business\'s colour');
+    assertEqual(S.payButtonHtml('https://evil.example.test/pay', {}), '', 'not Square\'s: no button');
+    assertEqual(S.payButtonHtml('javascript:alert(1)', {}), '', 'never a script');
+    assert(S.payButtonHtml('https://squareup.com/pay-invoice/a', { colour: 'red;}<script>', ink: 'x' }).includes('background:#0a6b37'), 'a colour that is not one falls back to Scope\'s green');
+
+    const fake = fakeSquare();
+    const store = sqStore(sqRow());
+    await sqPush(S, fake, store);
+    fake.state.invoices[store.row.square_invoice_id].public_url = 'https://squareupsandbox.com/pay-invoice/fresh';
+    const r = await S.refreshLink({ env: { token: SQ_TOKEN }, invoice: { ...store.row }, square: sqApi(S, fake), store: store.api, nowMs: Date.now() });
+    assertEqual(`${r.body.payable} ${r.body.url}`, 'true https://squareupsandbox.com/pay-invoice/fresh', 'a fresh link from Square before the email goes');
+    assertEqual(store.row.square_public_url, 'https://squareupsandbox.com/pay-invoice/fresh', 'and kept');
+    fake.state.invoices[store.row.square_invoice_id].status = 'PAID';
+    const paid = await S.refreshLink({ env: { token: SQ_TOKEN }, invoice: { ...store.row }, square: sqApi(S, fake), store: store.api, nowMs: Date.now() });
+    assertEqual(paid.body.payable, false, 'paid already: no button');
+    assertEqual(store.row.paid_method, 'Card (Square)', 'and the invoice is marked paid on the way');
+  });
+
+  test('Migration 058 (v209): the Square columns, tables and triggers carry their safety lines; the webhook takes no login; square.js is loaded and offline', async () => {
+    const sql = await (await fetch('../supabase-migration-058-square.sql', { cache: 'reload' })).text();
+    assert(sql.includes('alter table public.organisations add column if not exists square_on boolean not null default false;'), 'the switch, off for every business until the owner turns it on');
+    for (const col of ['square_invoice_id', 'square_order_id', 'square_customer_id', 'square_version', 'square_status', 'square_public_url', 'square_number', 'square_fingerprint', 'square_copy', 'square_synced_at', 'square_error']) {
+      assert(new RegExp(`alter table public\\.invoices add column if not exists ${col}\\b`).test(sql), `invoices.${col}, added safely`);
+    }
+    assert(/create unique index if not exists invoices_square_invoice_id_unique/.test(sql), 'one Square invoice, one Scope invoice');
+    for (const t of ['square_webhook_events', 'square_customers', 'square_cancel_queue']) {
+      assert(sql.includes(`create table if not exists public.${t}`), `${t}: safe to run twice`);
+      assert(sql.includes(`alter table public.${t} enable row level security;`), `${t}: row-level security`);
+      assert(sql.includes(`revoke all on public.${t} from public, anon, authenticated;`), `${t}: nobody signed in reads or writes it`);
+      assert(new RegExp(`grant [a-z, ]+ on public\\.${t} to service_role;`).test(sql), `${t}: granted to the server explicitly (a missing grant was a past outage)`);
+    }
+    const fnBody = (name) => {
+      const at = sql.indexOf(`create or replace function public.${name}()`);
+      assert(at >= 0, `${name} is defined`);
+      const end = sql.indexOf('$fn$;', at);
+      assert(end > at, `${name} has its body`);
+      return sql.slice(at, end + 5);
+    };
+    const guard = fnBody('invoices_guard_square');
+    assert(!/security definer/.test(guard), 'the guard runs as whoever is writing');
+    assert(guard.includes('set search_path = public, pg_temp'), 'and pins its search path');
+    assert(guard.includes("if current_user not in ('authenticated', 'anon') and caller not in ('authenticated', 'anon') then"), 'it holds back the app\'s logins only, not the server');
+    // v209 review: inside a definer function current_user is the owner, so the
+    // login is read from the request too.
+    assert(guard.includes("claims::jsonb ->> 'role'") && guard.includes("current_setting('request.jwt.claim.role', true)"), 'the app\'s login is known by its request, even inside a function that runs as its owner');
+    const sticky = guard.indexOf("not in ('PAID', 'REFUNDED', 'PARTIALLY_REFUNDED')");
+    assert(sticky > 0 && sticky < guard.indexOf('if current_user not in'), 'Square\'s PAID is final for the server too: only a refund moves it on');
+    const backstop = fnBody('invoices_queue_square_cancel_paid');
+    assert(/security definer/.test(backstop) && backstop.includes('set search_path = public, pg_temp'), 'paid by hand: the cancel list runs as its owner, search path pinned');
+    assert(backstop.includes("'Card (Square)'"), 'not for a payment Square took itself');
+    assert(/old\.paid_at is null and new\.paid_at is not null/.test(backstop), 'only as it becomes paid');
+    assert(sql.includes('revoke all on function public.invoices_queue_square_cancel_paid() from public, anon, authenticated;'), 'nobody calls it directly');
+    assert(sql.includes('drop trigger if exists invoices_queue_square_cancel_paid on public.invoices;'), 'safe to run twice');
+    assert(/upper\(coalesce\(old\.square_status, ''\)\) = 'PAID' and old\.paid_at is not null/.test(guard), 'paid through Square stays paid');
+    const queue = fnBody('invoices_queue_square_cancel');
+    assert(/security definer/.test(queue) && queue.includes('set search_path = public, pg_temp'), 'the cancel list runs as its owner, search path pinned');
+    assert(sql.includes('revoke all on function public.invoices_guard_square() from public, anon, authenticated;'), 'nobody calls the guard directly');
+    assert(sql.includes('revoke all on function public.invoices_queue_square_cancel() from public, anon, authenticated;'), 'nor the cancel list');
+    assert(/grant update \(square_invoice_id,[\s\S]*?\)\s*on public\.invoices to service_role;/.test(sql), 'the server may write the columns it needs, and only those');
+    assert(sql.includes('drop trigger if exists invoices_guard_square on public.invoices;') && sql.includes('drop trigger if exists invoices_queue_square_cancel on public.invoices;'), 'triggers safe to run twice');
+
+    const toml = await (await fetch('../supabase/config.toml', { cache: 'reload' })).text();
+    assert(/\[functions\.square-webhook\]\s+verify_jwt = false/.test(toml), 'Square has no login to give: its signature is the check instead');
+    assert(!/\[functions\.square-invoice\]/.test(toml), 'the function the app calls keeps its login check');
+
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const at = html.indexOf('<script src="square.js"></script>');
+    assert(at > html.indexOf('<script src="invoice-ui.js"></script>') && at < html.indexOf('<script src="app.js"></script>'), 'square.js loads after the invoice screen and before app.js');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./square.js',"), 'and is in the offline copy');
+
+    const hook = await (await fetch('../supabase/functions/square-webhook/index.ts', { cache: 'reload' })).text();
+    assert(hook.includes("await readBodyCapped(req.body, MAX_BODY, req.headers.get('content-length'))") && !/req\.json\(|req\.text\(|JSON\.parse\(/.test(hook), 'the webhook takes the raw bytes, no more than MAX_BODY of them; the shared rules check the signature before anything reads it');
+    assert(hook.includes(".eq('org_id', SQUARE_ORG_ID)"), 'and only ever touches the business the Square account belongs to');
+    assert(hook.includes("req.headers.get('x-square-hmacsha256-signature')"), 'from Square\'s signature header');
+    assert(!/console\.[a-z]+\([^)]*\b(raw|signature|body|req)\b/.test(hook), 'and logs nothing from the request');
+    const fn = await (await fetch('../supabase/functions/square-invoice/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes("from '../_shared/square-invoice.js'") && fn.includes("from '../_shared/access.js'"), 'its two shared files');
+    assert(fn.includes("if (!mayUse(access, 'business')) return json({ error: ACCESS_REFUSAL.business }, 403);"), 'a subcontractor is refused');
+    assert(fn.includes("await userClient.from('invoices').select('*').eq('id', invoiceId).maybeSingle();"), 'the invoice is read with the caller\'s own login');
+    assert(!/json\([^)]*ENV\.token/.test(fn) && !/console\.[a-z]+\([^)]*token/i.test(fn), 'the token is never answered or logged');
+  });
+
+  // ---------- v209 review fixes: Square, numbers, Xero, sync ----------
+
+  // fakeSquare, but Square's idempotency honoured: the same request with the
+  // same key gets the first answer back, as Square does. fails: { 'POST /invoices': [503] }
+  // answers the next such requests with those statuses instead.
+  function idemSquare(opts) {
+    const fake = fakeSquare(opts);
+    const inner = fake.fetchFn;
+    const seen = new Map();
+    const fails = { ...((opts && opts.fails) || {}) };
+    fake.fails = fails;
+    fake.fetchFn = async (url, init) => {
+      const path = new URL(url).pathname.replace(/^\/v2/, '').replace(/\?.*$/, '');
+      const what = `${init.method} ${path}`;
+      const body = init.body ? JSON.parse(init.body) : {};
+      if (fails[what] && fails[what].length) {
+        const status = fails[what].shift();
+        fake.state.calls.push(`${what} (answered ${status})`);
+        return { ok: false, status, json: async () => ({ errors: [{ code: status >= 500 ? 'SERVICE_UNAVAILABLE' : 'BAD_REQUEST', detail: 'stand-in refusal' }] }) };
+      }
+      const ik = body && body.idempotency_key;
+      if (ik && seen.has(`${what}|${ik}`)) {
+        fake.state.calls.push(`${what} (same key)`);
+        const data = JSON.parse(JSON.stringify(seen.get(`${what}|${ik}`)));
+        return { ok: true, status: 200, json: async () => data };
+      }
+      const res = await inner(url, init);
+      if (ik && res.ok) {
+        const data = await res.json();
+        seen.set(`${what}|${ik}`, JSON.parse(JSON.stringify(data)));
+        return { ok: true, status: res.status, json: async () => data };
+      }
+      return res;
+    };
+    return fake;
+  }
+
+  test('Square (v209 review): a try Square did not answer carries on with the same order; a refusal cancels its order and the next try starts afresh', async () => {
+    const S = await SQ();
+    // Square busy when the invoice is made: nothing is cancelled, and the next
+    // try sends the same keys and finishes with the same order.
+    const fake = idemSquare({ fails: { 'POST /invoices': [503] } });
+    const store = sqStore(sqRow({ id: 'inv-sq-retry' }));
+    const r1 = await sqPush(S, fake, store);
+    assert(r1.body.retry && !r1.body.copied, 'Square busy: tried again later');
+    assert(!fake.state.calls.some((c) => c.startsWith('PUT /orders/')), 'and the order it made is not cancelled');
+    assert(!store.row.square_error, 'nothing written on the invoice as its fault');
+    const r2 = await sqPush(S, fake, store);
+    assert(r2.body.copied, 'the next try copies it');
+    assertEqual(Object.keys(fake.state.orders).length, 1, 'with the one order: no second order made');
+    assert(fake.state.calls.includes('POST /orders (same key)'), 'Square handed back the same order for the same key');
+    const ord = fake.state.orders[store.row.square_order_id];
+    assertEqual(ord && ord.state, 'OPEN', 'and that order is the one the invoice is on, still open');
+    assertEqual(Object.keys(fake.state.invoices).length, 1, 'one Square invoice');
+
+    // Square refuses the invoice outright: its order is cancelled, written
+    // down, and the next try makes a fresh order rather than being handed the
+    // cancelled one again.
+    const fake2 = idemSquare({ fails: { 'POST /invoices': [400] } });
+    const store2 = sqStore(sqRow({ id: 'inv-sq-refuse' }));
+    const r3 = await sqPush(S, fake2, store2);
+    assertEqual(r3.status, 409, 'refused: not tried again by itself');
+    const first = store2.row.square_order_id;
+    assert(first && fake2.state.orders[first].state === 'CANCELED', 'its order is cancelled and written down');
+    assert(store2.row.square_error, 'and why is kept on the invoice');
+    const r4 = await sqPush(S, fake2, store2);
+    assert(r4.body.copied, 'tried again: copied');
+    assertEqual(Object.keys(fake2.state.orders).length, 2, 'on a fresh order');
+    assert(store2.row.square_order_id !== first && fake2.state.orders[store2.row.square_order_id].state === 'OPEN', 'not the cancelled one');
+
+    // The due date sent is part of the invoice key: a try on another day
+    // sends another date, so it is not handed the first day's answer.
+    const d1 = S.dueDateFor('2020-01-01', '2026-12-03');
+    const d2 = S.dueDateFor('2020-01-01', '2026-12-04');
+    assert(d1 !== d2, 'a due date in the past is sent as today, which moves');
+    const k1 = await S.idempotencyKey('invoice', 'i', 1, 'fp', 'o', 'c', d1);
+    const k2 = await S.idempotencyKey('invoice', 'i', 1, 'fp', 'o', 'c', d2);
+    assert(k1 !== k2, 'so the key moves with it');
+  });
+
+  test('Square (v209 review): a replaced copy is written down as cancelled at once, and a draft copy takes its order with it', async () => {
+    const S = await SQ();
+    // A live copy, then the invoice changes, and Square fails just after the
+    // old copy is cancelled.
+    const fake = idemSquare();
+    const store = sqStore(sqRow({ id: 'inv-sq-early' }));
+    await sqPush(S, fake, store);
+    const oldId = store.row.square_invoice_id;
+    store.row.line_items = sqLine(45000);
+    fake.fails['POST /orders/calculate'] = [503];
+    const r = await sqPush(S, fake, store);
+    assert(r.body.retry, 'Square failed part way: tried again later');
+    assertEqual(fake.state.invoices[oldId].status, 'CANCELED', 'the old copy was cancelled in Square');
+    assertEqual(`${store.row.square_status} ${store.row.square_public_url}`, 'CANCELED null', 'and Scope says so straight away, not "waiting for payment" with a dead link');
+
+    // A copy made but never sent out (a draft in Square): replaced, it is
+    // deleted and its order cancelled too, or the order is left open for ever.
+    const fake2 = idemSquare({ publishFails: true });
+    const store2 = sqStore(sqRow({ id: 'inv-sq-draftorder' }));
+    await sqPush(S, fake2, store2);
+    assertEqual(store2.row.square_status, 'DRAFT', 'made, not sent out');
+    const draftOrder = store2.row.square_order_id;
+    fake2.opts.publishFails = false;
+    store2.row.line_items = sqLine(41000);
+    const r2 = await sqPush(S, fake2, store2);
+    assert(r2.body.copied, 'changed: a fresh copy');
+    assertEqual(fake2.state.orders[draftOrder].state, 'CANCELED', 'and the draft copy\'s order is cancelled with it');
+    const c = await S.cancelCopy({ env: { token: SQ_TOKEN }, invoice: { ...store2.row }, square: sqApi(S, fake2), store: store2.api, nowMs: Date.now() });
+    assert(c.body.cancelled, 'and the copy can still be cancelled after');
+  });
+
+  test('Square (v209 review): a remembered Square customer that has gone is not used again, and each business makes its own', async () => {
+    const S = await SQ();
+    const fake = fakeSquare();
+    const store = sqStore(sqRow({ id: 'inv-sq-deadcust' }), { 'e:sam@example.com': 'CUST-GONE' });
+    const r = await sqPush(S, fake, store);
+    assert(r.body.copied, 'copied');
+    assert(fake.state.calls.includes('GET /customers/CUST-GONE'), 'the remembered customer is looked up');
+    assert(store.row.square_customer_id && store.row.square_customer_id !== 'CUST-GONE', 'gone from Square: a live customer is used instead');
+    assertEqual(store.customers['e:sam@example.com'], store.row.square_customer_id, 'and remembered in its place');
+    const made = fake.state.bodies[fake.state.calls.indexOf('POST /customers')];
+    assertEqual(made.idempotency_key, await S.idempotencyKey('customer', 'org-1', 'e:sam@example.com', 'CUST-GONE'),
+      'its key names the business and the dead customer, so Square does not hand the dead one back');
+    const other = await S.idempotencyKey('customer', 'org-2', 'e:sam@example.com', '');
+    assert(other !== await S.idempotencyKey('customer', 'org-1', 'e:sam@example.com', ''), 'another business with the same client makes its own customer');
+  });
+
+  test('Square (v209 review): Square taking a different amount, or taking it as well as cash, is said and never hidden', async () => {
+    const S = await SQ();
+    const now = Date.parse('2026-12-03T02:00:00Z');
+    const row = (over) => ({ ...sqHookRow(), line_items: sqLine(30000), gst_registered: true, ...(over || {}) });
+    const asked = (cents) => ({ payment_requests: [{ request_type: 'BALANCE', computed_amount_money: { amount: cents, currency: 'AUD' } }] });
+    let c = S.eventChange(sqEvent('a1', 'PAID', 3, asked(33000)), row(), now);
+    assertEqual(`${c.reason} ${c.patch.paid_method}`, 'paid Card (Square)', 'the amount asked is the invoice\'s ($330 incl GST): marked paid');
+    c = S.eventChange(sqEvent('a2', 'PAID', 3, asked(22000)), row(), now);
+    assertEqual(c.reason, 'amount differs', 'Square asked $220 but the invoice now says $330');
+    assert(!('paid_at' in c.patch), 'not marked paid');
+    assertEqual(c.patch.square_error, 'Square took $220.00, but the invoice now says $330.00. Check it, then mark it paid here.', 'and both amounts are said');
+    assertEqual(c.patch.square_status, 'PAID', 'Square\'s side is recorded');
+    assertEqual(S.eventChange(sqEvent('a3', 'PAID', 4, asked(22000)), row({ square_status: 'PAID', square_error: c.patch.square_error }), now).action, 'ignore', 'told again: already recorded');
+    c = S.eventChange(sqEvent('a4', 'PAID', 3, asked(33000)), row({ paid_at: now - 1000, paid_method: 'Cash' }), now);
+    assertEqual(c.reason, 'paid twice', 'already marked paid by cash here, and Square took the money too');
+    assert(!('paid_at' in c.patch) && !('paid_method' in c.patch), 'the cash payment is left as it is');
+    assertEqual(c.patch.square_error, S.WORDS.alsoPaidHere, 'and the possible double payment is said');
+    c = S.eventChange(sqEvent('a5', 'PAID', 3, asked(33000)), row({ paid_at: now - 1000, paid_method: 'Card (Square)' }), now);
+    assert(!c.patch || !c.patch.square_error, 'paid through Square already: no warning');
+    assertEqual(S.requestedCents({}), null, 'Square said no amount: none assumed');
+
+    // No pay-online link for an invoice already paid here; a payment on its
+    // way is not cancelled.
+    const fake = fakeSquare();
+    const store = sqStore(sqRow({ id: 'inv-sq-nolink' }));
+    await sqPush(S, fake, store);
+    const link = await S.refreshLink({ env: { token: SQ_TOKEN }, invoice: { ...store.row, paid_at: now, paid_method: 'Cash' }, square: sqApi(S, fake), store: store.api, nowMs: now });
+    assert(!link.body.url, 'paid here: no link to pay it again');
+    fake.state.invoices[store.row.square_invoice_id].status = 'PAYMENT_PENDING';
+    const pend = await S.cancelCopy({ env: { token: SQ_TOKEN }, invoice: { ...store.row, paid_at: now, paid_method: 'Cash' }, square: sqApi(S, fake), store: store.api, nowMs: now });
+    assertEqual(`${pend.status} ${pend.body.code}`, '409 paid-in-square', 'a card payment on its way: not cancelled');
+    assert(/payment on the way/.test(pend.body.error), 'and said so');
+
+    // Paid by hand while a copy waited: the server's own list cancels it.
+    const fake3 = fakeSquare();
+    const s3 = sqStore(sqRow({ id: 'inv-sq-sweep' }));
+    await sqPush(S, fake3, s3);
+    const list = [{ square_invoice_id: s3.row.square_invoice_id }];
+    const told = [];
+    const done = await S.sweepQueued({ env: { token: SQ_TOKEN }, square: sqApi(S, fake3), queue: {
+      list: async () => list.slice(), remove: async (id) => { list.splice(list.findIndex((q) => q.square_invoice_id === id), 1); }, cancelled: async (id) => told.push(id),
+    } });
+    assertEqual(done.done, 1, 'swept');
+    assertEqual(fake3.state.invoices[s3.row.square_invoice_id].status, 'CANCELED', 'cancelled in Square');
+    assertEqual(told.join(), s3.row.square_invoice_id, 'and the invoice is told, so it no longer says waiting for payment');
+  });
+
+  test('Square (v209 review): the webhook checks the raw bytes and reads no more than its limit; one Square account belongs to one business', async () => {
+    const S = await SQ();
+    const key = 'stub-signature-key';
+    const url = S.DEFAULT_WEBHOOK_URL;
+    const text = JSON.stringify({ event_id: 'evt-b', type: 'invoice.updated', data: { object: { invoice: { id: 'SQ9', status: 'UNPAID', note: 'café — ok' } } } });
+    const bytes = new TextEncoder().encode(text);
+    const sig = await S.hmacBase64(key, url + text);
+    assert(await S.verifySignature({ signature: sig, url, body: bytes, key }), 'the bytes as they arrived pass, accents and all');
+    const bent = bytes.slice();
+    bent[bent.length - 3] ^= 1;
+    assert(!(await S.verifySignature({ signature: sig, url, body: bent, key })), 'one bit changed: refused');
+    const db = sqHookDb({ ...sqHookRow(), square_invoice_id: 'SQ9' });
+    const r = await S.handleWebhook({ rawBody: bytes, signature: sig, url, key, store: db.store, nowMs: Date.now() });
+    assertEqual(r.status, 200, 'and the event is read from those bytes');
+
+    const streamOf = (chunks) => new ReadableStream({ start(c) { for (const x of chunks) c.enqueue(x); c.close(); } });
+    let got = await S.readBodyCapped(streamOf([bytes.slice(0, 10), bytes.slice(10)]), 1000, String(bytes.length));
+    assertEqual(new TextDecoder().decode(got.bytes), text, 'read whole when it is under the limit');
+    got = await S.readBodyCapped(streamOf([bytes]), 1000, '5000000');
+    assert(got.tooLarge, 'too big by its own header: refused before it is read');
+    got = await S.readBodyCapped(streamOf([new Uint8Array(600), new Uint8Array(600)]), 1000, null);
+    assert(got.tooLarge, 'no header, but more than the limit arrives: refused part way');
+
+    assertEqual(S.squareOrgState('', 'org-1'), 'not-set', 'no business named: nobody uses Square');
+    assertEqual(S.squareOrgState(' org-1 ', 'org-1'), 'ok', 'the named business');
+    assertEqual(S.squareOrgState('org-1', 'org-2'), 'other', 'another business');
+    assertEqual(S.squareOrgState('org-1', null), 'other', 'no business at all');
+
+    const fn = await (await fetch('../supabase/functions/square-invoice/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes("squareOrgState(SQUARE_ORG_ID, access.orgId)"), 'the app\'s function checks the business against SQUARE_ORG_ID');
+    assert(fn.includes("if (orgState === 'other') return json({ error: WORDS.notThisBusiness, code: 'other-business', setup: true }, 403);"), 'and refuses another business');
+    const hook = await (await fetch('../supabase/functions/square-webhook/index.ts', { cache: 'reload' })).text();
+    assert(/if \(!SUPABASE_URL \|\| !SERVICE_ROLE_KEY \|\| !SQUARE_ORG_ID\)/.test(hook), 'the webhook does nothing until SQUARE_ORG_ID is set');
+    assert((hook.match(/\.eq\('org_id', SQUARE_ORG_ID\)/g) || []).length >= 2, 'and finds and writes invoices of that business only');
+    const mail = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(mail.includes('if (!SQUARE_ORG_ID || row.org_id !== SQUARE_ORG_ID) return'), 'the email carries a Pay online button for that business only');
+  });
+
+  test('Square (v209 review): the phone works out the same fingerprint as the server, so any device can tell a copy is out of date', async () => {
+    const S = await SQ();
+    const SC = frame.contentWindow.SquareCopy;
+    const cases = [
+      [{ number: 'INV-2026-0001', dueDate: '2026-12-17', gstRegistered: true, clientName: '  Sam   Client ', clientEmail: 'Sam@Example.COM ',
+        lineItems: [{ description: 'Termite  inspection', quantity: 1, unitAmountCents: 30000 }, { description: 'Report', quantity: '2', unitAmountCents: 5000, taxExempt: true }] }, { clientPhone: '0412 345 678' }],
+      [{ number: 'INV-2026-0002', dueDate: '', gstRegistered: false, clientName: 'No Email', clientEmail: 'not an email', lineItems: [] }, { clientPhone: '+61 2 4655 1234' }],
+      [{ number: 'INV-2026-0003', dueDate: '2026-12-01', clientName: 'Nobody', clientEmail: '', lineItems: [{ description: 'Credit', quantity: 1, unitAmountCents: -5000 }] }, null],
+    ];
+    for (const [inv, job] of cases) {
+      const row = {
+        number: inv.number, due_date: inv.dueDate, client_name: inv.clientName || '', client_email: inv.clientEmail || '',
+        line_items: inv.lineItems || [], gst_registered: inv.gstRegistered !== false,
+      };
+      const server = await S.fingerprint(row, S.contactFor(row, job ? { client_phone: job.clientPhone } : null));
+      const phone = await SC.fingerprint(inv, job);
+      assert(phone && phone === server, `the same for ${inv.number}`);
+      assertEqual(JSON.stringify(SC.contactFor(inv, job)), JSON.stringify(S.contactFor(row, job ? { client_phone: job.clientPhone } : null)), `and the same client for ${inv.number}`);
+    }
+    const base = cases[0][0];
+    assert(await SC.fingerprint(base, cases[0][1]) !== await SC.fingerprint({ ...base, lineItems: [{ description: 'Termite inspection', quantity: 1, unitAmountCents: 31000 }] }, cases[0][1]), 'a changed price changes it');
+    for (const raw of ['0412 345 678', '+61412345678', '61412345678', '0011 61 412 345 678', '(02) 4655 1234', '12345', '+1 415 555 0100', '']) {
+      assertEqual(SC.toE164AU(raw), S.toE164AU(raw), `the phone reads ${JSON.stringify(raw)} as the server does`);
+    }
+  });
+
+  // A live Square copy as another device left it, put straight into the
+  // database (no "saved" event): fingerprinted as it was when copied.
+  async function squareLiveCopy(win, name, over, invOver) {
+    const d = await squareInvoice(win, name, invOver);
+    const job = d.jobId ? await win.DB.getJob(d.jobId) : null;
+    const fp = await win.SquareCopy.fingerprint(d, job);
+    const rec = {
+      ...d, status: 'sent', squareInvoiceId: `SQ-${d.id}`, squareStatus: 'UNPAID', squareVersion: 1,
+      squarePublicUrl: `https://squareupsandbox.com/pay-invoice/SQ-${d.id}`, squareNumber: d.number, squareFingerprint: fp,
+      squareSyncedAt: Date.now(), updatedAt: Date.now() - 10 * 60000, ...(over || {}),
+    };
+    await win.DB.putInvoiceRaw(rec);
+    return rec;
+  }
+  const squareAnswers = (body) => (body.action === 'cancel'
+    ? { data: { ok: true, cancelled: true, square: { squareStatus: 'CANCELED', squarePublicUrl: null } } }
+    : squareCopied(body));
+
+  test('Square (v209 review): after a sync each device puts right the copies it can see: paid by cash elsewhere, or changed', async () => {
+    const win = frame.contentWindow;
+    const SC = win.SquareCopy;
+    await withSquareApp(win, { on: true, answer: squareAnswers }, async (st) => {
+      const forId = (id, action) => st.asked.filter((a) => a.invoiceId === id && (!action || a.action === action)).length;
+      await catchToasts(win, async () => {
+        // Marked paid by cash on a phone that had not heard of the copy.
+        const cash = await squareLiveCopy(win, 'Recon Cash Job', { paidAt: Date.now(), paidMethod: 'Cash' });
+        // Changed on a device that did not send it to Square.
+        const edited = await squareLiveCopy(win, 'Recon Edit Job');
+        await win.DB.putInvoiceRaw({ ...edited, lineItems: sqLine(41000).map((l) => ({ ...l, id: win.DB.uid() })) });
+        // Changed a moment ago (someone may still be typing), and one open on this screen.
+        const recent = await squareLiveCopy(win, 'Recon Recent Job');
+        await win.DB.putInvoiceRaw({ ...recent, lineItems: sqLine(42000), updatedAt: Date.now() });
+        const open = await squareLiveCopy(win, 'Recon Open Job');
+        await win.DB.putInvoiceRaw({ ...open, lineItems: sqLine(43000) });
+        const same = await squareLiveCopy(win, 'Recon Same Job');
+        const paidSquare = await squareLiveCopy(win, 'Recon Card Job', { paidAt: Date.now(), paidMethod: 'Card (Square)' });
+
+        await SC.reconcile({ openId: open.id });
+        assertEqual(forId(cash.id, 'cancel'), 1, 'paid by cash elsewhere: the copy is cancelled');
+        assertEqual(forId(edited.id, 'push'), 1, 'changed since it was copied: copied afresh');
+        assertEqual(forId(recent.id), 0, 'changed in the last few minutes: left for now');
+        assertEqual(forId(open.id), 0, 'open on this screen: left alone');
+        assertEqual(forId(same.id), 0, 'unchanged: nothing asked');
+        assertEqual(forId(paidSquare.id), 0, 'paid through Square: nothing to put right');
+
+        await SC.reconcile({ openId: open.id });
+        assertEqual(forId(edited.id), 1, 'asked once per change: the next sync does not ask again');
+
+        st.on = false;
+        const offEdit = await squareLiveCopy(win, 'Recon Off Job');
+        await win.DB.putInvoiceRaw({ ...offEdit, lineItems: sqLine(44000) });
+        await SC.reconcile({ openId: open.id });
+        assertEqual(forId(offEdit.id, 'cancel'), 1, 'switched off: a copy that no longer matches is cancelled, not left to be paid');
+        assertEqual(forId(offEdit.id, 'push'), 0, 'and nothing new goes');
+      });
+    });
+    const src = await (await fetch('../square.js', { cache: 'reload' })).text();
+    assert(/processQueue\(\)\.then\(\(\) => reconcile\(\)\)/.test(src), 'it runs after each sync, once the waiting list is done');
+  });
+
+  test('Square (v209 review): typing (the screen\'s autosave) makes no fresh copy; the save after it sends the change once', async () => {
+    const win = frame.contentWindow;
+    await withSquareApp(win, { on: true, answer: squareAnswers }, async (st) => {
+      const live = await squareLiveCopy(win, 'Autosave Square Job', { updatedAt: Date.now() });
+      const pushes = () => st.asked.filter((a) => a.invoiceId === live.id && a.action === 'push').length;
+      await catchToasts(win, async () => {
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(live.id)), lineItems: sqLine(31000) }, { autosave: true });
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(live.id)), lineItems: sqLine(32000) }, { autosave: true });
+        await wait(300);
+        assertEqual(pushes(), 0, 'two autosaves with changes: nothing sent to Square (it made "-2", "-3" copies before)');
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(live.id)) });
+        await waitFor(() => pushes() === 1, 'saved for real (Save, Back): the change goes, once');
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(live.id)) }, { autosave: true });
+        await win.DB.saveInvoice({ ...(await win.DB.getInvoice(live.id)) });
+        await wait(300);
+        assertEqual(pushes(), 1, 'nothing changed since: not sent again');
+      });
+    });
+    const ui = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+    assert(ui.includes('try { await save({ autosave: true }); }'), 'the screen\'s timed save says it is one');
+    const db = await (await fetch('../db.js', { cache: 'reload' })).text();
+    assert(db.includes('autosave: !!(opts && opts.autosave)'), 'and db.js passes that on');
+  });
+
+  test('Square (v209 review): marked paid with a copy in Square, the sheet says Square marks it by itself, and "Card" is a card outside Square', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await withSquareApp(win, { on: true }, async (st) => {
+      st.answer = (body) => (body.action === 'cancel'
+        ? { data: { error: 'Square says this invoice was already paid there, so its copy was not cancelled. Check Square before giving any money back.', code: 'paid-in-square', squareStatus: 'PAID' } }
+        : squareCopied(body));
+      const markPaid = async (inv, method, heard) => {
+        await win.InvoiceUI.openById(inv.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+        doc.getElementById('invoice-paid-btn').click();
+        await waitFor(() => doc.querySelector('.paid-method'), 'asked how it was paid');
+        const sheet = doc.querySelector('.paid-method');
+        const words = sheet.querySelector('.tester-feedback-sub').textContent;
+        const buttons = Array.from(sheet.querySelectorAll('.paid-method-choice')).map((b) => b.textContent);
+        sheet.querySelector(`.paid-method-choice[data-method="${method}"]`).click();
+        await waitFor(() => heard.length, 'and something is said');
+        return { words, buttons };
+      };
+      try {
+        const card = await squareLiveCopy(win, 'Paid Sheet Card Job');
+        let seen;
+        const said1 = await catchToasts(win, async (heard) => { seen = await markPaid(card, 'Card', heard); await waitFor(() => heard.some((m) => /Square/.test(m)), 'Square answers'); });
+        assert(seen.words.includes("Paid in the Square app or with the pay-online link? You don't need this: it shows as paid by itself."), 'the sheet says Square marks it paid by itself');
+        assert(seen.buttons.includes('Card (not through Square)') && !seen.buttons.includes('Card'), '"Card" is named as a card taken outside Square');
+        assertEqual((await win.DB.getInvoice(card.id)).paidMethod, 'Card', 'stored as card');
+        assert(said1.includes('Square already has this payment. Nothing more to do.'), 'Square had it already: nothing to worry about');
+        await atJobList(win, doc);
+
+        const cash = await squareLiveCopy(win, 'Paid Sheet Cash Job');
+        const said2 = await catchToasts(win, async (heard) => { await markPaid(cash, 'Cash', heard); await waitFor(() => heard.some((m) => /Square/.test(m)), 'Square answers'); });
+        assert(said2.some((m) => /already paid this by card/.test(m) && /give one back/.test(m)), `cash as well as Square's card payment: the possible double payment is said (${said2.join(' | ')})`);
+        await atJobList(win, doc);
+
+        // No copy in Square: the sheet as it was.
+        const plain = await squareInvoice(win, 'Paid Sheet Plain Job');
+        await win.InvoiceUI.openById(plain.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'opens');
+        doc.getElementById('invoice-paid-btn').click();
+        await waitFor(() => doc.querySelector('.paid-method'), 'asked');
+        const btns = Array.from(doc.querySelectorAll('.paid-method .paid-method-choice')).map((b) => b.textContent);
+        assert(btns.includes('Card') && !/Square/.test(doc.querySelector('.paid-method .tester-feedback-sub').textContent), 'no copy in Square: no Square words');
+        doc.querySelector('.paid-method [data-cancel]').click();
+      } finally { await atJobList(win, doc); }
+    });
+  });
+
+  test('Square (v209 review): the pay-online link is copied in the tap itself, or shown with its own Copy button', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const clip = { ok: true, wrote: [] };
+    Object.defineProperty(win.navigator, 'clipboard', { configurable: true, get: () => ({
+      writeText: (t) => { clip.wrote.push(t); return clip.ok ? Promise.resolve() : Promise.reject(new Error('NotAllowedError')); },
+    }) });
+    await withSquareApp(win, { on: true }, async (st) => {
+      st.answer = (body) => (body.action === 'refresh-link'
+        ? { data: { ok: true, payable: true, url: `https://squareupsandbox.com/pay-invoice/NEW-${body.invoiceId}` } }
+        : squareCopied(body));
+      try {
+        const fresh = await squareLiveCopy(win, 'Link Fresh Job');
+        await win.InvoiceUI.openById(fresh.id);
+        await waitFor(() => doc.getElementById('invoice-square-link-btn') && !doc.getElementById('invoice-square-link-btn').classList.contains('hidden'), 'the link button shows');
+        const said = await catchToasts(win, async (heard) => {
+          doc.getElementById('invoice-square-link-btn').click();
+          assertEqual(clip.wrote[0], fresh.squarePublicUrl, 'the link held is copied in the tap itself, before Square is asked anything (an iPhone refuses later)');
+          await waitFor(() => heard.length, 'and it says so');
+        });
+        assert(said[0].startsWith('Pay-online link copied.'), 'copied');
+        await waitFor(() => st.asked.some((a) => a.action === 'refresh-link' && a.invoiceId === fresh.id), 'the link is fetched again behind it, for next time');
+        await atJobList(win, doc);
+
+        // Held for days: fetched first; the copy after waiting is refused, so it is shown.
+        clip.ok = false;
+        clip.wrote.length = 0;
+        const old = await squareLiveCopy(win, 'Link Old Job', { squareSyncedAt: Date.now() - 3 * 86400000 });
+        await win.InvoiceUI.openById(old.id);
+        await waitFor(() => doc.getElementById('invoice-square-link-btn') && !doc.getElementById('invoice-square-link-btn').classList.contains('hidden'), 'the link button shows');
+        doc.getElementById('invoice-square-link-btn').click();
+        await waitFor(() => doc.querySelector('.app-dialog-copy'), 'the copy was refused: the link is shown');
+        const box = doc.querySelector('.app-dialog-copy .app-dialog-input');
+        assertEqual(box.value, `https://squareupsandbox.com/pay-invoice/NEW-${old.id}`, 'the current link, fetched first');
+        assert(box.readOnly, 'in a box that cannot be typed over');
+        const copyBtn = doc.querySelector('.app-dialog-copy .app-dialog-copy-btn');
+        const hint = doc.querySelector('.app-dialog-copy .app-dialog-copy-hint');
+        assert(hint && hint.classList.contains('hidden'), 'no how-to line until it is needed');
+        // A phone that will not copy at all: the button keeps its one word, a line says what to do.
+        doc.execCommand = () => false;
+        try {
+          copyBtn.click();
+          await waitFor(() => !hint.classList.contains('hidden'), 'the copy failed twice: it says how to copy by hand');
+          assertEqual(copyBtn.textContent, 'Copy', 'the button still says Copy, so it never wraps on a narrow phone');
+          assert(/hold it and choose Copy/.test(hint.textContent), `in plain words (${hint.textContent})`);
+        } finally { delete doc.execCommand; }
+        clip.ok = true;
+        copyBtn.click();
+        assertEqual(clip.wrote[clip.wrote.length - 1], box.value, 'its Copy button copies in its own tap');
+        await waitFor(() => copyBtn.textContent === 'Copied', 'and says so');
+        Array.from(doc.querySelectorAll('.app-dialog-copy button')).find((b) => b.textContent === 'Done').click();
+        await waitFor(() => !doc.querySelector('.app-dialog-copy'), 'Done closes it');
+
+        // Paid here: no link to pay it again.
+        const paid = await squareLiveCopy(win, 'Link Paid Job', { paidAt: Date.now(), paidMethod: 'Cash' });
+        const r = await win.SquareCopy.refreshLink(paid.id);
+        assert(!r.ok && !st.asked.some((a) => a.action === 'refresh-link' && a.invoiceId === paid.id), 'paid here: no link, and Square is not asked');
+      } finally {
+        delete win.navigator.clipboard;
+        const left = doc.querySelector('.app-dialog-copy');
+        if (left) left.remove();
+        await atJobList(win, doc);
+      }
+    });
+  });
+
+  test('Square (v209 review): "Add to Square" asks for a way to reach the client first; a set-up problem is the owner\'s to fix', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SC = win.SquareCopy;
+    await withSquareApp(win, { on: true, answer: squareCopied }, async (st) => {
+      const realConfirm = win.confirm;
+      let asked = 0;
+      win.confirm = () => { asked++; return true; };
+      try {
+        const noWay = await squareInvoice(win, 'No Contact Square Job', { clientEmail: '' });
+        await win.InvoiceUI.openById(noWay.id);
+        await waitFor(() => doc.getElementById('invoice-square-copy-btn') && !doc.getElementById('invoice-square-copy-btn').classList.contains('hidden'), 'Add to Square is offered');
+        const said = await catchToasts(win, async (heard) => {
+          doc.getElementById('invoice-square-copy-btn').click();
+          await waitFor(() => heard.length, 'something is said');
+        });
+        assertEqual(said[0], "Add the client's email above, or a mobile on the job, so Square can find them.", 'what is missing, said before anything is asked');
+        assertEqual(asked, 0, 'no question first');
+        assertEqual(st.asked.length, 0, 'and nothing sent');
+        await atJobList(win, doc);
+
+        const job = await win.DB.addJob({ name: 'Mobile Only Square Job', clientPhone: '0412 345 678' });
+        await win.DB.updateJob(job.id, { status: 'completed' });
+        const draft = win.Invoicing.buildDraftInvoice(await win.DB.getJob(job.id), null, await win.DB.getAllInvoices());
+        const mobile = await win.DB.saveInvoice({ ...draft, clientName: 'Mo Bile', clientEmail: '', lineItems: sqLine(20000).map((l) => ({ ...l, id: win.DB.uid() })) });
+        await win.InvoiceUI.openById(mobile.id);
+        await waitFor(() => doc.getElementById('invoice-square-copy-btn') && !doc.getElementById('invoice-square-copy-btn').classList.contains('hidden'), 'offered');
+        await catchToasts(win, async (heard) => {
+          doc.getElementById('invoice-square-copy-btn').click();
+          await waitFor(() => heard.some((m) => m.startsWith('Added to Square')), 'a mobile on the job is enough');
+        });
+        assertEqual(asked, 1, 'asked once, then sent');
+      } finally {
+        win.confirm = realConfirm;
+        await atJobList(win, doc);
+      }
+
+      // Set-up problems: the owner is told where to fix it; anyone else whom to tell.
+      const setup = { ok: false, error: "Square isn't set up yet.", code: 'not-set-up', setup: true };
+      assertEqual(SC.errorWords(setup), "Square isn't set up yet. See Settings > Square.", 'the owner: where to fix it');
+      assertEqual(SC.errorWords({ ok: false, error: 'This client needs an email or mobile for Square.', code: 'needs-contact' }), 'Square: This client needs an email or mobile for Square.', 'an invoice\'s own problem, as before');
+      const realAdmin = win.Sync.isAdmin;
+      win.Sync.isAdmin = () => false;
+      try {
+        assertEqual(SC.errorWords(setup), "Square isn't working yet. Tell the business owner.", 'a technician: whom to tell, not a secret\'s name');
+      } finally { win.Sync.isAdmin = realAdmin; }
+      st.answer = () => ({ data: setup });
+      const inv = await squareInvoice(win, 'Setup Problem Square Job');
+      await catchToasts(win, () => SC.copyNow(inv.id, { issuing: true }));
+      assert(!(await win.DB.getInvoice(inv.id)).squareError, 'a set-up problem is not written on the invoice');
+    });
+  });
+
+  test('Square (v209 review): money given back, or part paid, in Square is said on the Paid line', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await withSquareApp(win, { on: true, answer: squareCopied }, async () => {
+      const paidText = () => doc.getElementById('invoice-paid-text').textContent;
+      try {
+        const refunded = await squareLiveCopy(win, 'Refunded Square Job', { squareStatus: 'REFUNDED', squarePublicUrl: null, paidAt: Date.now(), paidMethod: 'Card (Square)' });
+        await win.InvoiceUI.openById(refunded.id);
+        await waitFor(() => /given back in Square/.test(paidText()), `refunded: said (${paidText()})`);
+        assert(/card through Square/.test(paidText()), 'paid by card through Square, in words');
+        assert(!doc.getElementById('invoice-paid-btn').classList.contains('hidden') && /Undo: not paid/.test(paidText()) === true, 'and how to show it as owed again');
+        await atJobList(win, doc);
+
+        const part = await squareLiveCopy(win, 'Part Paid Square Job', { squareStatus: 'PARTIALLY_PAID' });
+        await win.InvoiceUI.openById(part.id);
+        await waitFor(() => paidText() === 'Part paid in Square', `part paid: said (${paidText()})`);
+        assertEqual(doc.getElementById('invoice-paid-btn').textContent, 'Mark as paid', 'and it can still be marked paid');
+        await atJobList(win, doc);
+
+        const cash = await squareInvoice(win, 'Plain Cash Paid Job', { status: 'sent', paidAt: Date.now(), paidMethod: 'Cash' });
+        await win.InvoiceUI.openById(cash.id);
+        await waitFor(() => /^✓ Paid by cash on /.test(paidText()), 'cash: as before');
+        assert(!/\.$/.test(paidText()), 'with nothing added');
+      } finally { await atJobList(win, doc); }
+    });
+  });
+
+  test('Square (v209 review): Home shows the owner which owed invoices are not in Square, and Square payments to check', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const now = Date.now();
+    const inv = (id, over) => ({ id, jobId: `j-${id}`, number: `INV-2026-09${id.slice(-2)}`, clientName: `Client ${id}`, lineItems: sqLine(10000), gstRegistered: true, createdAt: now - 86400000, ...over });
+    const invoices = [
+      inv('sq-h1', { status: 'sent' }),
+      inv('sq-h2', { status: 'sent', squareInvoiceId: 'S2', squareStatus: 'UNPAID' }),
+      inv('sq-h3', { status: 'sent', squareInvoiceId: 'S3', squareStatus: 'CANCELED', squareError: 'This client needs an email or mobile for Square.' }),
+      inv('sq-h4', { status: 'sent', squareInvoiceId: 'S4', squareStatus: 'PAID', squareError: 'Square took $50.00, but the invoice now says $110.00. Check it, then mark it paid here.' }),
+      inv('sq-h5', { status: 'draft' }),
+      inv('sq-h6', { status: 'sent', paidAt: now, paidMethod: 'Card (Square)', squareInvoiceId: 'S6', squareStatus: 'PAID' }),
+    ];
+    const data = { jobs: [], reports: [], invoices, clients: [], leads: [] };
+    let m = win.Home.build(data, now, { invoices: true, square: true });
+    assertEqual(`${m.counts.notInSquare} ${m.counts.squareWarnings}`, '2 1', 'two owed and not in Square (never added; cancelled), one Square payment to check');
+    assertEqual(m.lists.notInSquare.map((i) => i.id).join(), 'sq-h1,sq-h3', 'the right two');
+    m = win.Home.build(data, now, { invoices: true });
+    assertEqual(`${m.counts.notInSquare} ${m.counts.squareWarnings}`, '0 0', 'Square off: nothing about it');
+
+    await withSquareApp(win, { on: true }, async () => {
+      try {
+        await deskOn(win, doc);
+        win.hideAllAppViews();
+        win.HomeUI.build().classList.remove('hidden');
+        win.HomeUI.render(data, now);
+        const row = (id) => doc.querySelector(`#home-attention .home-attn[data-attn="${id}"]`);
+        assert(row('not-in-square') && row('not-in-square').querySelector('.home-attn-count').textContent === '2', 'the owner sees the invoices not in Square');
+        assertEqual(row('not-in-square').querySelector('.home-attn-text').textContent, 'invoices not in Square', 'in plain words');
+        assert(row('square-warn') && row('square-warn').classList.contains('home-attn-bad'), 'and the Square payment to check, marked');
+        row('not-in-square').click();
+        await waitFor(() => doc.getElementById('home-pick-panel'), 'listed');
+        const metas = Array.from(doc.querySelectorAll('#home-pick-panel .home-pick-meta')).map((n) => n.textContent).join(' | ');
+        assert(/needs an email or mobile/.test(metas), `each with why, when Scope knows (${metas})`);
+        doc.getElementById('home-pick-close').click();
+        row('unpaid').click();
+        await waitFor(() => doc.getElementById('home-pick-panel'), 'the owed invoices listed');
+        const unpaidMeta = Array.from(doc.querySelectorAll('#home-pick-panel .home-pick-meta')).map((n) => n.textContent).join(' | ');
+        assert(/In Square/.test(unpaidMeta) && /Not in Square/.test(unpaidMeta), `and the owed list says which are in Square (${unpaidMeta})`);
+        doc.getElementById('home-pick-close').click();
+      } finally { await deskOff(win, doc); }
+    });
+  });
+
+  test('Square (v209 review): the Square line wraps whole on a phone, and a question dims the screen rather than blacking it out', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await withSquareApp(win, { on: true, answer: squareCopied }, async () => {
+      try {
+        await frameViewport(win, 360);
+        const inv = await squareInvoice(win, 'Narrow Square Job');
+        await win.DB.putInvoiceRaw({ ...(await win.DB.getInvoice(inv.id)), squareInvoiceId: 'SQ-narrow', squareStatus: 'CANCELED', squareError: 'Square would not take this one because of something long that wraps onto more lines.' });
+        await win.InvoiceUI.openById(inv.id);
+        await waitFor(() => doc.getElementById('invoice-square-copy-btn') && !doc.getElementById('invoice-square-copy-btn').classList.contains('hidden'), 'Add to Square again is offered');
+        assertEqual(doc.getElementById('invoice-square-copy-btn').textContent, 'Add to Square again', 'the longest of its words');
+        const btn = doc.getElementById('invoice-square-copy-btn');
+        const text = doc.getElementById('invoice-square-text');
+        const cs = win.getComputedStyle(btn);
+        const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+        assert(btn.getBoundingClientRect().height <= parseFloat(cs.fontSize) * 1.9 + pad + 1, `the button stays one line (${Math.round(btn.getBoundingClientRect().height)} px)`);
+        assert(text.getBoundingClientRect().width > 150, `the words keep a readable width (${Math.round(text.getBoundingClientRect().width)} px)`);
+        assert(btn.getBoundingClientRect().right <= win.innerWidth + 1, 'and nothing runs off the screen');
+        await atJobList(win, doc);
+        // Refunded in Square: the longest Paid line. "Undo: not paid" was squeezed into a thin column.
+        const rf = await squareInvoice(win, 'Narrow Refund Job');
+        await win.DB.putInvoiceRaw({ ...(await win.DB.getInvoice(rf.id)), status: 'sent', squareInvoiceId: 'SQ-refund', squareStatus: 'REFUNDED', paidAt: Date.now(), paidMethod: 'Card (Square)' });
+        await win.InvoiceUI.openById(rf.id);
+        await waitFor(() => /given back in Square/.test(doc.getElementById('invoice-paid-text').textContent), 'the Paid line says the money was given back');
+        const undo = doc.getElementById('invoice-paid-btn');
+        const ucs = win.getComputedStyle(undo);
+        const upad = parseFloat(ucs.paddingTop) + parseFloat(ucs.paddingBottom) + parseFloat(ucs.borderTopWidth) + parseFloat(ucs.borderBottomWidth);
+        assertEqual(undo.textContent, 'Undo: not paid', 'the way back is offered');
+        assert(undo.getBoundingClientRect().height <= parseFloat(ucs.fontSize) * 1.9 + upad + 1, `"Undo: not paid" stays one line at 360 px (${Math.round(undo.getBoundingClientRect().height)} px)`);
+        assert(undo.getBoundingClientRect().right <= win.innerWidth + 1, 'and stays on the screen');
+        assert(doc.getElementById('invoice-paid-text').getBoundingClientRect().width > 150, 'the Paid words keep a readable width');
+        await atJobList(win, doc);
+      } finally {
+        frame.style.width = '';
+        await waitFor(() => win.innerWidth > 360, 'the frame is back');
+      }
+    });
+    const asking = win.__realDialog.confirm('Probe', { title: 'Backdrop', okLabel: 'Fine' });
+    await waitFor(() => doc.querySelector('body > .app-dialog'), 'a question is up');
+    const bg = win.getComputedStyle(doc.querySelector('body > .app-dialog')).backgroundColor;
+    assertEqual(bg, 'rgba(0, 0, 0, 0.6)', 'the screen behind is dimmed, not black (the .modal rule was winning)');
+    dialogButton(doc, 'Fine').click();
+    await asking;
+  });
+
+  test('Xero (v209 review): a technician\'s invoice goes to Xero as Scope\'s cloud holds it, so it is synced up first', async () => {
+    const xero = await (await fetch('../supabase/functions/xero/index.ts', { cache: 'reload' })).text();
+    assert(xero.includes("await userClient.from('invoices').select('*').eq('id', id).maybeSingle()"), 'the server reads a technician\'s invoice with their own login');
+    assert(xero.includes('invoice = invoiceFromRow(row);'), 'and sends what the cloud holds, not what the phone said');
+    assert(/isn't in Scope's cloud yet, or it isn't yours to send/.test(xero), 'one it cannot read is refused plainly');
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Tech Xero Job', assignedTo: 'tech@example.com' });
+    await win.DB.updateJob(job.id, { status: 'completed', assignedTo: 'tech@example.com' });
+    const draft = win.Invoicing.buildDraftInvoice(await win.DB.getJob(job.id), null, await win.DB.getAllInvoices());
+    const inv = await win.DB.saveInvoice({ ...draft, clientName: 'Xero Client', lineItems: sqLine(15000).map((l) => ({ ...l, id: win.DB.uid() })) });
+    const original = { Sync: win.Sync, Xero: win.Xero, confirm: win.confirm };
+    const pushes = [];
+    let pushResult = 'offline';
+    let created = 0;
+    win.Sync = {
+      isAdmin: () => false, role: () => 'technician', currentUser: () => ({ id: 'tech-1', email: 'tech@example.com' }), techInvoicingReady: () => true,
+      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushClient: () => {},
+      pushInvoice: async (i) => { pushes.push(i && i.id); return { result: pushResult, invoice: i }; },
+    };
+    win.Xero = { ...(original.Xero || {}), createInvoice: async () => { created++; return { xeroInvoiceId: 'X1', xeroStatus: 'DRAFT', xeroInvoiceNumber: inv.number }; }, status: async () => ({ connected: true, tenantName: 'Test' }), getStatus: async () => ({ connected: true, tenantName: 'Test' }) };
+    win.confirm = () => true;
+    try {
+      await win.InvoiceUI.openById(inv.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the technician opens their invoice');
+      const said = await catchToasts(win, async (heard) => {
+        doc.getElementById('invoice-xero-btn').click();
+        await waitFor(() => heard.length, 'something is said');
+      });
+      assert(pushes.includes(inv.id), 'it is sent up to the cloud first');
+      assertEqual(created, 0, 'no signal: not sent to Xero');
+      assertEqual(said[said.length - 1], "This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.", 'and says why');
+      pushResult = 'stored';
+      await catchToasts(win, async (heard) => {
+        doc.getElementById('invoice-xero-btn').click();
+        await waitFor(() => created === 1, 'stored in the cloud: sent to Xero');
+      });
+    } finally {
+      win.Sync = original.Sync; win.Xero = original.Xero; win.confirm = original.confirm;
+      await atJobList(win, doc);
+    }
+  });
+
+  test('Sync (v209 review): a refusal while the job is not on the server yet is tried again for a while; refusals are per login; the role is remembered', async () => {
+    const win = frame.contentWindow;
+    const SI = win.SyncInvoices;
+    const rls = { data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "invoices"' } };
+    const client = (n) => ({ from: () => ({ upsert: () => ({ select: async () => (n-- > 0 ? rls : { data: [{ id: 'x' }], error: null }) }) }) });
+    const deps = (extra) => Object.assign({ toRow: (i) => ({ id: i.id, number: i.number, updated_at: i.updatedAt }), numberInvoice: async (i) => i, renumber: async (i) => i, onRefused: () => {}, onRenumbered: () => {} }, extra || {});
+    const inv = { id: 'job-wait-1', jobId: 'job-not-up-yet', number: 'INV-2026-0777', updatedAt: 100 };
+    try {
+      win.localStorage.removeItem(SI.REFUSED_KEY);
+      win.localStorage.removeItem(SI.JOB_WAIT_KEY);
+      let t = 1000000;
+      let threw = null;
+      try { await SI.pushInvoiceWith(client(5), inv, deps({ jobOnServer: async () => false, now: () => t, userId: 'tech-1' })); } catch (e) { threw = e; }
+      assert(threw && threw.jobNotThere, 'refused while its job is not on the server: tried again next sync, not given up on');
+      assert(!SI.refusedBefore(inv, 'tech-1'), 'and not remembered as refused');
+      t += 5 * 60000;
+      threw = null;
+      try { await SI.pushInvoiceWith(client(5), inv, deps({ jobOnServer: async () => false, now: () => t, userId: 'tech-1' })); } catch (e) { threw = e; }
+      assert(threw && threw.jobNotThere, 'five minutes on: still tried again');
+      t += SI.JOB_WAIT_MS;
+      const r = await SI.pushInvoiceWith(client(5), inv, deps({ jobOnServer: async () => false, now: () => t, userId: 'tech-1' }));
+      assertEqual(r.result, 'refused', 'long after: a refusal like any other (a job given to someone else), not asked every sync for ever');
+      assert(SI.refusedBefore(inv, 'tech-1'), 'remembered for this login');
+      assert(!SI.refusedBefore(inv, 'owner-1'), 'but someone else signing in on this phone is asked afresh');
+      const r2 = await SI.pushInvoiceWith(client(0), inv, deps({ jobOnServer: async () => true, userId: 'owner-1' }));
+      assertEqual(r2.result, 'stored', 'and the owner\'s login stores it');
+
+      const inv2 = { id: 'job-there-1', jobId: 'job-up', number: 'INV-2026-0778', updatedAt: 5 };
+      const r3 = await SI.pushInvoiceWith(client(1), inv2, deps({ jobOnServer: async () => true, userId: 'tech-1' }));
+      assertEqual(r3.result, 'refused', 'its job is on the server and it was still refused: a real refusal at once');
+    } finally {
+      win.localStorage.removeItem(SI.REFUSED_KEY);
+      win.localStorage.removeItem(SI.JOB_WAIT_KEY);
+    }
+
+    assertEqual(SI.renumberedWords('INV-2026-0007', { number: 'INV-2026-0011', status: 'draft' }),
+      'Invoice number INV-2026-0007 was already used by another invoice, so this one is now INV-2026-0011.', 'a draft: the new number');
+    assertEqual(SI.renumberedWords('INV-2026-0007', { number: 'INV-2026-0011', emailedAt: 5, status: 'sent' }),
+      'Invoice number INV-2026-0007 was already used by another invoice, so this one is now INV-2026-0011. It already went out as INV-2026-0007: send the client the new copy.', 'one already sent: what to do about it');
+
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(sync.includes("const ROLE_KEY = 'scope.role.v1';"), 'the role is remembered on the device');
+    assert(/cachedRoleFor\(/.test(sync) && /writeRole\(/.test(sync), 'and used when the role cannot be looked up (no signal), instead of falling back to the lowest');
+    assert(sync.includes("new CustomEvent('scope-access-changed'"), 'a change in what the login may do is announced');
+    const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+    assert(/addEventListener\('scope-access-changed'/.test(app), 'and the job screen and Home redraw on it');
+  });
+
+  test('Migration 057 (v209 review): an invoice\'s number cannot be changed once given, or pushed far past the counter', async () => {
+    const sql = await (await fetch('../supabase-migration-057-technician-invoices.sql', { cache: 'reload' })).text();
+    const at = sql.indexOf('create or replace function public.invoices_guard_number()');
+    assert(at > 0, 'a guard on the number');
+    const body = sql.slice(at, sql.indexOf('$fn$;', at) + 5);
+    assert(/security definer/.test(body) && body.includes('set search_path = public, pg_temp'), 'runs as its owner, search path pinned');
+    assert(body.includes("claims::jsonb ->> 'role'") || body.includes("->> 'role'"), 'it knows the app\'s logins by their request');
+    assert(/new\.number := old\.number/.test(body), 'a number once given is kept');
+    assert(body.includes("errcode = '22023'"), 'a number far past the counter is refused');
+    assert(/\+ 100/.test(body), 'far meaning more than 100 past the last one used');
+    assert(sql.includes('revoke all on function public.invoices_guard_number() from public, anon, authenticated;'), 'nobody calls it directly');
+    assert(sql.includes('drop trigger if exists invoices_guard_number on public.invoices;') && sql.includes('before insert or update'), 'a trigger, safe to run twice');
   });
 
   // ---------- Is the AI any good? (report.js aiReview) ----------
@@ -13248,7 +15570,7 @@
       assertEqual(qty.value, '0', 'a quantity below zero is shown as the 0 that was kept');
       toastEl.textContent = '';
       doc.getElementById('invoice-paid-btn').click();
-      await waitFor(() => /Add a priced line before marking it paid/.test(toastEl.textContent), 'paid needs a priced line');
+      await waitFor(() => /Add a priced line first./.test(toastEl.textContent), 'paid needs a priced line');
       assert(!doc.querySelector('.paid-method'), 'and the how-was-it-paid sheet does not open');
       setTextInput(win, qty, '1');
       const amt = doc.querySelector('#invoice-lines .invoice-line input[inputmode=decimal]');
@@ -21102,7 +23424,12 @@
       await asTechnician(win, 'tech@example.com', async () => {
         win.Desk.update();
         assertEqual(items(), 'home,today,jobs,diary,leads,clients,followups,stations,reports,help,settings,more', 'a technician: no Money and no Team');
-        assertEqual(placeholder(), 'Search clients and jobs', 'and invoices are not searched for them');
+        // v209: they invoice their own jobs, so those invoices are searched.
+        assertEqual(placeholder(), 'Search clients, jobs, invoices', 'and their own jobs\' invoices are searched for them');
+        win.Sync = { ...win.Sync, techInvoicingReady: () => false };
+        win.Desk.update();
+        assertEqual(items(), 'home,today,jobs,diary,leads,clients,followups,stations,reports,help,settings,more', 'not switched on yet: still no Money');
+        assertEqual(placeholder(), 'Search clients and jobs', 'and no invoices searched until the server takes theirs');
       });
 
       win.Subcontractor.isSub = () => true;
@@ -21545,12 +23872,40 @@
       assertEqual(doc.querySelectorAll('#home-attention .home-attn').length, 0, 'every count nought: no rows');
       const none = doc.getElementById('home-nothing-waiting');
       assert(deskShown(win, none) && none.textContent === 'Nothing waiting', 'and it says "Nothing waiting"');
-      // A technician is not shown the money rows.
+      // v209: a technician's invoice rows count their own jobs only: the ones
+      // assigned to them and the ones assigned to nobody yet (owns_job).
+      const assign = { 'na-1': 'Other.Tech@example.com', 'na-2': 'other.tech@example.com', 'na-4': 'TECH@example.com', 'na-8': 'tech@example.com' };
+      const split = { ...data, jobs: jobs.map((j) => (assign[j.id] ? { ...j, assignedTo: assign[j.id] } : j)) };
+      const mineCounts = win.Home.build(split, now, { followups: true, invoices: true, enquiries: true, clients: true, mine: 'tech@example.com' }).counts;
+      assertEqual(mineCounts.notInvoiced, 1, 'one of their finished jobs not invoiced (the voided one); the other is someone else\'s');
+      assertEqual(mineCounts.unpaid, 1, 'one of their invoices not paid');
+      assertEqual(mineCounts.overdue, 0, 'the overdue one is on someone else\'s job');
+      assertEqual(mineCounts.drafts, 1, 'the draft on an unassigned job is theirs to finish');
+      const ownerCounts = win.Home.build(split, now, { followups: true, invoices: true, enquiries: true, clients: true }).counts;
+      assertEqual(`${ownerCounts.notInvoiced},${ownerCounts.unpaid},${ownerCounts.overdue}`, '2,2,1', 'the owner still counts every job');
       await asTechnician(win, 'tech@example.com', async () => {
-        win.HomeUI.render(data, now);
+        win.HomeUI.render(split, now);
         const ids = Array.from(doc.querySelectorAll('#home-attention .home-attn')).map((r) => r.dataset.attn).join();
-        assertEqual(ids, 'followups,unsent,leads', 'a technician sees no invoice rows');
-        assert(!doc.getElementById('home-tile-invoice'), 'and no Invoice a finished job tile');
+        assertEqual(ids, 'followups,not-invoiced,drafts,unpaid,unsent,leads', 'a technician sees the invoice rows for their own jobs');
+        assertEqual(count('not-invoiced'), '1', 'their own finished job not invoiced');
+        assertEqual(count('unpaid'), '1', 'their own invoice not paid');
+        assert(!row('unpaid').classList.contains('home-attn-bad'), 'not marked overdue: that one is someone else\'s');
+        assert(doc.getElementById('home-tile-invoice'), 'and they get the Invoice a job tile');
+        row('not-invoiced').click();
+        await waitFor(() => doc.getElementById('home-pick-panel'), 'their jobs not invoiced are listed');
+        const theirs = Array.from(doc.querySelectorAll('#home-pick-panel .home-pick-name')).map((n) => n.textContent);
+        assertEqual(theirs.join(','), 'Voided Invoice Job', 'only their own');
+        assert(win.NavHistory.escape(), 'Esc puts the list away');
+      });
+      // Before the server takes a technician's invoices (no migration 057),
+      // their Home has no invoice rows at all, as before.
+      await asTechnician(win, 'tech@example.com', async () => {
+        // (asTechnician puts the real Sync back afterwards.)
+        win.Sync = { ...win.Sync, techInvoicingReady: () => false };
+        win.HomeUI.render(split, now);
+        const ids = Array.from(doc.querySelectorAll('#home-attention .home-attn')).map((r) => r.dataset.attn).join();
+        assertEqual(ids, 'followups,unsent,leads', 'not switched on: no invoice rows');
+        assert(!doc.getElementById('home-tile-invoice'), 'and no Invoice a job tile');
       });
     } finally { await deskOff(win, doc); }
   });
@@ -22313,7 +24668,8 @@
       gridFull('five tiles');
       win.Org.get = realGet;
       win.Parts.apply();
-      await asTechnician(win, 'tech@example.com', async () => { show(); gridFull('a technician\'s six'); });
+      // v209: a technician keeps Invoice a job (their own jobs), so seven.
+      await asTechnician(win, 'tech@example.com', async () => { show(); gridFull('a technician\'s tiles'); });
       show();
 
       // The page's text size for names, bigger than the line under them.

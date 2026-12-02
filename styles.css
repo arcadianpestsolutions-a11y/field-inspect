@@ -791,7 +791,9 @@ input:focus, textarea:focus {
    until Cancel uncovered the question. Two classes, because the dialog is
    also a .modal and the .modal rule further down (z-index 50) came later and
    won: the v164 fix never took effect until v185. */
-.modal.app-dialog { z-index: 3500; }
+.modal.app-dialog { z-index: 3500; background: rgba(0,0,0,0.6); }
+/* The same .modal rule (background #000) also hid the screen behind every
+   question (v209 review): the page went black instead of dimmed. */
 .app-dialog-card {
   background: var(--card);
   border: 1px solid var(--border);
@@ -2475,6 +2477,9 @@ body:has(.demo-banner) .view { height: auto; flex: 1; min-height: 0; }
   font-size: 0.82rem;
   line-height: 1.45;
 }
+/* v209: the Square steps sat hard against the Copy button above them. */
+.business-hint.square-steps { margin-top: 14px; }
+#business-square-org-copy { margin-bottom: 14px; }
 .business-field {
   display: flex;
   flex-direction: column;
@@ -3552,6 +3557,17 @@ body.undo-open:not(.has-tabbar) .toast { bottom: calc(76px + var(--safe-bottom))
 .invoice-locked-note { margin: -4px 0 10px; font-size: .85rem; color: var(--text-dim); }
 .invoice-paid-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0; font-size: .9rem; }
 .invoice-paid-text { color: var(--text-dim); }
+/* v209: a long Paid line (refunded in Square) squeezed "Undo: not paid"
+   into a thin column at 360 px. The words take the room; the button keeps one line. */
+.invoice-paid-row .invoice-paid-text { flex: 1 1 8rem; min-width: 0; }
+.invoice-paid-row > .btn { flex: 0 0 auto; white-space: nowrap; }
+/* The Square line (v209 review): a long status squeezed "Add to Square"
+   into a two-line button on a phone. The words take the line and the
+   buttons wrap under them whole. */
+.invoice-square-row { flex-wrap: wrap; }
+.invoice-square-row .invoice-paid-text { flex: 1 1 12rem; min-width: 0; }
+.invoice-square-row .btn, .invoice-square-row .link-btn { flex: 0 0 auto; white-space: nowrap; }
+.invoice-square-row.invoice-square-warn .invoice-paid-text { color: var(--danger, #c0392b); }
 
 /* ---------- SOP library (sops-ui.js, v122) ---------- */
 .sops-rule { margin: 0 0 12px; text-align: left; padding: 0; }

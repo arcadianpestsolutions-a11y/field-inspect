@@ -234,6 +234,23 @@ function toXeroInvoice(invoice: any) {
   };
 }
 
+// An invoices row (snake case) in the shape toXeroInvoice reads.
+// deno-lint-ignore no-explicit-any
+function invoiceFromRow(row: any) {
+  return {
+    id: row.id,
+    number: row.number,
+    issueDate: row.issue_date,
+    dueDate: row.due_date,
+    clientName: row.client_name || '',
+    clientEmail: row.client_email || '',
+    propertyAddress: row.property_address || '',
+    reference: row.reference || '',
+    lineItems: Array.isArray(row.line_items) ? row.line_items : [],
+    gstRegistered: row.gst_registered !== false,
+  };
+}
+
 async function createInvoice(orgId: string, invoice: any) {
   const { token, tenantId } = await validAccessToken(orgId);
   const res = await fetch('https://api.xero.com/api.xro/2.0/Invoices', {
@@ -350,8 +367,23 @@ Deno.serve(async (req) => {
 
     if (body.action === 'create-invoice') {
       if (!body.invoice) return json({ error: 'invoice is required' }, 400);
+      // v209 review: a technician can send their own invoices to Xero, so for
+      // anyone but the owner the invoice is the one Scope's cloud holds, read
+      // with their own login (migration 057 decides which they may read), not
+      // whatever the phone sent. The app syncs it up first.
+      let invoice = body.invoice;
+      if (!isAdmin) {
+        const id = String((body.invoice && body.invoice.id) || '').trim();
+        if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return json({ error: 'invoice id is required' }, 400);
+        const { data: row, error: readError } = await userClient.from('invoices').select('*').eq('id', id).maybeSingle();
+        if (readError) return json({ error: 'Could not read that invoice. Try again shortly.' }, 502);
+        if (!row || row.org_id !== orgId) {
+          return json({ error: "This invoice isn't in Scope's cloud yet, or it isn't yours to send. Let it sync and try again." }, 404);
+        }
+        invoice = invoiceFromRow(row);
+      }
       try {
-        const result = await createInvoice(orgId, body.invoice);
+        const result = await createInvoice(orgId, invoice);
         return json({ success: true, ...result });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

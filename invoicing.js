@@ -134,19 +134,153 @@
     return toLocalISODate(d);
   }
 
-  // Invoice numbers are per-device sequential with a year prefix. Xero assigns
-  // its own number on import, so this is our reference, not the accounting
-  // one — which is why a clash across two technicians' phones is survivable.
-  function nextInvoiceNumber(existingInvoices) {
-    const year = new Date().getFullYear();
+  // This device's own count, with a year prefix: INV-2026-0042. Since v209 it
+  // is only the fallback. A business with Scope's cloud numbers its invoices
+  // from one shared counter (assignNumber below, migration 057), so the PC and
+  // a technician's phone can never hand out the same number. The device count
+  // is used where there is no cloud to share (a phone used without signing
+  // in, the demo, the test page) and for a business whose database does not
+  // have the counter yet. It always starts above every number this device
+  // holds, including the ones that came down from the cloud.
+  function nextInvoiceNumber(existingInvoices, forYear) {
+    const year = Number.isInteger(forYear) ? forYear : new Date().getFullYear();
     const prefix = `INV-${year}-`;
     let highest = 0;
     for (const inv of existingInvoices || []) {
-      if (!inv.number || !inv.number.startsWith(prefix)) continue;
-      const n = parseInt(inv.number.slice(prefix.length), 10);
+      if (!inv || !inv.number || !String(inv.number).startsWith(prefix)) continue;
+      const n = parseInt(String(inv.number).slice(prefix.length), 10);
       if (Number.isFinite(n) && n > highest) highest = n;
     }
     return prefix + String(highest + 1).padStart(4, '0');
+  }
+
+  // ---------- Invoice numbers from the business's counter (v209) ----------
+  // sync.js plugs in the counter (public.next_invoice_number, migration 057)
+  // when Scope's cloud is set up. The source answers one of:
+  //   { number: 'INV-2026-0042' }  the counter gave this one
+  //   { missing: true }            the database has no counter yet (no 057)
+  //   { offline: true }            it cannot be asked now (no signal, signed out)
+  //   { failed: true }             it was asked and said no
+  // With no source at all, the device numbers its own, as it always has.
+  let numberSource = null;
+  function setNumberSource(fn) { numberSource = typeof fn === 'function' ? fn : null; }
+  const hasSharedNumbers = () => !!numberSource;
+
+  // What a draft made with no signal says where its number goes.
+  const NUMBER_LATER = 'Number given when online';
+  const numberLabel = (inv) => (inv && inv.number ? String(inv.number) : NUMBER_LATER);
+
+  // The year an invoice's number belongs to: the year of its issue date, so a
+  // draft made on 31 December and numbered on 2 January is still last year's.
+  function yearOf(invoice) {
+    const m = /^(\d{4})-\d{2}-\d{2}$/.exec(String((invoice && invoice.issueDate) || ''));
+    const y = m ? Number(m[1]) : NaN;
+    const now = new Date().getFullYear();
+    return Number.isInteger(y) && Math.abs(y - now) <= 1 ? y : now;
+  }
+
+  // What the counter's answer means. Pure, so the suite can hand it every
+  // shape the server and the network produce.
+  function readCounterAnswer(res) {
+    const r = res || {};
+    const e = r.error;
+    if (e) {
+      const msg = `${e.message || ''} ${e.details || ''} ${e.hint || ''}`;
+      // PostgREST says PGRST202 for a function it does not know; Postgres 42883.
+      if (e.code === 'PGRST202' || e.code === '42883' || /could not find the function|function .* does not exist/i.test(msg)) return { missing: true };
+      if (/fetch|network|timed? ?out|load failed/i.test(msg)) return { offline: true };
+      return { failed: true, message: String(e.message || '') };
+    }
+    const n = typeof r.data === 'string' ? r.data.trim() : '';
+    if (/^INV-\d{4}-\d{4,}$/.test(n)) return { number: n };
+    return { failed: true, message: 'The counter gave no number.' };
+  }
+
+  // The counter is given this long (v209 review). On site a weak signal still
+  // counts as "online", and a request that never answers held the invoice
+  // screen shut. Past this the invoice simply has no number yet, as with no
+  // signal, and asks again later; a number the counter hands out after that
+  // is never used, which only leaves a gap.
+  let numberWaitMs = 5000;
+  function setNumberWait(ms) { numberWaitMs = Number.isFinite(ms) && ms > 0 ? ms : 5000; }
+
+  async function askCounter(year) {
+    let timer = null;
+    try {
+      const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ offline: true, late: true }), numberWaitMs); });
+      return await Promise.race([Promise.resolve().then(() => numberSource({ year })), late]);
+    } catch (e) {
+      return { offline: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // { number, how }: how is 'kept' (it had one), 'shared' (the counter),
+  // 'device' (this device's own count) or 'later' (no number yet).
+  async function assignNumber(invoice, existingInvoices) {
+    if (invoice && invoice.number) return { number: String(invoice.number), how: 'kept' };
+    const year = yearOf(invoice);
+    if (!numberSource) return { number: nextInvoiceNumber(existingInvoices, year), how: 'device' };
+    const answer = await askCounter(year);
+    if (answer && answer.number) return { number: String(answer.number), how: 'shared' };
+    // A business whose database has no counter yet keeps the old count.
+    if (answer && answer.missing) return { number: nextInvoiceNumber(existingInvoices, year), how: 'device' };
+    return { number: '', how: 'later' };
+  }
+
+  // Tells the screens an invoice has its number (the invoice screen shows it
+  // at once). renumberedFrom is set when a clash made it take a new one.
+  function announceNumber(id, number, how, renumberedFrom) {
+    try {
+      document.dispatchEvent(new CustomEvent('scope-invoice-numbered', { detail: { id, number, how, renumberedFrom: renumberedFrom || '' } }));
+    } catch (e) { /* no document: nothing is listening */ }
+  }
+
+  // Gives a stored invoice with no number its number, once. Two callers at
+  // the same moment (the screen and a sync) share the one request, so the
+  // counter is asked once and no number is wasted. Returns the invoice with
+  // its number, or as it was when no number can be had yet.
+  const numbering = new Map();
+  async function numberInvoice(invoice) {
+    if (!invoice || invoice.number || !invoice.id) return invoice;
+    if (numbering.has(invoice.id)) return numbering.get(invoice.id);
+    const run = (async () => {
+      const db = window.DB;
+      const read = async () => (db && db.getInvoice ? db.getInvoice(invoice.id).catch(() => null) : null);
+      const stored = await read();
+      if (stored && stored.number) return { ...invoice, number: stored.number };
+      const all = db && db.getAllInvoices ? await db.getAllInvoices().catch(() => []) : [];
+      const got = await assignNumber(invoice, all);
+      if (!got.number) return invoice;
+      let out = { ...invoice, number: got.number };
+      if (stored) {
+        // Read again: the screen may have saved while the counter was asked.
+        const latest = (await read()) || stored;
+        if (latest.number) return { ...latest };
+        out = { ...latest, number: got.number, updatedAt: Date.now() };
+        await db.putInvoiceRaw(out);
+      }
+      announceNumber(invoice.id, got.number, got.how);
+      return out;
+    })();
+    numbering.set(invoice.id, run);
+    try { return await run; } finally { numbering.delete(invoice.id); }
+  }
+
+  // A number the server already holds on another invoice of the business
+  // (only possible for one made on a device's own count before migration
+  // 057). Only the counter gives the replacement, so it cannot clash again.
+  async function renumberInvoice(invoice) {
+    if (!invoice || !invoice.id || !numberSource) return invoice;
+    const answer = await askCounter(yearOf(invoice));
+    if (!answer || !answer.number || answer.number === invoice.number) return invoice;
+    const db = window.DB;
+    const stored = db && db.getInvoice ? await db.getInvoice(invoice.id).catch(() => null) : null;
+    const next = { ...(stored || invoice), number: String(answer.number), updatedAt: Date.now() };
+    if (stored) await db.putInvoiceRaw(next);
+    announceNumber(invoice.id, next.number, 'shared', invoice.number || '');
+    return next;
   }
 
   function buildDraftInvoice(job, report, existingInvoices) {
@@ -166,7 +300,9 @@
     return {
       id: DB.uid(),
       jobId: job.id,
-      number: nextInvoiceNumber(existingInvoices),
+      // With the shared counter the number comes from numberInvoice(), once
+      // the counter can be asked; never from this device's own count.
+      number: numberSource ? '' : nextInvoiceNumber(existingInvoices),
       issueDate,
       dueDate: addDaysISO(issueDate, 14),
       clientName: clientDetails.clientName || job.name || '',
@@ -188,9 +324,116 @@
   // figures; it used to be written out in each of them.
   const isPaid = (inv) => !!inv && (!!inv.paidAt || String(inv.xeroStatus || '').toUpperCase() === 'PAID');
 
+  // Issued: it has its number and has gone to the client, to Xero, or been
+  // paid. The same "sent" as home.js and reporting.js, plus paid. For what is
+  // done with an invoice beyond this device (the Square copy, v209 part B).
+  const isIssued = (inv) => !!inv && !!inv.number
+    && (inv.status === 'sent' || !!inv.emailedAt || !!inv.xeroInvoiceId || isPaid(inv));
+
+  // ---------- Who may invoice what (v209) ----------
+  // Tal: "Alex raises invoices on site." The owner (admin) has every invoice.
+  // A technician has the invoices of their own jobs: they can make, change,
+  // send and mark paid those, but never delete one, and never see the
+  // business's figures. A subcontractor has none. The same rule as the
+  // database (migration 057): what this says is a courtesy, the server's
+  // rules are the lock. No signed-in session (the demo, a phone with no
+  // cloud, the test page) means no server rule to mirror, so the full app,
+  // as app.js isAdminUser.
+  const lower = (s) => String(s || '').trim().toLowerCase();
+  function access() {
+    const S = window.Sync;
+    const sub = !!(window.Subcontractor && typeof window.Subcontractor.isSub === 'function' && window.Subcontractor.isSub());
+    let admin;
+    if (sub) admin = false;
+    else if (window.IS_DEMO) admin = true;
+    else if (!S || typeof S.isAdmin !== 'function') admin = true;
+    else admin = !!S.isAdmin();
+    let email = '';
+    try { const u = S && typeof S.currentUser === 'function' ? S.currentUser() : null; email = lower(u && u.email); } catch (e) { email = ''; }
+    // A technician's invoices are taken by the server only once it has
+    // migration 057; until sync.js has seen that, their phone offers none,
+    // so nothing they make is stranded on it.
+    const serverTakesThem = !S || typeof S.techInvoicingReady !== 'function' || S.techInvoicingReady() === true;
+    return { admin, sub, email, technician: !admin && !sub, invoicing: !sub && (admin || serverTakesThem) };
+  }
+
+  // public.owns_job (migration 016): assigned to them, or to nobody yet.
+  function ownsJob(job, email) {
+    const assigned = lower(job && job.assignedTo);
+    if (!assigned) return true;
+    return !!email && assigned === lower(email);
+  }
+
+  function mayInvoiceJob(job, who) {
+    const w = who || access();
+    if (!job || w.sub || !w.invoicing) return false;
+    return w.admin || ownsJob(job, w.email);
+  }
+
+  // Deleting an invoice is the owner's alone (057 gives technicians no delete).
+  const mayDeleteInvoices = (who) => { const w = who || access(); return !w.sub && w.admin; };
+
+  // The invoices this person sees: every one for the owner, those on their own
+  // jobs for a technician, none for a subcontractor.
+  function visibleInvoices(invoices, jobs, who) {
+    const w = who || access();
+    const list = Array.isArray(invoices) ? invoices.filter(Boolean) : [];
+    if (w.sub || !w.invoicing) return [];
+    if (w.admin) return list;
+    const mine = new Set((jobs || []).filter((j) => j && ownsJob(j, w.email)).map((j) => j.id));
+    return list.filter((inv) => mine.has(inv.jobId));
+  }
+
+  // ---------- Hooks for what happens beyond this device (v209) ----------
+  // The invoice email asks each registered function for extra details to
+  // send with it ({ payOnlineUrl } from the Square copy, part B). One that
+  // throws or is slow costs nothing but its own details.
+  const emailExtraFns = [];
+  const EMAIL_EXTRA_WAIT_MS = 8000;
+  // Returns a function that takes it off again.
+  function addEmailExtra(fn) {
+    if (typeof fn !== 'function') return () => {};
+    emailExtraFns.push(fn);
+    return () => { const i = emailExtraFns.indexOf(fn); if (i >= 0) emailExtraFns.splice(i, 1); };
+  }
+  async function emailExtras(invoice, waitMs) {
+    const out = {};
+    const limit = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : EMAIL_EXTRA_WAIT_MS;
+    for (const fn of emailExtraFns) {
+      let timer = null;
+      try {
+        const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('took too long')), limit); });
+        const got = await Promise.race([Promise.resolve().then(() => fn(invoice)), late]);
+        if (got && typeof got === 'object') Object.assign(out, got);
+      } catch (e) {
+        console.warn('[invoicing] email extra skipped:', (e && e.message) || e);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return out;
+  }
+
   window.Invoicing = {
     GST_RATE,
     isPaid,
+    isIssued,
+    access,
+    ownsJob,
+    mayInvoiceJob,
+    mayDeleteInvoices,
+    visibleInvoices,
+    setNumberSource,
+    setNumberWait,
+    hasSharedNumbers,
+    readCounterAnswer,
+    assignNumber,
+    numberInvoice,
+    renumberInvoice,
+    numberLabel,
+    NUMBER_LATER,
+    addEmailExtra,
+    emailExtras,
     MAX_QUANTITY,
     MAX_UNIT_CENTS,
     centsFromInput,

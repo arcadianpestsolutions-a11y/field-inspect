@@ -191,14 +191,23 @@
   // this device has never seen in agreement before falls back to the old rule.
   // Captures (photos) keep the old rule: their content is bytes, not fields.
   let syncConflicts = [];
-  async function reconcileTable({ table, remoteRows, localRows, remoteId, localId, toLocal, putRaw, push, dead, label }) {
+  // adopt(local, remoteLocal) (v209, invoices only): fields only the server
+  // writes (the Square copy, and Square's "paid") are taken from the cloud
+  // before anything is compared, so no copy on this phone, however new its
+  // stamp, can send an older value of them back. Returns the record to use
+  // (written here first if it changed), or the same object when nothing did.
+  async function reconcileTable({ table, remoteRows, localRows, remoteId, localId, toLocal, putRaw, push, dead, label, adopt }) {
     const merge = window.SyncMerge;
     const remoteById = new Map(remoteRows.map((r) => [remoteId(r), r]));
     const localById = new Map(localRows.map((l) => [localId(l), l]));
     for (const [id, r] of remoteById) {
       if (dead && dead.has(id)) continue;
-      const local = localById.get(id);
+      let local = localById.get(id);
       const remoteLocal = toLocal(r, local);
+      if (local && adopt) {
+        const adopted = adopt(local, remoteLocal);
+        if (adopted && adopted !== local) { await putRaw(adopted); local = adopted; }
+      }
       if (!local) {
         await putRaw(remoteLocal);
         await DB.setSyncBase(table, id, remoteLocal).catch(() => {});
@@ -251,6 +260,182 @@
     reconcileTable,
     conflicts: () => syncConflicts.slice(),
     reset: () => { syncConflicts = []; },
+  };
+
+  // ---------- Pushing one invoice (v209) ----------
+  // Above the test/demo guard, and handed its client, so the suite can drive
+  // it with a stand-in. Since v209 a technician stores the invoices of their
+  // own jobs (migration 057), and the server refuses the rest: an invoice
+  // whose job has since gone to someone else, or any invoice from a business
+  // whose database does not have 057 yet. A refusal is not a failure to
+  // retry: asked again it says the same thing, every sync, for ever. So it is
+  // remembered against that version of the invoice and not sent again until
+  // the invoice is changed. The invoice itself stays on the device, untouched.
+  //
+  // Which columns the database has (migrations 014, 035, 047): found out from
+  // the first refusal and left off from then on.
+  const invoiceColumns = { extraMissing: false, paidMissing: false, paidMethodMissing: false };
+  const INVOICE_REFUSED_KEY = 'scope.invoice-refused.v1';
+  const readRefused = () => { try { return JSON.parse(localStorage.getItem(INVOICE_REFUSED_KEY) || '{}') || {}; } catch (e) { return {}; } };
+  const writeRefused = (m) => { try { localStorage.setItem(INVOICE_REFUSED_KEY, JSON.stringify(m)); } catch (e) { /* private window: asked again next sync */ } };
+  const invoiceStamp = (inv) => Number((inv && (inv.updatedAt || inv.createdAt)) || 0);
+  // Kept per login (v209 review): another person signing in on this phone is
+  // asked afresh.
+  const refusedFor = (inv, userId) => `${invoiceStamp(inv)}|${userId || ''}`;
+  function refusedBefore(inv, userId) {
+    const m = readRefused();
+    return Object.prototype.hasOwnProperty.call(m, inv.id) && String(m[inv.id]) === refusedFor(inv, userId);
+  }
+  function rememberRefused(inv, userId) { const m = readRefused(); m[inv.id] = refusedFor(inv, userId); writeRefused(m); }
+  function forgetRefused(id) { const m = readRefused(); if (Object.prototype.hasOwnProperty.call(m, id)) { delete m[id]; writeRefused(m); } forgetJobWait(id); }
+  // A refusal while the invoice's job is not on the server (yet) is tried
+  // again for a while: the job's own push is usually seconds behind. After
+  // JOB_WAIT_MS it is a refusal like any other (a job given to someone else
+  // is not on the server as far as this login can see, and asking every
+  // sync for ever is what the memory above is for).
+  const JOB_WAIT_KEY = 'scope.invoice-job-wait.v1';
+  const JOB_WAIT_MS = 15 * 60000;
+  const readJobWait = () => { try { return JSON.parse(localStorage.getItem(JOB_WAIT_KEY) || '{}') || {}; } catch (e) { return {}; } };
+  const writeJobWait = (m) => { try { localStorage.setItem(JOB_WAIT_KEY, JSON.stringify(m)); } catch (e) { /* private window: a refusal then */ } };
+  function forgetJobWait(id) { const m = readJobWait(); if (Object.prototype.hasOwnProperty.call(m, id)) { delete m[id]; writeJobWait(m); } }
+  const isRowRefusal = (error) => !!error && (error.code === '42501' || /row-level security|permission denied/i.test(String(error.message || '')));
+  // invoices_org_number_unique (057): another invoice of the business has it.
+  const isNumberClash = (error) => !!error && error.code === '23505' && /number/i.test(`${error.message || ''} ${error.details || ''}`);
+  const missingColumn = (error) => !!error && (error.code === 'PGRST204' || /audit_log|schema_version|document_type/.test(String(error.message || '')));
+
+  // deps: { toRow(invoice, columns), numberInvoice(invoice), renumber(invoice),
+  //         onRefused(invoice), onRenumbered(oldNumber, invoice),
+  //         userId (who is signed in), jobOnServer(jobId) -> true / false /
+  //         null (could not tell) }
+  // Resolves { result, invoice }: 'stored', 'renumbered', 'refused' (the
+  // server said no), 'skipped' (said no to this same version before) or
+  // 'waiting' (no number yet). Throws on anything else (no signal, a server
+  // fault), which the next sync retries.
+  async function pushInvoiceWith(client, invoice, deps) {
+    const d = deps || {};
+    let inv = invoice;
+    if (!inv || !inv.id) return { result: 'skipped', invoice };
+    // Never uploaded without its number: the number is given once, by the
+    // device that made the invoice, so two devices can never give it two.
+    if (!inv.number) {
+      inv = d.numberInvoice ? await d.numberInvoice(inv) : inv;
+      if (!inv || !inv.number) return { result: 'waiting', invoice: inv || invoice };
+    }
+    if (refusedBefore(inv, d.userId)) return { result: 'skipped', invoice: inv };
+    const send = () => client.from('invoices').upsert(d.toRow(inv, invoiceColumns)).select('id');
+    let { data, error } = await send();
+    if (error && !invoiceColumns.paidMethodMissing && /paid_method/.test(String(error.message || ''))) {
+      invoiceColumns.paidMethodMissing = true;
+      console.warn('[sync] invoices.paid_method not in the database yet — run supabase-migration-047-paid-method.sql.');
+      ({ data, error } = await send());
+    }
+    if (error && !invoiceColumns.paidMissing && missingColumn(error) && /paid_at/.test(String(error.message || ''))) {
+      invoiceColumns.paidMissing = true;
+      console.warn('[sync] invoices.paid_at not in the database yet — run supabase-migration-035-referrals.sql. Invoice sync continues without it.');
+      ({ data, error } = await send());
+    }
+    if (error && !invoiceColumns.extraMissing && missingColumn(error)) {
+      invoiceColumns.extraMissing = true;
+      console.warn('[sync] invoices.email_provider_id / emailed_at / email_status not in the database yet — run supabase-migration-014-email-delivery-tracking.sql. Invoice sync continues without them.');
+      ({ data, error } = await send());
+    }
+    if (error && isNumberClash(error) && d.renumber) {
+      const old = inv.number;
+      const again = await d.renumber(inv);
+      if (again && again.number && again.number !== old) {
+        inv = again;
+        ({ data, error } = await send());
+        if (!error && !(Array.isArray(data) && data.length === 0)) {
+          forgetRefused(inv.id);
+          if (d.onRenumbered) d.onRenumbered(old, inv);
+          return { result: 'renumbered', invoice: inv };
+        }
+      }
+    }
+    // A refused UPDATE can also come back as success with no rows.
+    if (isRowRefusal(error) || (!error && Array.isArray(data) && data.length === 0)) {
+      // A technician's new invoice is refused while its job has not reached
+      // the server yet (the job's own push is still on its way), which says
+      // nothing about whether it will be taken. That is tried again next
+      // sync, not remembered (v209 review: it was never sent again).
+      if (d.jobOnServer && inv.jobId) {
+        let there = null;
+        try { there = await d.jobOnServer(inv.jobId); } catch (e) { there = null; }
+        if (there !== true) {
+          const waits = readJobWait();
+          const now = typeof d.now === 'function' ? d.now() : Date.now();
+          const first = Number(waits[inv.id]) || 0;
+          if (!first || now - first < JOB_WAIT_MS) {
+            if (!first) { waits[inv.id] = now; writeJobWait(waits); }
+            const wait = new Error(there === false ? 'its job is not on the server yet' : 'could not tell whether its job is on the server');
+            wait.jobNotThere = true;
+            throw wait;
+          }
+        }
+      }
+      forgetJobWait(inv.id);
+      rememberRefused(inv, d.userId);
+      if (d.onRefused) d.onRefused(inv);
+      return { result: 'refused', invoice: inv };
+    }
+    if (error) throw error;
+    forgetRefused(inv.id);
+    return { result: 'stored', invoice: inv };
+  }
+
+  // What the person is told when a clash gave an invoice a new number. One
+  // that already went to the client (or Xero) went out under the old number,
+  // so they are told to send it again (v209 review).
+  function renumberedWords(oldNumber, inv) {
+    const out = inv && (inv.emailedAt || inv.xeroInvoiceId || inv.status === 'sent');
+    return `Invoice number ${oldNumber} was already used by another invoice, so this one is now ${inv.number}.`
+      + (out ? ` It already went out as ${oldNumber}: send the client the new copy.` : '');
+  }
+
+  // ---------- The Square copy of an invoice (v209 part B, migration 058) ----------
+  // Written only by the server (the square-invoice and square-webhook Edge
+  // Functions): a phone never sends these columns, and the database keeps
+  // them if an older app ever does (invoices_guard_square). So they come down
+  // with the invoice and are never pushed back up. A database without 058
+  // has no such columns, and the invoice then carries none of these fields.
+  const SQUARE_COLUMNS = [
+    ['square_invoice_id', 'squareInvoiceId'], ['square_order_id', 'squareOrderId'], ['square_customer_id', 'squareCustomerId'],
+    ['square_version', 'squareVersion'], ['square_status', 'squareStatus'], ['square_public_url', 'squarePublicUrl'],
+    ['square_number', 'squareNumber'], ['square_synced_at', 'squareSyncedAt'], ['square_error', 'squareError'],
+    // What the copy was made from (v209 review): a phone works out the same
+    // fingerprint, so any device holding the invoice knows when it changed.
+    ['square_fingerprint', 'squareFingerprint'],
+  ];
+  const SQUARE_FIELDS = SQUARE_COLUMNS.map(([, key]) => key);
+  function squareFieldsFromRow(ri) {
+    const out = {};
+    if (!ri || !Object.prototype.hasOwnProperty.call(ri, 'square_invoice_id')) return out;
+    for (const [col, key] of SQUARE_COLUMNS) out[key] = ri[col] === undefined ? null : ri[col];
+    return out;
+  }
+  const squarePaid = (inv) => !!inv && String(inv.squareStatus || '').toUpperCase() === 'PAID' && !!inv.paidAt;
+  // What this phone holds, with the server's own fields taken from the
+  // cloud's copy: the Square copy always, and paid when Square took the
+  // money. Pure: returns the same object when nothing needed changing.
+  function adoptServerInvoiceFields(local, remote) {
+    if (!local || !remote) return local;
+    let out = local;
+    const take = (key, value) => {
+      if (window.SyncMerge ? window.SyncMerge.sameValue(out[key], value) : out[key] === value) return;
+      if (out === local) out = { ...local };
+      out[key] = value;
+    };
+    for (const key of SQUARE_FIELDS) if (Object.prototype.hasOwnProperty.call(remote, key)) take(key, remote[key]);
+    if (squarePaid(remote)) {
+      take('paidAt', remote.paidAt);
+      take('paidMethod', remote.paidMethod || '');
+    }
+    return out;
+  }
+
+  window.SyncInvoices = {
+    pushInvoiceWith, invoiceColumns, refusedBefore, forgetRefused, renumberedWords, REFUSED_KEY: INVOICE_REFUSED_KEY, JOB_WAIT_KEY, JOB_WAIT_MS,
+    SQUARE_COLUMNS, SQUARE_FIELDS, squareFieldsFromRow, adoptServerInvoiceFields,
   };
 
 
@@ -413,6 +598,24 @@
     }
   }
 
+  // The role this device last read for a login (v209 review). With no signal
+  // the lookup fails, and the owner opening Scope offline was drawn a
+  // technician's screens: no invoicing at all, and told to "ask the business
+  // owner". Only ever the same login's own last answer; the server's rules
+  // hold whatever this says.
+  const ROLE_KEY = 'scope.role.v1';
+  const cachedRoleFor = (uid) => {
+    try {
+      const c = JSON.parse(localStorage.getItem(ROLE_KEY) || 'null');
+      return c && uid && c.userId === uid && (c.role === 'admin' || c.role === 'technician') ? c.role : '';
+    } catch (e) { return ''; }
+  };
+  const writeRole = (uid, r) => { try { localStorage.setItem(ROLE_KEY, JSON.stringify({ userId: uid, role: r, at: Date.now() })); } catch (e) { /* asked again next start */ } };
+
+  function announceAccess() {
+    try { document.dispatchEvent(new CustomEvent('scope-access-changed')); } catch (e) { /* nothing listening */ }
+  }
+
   async function refreshRole() {
     const uid = currentUserId();
     if (!uid) { currentRole = 'technician'; subState = null; return currentRole; }
@@ -426,7 +629,7 @@
       if (error) {
         currentRole = /relation .* does not exist|could not find the table|schema cache/i.test(error.message || '')
           ? 'admin'
-          : 'technician';
+          : (cachedRoleFor(uid) || 'technician');
         // The lookup failed (usually no signal). A login this device already
         // knows to be a subcontractor stays one.
         subState = currentRole === 'admin' ? null : cachedSubFor(uid);
@@ -434,17 +637,21 @@
         return currentRole;
       }
       currentRole = (data && data.role === 'admin') ? 'admin' : 'technician';
+      if (data) writeRole(uid, currentRole);
+      else { try { localStorage.removeItem(ROLE_KEY); } catch (e) { /* private window */ } }
       if (data) {
         subState = null;
         writeSub(null);
+        // Not waited for: the cached answer serves until it comes (v209).
+        if (currentRole === 'technician') refreshTechInvoicing();
       } else {
         // No row in user_roles: not linked to a business, or a subcontractor.
         await refreshSubState();
         if (subState) currentRole = 'subcontractor';
       }
     } catch (e) {
-      currentRole = 'technician';
-      subState = cachedSubFor(uid);
+      currentRole = cachedRoleFor(uid) || 'technician';
+      subState = currentRole === 'admin' ? null : cachedSubFor(uid);
       if (subState) currentRole = 'subcontractor';
     }
     return currentRole;
@@ -1085,11 +1292,10 @@
 
   // Same reasoning as reportAuditColumnsMissing/jobExtraColumnsMissing —
   // migration 014's email_provider_id/emailed_at/email_status columns may
-  // not exist on this project yet.
-  let invoiceExtraColumnsMissing = false;
-  let invoicePaidColumnMissing = false;
-
-  function localInvoiceToRemote(invoice) {
+  // not exist on this project yet. The flags live in invoiceColumns (above
+  // the guard, with pushInvoiceWith).
+  function localInvoiceToRemote(invoice, columns) {
+    const cols = columns || invoiceColumns;
     const row = {
       id: invoice.id,
       job_id: invoice.jobId,
@@ -1109,42 +1315,115 @@
       updated_at: invoice.updatedAt || invoice.createdAt,
       created_by: currentUserId(),
     };
-    if (!invoiceExtraColumnsMissing) {
+    if (!cols.extraMissing) {
       row.email_provider_id = invoice.emailProviderId || null;
       row.emailed_at = invoice.emailedAt || null;
       row.email_status = invoice.emailStatus || null;
     }
     // Migration 035. Left off until it exists, like the columns above.
-    if (!invoicePaidColumnMissing) row.paid_at = invoice.paidAt || null;
+    if (!cols.paidMissing) row.paid_at = invoice.paidAt || null;
     // Migration 047: cash, card or bank transfer.
-    if (!invoicePaidMethodMissing) row.paid_method = invoice.paidMethod || null;
+    if (!cols.paidMethodMissing) row.paid_method = invoice.paidMethod || null;
     return row;
   }
 
-  let invoicePaidMethodMissing = false;
+  // Said once for each version of an invoice the server refused (v209).
+  function reportInvoiceRefusal(inv) {
+    const message = `Invoice ${inv.number || ''} is saved on this device only. Scope's server would not take it from your login, `
+      + 'most likely because its job is now assigned to someone else. Ask the office to check that job.';
+    console.warn(`[sync] invoice ${inv.id} refused by a row-level policy, kept on this device and not sent again until it changes.`);
+    setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
+    if (window.appToast) window.appToast(message);
+  }
+
+  // Resolves pushInvoiceWith's { result, invoice }, or { result: 'offline' }
+  // (not signed in, or a subcontractor's phone) or { result: 'error' } (no
+  // signal, a server fault: the next sync retries). Since v209 the Square
+  // copy waits for 'stored' before it asks the server to copy the invoice.
   async function pushInvoice(invoice) {
-    if (!isReady() || hostOnly()) return;
+    if (!isReady() || hostOnly()) return { result: 'offline', invoice };
+    const I = window.Invoicing;
     try {
-      let { error } = await supabaseClient.from('invoices').upsert(localInvoiceToRemote(invoice));
-      if (error && !invoicePaidMethodMissing && /paid_method/.test(String(error.message || ''))) {
-        invoicePaidMethodMissing = true;
-        console.warn('[sync] invoices.paid_method not in the database yet — run supabase-migration-047-paid-method.sql.');
-        ({ error } = await supabaseClient.from('invoices').upsert(localInvoiceToRemote(invoice)));
-      }
-      if (error && !invoicePaidColumnMissing && isMissingColumnError(error) && /paid_at/.test(String(error.message || ''))) {
-        invoicePaidColumnMissing = true;
-        console.warn('[sync] invoices.paid_at not in the database yet — run supabase-migration-035-referrals.sql. Invoice sync continues without it.');
-        ({ error } = await supabaseClient.from('invoices').upsert(localInvoiceToRemote(invoice)));
-      }
-      if (error && !invoiceExtraColumnsMissing && isMissingColumnError(error)) {
-        invoiceExtraColumnsMissing = true;
-        console.warn('[sync] invoices.email_provider_id / emailed_at / email_status not in the database yet — run supabase-migration-014-email-delivery-tracking.sql. Invoice sync continues without them.');
-        ({ error } = await supabaseClient.from('invoices').upsert(localInvoiceToRemote(invoice)));
-      }
-      if (error) throw error;
+      return await pushInvoiceWith(supabaseClient, invoice, {
+        toRow: localInvoiceToRemote,
+        numberInvoice: I && I.numberInvoice ? (inv) => I.numberInvoice(inv) : null,
+        renumber: I && I.renumberInvoice ? (inv) => I.renumberInvoice(inv) : null,
+        onRefused: reportInvoiceRefusal,
+        onRenumbered: (old, inv) => {
+          if (window.appToast) window.appToast(renumberedWords(old, inv));
+        },
+        userId: currentUserId(),
+        // Asked only after a refusal: is the invoice's job in the cloud yet?
+        jobOnServer: async (jobId) => {
+          const { data, error } = await supabaseClient.from('jobs').select('id').eq('id', jobId).maybeSingle();
+          if (error) return null;
+          return !!data;
+        },
+      });
     } catch (e) {
       console.warn('[sync] push invoice failed, will retry on next sync:', e.message || e);
+      return { result: 'error', invoice, error: (e && e.message) || String(e), jobNotThere: !!(e && e.jobNotThere) };
     }
+  }
+
+  // ---------- The business's invoice counter (v209, migration 057) ----------
+  // Every number comes from one counter per business, so the PC and a
+  // technician's phone never hand out the same one. With no signal there is
+  // no number yet; a database without 057 answers "missing", and the device
+  // keeps its own count (invoicing.js) until it has one. That answer is
+  // trusted for ten minutes, so the counter is found soon after 057 is run.
+  let counterMissingUntil = 0;
+  async function nextSharedInvoiceNumber(opts) {
+    if (!isReady()) return { offline: true };
+    if (currentRole === 'subcontractor') return { failed: true };
+    if (Date.now() < counterMissingUntil) return { missing: true };
+    const I = window.Invoicing;
+    const year = opts && Number.isInteger(opts.year) ? opts.year : new Date().getFullYear();
+    let res;
+    try { res = await supabaseClient.rpc('next_invoice_number', { p_year: year }); }
+    catch (e) { return { offline: true }; }
+    const answer = I && I.readCounterAnswer ? I.readCounterAnswer(res) : { failed: true };
+    if (answer.missing) {
+      counterMissingUntil = Date.now() + 10 * 60000;
+      console.warn('[sync] no invoice counter in the database yet — run supabase-migration-057-technician-invoices.sql. Invoices are numbered on this device until then.');
+    }
+    return answer;
+  }
+  if (window.Invoicing && typeof window.Invoicing.setNumberSource === 'function') {
+    window.Invoicing.setNumberSource(nextSharedInvoiceNumber);
+  }
+
+  // ---------- Technicians' invoices: does the server take them? (v209) ----------
+  // A technician's invoices are stored only once the business's database has
+  // migration 057. Until this phone has seen that, it offers a technician no
+  // invoicing, so nothing they make is left stranded on it (and the office
+  // does not invoice the same job again). Asked with a question that changes
+  // nothing (tech_may_invoice_job), and remembered for offline starts.
+  const TECH_INVOICING_KEY = 'scope.tech-invoicing.v1';
+  const readTechInvoicing = () => { try { return JSON.parse(localStorage.getItem(TECH_INVOICING_KEY) || 'null'); } catch (e) { return null; } };
+  function techInvoicingReady() {
+    if (currentRole === 'admin') return true;
+    if (currentRole !== 'technician') return false;
+    const c = readTechInvoicing();
+    const uid = currentUserId();
+    return !!(c && uid && c.userId === uid && c.ready === true);
+  }
+  async function refreshTechInvoicing() {
+    const uid = currentUserId();
+    if (!uid || currentRole !== 'technician' || !isOnline()) return;
+    try {
+      const { error } = await supabaseClient.rpc('tech_may_invoice_job', { p_job_id: '' });
+      let ready;
+      if (!error) ready = true;
+      else if (window.Invoicing && window.Invoicing.readCounterAnswer({ error }).missing) ready = false;
+      else return; // no answer this time: keep what was known
+      const before = techInvoicingReady();
+      try { localStorage.setItem(TECH_INVOICING_KEY, JSON.stringify({ userId: uid, ready, at: Date.now() })); } catch (e) { /* asked again next start */ }
+      // The first start after 057 (v209 review): the screens already drawn
+      // without the Invoice button are told, so it appears without waiting
+      // for the next redraw.
+      if (techInvoicingReady() !== before) announceAccess();
+    } catch (e) { /* no signal: keep what was known */ }
   }
 
   function remoteInvoiceToLocal(ri, existingLocal) {
@@ -1168,6 +1447,8 @@
       emailStatus: ri.email_status || (existingLocal ? existingLocal.emailStatus : null),
       paidAt: ri.paid_at || (existingLocal ? existingLocal.paidAt || null : null),
       paidMethod: ri.paid_method || (existingLocal ? existingLocal.paidMethod || '' : ''),
+      // The Square copy (v209, migration 058): read only, never pushed.
+      ...squareFieldsFromRow(ri),
       createdAt: ri.created_at,
       updatedAt: ri.updated_at,
     };
@@ -1544,13 +1825,13 @@
   // Generic last-write-wins reconcile for the id-keyed collections. Jobs and
   // reports predate this and keep their own bespoke passes; captures and
   // invoices share this one so they cannot drift apart.
-  async function syncCollection({ table, localAll, toLocal, putRaw, push, label }) {
+  async function syncCollection({ table, localAll, toLocal, putRaw, push, label, adopt }) {
     const remote = await fetchAllRows(supabaseClient, table);
     // Everything but photos is merged field by field; photos keep "later wins".
     if (table !== 'captures') {
       return reconcileTable({
         table, remoteRows: remote, localRows: localAll, remoteId: (r) => r.id, localId: (l) => l.id,
-        toLocal, putRaw, push, label,
+        toLocal, putRaw, push, label, adopt,
       });
     }
     const remoteById = new Map(remote.map((r) => [r.id, r]));
@@ -1703,6 +1984,8 @@
           putRaw: (rec) => DB.putInvoiceRaw(rec),
           push: pushInvoice,
           label: (i) => `Invoice ${i.number || ''}`.trim(),
+          // The Square copy and Square's "paid" are the server's (v209).
+          adopt: adoptServerInvoiceFields,
         },
         {
           table: 'swms',
@@ -1875,6 +2158,8 @@
     role,
     isAdmin,
     refreshRole,
+    // Technicians' invoices (v209, migration 057).
+    techInvoicingReady,
     // Subcontractors (v166, migration 048).
     isSubcontractor,
     isActiveSubcontractor,

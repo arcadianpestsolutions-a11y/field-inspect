@@ -65,7 +65,10 @@
   const plural = (n, one, many) => (n === 1 ? one : (many || one + 's'));
   const toast = (m) => { if (window.Common && window.Common.toast) window.Common.toast(m); };
   const desk = () => window.Desk || null;
-  const who = () => (desk() ? desk().who() : { sub: false, admin: true, parts: { enquiries: true, followups: true, figures: true, stations: true, invoices: true } });
+  const who = () => (desk() ? desk().who() : { sub: false, admin: true, invoicing: true, email: '', parts: { enquiries: true, followups: true, figures: true, stations: true, invoices: true } });
+  // Invoices on Home (v209): the owner's, or a technician's own jobs' ones.
+  const invoicesOn = (w) => !w.sub && (w.invoicing === undefined ? w.admin : w.invoicing) && w.parts.invoices;
+  const squareOn = (w) => !!(w.admin && !w.sub && invoicesOn(w) && window.SquareCopy && window.SquareCopy.on());
   const press = (id) => { const b = document.getElementById(id); if (b) b.click(); return !!b; };
   const timeLabel = (ts) => (window.Today ? window.Today.timeLabel(ts) : new Date(ts).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' }));
   const firstSync = () => !!(window.SyncState && typeof window.SyncState.isFirstSync === 'function' && window.SyncState.isFirstSync());
@@ -191,13 +194,37 @@
         go: () => openInvoice(inv),
       })));
   }
+  // "In Square" or "Not in Square" beside an owed invoice, for the owner
+  // while Square is on (v209 review).
+  const squareMeta = (inv) => {
+    if (!squareOn(who())) return '';
+    return window.SquareCopy.live(inv) ? 'In Square' : 'Not in Square';
+  };
   function pickUnpaid() {
     const list = lastModel ? lastModel.lists.unpaid : [];
     pick('Invoices not paid', 'Sent and not paid yet, overdue first.',
       list.map(({ invoice, overdue }) => ({
         name: `${invoice.number || 'Invoice'} · ${invoice.clientName || invoice.propertyAddress || 'no name'}`,
-        meta: [money(invoice), overdue ? 'Overdue' : (invoice.dueDate ? 'Due ' + invoice.dueDate.split('-').reverse().join('/') : '')].filter(Boolean).join(' · '),
+        meta: [money(invoice), overdue ? 'Overdue' : (invoice.dueDate ? 'Due ' + invoice.dueDate.split('-').reverse().join('/') : ''), squareMeta(invoice)].filter(Boolean).join(' · '),
         go: () => openInvoice(invoice),
+      })));
+  }
+  function pickNotInSquare() {
+    const list = lastModel ? lastModel.lists.notInSquare || [] : [];
+    pick('Invoices not in Square', 'Sent and owed, but the client cannot pay them through Square yet. Open one to see why, or tap "Add to Square".',
+      list.map((inv) => ({
+        name: `${inv.number || 'Invoice'} · ${inv.clientName || inv.propertyAddress || 'no name'}`,
+        meta: [money(inv), inv.squareError ? String(inv.squareError) : ''].filter(Boolean).join(' · '),
+        go: () => openInvoice(inv),
+      })));
+  }
+  function pickSquareWarnings() {
+    const list = lastModel ? lastModel.lists.squareWarnings || [] : [];
+    pick('Square payments to check', 'Square took money for these, but something does not match. Open one to see what.',
+      list.map((inv) => ({
+        name: `${inv.number || 'Invoice'} · ${inv.clientName || inv.propertyAddress || 'no name'}`,
+        meta: String(inv.squareError || ''),
+        go: () => openInvoice(inv),
       })));
   }
   function pickUnsent() {
@@ -232,7 +259,7 @@
     { id: 'new-job', label: 'New job', icon: ICON.newJob, show: () => true, go: () => (desk() ? desk().newJob() : press('new-job-btn')) },
     { id: 'new-client', label: 'New client', icon: ICON.newClient, show: (w) => !w.sub, go: () => { if (press('client-new-btn')) focusName('view-client', 'client-fields'); } },
     { id: 'book', label: 'Book in the diary', icon: ICON.book, show: (w) => !w.sub, go: () => press('open-scheduler-btn') },
-    { id: 'invoice', label: 'Invoice a job', icon: ICON.invoice, show: (w) => w.admin && w.parts.invoices, go: pickNotInvoiced },
+    { id: 'invoice', label: 'Invoice a job', icon: ICON.invoice, show: (w) => invoicesOn(w), go: pickNotInvoiced },
     { id: 'new-enquiry', label: 'New enquiry', icon: ICON.enquiry, show: (w) => !w.sub && w.parts.enquiries, go: () => { if (press('lead-new-btn')) focusName('view-lead', 'lead-fields'); } },
     { id: 'block-out', label: 'Block out time', icon: ICON.blockOut, show: (w) => !w.sub, go: blockOut },
     { id: 'followups', label: 'Follow-ups', icon: ICON.followups, show: (w) => !w.sub && w.parts.followups, go: () => { if (window.FollowUpsUI) window.FollowUpsUI.open('overdue'); else press('open-followups-btn'); } },
@@ -404,7 +431,8 @@
     if (!w.sub) {
       rows.push({ id: 'reminders', count: c.reminders || 0, text: c.reminders === 1 ? 'client booked tomorrow has not had a reminder' : 'clients booked tomorrow have not had a reminder', go: openReminders });
     }
-    if (w.admin && w.parts.invoices) {
+    // A technician's are counted from their own jobs only (render: mine).
+    if (invoicesOn(w)) {
       rows.push({ id: 'not-invoiced', count: c.notInvoiced, text: `finished ${plural(c.notInvoiced, 'job')} not invoiced`, go: pickNotInvoiced });
       rows.push({ id: 'drafts', count: c.drafts || 0, text: `${plural(c.drafts, 'invoice')} not sent yet`, go: pickDrafts });
       rows.push({
@@ -412,6 +440,10 @@
         text: `${plural(c.unpaid, 'invoice')} not paid${c.overdue ? `, ${c.overdue} overdue` : ''}`,
         go: pickUnpaid,
       });
+    }
+    if (squareOn(w)) {
+      rows.push({ id: 'square-warn', count: c.squareWarnings || 0, bad: true, text: `Square ${plural(c.squareWarnings || 0, 'payment')} to check`, go: pickSquareWarnings });
+      rows.push({ id: 'not-in-square', count: c.notInSquare || 0, text: `${plural(c.notInSquare || 0, 'invoice')} not in Square`, go: pickNotInSquare });
     }
     if (!w.sub) {
       rows.push({ id: 'unsent', count: c.unsentReports, text: `signed ${plural(c.unsentReports, 'report')} not sent to the client`, go: pickUnsent });
@@ -507,10 +539,14 @@
     try { if (remindersOn && window.ReminderNudge && window.ReminderNudge.dismissedFor && window.ReminderNudge.dismissedFor(new Date(t))) remindersOn = false; } catch (e) { /* shown */ }
     const model = window.Home.build(data, t, {
       followups: !w.sub && w.parts.followups,
-      invoices: w.admin && w.parts.invoices,
+      invoices: invoicesOn(w),
+      // A technician's invoice counts are their own jobs' (v209).
+      mine: w.admin ? '' : (w.email || '\u0000'),
       enquiries: !w.sub && w.parts.enquiries,
       clients: !w.sub,
       reminders: remindersOn,
+      // Square (v209 review): the owner only, and only while it is on.
+      square: squareOn(w),
     });
     lastModel = model;
     const loading = firstSync() && !(data && data.jobs && data.jobs.length);
@@ -598,7 +634,7 @@
   async function load() {
     const w = who();
     const want = ['jobs', 'reports'];
-    if (w.admin && w.parts.invoices) want.push('invoices');
+    if (invoicesOn(w)) want.push('invoices');
     if (!w.sub) want.push('clients');
     if (!w.sub && w.parts.enquiries && window.DB.getLeads) want.push('leads');
     const got = await records(want);

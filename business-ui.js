@@ -268,6 +268,12 @@
       window.Common.toast('Business figures are for the business owner.');
       return;
     }
+    // A technician too (v209): their phone now holds the invoices of their
+    // own jobs, and the business's money totals are not theirs to see.
+    if (window.Invoicing && window.Invoicing.access && !window.Invoicing.access().admin) {
+      window.Common.toast('Business figures are for the business owner.');
+      return;
+    }
     if (!periodEl.options.length) {
       for (const p of window.Reporting.PERIODS) {
         const o = document.createElement('option');

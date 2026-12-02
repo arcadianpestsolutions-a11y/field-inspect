@@ -58,6 +58,9 @@
   // rules the phone app follows: admin as app.js isAdminUser (demo and a
   // phone with no sign-in show everything; the server holds the real line),
   // a subcontractor as subcontractor.js, parts as parts.js.
+  // invoicing (v209): may invoice at all (the owner, or a technician once the
+  // server takes their invoices); email: who a technician is, so their
+  // invoice counts and searches are only their own jobs' (invoicing.js).
   function who() {
     const sub = !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
     let admin;
@@ -66,8 +69,11 @@
     else if (!window.Sync || typeof window.Sync.isAdmin !== 'function') admin = true;
     else admin = !!window.Sync.isAdmin();
     const part = (id) => !window.Parts || typeof window.Parts.isOn !== 'function' || window.Parts.isOn(id);
+    const acc = window.Invoicing && typeof window.Invoicing.access === 'function' ? window.Invoicing.access() : null;
     return {
       sub, admin,
+      invoicing: !sub && (acc ? !!acc.invoicing : admin),
+      email: acc ? acc.email : '',
       parts: { enquiries: part('enquiries'), followups: part('followups'), figures: part('figures'), stations: part('stations'), invoices: part('invoices') },
     };
   }
@@ -391,7 +397,7 @@
     }
     if (input) {
       const tight = !!(mqTight && mqTight.matches);
-      const what = w.sub ? 'Search jobs' : (tight ? 'Search' : (w.admin && w.parts.invoices ? 'Search clients, jobs, invoices' : 'Search clients and jobs'));
+      const what = w.sub ? 'Search jobs' : (tight ? 'Search' : (w.invoicing && w.parts.invoices ? 'Search clients, jobs, invoices' : 'Search clients and jobs'));
       if (input.placeholder !== what) input.placeholder = what;
     }
     // Nothing to go to before signing in.
@@ -410,7 +416,7 @@
   function signature() {
     const w = who();
     const count = (s) => (window.DB && typeof window.DB.writeCount === 'function' ? window.DB.writeCount(s) : `${Date.now()}.${Math.random()}`);
-    return [w.sub ? 1 : 0, w.admin ? 1 : 0, w.parts.invoices ? 1 : 0, count('jobs'), count('clients'), count('invoices')].join('|');
+    return [w.sub ? 1 : 0, w.admin ? 1 : 0, w.invoicing ? 1 : 0, w.email || '', w.parts.invoices ? 1 : 0, count('jobs'), count('clients'), count('invoices')].join('|');
   }
 
   async function ensureIndex(force) {
@@ -419,7 +425,8 @@
     if (index && !force && sig === indexSig) return index;
     indexing = (async () => {
       const w = who();
-      const withInvoices = w.admin && w.parts.invoices;
+      // A technician finds the invoices of their own jobs (v209).
+      const withInvoices = w.invoicing && w.parts.invoices;
       const stores = ['jobs'];
       if (!w.sub) stores.push('clients');
       if (withInvoices) stores.push('invoices');
@@ -431,7 +438,11 @@
         ]);
         got = { jobs, clients, invoices };
       }
-      index = window.Home.searchIndex({ jobs: got.jobs || [], clients: got.clients || [], invoices: got.invoices || [] }, { clients: !w.sub, invoices: withInvoices });
+      let invoices = got.invoices || [];
+      if (withInvoices && !w.admin && window.Invoicing && window.Invoicing.visibleInvoices) {
+        invoices = window.Invoicing.visibleInvoices(invoices, got.jobs || []);
+      }
+      index = window.Home.searchIndex({ jobs: got.jobs || [], clients: got.clients || [], invoices }, { clients: !w.sub, invoices: withInvoices });
       indexSig = sig;
       return index;
     })();

@@ -854,12 +854,38 @@ const DB = {
   },
 
   // ---------- Invoices ----------
-  async saveInvoice(invoice) {
+  // opts.autosave (v209 review): the invoice screen's timed save while
+  // someone is still typing. Kept and synced as ever; the Square copy waits
+  // for a real save (Save, Back, Email) rather than being made afresh every
+  // twenty seconds.
+  async saveInvoice(invoice, opts) {
     await this.assertJobAlive(invoice && invoice.jobId);
-    const store = await tx('invoices', 'readwrite');
+    let before = null;
+    try { before = invoice && hasKey(invoice.id) ? await this.getInvoice(invoice.id) : null; } catch (e) { before = null; }
     const toSave = { ...invoice, updatedAt: Date.now() };
+    // A number, once given, is never taken away (v209). A draft made with no
+    // signal gets its number later (Invoicing.numberInvoice), while the
+    // invoice screen may still hold the copy it opened without one; saving
+    // that copy must not blank the number.
+    if (!toSave.number && before && before.number) toSave.number = before.number;
+    // The Square copy (v209 part B) is the server's to write, and arrives on
+    // the stored record (sync, or square.js after a copy) while the invoice
+    // screen may hold an older copy of the invoice. Saving that copy keeps
+    // what is stored; and once Square has taken the money, paid stays paid.
+    if (before) {
+      const fields = (window.SyncInvoices && window.SyncInvoices.SQUARE_FIELDS) || [];
+      for (const key of fields) if (Object.prototype.hasOwnProperty.call(before, key)) toSave[key] = before[key];
+      if (String(before.squareStatus || '').toUpperCase() === 'PAID' && before.paidAt && !toSave.paidAt) {
+        toSave.paidAt = before.paidAt;
+        toSave.paidMethod = before.paidMethod || '';
+      }
+    }
+    const store = await tx('invoices', 'readwrite');
     await reqToPromise(store.put(toSave));
-    if (window.Sync) window.Sync.pushInvoice(toSave);
+    if (window.Sync && typeof window.Sync.pushInvoice === 'function') window.Sync.pushInvoice(toSave);
+    // For what happens to an invoice beyond this device (the Square copy,
+    // v209 part B): every save, with what it was before.
+    try { document.dispatchEvent(new CustomEvent('scope-invoice-saved', { detail: { invoice: toSave, before, autosave: !!(opts && opts.autosave) } })); } catch (e) { /* nothing listening */ }
     return toSave;
   },
 

@@ -42,6 +42,10 @@
     // migration 049, parts.js). partsSupported: whether the server has the
     // column, as above. Empty means everything is on.
     partsSupported: false, partsOff: [],
+    // Copy issued invoices into Square (v209, migration 058, square.js). Off
+    // until the owner turns it on. squareSupported: whether the server has
+    // the column, as above.
+    squareSupported: false, squareOn: false,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -235,6 +239,8 @@
             referralCreditCents: Number.isInteger(orgRow.referral_credit_cents) ? orgRow.referral_credit_cents : 5000,
             partsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'parts_off'),
             partsOff: Array.isArray(orgRow.parts_off) ? orgRow.parts_off.filter((x) => typeof x === 'string') : [],
+            squareSupported: Object.prototype.hasOwnProperty.call(orgRow, 'square_on'),
+            squareOn: orgRow.square_on === true,
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -355,6 +361,9 @@
       }
       if (org.partsSupported && 'partsOff' in changes) {
         row.parts_off = Array.isArray(changes.partsOff) ? changes.partsOff.filter((x) => typeof x === 'string').slice(0, 40) : [];
+      }
+      if (org.squareSupported && 'squareOn' in changes) {
+        row.square_on = changes.squareOn === true;
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');

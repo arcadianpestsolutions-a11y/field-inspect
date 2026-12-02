@@ -240,8 +240,38 @@
     }
   }
 
+  // A draft made with no signal has no number yet (v209): it says so, and
+  // takes its number the moment it has one.
+  function renderSubtitle() {
+    subtitle.textContent = `${I.numberLabel(current)} · ${current.clientName || 'Unnamed client'}`;
+    subtitle.classList.toggle('invoice-number-later', !current.number);
+  }
+
+  document.addEventListener('scope-invoice-numbered', (e) => {
+    const d = e && e.detail;
+    if (!current || !d || d.id !== current.id || !d.number) return;
+    if (current.number && !d.renumberedFrom) return;
+    current.number = d.number;
+    renderSubtitle();
+  });
+
+  // The number before the invoice goes anywhere. With the business's counter
+  // that needs signal; email and Xero need it anyway.
+  async function ensureNumberNow() {
+    if (!current) return false;
+    if (current.number) return true;
+    const numbered = await I.numberInvoice(current);
+    if (numbered && numbered.number) {
+      current.number = numbered.number;
+      renderSubtitle();
+      return true;
+    }
+    toast('This invoice gets its number once you are online. Try again when you have signal.');
+    return false;
+  }
+
   function renderAll() {
-    subtitle.textContent = `${current.number} · ${current.clientName || 'Unnamed client'}`;
+    renderSubtitle();
     clientNameInput.value = current.clientName || '';
     clientEmailInput.value = current.clientEmail || '';
     propertyInput.value = current.propertyAddress || '';
@@ -254,7 +284,35 @@
     renderEmailStatus();
     renderPaid();
     renderReferral();
+    renderSquare();
   }
+
+  // ---------- the Square copy (v209 part B, square.js) ----------
+  // A line under "Paid": where the copy is up to, the pay-online link, and
+  // "Add to Square". Nothing at all while the business has it switched off.
+  function renderSquare() {
+    if (!window.SquareCopy || !current) return;
+    window.SquareCopy.renderInvoice(current, {
+      // The button saves the open invoice first, with anything typed.
+      save: async (patch) => { Object.assign(current, patch || {}); await save(); return current; },
+      problems: () => invoiceProblems(current, true),
+    });
+  }
+
+  // The server wrote something about the Square copy (a copy made, a
+  // payment, a cancel): the open invoice takes it, keeping what is typed.
+  document.addEventListener('scope-square-changed', async (e) => {
+    const id = e && e.detail && e.detail.id;
+    if (!current || !id || id !== current.id || !window.SquareCopy) return;
+    const stored = await DB.getInvoice(id).catch(() => null);
+    if (!current || current.id !== id) return;
+    if (stored) {
+      for (const k of window.SquareCopy.FIELDS) if (Object.prototype.hasOwnProperty.call(stored, k)) current[k] = stored[k];
+      if (squarePaid(stored) && !current.paidAt) { current.paidAt = stored.paidAt; current.paidMethod = stored.paidMethod; }
+    }
+    renderPaid();
+    renderSquare();
+  });
 
   // Mirrors report.js's renderEmailStatus/EMAIL_STATUS_LABELS exactly.
   // Still a copy: the two screens show slightly different things beside it,
@@ -303,11 +361,18 @@
       note.textContent = locked
         ? (String(current.xeroStatus || '').toUpperCase() === 'PAID'
           ? 'Paid, so it is locked. Any change is made in Xero.'
-          : 'Paid, so it is locked. To change it, tap "Undo: not paid" first.')
+          : squarePaid(current)
+            ? 'Paid through Square, so it is locked. Any refund is made in Square.'
+            : 'Paid, so it is locked. To change it, tap "Undo: not paid" first.')
         : '';
       note.classList.toggle('hidden', !locked);
     }
   }
+
+  // Square took the money (v209 part B, square-webhook): paid for good. Any
+  // money given back is done in Square, so there is no "Undo: not paid".
+  const squarePaid = (inv) => !!inv && !!inv.paidAt && String(inv.squareStatus || '').toUpperCase() === 'PAID';
+  const methodWords = (m) => (m === 'Card (Square)' ? 'card through Square' : String(m || '').toLowerCase());
 
   function renderPaid() {
     applyLock();
@@ -316,9 +381,21 @@
     if (xeroPaid) {
       paidText.textContent = `✓ Paid in Xero${current.paidAt ? `, ${fmtDay(current.paidAt)}` : ''}`;
       paidBtn.classList.add('hidden');
+    } else if (squarePaid(current)) {
+      paidText.textContent = `✓ Paid by ${methodWords(current.paidMethod || 'card')} on ${fmtDay(current.paidAt)}`;
+      paidBtn.classList.add('hidden');
     } else if (current.paidAt) {
-      paidText.textContent = `✓ Paid${current.paidMethod ? ' by ' + current.paidMethod.toLowerCase() : ''} on ${fmtDay(current.paidAt)}`;
+      // Money given back in Square (v209 review) said so nowhere, and the
+      // invoice still read plain "paid by card (square)".
+      const st = String(current.squareStatus || '').toUpperCase();
+      const back = st === 'REFUNDED' ? ' The money was given back in Square. If the client owes it again, tap "Undo: not paid".'
+        : st === 'PARTIALLY_REFUNDED' ? ' Some money was given back in Square.' : '';
+      paidText.textContent = `✓ Paid${current.paidMethod ? ' by ' + methodWords(current.paidMethod) : ''} on ${fmtDay(current.paidAt)}${back ? `.${back}` : ''}`;
       paidBtn.textContent = 'Undo: not paid';
+      paidBtn.classList.remove('hidden');
+    } else if (String(current.squareStatus || '').toUpperCase() === 'PARTIALLY_PAID' && current.squareInvoiceId) {
+      paidText.textContent = 'Part paid in Square';
+      paidBtn.textContent = 'Mark as paid';
       paidBtn.classList.remove('hidden');
     } else {
       paidText.textContent = 'Not paid yet';
@@ -353,7 +430,12 @@
       h.textContent = 'How was it paid?';
       const sub = document.createElement('p');
       sub.className = 'tester-feedback-sub';
-      sub.textContent = `${inv.number} · ${I.formatMoney(totals.totalCents)}. If it was paid through Xero, you do not need this: it shows as paid by itself.`;
+      // In Square (v209 review): "Card" here cancelled the Square copy, so a
+      // card payment taken in the Square app was recorded twice over.
+      const inSquare = !!(window.SquareCopy && window.SquareCopy.live && window.SquareCopy.live(inv));
+      sub.textContent = inSquare
+        ? `${I.numberLabel(inv)} · ${I.formatMoney(totals.totalCents)}. Paid in the Square app or with the pay-online link? You don't need this: it shows as paid by itself. Only mark it here for cash, a bank transfer or a card taken outside Square.`
+        : `${I.numberLabel(inv)} · ${I.formatMoney(totals.totalCents)}. If it was paid through Xero, you do not need this: it shows as paid by itself.`;
       card.append(h, sub);
       const done = (v) => { overlay.remove(); resolve(v); };
       for (const m of ['Cash', 'Card', 'Bank transfer', 'Other']) {
@@ -361,7 +443,7 @@
         b.type = 'button';
         b.className = 'btn btn-secondary full paid-method-choice';
         b.dataset.method = m;
-        b.textContent = m;
+        b.textContent = m === 'Card' && inSquare ? 'Card (not through Square)' : m;
         b.style.marginTop = '8px';
         b.addEventListener('click', () => done(m));
         card.appendChild(b);
@@ -527,8 +609,10 @@
     renderTotals();
   });
 
-  async function save() {
-    current = await DB.saveInvoice(current);
+  // opts.autosave: the screen's own timed save, while typing (v209 review:
+  // square.js sends a change to Square on a real save, not on every one).
+  async function save(opts) {
+    current = await DB.saveInvoice(current, opts && opts.autosave ? { autosave: true } : undefined);
     // A credit line taken off goes back to being owed; see referrals-ui.js.
     if (window.ReferralsUI) await window.ReferralsUI.reconcileInvoice(current).catch((e) => console.warn('[invoice-ui] referral check failed:', e.message || e));
     // Remember what was charged so the next invoice of this kind starts close
@@ -549,7 +633,7 @@
 
   async function autosaveNow() {
     if (!current || view.classList.contains('hidden')) return;
-    try { await save(); } catch (e) {
+    try { await save({ autosave: true }); } catch (e) {
       console.warn('[invoice-ui] autosave failed:', e.message || e);
     }
   }
@@ -586,7 +670,7 @@
     }
     if ((inv.lineItems || []).some((l) => Number(l.quantity) < 0)) out.push('A quantity cannot be below zero.');
     if (I.computeTotals(inv).totalCents < 0) out.push('The total is below zero: a discount cannot be more than the invoice.');
-    if (forPaid && !(inv.lineItems || []).some((l) => Number(l.quantity) > 0 && l.unitAmountCents > 0)) out.push('Add a priced line before marking it paid.');
+    if (forPaid && !(inv.lineItems || []).some((l) => Number(l.quantity) > 0 && l.unitAmountCents > 0)) out.push('Add a priced line first.');
     return out;
   }
 
@@ -609,6 +693,7 @@
     const totals = I.computeTotals(current);
     if (totals.totalCents <= 0) { toast('Add at least one line with an amount before sending to Xero.'); return; }
     if (!String(current.clientName || '').trim()) { toast('Enter who the invoice is billed to first.'); return; }
+    if (!await ensureNumberNow()) return;
 
     // Pushing into a real accounting system is not undoable from here, so it
     // is always an explicit confirmation naming the amount and the client.
@@ -623,6 +708,24 @@
     xeroBtn.disabled = true;
     xeroBtn.textContent = 'Sending to Xero…';
     try {
+      // A technician's invoice goes to Xero as Scope's cloud holds it (v209
+      // review: the server no longer takes the phone's word for the lines),
+      // so this version has to be there first.
+      const w = I.access ? I.access() : { admin: true };
+      if (!w.admin && window.Sync && typeof window.Sync.pushInvoice === 'function') {
+        const pushed = await window.Sync.pushInvoice(current);
+        const r = pushed && pushed.result;
+        if (r === 'renumbered') {
+          // Its number changed on the way (sync.js says so): look again first.
+          const stored = await DB.getInvoice(current.id).catch(() => null);
+          if (stored && stored.number) { current.number = stored.number; renderSubtitle(); }
+          return;
+        }
+        if (r !== 'stored') {
+          toast("This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.");
+          return;
+        }
+      }
       const result = await window.Xero.createInvoice(current);
       current.xeroInvoiceId = result.xeroInvoiceId;
       current.xeroStatus = result.xeroStatus;
@@ -648,6 +751,7 @@
     if (!to) { toast('Add the client email address first.'); return; }
     const problems = invoiceProblems(current, true);
     if (problems.length) { toast(problems[0]); return; }
+    if (!await ensureNumberNow()) return;
     const totals = I.computeTotals(current);
     if (!await askConfirm(`Email ${current.number} for ${I.formatMoney(totals.totalCents)} to ${to}?`,
       { title: 'Send this invoice?', okLabel: 'Send' })) return;
@@ -658,6 +762,11 @@
     emailBtn.textContent = 'Sending…';
     try {
       const pdfBlob = await generateInvoicePdfBlob();
+      // What else goes with the email (v209 hook: the Square copy's "Pay
+      // online" link, part B). Nothing registered: nothing extra.
+      // The Square copy is made first when the business copies invoices to
+      // Square, so the email can carry its link: up to 20 seconds.
+      const extras = await I.emailExtras(current, window.SquareCopy && window.SquareCopy.on() ? 20000 : undefined);
       const sendResult = await window.EmailService.sendReportEmail({
         recipientEmail: to,
         recipientName: current.clientName,
@@ -665,6 +774,7 @@
         documentKind: 'invoice',
         taxInvoice: totals.gstRegistered,
         pdfBlob,
+        extras,
       });
       // Same reasoning as report.js's emailReport: the id Resend hands back
       // is the only way to ever ask "did this arrive" later, via
@@ -739,7 +849,7 @@
       <div class="brand">${escapeHtml((window.Org && window.Org.businessName()) || "")}</div>
       ${issuer}
       <h1>${totals.gstRegistered ? 'Tax Invoice' : 'Invoice'}</h1>
-      <div class="muted">${escapeHtml(current.number)}</div>
+      <div class="muted">${escapeHtml(I.numberLabel(current))}</div>
       <div class="meta">
         <div>
           <div class="muted">Bill to</div>
@@ -767,7 +877,7 @@
   printBtn.addEventListener('click', () => {
     const w = window.open('', '_blank');
     if (!w) { toast('Allow pop-ups to print the invoice'); return; }
-    w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(current.number)}</title>
+    w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(current.number || 'Invoice')}</title>
       <style>${INVOICE_STYLE}</style></head><body>
       <p><button type="button" class="no-print" data-print>Print / Save as PDF</button></p>
       ${buildInvoiceHtml()}</body></html>`);
@@ -794,7 +904,7 @@
     try {
       await window.Common.settled(container);
       return await window.html2pdf()
-        .set({ margin: 10, filename: current.number + '.pdf', html2canvas: { scale: 2 }, jsPDF: { unit: 'pt', format: 'a4' } })
+        .set({ margin: 10, filename: (current.number || 'Invoice') + '.pdf', html2canvas: { scale: 2 }, jsPDF: { unit: 'pt', format: 'a4' } })
         .from(container)
         .outputPdf('blob');
     } finally {
@@ -802,56 +912,97 @@
     }
   }
 
+  // ---------- who may open which (v209) ----------
+  // The owner opens every invoice; a technician those of their own jobs; a
+  // subcontractor none. The job screen only offers the button to the right
+  // people, so this answers a forced open (a search result, a stale link).
+  function refusal(job) {
+    const w = I.access();
+    if (w.sub) return 'Invoices are made by the business you work for.';
+    if (w.admin) return '';
+    if (!w.invoicing) return 'Invoicing from your login is not switched on yet. Ask the business owner.';
+    if (!I.mayInvoiceJob(job, w)) return job ? 'This job is assigned to someone else, so its invoice is theirs.' : 'That invoice is no longer here.';
+    return '';
+  }
+
+  function showView() {
+    renderAll();
+    if (window.hideAllAppViews) window.hideAllAppViews();
+    else document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
+    show(view);
+    startAutosave();
+    // One opened without its number (made with no signal) asks for it now.
+    if (current && !current.number) I.numberInvoice(current).catch(() => {});
+  }
+
+  // ---------- opening a job's invoice ----------
+  const opening = new Set();
+  async function openJob(jobId) {
+    const job = await DB.getJob(jobId);
+    if (!job) return;
+    const no = refusal(job);
+    if (no) { toast(no); return; }
+    returnToJobId = jobId;
+    const existing = await DB.getInvoicesForJob(jobId);
+    if (existing.length) {
+      current = existing[0];
+    } else {
+      const report = await DB.getReport(jobId);
+      current = I.buildDraftInvoice(job, report, await DB.getAllInvoices());
+      // Saved first, and the screen shown straight away (v209 review: it
+      // waited on the business's counter, and with weak signal nothing
+      // happened for as long as that took). Its number comes from the
+      // counter just after (showView), or later with no signal; never this
+      // device's own count where the counter exists.
+      current = await DB.saveInvoice(current);
+      // "Credit to their next service": a referral credit this client has
+      // earned goes on the first invoice made for them after it was earned.
+      if (window.ReferralsUI) {
+        try {
+          const applied = await window.ReferralsUI.applyTo(current);
+          if (applied.length) {
+            current = await DB.saveInvoice(current);
+            toast(applied.length === 1
+              ? `Referral credit added: ${window.Referrals && window.Referrals.dollars ? window.Referrals.dollars(applied[0].amountCents) : '$50'} off for referring ${applied[0].referredName || 'someone'}.`
+              : `${applied.length} referral credits added.`);
+          }
+        } catch (e) {
+          if (window.ErrorLog) window.ErrorLog.note(e, 'invoice: referral credit');
+        }
+      }
+    }
+    showView();
+  }
+
   // ---------- public entry ----------
   window.InvoiceUI = {
     printableHtml: () => (current ? buildInvoiceHtml() : ''),
     // Opens the newest invoice for a job, or builds a fresh draft.
     async open(jobId) {
-      returnToJobId = jobId;
-      const job = await DB.getJob(jobId);
-      if (!job) return;
-      const existing = await DB.getInvoicesForJob(jobId);
-      if (existing.length) {
-        current = existing[0];
-      } else {
-        const report = await DB.getReport(jobId);
-        current = I.buildDraftInvoice(job, report, await DB.getAllInvoices());
-        current = await DB.saveInvoice(current);
-        // "Credit to their next service": a referral credit this client has
-        // earned goes on the first invoice made for them after it was earned.
-        if (window.ReferralsUI) {
-          try {
-            const applied = await window.ReferralsUI.applyTo(current);
-            if (applied.length) {
-              current = await DB.saveInvoice(current);
-              toast(applied.length === 1
-                ? `Referral credit added: ${window.Referrals && window.Referrals.dollars ? window.Referrals.dollars(applied[0].amountCents) : '$50'} off for referring ${applied[0].referredName || 'someone'}.`
-                : `${applied.length} referral credits added.`);
-            }
-          } catch (e) {
-            if (window.ErrorLog) window.ErrorLog.note(e, 'invoice: referral credit');
-          }
-        }
-      }
-      renderAll();
-      if (window.hideAllAppViews) window.hideAllAppViews();
-      else document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
-      show(view);
-      startAutosave();
+      // Once at a time per job (v209 review): a second tap while the first
+      // was still asking the counter made a second draft.
+      if (!jobId || opening.has(jobId)) return;
+      opening.add(jobId);
+      try { await openJob(jobId); } finally { opening.delete(jobId); }
     },
+    // The invoice on screen, if the invoice screen is showing (square.js
+    // leaves that one alone while it is being typed on).
+    openId: () => (current && view && !view.classList.contains('hidden') ? current.id : ''),
     // Opens one particular invoice (v208): a search result or a line on the
     // PC home screen names the invoice, and a job can have more than one.
     // Back still returns to its job.
     async openById(invoiceId) {
       const inv = invoiceId ? await DB.getInvoice(invoiceId) : null;
       if (!inv) { toast('That invoice is no longer here.'); return; }
+      const job = inv.jobId ? await DB.getJob(inv.jobId) : null;
+      const no = refusal(job);
+      if (no) { toast(no); return; }
       returnToJobId = inv.jobId || null;
       current = inv;
-      renderAll();
-      if (window.hideAllAppViews) window.hideAllAppViews();
-      else document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
-      show(view);
-      startAutosave();
+      showView();
     },
+    // Whether the person signed in may delete invoices (v209: the owner only).
+    // The screen offers no delete; this is for anything that might.
+    mayDelete: () => I.mayDeleteInvoices(),
   };
 })();

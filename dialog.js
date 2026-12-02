@@ -277,6 +277,76 @@
     });
   }
 
+  // Something to hand on (v209 review: the pay-online link). A read-only box
+  // with Copy, and Send where the phone can share. An iPhone only lets a page
+  // copy during a tap, and the tap that asked for the link was spent waiting
+  // for Square, so the Copy here is a fresh tap. Resolves when it is closed.
+  function copyText(message, text, options) {
+    const opts = options || {};
+    const value = text == null ? '' : String(text);
+    return new Promise((resolve) => {
+      const { overlay, card } = buildOverlay();
+      overlay.classList.add('app-dialog-copy');
+      if (opts.title) {
+        const h = document.createElement('h2');
+        h.textContent = opts.title;
+        card.appendChild(h);
+      }
+      addMessage(card, message);
+      const input = document.createElement('input');
+      input.className = 'app-dialog-input';
+      input.type = 'text';
+      input.readOnly = true;
+      input.value = value;
+      input.addEventListener('focus', () => { try { input.select(); } catch (e) { /* not selectable */ } });
+      card.appendChild(input);
+
+      const row = addButtonRow(card);
+      const doneBtn = makeButton(opts.doneLabel || 'Done', 'btn-secondary');
+      const copyBtn = makeButton('Copy', 'btn-primary');
+      copyBtn.classList.add('app-dialog-copy-btn');
+      row.appendChild(doneBtn);
+      const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+      let shareBtn = null;
+      if (canShare) {
+        shareBtn = makeButton('Send', 'btn-secondary');
+        shareBtn.classList.add('app-dialog-share-btn');
+        row.appendChild(shareBtn);
+      }
+      row.appendChild(copyBtn);
+
+      const finish = () => { dismiss(); resolve(); };
+      const dismiss = present(overlay, { onCancel: finish, initialFocus: copyBtn });
+      doneBtn.addEventListener('click', finish);
+      // Shown only when the phone will not copy at all. The button keeps its
+      // one short word so it never wraps on a narrow phone.
+      const byHand = document.createElement('p');
+      byHand.className = 'app-dialog-message app-dialog-copy-hint hidden';
+      byHand.textContent = 'This phone won\'t copy it for you. The link is selected above: hold it and choose Copy.';
+      card.insertBefore(byHand, row);
+      const copied = () => { copyBtn.textContent = 'Copied'; byHand.classList.add('hidden'); };
+      copyBtn.addEventListener('click', () => {
+        // Called straight from the tap, before anything is awaited.
+        let p = null;
+        try { p = navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(value) : null; } catch (e) { p = null; }
+        const fallback = () => {
+          try { input.focus(); input.select(); if (document.execCommand && document.execCommand('copy')) { copied(); return; } } catch (e) { /* select it by hand */ }
+          byHand.classList.remove('hidden');
+        };
+        if (p && typeof p.then === 'function') p.then(copied, fallback);
+        else fallback();
+      });
+      if (shareBtn) {
+        shareBtn.addEventListener('click', () => {
+          try {
+            const p = navigator.share({ title: opts.shareTitle || opts.title || '', text: opts.shareText || '', url: value });
+            if (p && typeof p.catch === 'function') p.catch(() => { /* closed without sending */ });
+          } catch (e) { /* not allowed here: Copy still works */ }
+        });
+      }
+    });
+  }
+
   function alert(message, options) {
     const opts = options || {};
     return new Promise((resolve) => {
@@ -381,5 +451,5 @@
     tapGuardAt = lastPointer;
   }
 
-  window.Dialog = { confirm, prompt, alert, photoFiling, swallowsTap, armTapGuard };
+  window.Dialog = { confirm, prompt, alert, copyText, photoFiling, swallowsTap, armTapGuard };
 })();

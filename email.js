@@ -56,11 +56,13 @@
   // not registered for GST (v157), so the email names what is attached.
   // propertyAddress and serviceDate (v207) name the PDF and go in the
   // subject. A server older than v207 ignores them.
-  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob }) {
+  // extras (v209): anything the invoice's hooks add (Invoicing.emailExtras),
+  // passed through as it is. The function reads what it knows of it.
+  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob, extras }) {
     const pdfBase64 = await blobToBase64(pdfBlob);
-    const { data, error } = await supabaseClient.functions.invoke('send-report-email', {
-      body: { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBase64 },
-    });
+    const body = { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBase64 };
+    if (extras && typeof extras === 'object' && Object.keys(extras).length) body.extras = extras;
+    const { data, error } = await supabaseClient.functions.invoke('send-report-email', { body });
     if (error) throw await failureFrom(error, 'Could not send the email.');
     if (data && data.error) throw new Error(data.error);
     return data;
