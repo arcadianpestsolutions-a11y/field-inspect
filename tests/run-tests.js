@@ -24293,7 +24293,10 @@
       obj[key] = function (...args) {
         const first = String(args[0] && args[0].url ? args[0].url : args[0]);
         const method = String((args[1] && args[1].method) || (args[0] && args[0].method) || 'GET').toUpperCase();
-        if (label === 'fetch' && method === 'GET' && SR_LOOKUP_HOSTS.test(first)) lookups.push(first.slice(0, 60));
+        // Overpass takes its (read-only) map query as a POST body (geo.js);
+        // a late one from an earlier test's report landed here on CI (v212).
+        const overpassRead = method === 'POST' && /^https:\/\/overpass-api\.de\/api\/interpreter$/.test(first);
+        if (label === 'fetch' && (method === 'GET' || overpassRead) && SR_LOOKUP_HOSTS.test(first)) lookups.push(first.slice(0, 60));
         else calls.push(`${label} ${method === 'GET' ? '' : method + ' '}${first.slice(0, 120)}`);
         return real.apply(this, args);
       };
