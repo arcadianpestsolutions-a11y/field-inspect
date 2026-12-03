@@ -4791,6 +4791,13 @@ input.worked-out { color: var(--text-dim); border-style: dashed; }
 .team-day-note { margin: 0 0 10px; font-size: 0.86rem; color: var(--text-dim); }
 /* U1: another person's job at the same time, on its own full-width row. */
 .slot-row-beside > .slot-job { flex: 1 1 auto; }
+/* v213 CI: on Chromium 129 (CI's browser, and phones a year or so behind)
+   the lines inside a button laid out as a column were drawn at their full
+   text width, not the button's: a long address ran 270 px past a 360 px
+   phone with no "…". The button now holds its lines to its own width and
+   clips anything longer; current browsers draw exactly as before. */
+.slot-job, .week-day { overflow: hidden; }
+.slot-job > *, .week-day > * { max-width: 100%; min-width: 0; }
 /* U14: a name of two parts wraps to a second line before it is cut. */
 .team-head-name {
   white-space: normal; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical;
