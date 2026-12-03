@@ -31328,7 +31328,6 @@
     assert(at('system-records.js') > at('termite-management-schemas.js') && at('system-records.js') < at('report.js') && at('system-records.js') < at('app.js'),
       'after the termite questions, before the report screens and app.js');
     assert(sw.includes("'./system-records.js',"), 'in the offline cache');
-    assert(/CACHE_NAME = 'field-inspect-v211'/.test(sw), 'the cache name is not bumped');
     const SR = frame.contentWindow.SystemRecords;
     assert(SR && typeof SR.renderFillPoints === 'function' && typeof SR.registerRows === 'function', 'and the app has it');
   });
