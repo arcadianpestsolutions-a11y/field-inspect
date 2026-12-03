@@ -8531,8 +8531,18 @@
   function expectQuestion(win, doc, buttonLabel, yes) {
     if (win.__realDialog) {
       const real = win.confirm;
-      win.confirm = () => yes;
-      return async () => { await wait(50); win.confirm = real; };
+      let asked = false;
+      win.confirm = () => { asked = true; return yes; };
+      // Kept until the question has been asked, then a moment more, as
+      // before. A fixed 50 ms was not enough on CI's slower machine once the
+      // diary's clash check read the jobs before asking (v213): the answer
+      // was put back before the question came, and "Book anyway" said no.
+      return async () => {
+        const until = performance.now() + 3000;
+        while (!asked && performance.now() < until) await wait(20);
+        await wait(50);
+        win.confirm = real;
+      };
     }
     return async () => { await waitFor(() => dialogButton(doc, buttonLabel), `asked: ${buttonLabel}`); dialogButton(doc, buttonLabel).click(); };
   }
@@ -32641,11 +32651,32 @@
       await v213OpenDay(win, doc, 2026, 11, 21);
       await waitFor(() => doc.querySelector('#scheduler-who .team-chip'), 'person chips');
       const main = doc.querySelector('#view-scheduler main.content');
-      const fits = (what) => {
-        assert(doc.documentElement.scrollWidth <= win.innerWidth, `${what}: the page is ${doc.documentElement.scrollWidth} px wide on a ${win.innerWidth} px phone`);
-        assert(main.scrollWidth <= main.clientWidth, `${what}: the diary is ${main.scrollWidth} px wide in ${main.clientWidth} px`);
+      // What sticks out past the diary's right edge, if anything (not the
+      // chips, which scroll sideways inside their own row by design). CI
+      // once measured the day 626 px wide in 360 px and no machine here
+      // could repeat it, so a failure names the culprit.
+      const culprit = () => {
+        const edge = main.getBoundingClientRect().right;
+        let worst = null;
+        for (const el of main.querySelectorAll('*')) {
+          if (el.closest('.team-chips-scroll')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width && r.right > edge + 1 && (!worst || r.right > worst.right)) worst = { el, right: r.right, width: r.width };
+        }
+        if (!worst) return 'nothing drawn pokes out';
+        const e = worst.el;
+        const cls = String(e.className || '').trim().split(/\s+/).slice(0, 3).join('.');
+        return `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}${cls ? `.${cls}` : ''} "${(e.textContent || '').trim().slice(0, 50)}" is ${Math.round(worst.width)} px wide, its right edge at ${Math.round(worst.right)}`;
       };
-      fits('the day');
+      const fits = async (what) => {
+        const ok = () => doc.documentElement.scrollWidth <= win.innerWidth && main.scrollWidth <= main.clientWidth;
+        // The layout is given a moment to settle (a slower machine may still
+        // be drawing), then measured.
+        await waitFor(ok, `${what} fits`, 3000).catch(() => {});
+        assert(doc.documentElement.scrollWidth <= win.innerWidth, `${what}: the page is ${doc.documentElement.scrollWidth} px wide on a ${win.innerWidth} px phone (${culprit()})`);
+        assert(main.scrollWidth <= main.clientWidth, `${what}: the diary is ${main.scrollWidth} px wide in ${main.clientWidth} px (${culprit()})`);
+      };
+      await fits('the day');
       // v213 review (U6): the chips are one row that scrolls sideways inside
       // itself, so a bigger team does not push the hours down the screen.
       const chipRow = doc.getElementById('scheduler-who').getBoundingClientRect();
@@ -32656,7 +32687,7 @@
         || new Set(Array.from(doc.querySelectorAll('#scheduler-who .team-chip')).map((c) => Math.round(c.getBoundingClientRect().top))).size === 1, 'on one line');
       win.Scheduler.setView('week');
       await waitFor(() => doc.getElementById('scheduler-week-list'), 'the week list');
-      fits('the week');
+      await fits('the week');
       win.Scheduler.openDay(new Date(2026, 11, 21));
       doc.querySelector('#scheduler-slots button.slot-free').click();
       await waitFor(() => !doc.getElementById('slot-picker-modal').classList.contains('hidden'), 'the picker');
