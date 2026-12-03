@@ -415,6 +415,14 @@
             if (field.type === 'static' && !field.orgField && (shown === undefined || shown === null || shown === '')) {
               shown = field.id === 'inspectionType' && std ? std.typeLine : field.default;
             }
+            // v215: the plan's quoted amount when the client said No to every
+            // option reads in words, not as a dash. v215 review: as the
+            // warranty page shows it (quoteBoxFor), so an amount v214 stored
+            // on a plan not signed yet is not printed either; a plan signed
+            // before v215 prints the amount it was signed with.
+            const PO = window.PlanOptions;
+            if (field.quoteFromOptions && PO && typeof PO.quoteBoxFor === 'function'
+              && PO.quoteBoxFor(report, shown).mode === 'declined') shown = PO.NOTHING_QUOTED;
             html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div><div class="field-value">${escapeHtml(fmtVal(shown))}</div></div>`;
           }
         }

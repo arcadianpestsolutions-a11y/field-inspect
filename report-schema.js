@@ -872,7 +872,21 @@ function formerDefaultFor(field, report) {
   return fd.value;
 }
 
-function fieldValidationErrors(field, values) {
+// v215 (Tal, 4 Dec 2026): the client said No to every option on the action
+// plan, so its quoted amount is blank: there is nothing to quote
+// (plan-options.js declinedAll). Read from the report's own options, handed
+// in as `ctx.sections`; without them nothing is excused.
+function nothingToQuote(field, ctx) {
+  if (!field || !field.quoteFromOptions) return false;
+  const PO = typeof window !== 'undefined' ? window.PlanOptions : null;
+  const sections = ctx && ctx.sections;
+  if (!PO || typeof PO.declinedAll !== 'function' || !sections || !sections.actions) return false;
+  return PO.declinedAll(sections.actions.priceOptions);
+}
+
+// `ctx` (v215, optional): { sections } - the whole report's answers, for a
+// question whose check depends on another page (the plan's quoted amount).
+function fieldValidationErrors(field, values, ctx) {
   const errors = [];
   if (!isFieldVisible(field, values)) return errors;
   const value = values[field.id];
@@ -898,7 +912,10 @@ function fieldValidationErrors(field, values) {
   // v212: `requiredUnless: '<field id>'` is not needed once that other answer
   // is there (the fill point table, on a certificate whose paragraph about
   // the fill points was written before the table existed).
-  const excused = !!field.requiredUnless && !isBlankAnswer(values[field.requiredUnless]);
+  // v215: a declined plan is a real record, so its blank quoted amount is not
+  // a missing answer and never stops it being signed. Only that case.
+  const excused = (!!field.requiredUnless && !isBlankAnswer(values[field.requiredUnless]))
+    || (blank && nothingToQuote(field, ctx));
   // v214: the action plan's options and prices check themselves
   // (plan-options.js): a line that is there needs what it is and a price.
   // Never required as a whole: a plan with no options keeps its typed quote.
@@ -1023,27 +1040,28 @@ function fieldValidationErrors(field, values) {
   return errors;
 }
 
-function sectionValidationErrors(section, values) {
+function sectionValidationErrors(section, values, ctx) {
   if (section.computed || section.fixed) return [];
   const errors = [];
   for (const field of section.fields || []) {
-    errors.push(...fieldValidationErrors(field, values));
+    errors.push(...fieldValidationErrors(field, values, ctx));
   }
   return errors;
 }
 
 // A section is green only when it has nothing outstanding — the same signal
 // technicians already read, now covering bad values and not just blanks.
-function computeSectionStatus(section, values) {
+function computeSectionStatus(section, values, ctx) {
   if (section.computed || section.fixed) return 'green';
-  return sectionValidationErrors(section, values).length ? 'yellow' : 'green';
+  return sectionValidationErrors(section, values, ctx).length ? 'yellow' : 'green';
 }
 
 // Everything standing between this report and a client, across all sections.
 function reportValidationErrors(schema, sections) {
   const out = [];
+  const ctx = { sections: sections || {} };
   for (const section of schema) {
-    const errors = sectionValidationErrors(section, (sections && sections[section.id]) || {});
+    const errors = sectionValidationErrors(section, (sections && sections[section.id]) || {}, ctx);
     for (const error of errors) out.push({ ...error, sectionId: section.id, sectionTitle: section.title });
   }
   return out;

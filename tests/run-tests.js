@@ -34140,7 +34140,8 @@
     assert(!P.totals(asked).anyAnswered, 'nothing answered yet');
     assertEqual(P.quoteFor(asked), '$150.55', 'nothing answered: the recommended total');
     // F214 (review P5): never "$0.00", which the client page would offer to accept.
-    assertEqual(P.quoteFor([L(10000, true, 'no')]), '$100.00', 'every line declined: still the recommended total, never $0.00');
+    // v215 (Tal, 4 Dec 2026): No to every option leaves the quoted amount blank (was the recommended total), never $0.00.
+    assertEqual(P.quoteFor([L(10000, true, 'no')]), '', 'every line declined: blank, nothing to quote, never $0.00');
     assertEqual(P.quoteFor([L(0, true, 'no')]), '', 'options that come to nothing: no worked-out amount');
     assertEqual(P.quoteFor([]), '', 'no lines: no worked-out amount');
     assertEqual(P.totals([L(10, true, 'yes'), L(20, true, 'yes')]).agreedCents, 30, 'ten cents and twenty cents make thirty, not 0.30000000000000004');
@@ -36811,6 +36812,463 @@
       const cs = win.getComputedStyle(box.querySelector('p'));
       assertEqual(`${cs.marginTop} ${cs.marginBottom}`, '0px 0px', 'only the list\'s own gap between paragraphs (review U11)');
     } finally { box.remove(); }
+  });
+
+  // ---------- v215 (builder B215): Tal's answer of 4 Dec 2026. When the
+  // client says No to every option, the plan's quoted amount is blank (it was
+  // the recommended total), worked out, said in plain words, and the plan can
+  // still be signed (plan-options.js declinedAll / quoteBoxFor). Each test's
+  // plan lines are made fresh, as a214Options does.
+  let b215Seq = 0;
+  function b215Options(tag, answers) {
+    const p = `b215-${tag}-${++b215Seq}`;
+    return [
+      { id: `${p}-1`, group: 'work', description: 'Bait stations around the house', priceCents: 249000, recommended: true, agreed: answers[0] },
+      { id: `${p}-2`, group: 'work', description: 'Chemical zone along the slab edge', priceCents: 385000, recommended: false, agreed: answers[1] },
+      { id: `${p}-3`, group: 'future', description: 'Station checks for the first year', priceCents: 66000, recommended: true, agreed: answers[2] },
+    ];
+  }
+  const B215_NOTE = 'The client said no to every option, so there is nothing to quote.';
+  const b215Copy = (v) => JSON.parse(JSON.stringify(v));
+
+  test('Action plan options (v215 B215): No to every option leaves the quoted amount blank; a mix of No and not asked yet, any Yes, nothing answered, options adding to $0 and no options work as before', () => {
+    const P = frame.contentWindow.PlanOptions;
+    const no = b215Options('t1', ['no', 'no', 'no']);
+    assertEqual(P.quoteFor(no), '', 'No to every option: the quoted amount is blank, nothing to quote (v214: the recommended total)');
+    assert(typeof P.declinedAll === 'function' && typeof P.quoteBoxFor === 'function' && P.declinedAll(no), 'plan-options.js knows a plan the client said No to in full');
+    const mix = b215Options('t1', ['no', 'no', '']);
+    assert(!P.declinedAll(mix), 'a mix of No and not asked yet: the client has not finished');
+    assertEqual(P.quoteFor(mix), '$3,150.00', 'so the recommended total, as before');
+    assertEqual(P.quoteFor(b215Options('t1', ['', '', ''])), '$3,150.00', 'nothing answered: the recommended total');
+    assertEqual(P.quoteFor(b215Options('t1', ['yes', 'no', 'no'])), '$2,490.00', 'one Yes: the agreed total');
+    const zero = [{ id: 'b215-zero', group: 'work', description: 'Free look', priceCents: 0, recommended: true, agreed: 'no' }];
+    assert(!P.declinedAll(zero) && P.quoteFor(zero) === '', 'options adding to $0: no worked-out amount, so the box is typed as before');
+    assert(!P.declinedAll([]), 'no options: nothing declined');
+    const plan = (lines, quote, signed) => ({ documentType: 'termite_action_plan', finalizedAt: signed ? Date.now() - 1000 : null,
+      sections: { actions: { priceOptions: lines }, warranty: quote === undefined ? {} : { quotedAmount: quote } } });
+    const boxOf = (r) => JSON.stringify(P.quoteBoxFor(r, r.sections.warranty.quotedAmount));
+    assertEqual(boxOf(plan(no, '$3,150.00')), JSON.stringify({ mode: 'declined', amount: '' }), 'the box: worked out (not typed) and blank');
+    assertEqual(boxOf(plan(mix, '')), JSON.stringify({ mode: 'worked', amount: '$3,150.00' }), 'a mix: the recommended total, worked out');
+    assertEqual(boxOf(plan(zero, '$500 typed')), JSON.stringify({ mode: 'typed', amount: '' }), 'options adding to $0: typed');
+    assertEqual(boxOf(plan([], '$4,180 typed')), JSON.stringify({ mode: 'typed', amount: '' }), 'no options: typed');
+    // Both ways, as each save does it (applyQuote).
+    const r = plan(b215Options('t1', ['', '', '']), '$3,150.00');
+    let before = b215Copy(r.sections.actions.priceOptions);
+    r.sections.actions.priceOptions.forEach((l) => { l.agreed = 'no'; });
+    let q = P.applyQuote(r, before);
+    assert(q.changed && q.from === '$3,150.00' && q.to === '' && !r.sections.warranty.quotedAmount, `worked-out total, then No to every option: blank (${JSON.stringify(q)})`);
+    before = b215Copy(r.sections.actions.priceOptions);
+    r.sections.actions.priceOptions[0].agreed = 'yes';
+    q = P.applyQuote(r, before);
+    assert(q.changed && q.from === '' && q.to === '$2,490.00' && r.sections.warranty.quotedAmount === '$2,490.00', 'then one line back to Yes: the agreed total');
+    const typed = plan([], '$4,180 typed');
+    assert(!P.applyQuote(typed, []).changed && typed.sections.warranty.quotedAmount === '$4,180 typed', 'a typed amount with no options is never overwritten');
+    const typedZero = plan(zero, '$500 typed');
+    assert(!P.applyQuote(typedZero, b215Copy(zero)).changed && typedZero.sections.warranty.quotedAmount === '$500 typed', 'nor one typed beside options adding to $0');
+    // A plan signed before v215 with No to every option holds the recommended total it was signed with.
+    const old = plan(b215Copy(no), '$3,150.00', true);
+    assert(!P.applyQuote(old, b215Copy(no)).changed && old.sections.warranty.quotedAmount === '$3,150.00', 'signed before v215: amending another page leaves its amount as signed');
+    assertEqual(boxOf(old), JSON.stringify({ mode: 'worked', amount: '$3,150.00' }), 'and its warranty page shows the amount it was signed with');
+    old.sections.actions.priceOptions[0].agreed = 'yes';
+    q = P.applyQuote(old, b215Copy(no));
+    assert(q.changed && q.to === '$2,490.00', 'amending its options works the amount out again');
+  });
+
+  test('Action plan options (v215 B215): tapping No on every option clears the quoted amount (audited); the warranty page shows it blank and worked out with a plain line and no star; one Yes brings the agreed total back; the client page shows no quote while it is blank', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await a214Plan(win, { options: b215Options('ui', ['', '', '']), quote: '$3,150.00' });
+    const stored = () => win.DB.getReport(job.id);
+    const quoteLogs = async () => ((await stored()).auditLog || []).filter((e) => e.event === 'field-changed' && e.fieldId === 'quotedAmount');
+    const accept = await Accept();
+    const warrantyItem = () => Array.from(doc.querySelectorAll('#report-section-list .report-section-item')).find((li) => li.textContent.includes('Warranty'));
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 3, 'the three options');
+      assert(!doc.querySelector('.plan-total-declined'), 'nothing answered yet: no line about it');
+      doc.querySelectorAll('.plan-line .plan-agree-no').forEach((b) => b.click());
+      // The totals are drawn as each answer is tapped (no wait needed).
+      const declinedLine = doc.querySelector('.plan-total-declined');
+      const declinedWords = declinedLine ? declinedLine.textContent : null;
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => { const r = await stored(); return r.sections.actions && r.sections.actions.priceOptions.every((l) => l.agreed === 'no') && (r.auditLog || []).some((e) => e.fieldId === 'priceOptions'); }, 'the answers are saved');
+      const saved = await stored();
+      assert(!saved.sections.warranty.quotedAmount, `the quoted amount is blank, not $0.00 or the recommended total (v214: the recommended total): ${saved.sections.warranty.quotedAmount}`);
+      let logs = await quoteLogs();
+      assert(logs.length === 1 && logs[0].from === '$3,150.00' && logs[0].to === '(blank)' && logs[0].sectionId === 'warranty', `the change is in the audit trail: ${JSON.stringify(logs)}`);
+      assertEqual(accept.quoteFrom(saved.sections), null, 'the client page shows no quote block (acceptance.js quoteFrom, unchanged)');
+      assertEqual(declinedWords, B215_NOTE, 'No to every option was said under the totals, in plain words');
+      await waitFor(() => warrantyItem() && warrantyItem().querySelector('.status-dot-green'), 'the warranty page has nothing missing');
+      a214OpenSection(doc, 'Warranty');
+      await waitFor(() => doc.querySelector('.plan-quote-note'), 'the warranty page');
+      const row = doc.querySelector('[data-field-row="quotedAmount"]');
+      const box = row.querySelector('input');
+      assert(box.readOnly && box.classList.contains('worked-out'), 'the box is still worked out, not one to type in');
+      assertEqual(box.value, '', 'blank');
+      assertEqual(doc.querySelector('.plan-quote-note').textContent, B215_NOTE, 'with a plain line saying why');
+      assert(!row.querySelector('.required-dot'), 'and no "required" star: nothing to quote is not a missing answer');
+      const at = saved.updatedAt;
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => (await stored()).updatedAt !== at, 'the warranty page is saved');
+      assert(!(await stored()).sections.warranty.quotedAmount, 'saving the warranty page keeps it blank');
+      assertEqual((await quoteLogs()).length, 1, 'and records no change');
+      await waitFor(() => warrantyItem(), 'back on the plan');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 3, 'the options again');
+      doc.querySelector('.plan-line .plan-agree-yes').click();
+      await waitFor(() => !doc.querySelector('.plan-total-declined'), 'the line goes once an option is Yes');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => (await stored()).sections.warranty.quotedAmount === '$2,490.00', 'one line back to Yes: the agreed total');
+      logs = await quoteLogs();
+      assert(logs.length === 2 && logs[1].from === '(blank)' && logs[1].to === '$2,490.00', `that change is in the audit trail too: ${JSON.stringify(logs)}`);
+      assertEqual(accept.quoteFrom((await stored()).sections).amount, '$2,490.00', 'and the client page has its quote again');
+      await waitFor(() => warrantyItem(), 'back on the plan');
+      a214OpenSection(doc, 'Warranty');
+      await waitFor(() => doc.querySelector('.plan-quote-note'), 'the warranty page again');
+      assertEqual(doc.querySelector('[data-field-row="quotedAmount"] input').value, '$2,490.00', 'it shows the agreed total');
+      assert(/^Worked out from Options and Prices/.test(doc.querySelector('.plan-quote-note').textContent), 'saying where it came from, as before');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v215 B215): a plan the client said No to in full can be signed with its quoted amount blank; only that blank is excused (a mix with not asked yet, no options, or options adding to $0 still need an amount)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    const schema = win.TERMITE_ACTION_PLAN_SCHEMA;
+    const warranty = schema.find((s) => s.id === 'warranty');
+    const job = await a214Plan(win, { name: 'B215 Sign Client', address: '15 Declined Street, Testville NSW 2999', options: b215Options('sign', ['no', 'no', 'no']), quote: '' });
+    try {
+      const report = await win.DB.getReport(job.id);
+      const vis = U.visibleSchema(schema, report);
+      assert(vis.some((s) => s.id === 'warranty') && vis.some((s) => s.id === 'actions'), 'the plan has its warranty and options pages');
+      const quoteErrs = (sections) => U.reportValidationErrors(vis, sections).filter((e) => e.fieldId === 'quotedAmount');
+      assertEqual(quoteErrs(report.sections).length, 0, 'No to every option: the blank quoted amount is not missing (v214: missing, so the plan could not be signed)');
+      assertEqual(U.computeSectionStatus(warranty, report.sections.warranty, { sections: report.sections }), 'green', 'the warranty page is done');
+      assert(!win.FinishStep.questions(schema, report).some((q) => q.fieldId === 'quotedAmount'), 'the guided walk does not ask for an amount');
+      const withLines = (lines) => ({ ...report.sections, actions: { ...report.sections.actions, priceOptions: lines } });
+      assertEqual(quoteErrs(withLines(b215Options('sign', ['no', 'no', '']))).length, 1, 'a mix of No and not asked yet: an amount is still needed');
+      assertEqual(quoteErrs(withLines([])).length, 1, 'no options: the typed box is still required');
+      assertEqual(quoteErrs(withLines([{ id: 'b215-sz', group: 'work', description: 'Free look', priceCents: 0, recommended: true, agreed: 'no' }])).length, 1, 'options adding to $0: still typed, still required');
+      assertEqual(U.computeSectionStatus(warranty, report.sections.warranty), 'yellow', 'without the plan\'s options to read, nothing is excused');
+      const noInterval = { ...report.sections, warranty: { ...report.sections.warranty, reinspectionInterval: '' } };
+      assert(U.reportValidationErrors(vis, noInterval).some((e) => e.fieldId === 'reinspectionInterval'), 'every other answer on the page is still required');
+      await signThroughScreen(win, doc, job.id);
+      const signed = await win.DB.getReport(job.id);
+      assert(signed.finalizedAt, 'signed');
+      assert(!signed.sections.warranty.quotedAmount, 'with its quoted amount blank');
+      assertEqual((await Accept()).quoteFrom(signed.sections), null, 'and no quote for the client to accept online');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v215 B215): the printed plan reads "None: the client said no to every option" for the quoted amount, beside each No in the options table; a plan signed before v215 with No to every option prints, shows and keeps its amount as before', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await a214Plan(win, { name: 'B215 Print Client', address: '17 Declined Street, Testville NSW 2999', options: b215Options('pdf', ['no', 'no', 'no']), quote: '', signed: true });
+    const old = await a214Plan(win, { name: 'B215 Old Client', address: '19 Declined Street, Testville NSW 2999', options: b215Options('old', ['no', 'no', 'no']), quote: '$3,150.00', signed: true });
+    const quoteValue = (box) => {
+      const f = Array.from(box.querySelectorAll('.field')).find((x) => (x.querySelector('.field-label') || {}).textContent === 'Quoted amount (inc GST)');
+      return f ? f.querySelector('.field-value').textContent : null;
+    };
+    const realPrompt = win.Dialog.prompt;
+    let amendAsked = null;
+    try {
+      const report = await win.DB.getReport(job.id);
+      const box = a214Parse(win, win.ReportPrint.buildBodyHtml(job, report, []));
+      assertEqual(quoteValue(box), 'None: the client said no to every option', 'the quoted amount in words (v214: a dash)');
+      const answers = Array.from(box.querySelectorAll('table.plan-options-table tbody tr:not(.plan-group)')).map((tr) => tr.lastElementChild.textContent);
+      assertEqual(answers.join('|'), 'No|No|No', 'the options table shows each No');
+      const oldReport = await win.DB.getReport(old.id);
+      const oldHtml = win.ReportPrint.buildBodyHtml(old, oldReport, []);
+      assertEqual(quoteValue(a214Parse(win, oldHtml)), '$3,150.00', 'a plan signed before v215 prints the amount it was signed with');
+      assert(!oldHtml.includes('None: the client said no'), 'and nothing new');
+      await win.ReportUI.openReview(old.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the older plan is open');
+      a214OpenSection(doc, 'Warranty');
+      await waitFor(() => doc.querySelector('.plan-quote-note'), 'its warranty page');
+      const input = doc.querySelector('[data-field-row="quotedAmount"] input');
+      assertEqual(input.value, '$3,150.00', 'its warranty page shows the amount it was signed with');
+      assert(input.readOnly && /^Worked out from Options and Prices/.test(doc.querySelector('.plan-quote-note').textContent), 'worked out, as v214 showed it');
+      win.Dialog.prompt = (msg) => { amendAsked = msg; return Promise.resolve(null); };
+      const at = oldReport.updatedAt;
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => amendAsked !== null || (await win.DB.getReport(old.id)).updatedAt !== at, 'saved');
+      assertEqual(amendAsked, null, 'saving its warranty page asks for no amendment: nothing changed');
+      const after = await win.DB.getReport(old.id);
+      assertEqual(after.sections.warranty.quotedAmount, '$3,150.00', 'a signed plan never changes by itself');
+      assert(!(after.auditLog || []).some((e) => e.fieldId === 'quotedAmount'), 'and its history has no change to the amount');
+    } finally {
+      win.Dialog.prompt = realPrompt;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteJob(old.id).catch(() => {});
+    }
+  });
+
+  test('Plan lines on the invoice (v215 B215): a plan the client said No to in full has no agreed lines, so its invoice offers none; with one line Yes that line is offered', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const job = await a214Plan(win, { name: 'B215 Invoice Client', address: '21 Declined Street, Testville NSW 2999', options: b215Options('inv', ['no', 'no', 'no']), quote: '', signed: true });
+    const real = P.planOfferFor;
+    let looked = 0;
+    const row = () => doc.getElementById('invoice-plan-row');
+    try {
+      const [jobs, reports, invoices] = [await win.DB.getJobs(), await win.DB.getAllReports(), await win.DB.getAllInvoices()];
+      const planJob = await win.DB.getJob(job.id);
+      assertEqual(real({ invoice: { id: 'probe-b215', jobId: job.id, lineItems: [] }, job: planJob, jobs, reports, invoices }), null, 'no agreed lines: nothing to offer');
+      P.planOfferFor = (args) => { const o = real(args); looked++; return o; };
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      await waitFor(() => looked > 0 && row() && row().classList.contains('hidden'), 'it looked for agreed lines and offers none');
+      assertEqual(doc.getElementById('invoice-plan-btn').offsetParent, null, 'no "Add the agreed lines" button');
+      win.hideAllAppViews();
+      const r = await win.DB.getReport(job.id);
+      r.sections.actions.priceOptions[0].agreed = 'yes';
+      await win.DB.saveReport(r);
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => row() && !row().classList.contains('hidden'), 'with one line Yes, it is offered');
+      const text = doc.getElementById('invoice-plan-text').textContent;
+      assert(/1 line on the action plan/.test(text) && /\$2,490\.00 including GST/.test(text), `that line only: ${text}`);
+    } finally {
+      P.planOfferFor = real;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  // ---------- v215 review fixes (F215). A plan v214 left with an amount
+  // though the client said No to every option, a plan with nothing ticked
+  // Recommended, an older plan's lines on a declined plan's invoice, and a
+  // plan signed before v215 on Options and Prices.
+  const f215QuoteValue = (box) => {
+    const f = Array.from(box.querySelectorAll('.field')).find((x) => (x.querySelector('.field-label') || {}).textContent === 'Quoted amount (inc GST)');
+    return f ? f.querySelector('.field-value').textContent : null;
+  };
+  // Signs the plan already open on screen, without opening it again.
+  async function f215SignOpenPlan(win, doc, jobId) {
+    const realConfirm = win.confirm;
+    win.confirm = () => true;
+    try {
+      await waitFor(() => !doc.getElementById('finalize-report-btn').disabled, 'the plan can be signed');
+      doc.getElementById('finalize-report-btn').click();
+      await waitFor(async () => (await win.DB.getJob(jobId)).status === 'completed'
+        && /Finalized/.test(doc.getElementById('finalize-report-btn').textContent), 'the plan is signed');
+    } finally { win.confirm = realConfirm; }
+  }
+
+  test('Action plan options (v215 F215): No to every option with nothing ticked Recommended (or only a $0 line) is still nothing to quote: blank, worked out, never asked for, and the plan signs; options all priced at $0 still give the typed box', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const U = win.ReportSchemaUtils;
+    const schema = win.TERMITE_ACTION_PLAN_SCHEMA;
+    const unticked = b215Options('f215r', ['no', 'no', 'no']).map((l) => ({ ...l, recommended: false }));
+    assert(P.declinedAll(unticked), 'nothing ticked Recommended, every option No: the client said No in full (before the fix: an amount had to be typed)');
+    assertEqual(P.quoteFor(unticked), '', 'nothing to quote');
+    const zeroTicked = [
+      { id: 'f215-z1', group: 'work', description: 'Free look', priceCents: 0, recommended: true, agreed: 'no' },
+      { id: 'f215-z2', group: 'work', description: 'Chemical zone along the slab edge', priceCents: 385000, recommended: false, agreed: 'no' },
+    ];
+    assert(P.declinedAll(zeroTicked), 'only a $0 line ticked, a priced line beside it, every one No: the same');
+    const allZero = zeroTicked.map((l) => ({ ...l, priceCents: 0 }));
+    assert(!P.declinedAll(allZero) && P.quoteFor(allZero) === '', 'every option priced at $0: not this, the box is typed as before');
+    const mixUnticked = unticked.map((l, i) => ({ ...l, agreed: i === 2 ? '' : 'no' }));
+    assert(!P.declinedAll(mixUnticked) && P.quoteFor(mixUnticked) === '', 'nothing ticked and one not asked yet: as v214');
+    const plan = (lines, quote) => ({ documentType: 'termite_action_plan', finalizedAt: null, sections: { actions: { priceOptions: lines }, warranty: { quotedAmount: quote } } });
+    assertEqual(JSON.stringify(P.quoteBoxFor(plan(unticked, ''), '')), JSON.stringify({ mode: 'declined', amount: '' }), 'the box: worked out and blank, not one to type in');
+    assertEqual(JSON.stringify(P.quoteBoxFor(plan(allZero, ''), '')), JSON.stringify({ mode: 'typed', amount: '' }), 'options all priced at $0: typed');
+    const r = plan(unticked.map((l, i) => ({ ...l, agreed: i === 0 ? 'yes' : 'no' })), '$2,490.00');
+    const before = b215Copy(r.sections.actions.priceOptions);
+    r.sections.actions.priceOptions[0].agreed = 'no';
+    const q = P.applyQuote(r, before);
+    assert(q.changed && q.from === '$2,490.00' && q.to === '' && !r.sections.warranty.quotedAmount, `the one Yes taken back: blank (${JSON.stringify(q)})`);
+    const job = await a214Plan(win, { name: 'F215 Unticked Client', address: '23 Declined Street, Testville NSW 2999', options: unticked, quote: '' });
+    const realConfirm = win.confirm;
+    let asked = null;
+    try {
+      const report = await win.DB.getReport(job.id);
+      const vis = U.visibleSchema(schema, report);
+      const quoteErrs = (sections) => U.reportValidationErrors(vis, sections).filter((e) => e.fieldId === 'quotedAmount');
+      assertEqual(quoteErrs(report.sections).length, 0, 'the blank amount is not missing');
+      assert(!win.FinishStep.questions(schema, report).some((x) => x.fieldId === 'quotedAmount'), 'the guided walk does not ask for an amount');
+      assertEqual(quoteErrs({ ...report.sections, actions: { ...report.sections.actions, priceOptions: allZero } }).length, 1, 'options all priced at $0: an amount is still needed');
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Warranty');
+      await waitFor(() => doc.querySelector('.plan-quote-note'), 'its warranty page');
+      const row = doc.querySelector('[data-field-row="quotedAmount"]');
+      const input = row.querySelector('input');
+      assert(input.readOnly && input.value === '', 'blank and read-only');
+      assertEqual(doc.querySelector('.plan-quote-note').textContent, B215_NOTE, 'with the plain line');
+      assert(!row.querySelector('.required-dot'), 'and no "required" star');
+      win.confirm = (msg) => { asked = String(msg); return true; };
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => doc.getElementById('view-report-section').classList.contains('hidden'), 'back on the plan');
+      win.confirm = realConfirm;
+      assertEqual(asked, null, 'Back asks nothing');
+      await f215SignOpenPlan(win, doc, job.id);
+      const signed = await win.DB.getReport(job.id);
+      assert(signed.finalizedAt && !signed.sections.warranty.quotedAmount, 'signed, with its quoted amount blank');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v215 F215): a plan not signed yet that v214 left with an amount though the client said No to every option: its draft prints no amount, opening it clears the amount (audited), its Warranty page asks nothing on Back, and it signs blank with no quote for the client', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await a214Plan(win, { name: 'F215 Opened Client', address: '25 Declined Street, Testville NSW 2999', options: b215Options('f215o', ['no', 'no', 'no']), quote: '$3,150.00' });
+    const stored = () => win.DB.getReport(job.id);
+    const quoteLogs = async () => ((await stored()).auditLog || []).filter((e) => e.event === 'field-changed' && e.fieldId === 'quotedAmount');
+    const realConfirm = win.confirm;
+    let asked = null;
+    try {
+      const draft = await stored();
+      assertEqual(draft.sections.warranty.quotedAmount, '$3,150.00', 'stored as v214 left it');
+      assertEqual(f215QuoteValue(a214Parse(win, win.ReportPrint.buildBodyHtml(job, draft, []))), 'None: the client said no to every option',
+        'its draft prints no amount, as its warranty page shows none (before the fix: $3,150.00)');
+      await win.ReportUI.openReview(job.id);
+      await waitFor(async () => !(await stored()).sections.warranty.quotedAmount, 'opening it clears the amount v214 left (before the fix: kept, and signed with it)');
+      let logs = await quoteLogs();
+      assert(logs.length === 1 && logs[0].from === '$3,150.00' && logs[0].to === '(blank)' && logs[0].sectionId === 'warranty' && logs[0].afterFinalize === false,
+        `the change is in the audit trail: ${JSON.stringify(logs)}`);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Warranty');
+      await waitFor(() => doc.querySelector('.plan-quote-note'), 'its warranty page');
+      assertEqual(doc.querySelector('[data-field-row="quotedAmount"] input').value, '', 'blank');
+      win.confirm = (msg) => { asked = String(msg); return true; };
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => doc.getElementById('view-report-section').classList.contains('hidden'), 'back on the plan');
+      win.confirm = realConfirm;
+      assertEqual(asked, null, 'Back asks nothing: nothing was typed (before the fix: "Discard 1 unsaved change?")');
+      await f215SignOpenPlan(win, doc, job.id);
+      const signed = await stored();
+      assert(signed.finalizedAt && !signed.sections.warranty.quotedAmount, 'signed with its quoted amount blank');
+      logs = await quoteLogs();
+      assertEqual(logs.length, 1, 'and no further change to it');
+      assertEqual((await Accept()).quoteFrom(signed.sections), null, 'no quote for the client to accept online');
+      assertEqual(JSON.stringify(win.PlanOptions.quoteBoxFor(signed, signed.sections.warranty.quotedAmount)), JSON.stringify({ mode: 'declined', amount: '' }), 'it reads as nothing to quote from now on');
+      assertEqual(f215QuoteValue(a214Parse(win, win.ReportPrint.buildBodyHtml(job, signed, []))), 'None: the client said no to every option', 'and prints that way');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v215 F215): an amount saved onto a declined plan after it was opened (as a phone still on v214 saves it) is cleared at the moment it is signed, audited before the signature, so it is never signed with an amount', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await a214Plan(win, { name: 'F215 Signing Client', address: '27 Declined Street, Testville NSW 2999', options: b215Options('f215s', ['no', 'no', 'no']), quote: '' });
+    const stored = () => win.DB.getReport(job.id);
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item') && !doc.getElementById('finalize-report-btn').disabled, 'the plan is open and can be signed');
+      await win.ReportUI.prefillFieldValue(job.id, 'warranty', 'quotedAmount', '$3,370.00');
+      assertEqual((await stored()).sections.warranty.quotedAmount, '$3,370.00', 'the amount is stored on the open plan');
+      await f215SignOpenPlan(win, doc, job.id);
+      const signed = await stored();
+      assert(signed.finalizedAt, 'signed');
+      assert(!signed.sections.warranty.quotedAmount, `with its quoted amount blank (before the fix: signed with ${signed.sections.warranty.quotedAmount})`);
+      const log = signed.auditLog || [];
+      const cleared = log.findIndex((e) => e.event === 'field-changed' && e.fieldId === 'quotedAmount');
+      const fin = log.findIndex((e) => e.event === 'finalized');
+      assert(cleared >= 0 && fin > cleared && log[cleared].from === '$3,370.00' && log[cleared].to === '(blank)' && log[cleared].afterFinalize === false,
+        `the change is in the audit trail, before the signature: ${JSON.stringify(log.map((e) => [e.event, e.fieldId || '', e.from || '', e.to || '']))}`);
+      assertEqual((await Accept()).quoteFrom(signed.sections), null, 'no quote for the client to accept online');
+      assertEqual(f215QuoteValue(a214Parse(win, win.ReportPrint.buildBodyHtml(job, signed, []))), 'None: the client said no to every option', 'and the printed plan says so');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Plan lines on the invoice (v215 F215): a plan the client said No to in full is the plan for its job and the newest for the property, so an older plan\'s agreed lines are not offered on its invoice or a later job\'s; once a line on it is Yes, that line is', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const where = { name: 'F215 Older Plan Client', address: '29 Declined Street, Testville NSW 2999', clientId: 'f215-older-client' };
+    const older = await a214Plan(win, { ...where, date: '2026-10-04', options: b215Options('f215a', ['no', 'no', 'yes']), quote: '$660.00', signed: true });
+    const declined = await a214Plan(win, { ...where, date: '2026-11-01', options: b215Options('f215d', ['no', 'no', 'no']), quote: '', signed: true });
+    const later = await win.DB.addJob({ name: where.name, address: where.address, jobType: 'termite', clientId: where.clientId });
+    const real = P.planOfferFor;
+    let looked = 0;
+    const row = () => doc.getElementById('invoice-plan-row');
+    const offerOn = async (j) => {
+      const [jobs, reports, invoices] = [await win.DB.getJobs(), await win.DB.getAllReports(), await win.DB.getAllInvoices()];
+      return real({ invoice: { id: `f215-probe-${j.id}`, jobId: j.id, lineItems: [] }, job: await win.DB.getJob(j.id), jobs, reports, invoices });
+    };
+    try {
+      const onOlder = await offerOn(older);
+      assert(onOlder && onOlder.own && onOlder.fresh.length === 1, 'the older plan\'s own invoice: its agreed line, as before');
+      const offered = (o) => (o ? `${o.fresh.length} line(s) from the plan dated ${o.report.sections.clientDetails.inspectionDate}` : 'nothing');
+      const onDeclinedFirst = await offerOn(declined);
+      assert(onDeclinedFirst === null, `the declined plan's own invoice: nothing, not the older plan's line (before the fix: offered). Offered: ${offered(onDeclinedFirst)}`);
+      const onLaterFirst = await offerOn(later);
+      assert(onLaterFirst === null, `a later job at the property: the declined plan is the newest, so nothing. Offered: ${offered(onLaterFirst)}`);
+      P.planOfferFor = (args) => { const o = real(args); looked++; return o; };
+      await win.InvoiceUI.open(declined.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      await waitFor(() => looked > 0 && row() && row().classList.contains('hidden'), 'it looked for agreed lines and offers none');
+      assertEqual(doc.getElementById('invoice-plan-btn').offsetParent, null, 'no "Add the agreed lines" button');
+      win.hideAllAppViews();
+      P.planOfferFor = real;
+      const r = await win.DB.getReport(declined.id);
+      r.sections.actions.priceOptions[0].agreed = 'yes';
+      await win.DB.saveReport(r);
+      const onDeclined = await offerOn(declined);
+      assert(onDeclined && onDeclined.own && onDeclined.fresh.length === 1 && onDeclined.fresh[0].priceCents === 249000, 'with one line Yes, its own invoice offers that line');
+      const onLater = await offerOn(later);
+      assert(onLater && onLater.report.jobId === declined.id && onLater.fresh.length === 1, 'and a later job is offered the newest plan\'s line, not the older plan\'s');
+    } finally {
+      P.planOfferFor = real;
+      win.hideAllAppViews();
+      for (const j of [older, declined, later]) await win.DB.deleteJob(j.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v215 F215): a plan signed before v215 with No to every option keeps its amount, so its Options and Prices does not say there is nothing to quote until its options are changed there; a declined plan signed blank still says it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const old = await a214Plan(win, { name: 'F215 Old Signed Client', address: '31 Declined Street, Testville NSW 2999', options: b215Options('f215k', ['no', 'no', 'no']), quote: '$3,150.00', signed: true });
+    const blank = await a214Plan(win, { name: 'F215 Blank Signed Client', address: '33 Declined Street, Testville NSW 2999', options: b215Options('f215b', ['no', 'no', 'no']), quote: '', signed: true });
+    const realConfirm = win.confirm;
+    try {
+      await win.ReportUI.openReview(old.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the older plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 3 && doc.querySelector('.plan-total-recommended'), 'its options and totals');
+      assert(!doc.querySelector('.plan-total-declined'), 'no "nothing to quote" line: it keeps the $3,150.00 it was signed with (before the fix: said)');
+      const desc = doc.querySelector('.plan-line .plan-line-desc');
+      desc.value = `${desc.value} (12 stations)`;
+      desc.dispatchEvent(new win.Event('input', { bubbles: true }));
+      assert(doc.querySelector('.plan-total-declined'), 'once its options are changed, saving works the amount out again, so it is said');
+      win.confirm = () => true; // Discard the change
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => doc.getElementById('view-report-section').classList.contains('hidden'), 'back on the plan');
+      win.confirm = realConfirm;
+      assertEqual((await win.DB.getReport(old.id)).sections.warranty.quotedAmount, '$3,150.00', 'nothing changed');
+      win.hideAllAppViews();
+      await win.ReportUI.openReview(blank.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the newer plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 3 && doc.querySelector('.plan-total-declined'), 'a declined plan signed blank says there is nothing to quote');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(old.id).catch(() => {});
+      await win.DB.deleteJob(blank.id).catch(() => {});
+    }
   });
 
   async function runAll() {

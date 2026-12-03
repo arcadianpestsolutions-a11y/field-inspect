@@ -58,6 +58,9 @@
   }
 
   const { isFieldVisible, computeSectionStatus, defaultValuesForSection } = window.ReportSchemaUtils;
+  // v215: the whole report's answers, for a check that reads another page
+  // (the plan's quoted amount, blank when the client said No to every option).
+  const checkContext = () => ({ sections: (currentReport && currentReport.sections) || {} });
 
   // Two report types share this file: the termite inspection report
   // (window.REPORT_SCHEMA) and the general pest treatment / chemical
@@ -1803,6 +1806,14 @@
       currentReport = await loadOrCreateReport(jobId, documentType);
       const job = await DB.getJob(jobId);
       currentJob = job || null;
+      // v215 review: an amount v214 stored on a plan the client said No to in
+      // full goes now, so nothing shows or prints it and its Warranty page
+      // does not ask to discard a change nobody made.
+      if (settleDeclinedQuote(currentReport)) {
+        try { await DB.saveReport(currentReport); } catch (e) {
+          console.warn('[report] could not clear the quoted amount:', e.message || e);
+        }
+      }
       // The header is the technician's main cue for which report they're in —
       // it must follow the job type, not stay hardcoded to the termite wording.
       if (reportTitle) reportTitle.textContent = reportTitleFor(job && job.jobType, currentReport);
@@ -3493,7 +3504,7 @@
     for (const section of visibleSchema(currentSchema(), currentReport)) {
       displayNumber++;
       const values = currentReport.sections[section.id] || {};
-      const status = computeSectionStatus(section, values);
+      const status = computeSectionStatus(section, values, checkContext());
       if (status === 'green') doneCount++;
       else if (!section.softRequired && (!firstOpen || firstOpen.soft)) firstOpen = { section, number: displayNumber, soft: false };
       else if (!firstOpen) firstOpen = { section, number: displayNumber, soft: true }; // only if nothing required is left
@@ -3738,6 +3749,9 @@
       asSub
         ? { title: `Sign and submit to ${subHost}?`, okLabel: 'Sign and submit', requireTick: statement || undefined }
         : { title: 'Sign and finish this report?', okLabel: 'Sign and finish', requireTick: statement || undefined })) return;
+    // v215 review: never signed with an amount for a plan the client said No
+    // to in full (one stored by v214, or synced in since it was opened).
+    settleDeclinedQuote(currentReport);
     if (statement) {
       const insp = (currentReport.sections && currentReport.sections.inspector) || {};
       currentReport.signOff = {
@@ -4946,7 +4960,7 @@
     // suggestion) as if they had been checked, and the question was never
     // marked skipped. Untouched ones come out first (dropUncheckedFills).
     if (skip) dropUncheckedFills();
-    const errors = window.FinishStep.screenErrors(section, pendingSectionValues, here.fieldId);
+    const errors = window.FinishStep.screenErrors(section, pendingSectionValues, here.fieldId, checkContext());
     if (errors.length && !skip) {
       finishRun.busy = false;
       // v198: a question already ends in "?", so no full stop after it
@@ -5025,7 +5039,7 @@
     const showing = window.FinishStep.screenFields(section, finishRun.fieldId)
       .filter((f) => isFieldVisible(f, pendingSectionValues));
     if (showing.length !== 1 || showing[0].id !== field.id) return;
-    if (window.FinishStep.screenErrors(section, pendingSectionValues, finishRun.fieldId).length) return;
+    if (window.FinishStep.screenErrors(section, pendingSectionValues, finishRun.fieldId, checkContext()).length) return;
     finishRun.busy = true;
     noteFinishTap();
     // Long enough to see the answer light up, short enough not to wait for.
@@ -5172,7 +5186,7 @@
           setTimeout(() => {
             if (!finishRun || finishRun.busy) return;
             const section = findSection(currentSectionId);
-            if (!section || window.FinishStep.screenErrors(section, pendingSectionValues, finishRun.fieldId).length) return;
+            if (!section || window.FinishStep.screenErrors(section, pendingSectionValues, finishRun.fieldId, checkContext()).length) return;
             finishRun.busy = true;
             noteFinishTap();
             setTimeout(() => { if (finishRun && finishRun.busy) finishNext(); }, 220);
@@ -5269,7 +5283,7 @@
         : systemRecordsMissing()),
       // v214 (plan-options.js): the action plan's options and prices.
       priceOptions: (field) => (window.PlanOptions
-        ? window.PlanOptions.renderOptions(field, pendingSectionValues, {})
+        ? window.PlanOptions.renderOptions(field, pendingSectionValues, { report: () => currentReport })
         : systemRecordsMissing()),
     },
 
@@ -6445,6 +6459,30 @@
       .map((x) => x.a);
   }
 
+  // v215 review: a plan the client said No to in full has nothing to quote,
+  // but an amount v214 worked out (or a phone still on v214 saved) can still
+  // be stored on it. It was signed with that amount, which the screen said
+  // was not there, and the client page then offered it to accept. Cleared
+  // here, audited like any other change to it, when the plan is opened and
+  // again at the moment it is signed. Never on a signed plan (quoteBoxFor
+  // keeps the amount a plan signed before v215 was signed with).
+  // Returns true when it changed the report (the caller saves it).
+  function settleDeclinedQuote(report) {
+    const PO = window.PlanOptions;
+    if (!report || report.finalizedAt || !report.sections || !PO || typeof PO.declinedAll !== 'function' || !PO.isPlan(report)) return false;
+    if (!PO.declinedAll(PO.optionsOfReport(report))) return false;
+    const q = PO.applyQuote(report);
+    if (!q.changed) return false;
+    const warrantySection = findSection('warranty');
+    appendAudit(report, {
+      event: 'field-changed', sectionId: 'warranty',
+      sectionTitle: warrantySection ? warrantySection.title : 'Warranty',
+      fieldId: 'quotedAmount', label: warrantySection ? fieldLabel(warrantySection, 'quotedAmount') : 'Quoted amount (inc GST)',
+      from: summariseValue(q.from), to: summariseValue(q.to), reason: '',
+    });
+    return true;
+  }
+
   async function commitSection() {
     // Text left in an "Add other…" box is added, as if "+ Add" were tapped
     // (v211, button-mash M3): Save, Next, Skip and Back all come through here.
@@ -6470,8 +6508,18 @@
     // amount worked out from them when the warranty page itself is saved.
     const planOptionsBefore = currentReport.sections.actions ? currentReport.sections.actions.priceOptions : undefined;
     if (currentSectionId === 'warranty' && window.PlanOptions && window.PlanOptions.isPlan(currentReport)) {
-      const worked = window.PlanOptions.quoteFor(window.PlanOptions.optionsOfReport(currentReport));
-      if (worked) pendingSectionValues.quotedAmount = worked;
+      const PO = window.PlanOptions;
+      // v215: No to every option leaves it blank (nothing to quote); a plan
+      // signed before v215 keeps the amount it was signed with (quoteBoxFor).
+      if (typeof PO.quoteBoxFor === 'function') {
+        const stored = currentReport.sections.warranty ? currentReport.sections.warranty.quotedAmount : undefined;
+        const box = PO.quoteBoxFor(currentReport, stored);
+        if (box.mode === 'worked') pendingSectionValues.quotedAmount = box.amount;
+        else if (box.mode === 'declined') delete pendingSectionValues.quotedAmount;
+      } else {
+        const worked = PO.quoteFor(PO.optionsOfReport(currentReport));
+        if (worked) pendingSectionValues.quotedAmount = worked;
+      }
     }
     // v207: a name or date filled in for a signature nobody gave is not saved.
     const signedOnly = withoutUnsignedPrefill(pendingSectionValues);

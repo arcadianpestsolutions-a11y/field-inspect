@@ -65,11 +65,12 @@
     });
   }
 
-  // What is still wrong on one screen.
-  function screenErrors(section, values, ownerId) {
+  // What is still wrong on one screen. `ctx` (v215): { sections }, the whole
+  // report's answers, for a check that reads another page.
+  function screenErrors(section, values, ownerId, ctx) {
     const utils = window.ReportSchemaUtils;
     if (!utils || !section) return [];
-    return utils.sectionValidationErrors(section, values || {}).filter((e) => {
+    return utils.sectionValidationErrors(section, values || {}, ctx).filter((e) => {
       const owner = ownerOf(section, e.fieldId);
       return !!owner && owner.id === ownerId;
     });
@@ -106,7 +107,7 @@
       // signature). It is still on the report, and opened from there.
       if (section.inFinishStep === false) continue;
       const mine = new Map();
-      for (const err of utils.sectionValidationErrors(section, sections[section.id] || {})) {
+      for (const err of utils.sectionValidationErrors(section, sections[section.id] || {}, { sections })) {
         const owner = ownerOf(section, err.fieldId);
         if (!owner) continue;
         let q = mine.get(owner.id);

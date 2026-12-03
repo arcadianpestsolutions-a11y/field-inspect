@@ -19,6 +19,12 @@
 //                       page's online acceptance (_shared/acceptance.js
 //                       quoteFrom) reads it unchanged. With no options it is
 //                       the typed box it always was.
+//                       v215 (Tal, 4 Dec 2026): when the client says No to
+//                       every option it is blank, with a line saying there
+//                       is nothing to quote, and the plan can still be
+//                       signed (declinedAll). A blank amount means the
+//                       client page shows no quote. A plan signed before
+//                       v215 keeps the amount it was signed with.
 //   Tick lists          "What the owner needs to do" and "What we will do",
 //                       in Scope's own words, each with "Add other". They
 //                       are proposals, never findings. A ticked "What we
@@ -36,7 +42,7 @@
 // DEPENDS ON: Invoicing (optional, for money words and GST), Services
 //             (optional, for "Add from your services"), Common.escapeHtml
 //             (optional; has its own).
-// TESTS: tests/run-tests.js ("Action plan options (v214" group).
+// TESTS: tests/run-tests.js ("Action plan options (v214" and "(v215" groups).
 // ===========================================================================
 (() => {
   'use strict';
@@ -207,17 +213,51 @@
     return { lines: lines.length, recommended, recommendedCents, answered, agreed, agreedCents, unpriced, anyAnswered: answered > 0 };
   }
 
+  // v215 (Tal, 4 Dec 2026): the client said No to every option. Only for
+  // options that add up to something: options whose prices come to nothing
+  // leave the box to type in, as they always did. One line not asked yet is
+  // not this: the client has not finished.
+  // v215 review: "add up to something" is any line with a price, whether or
+  // not it is ticked Recommended. With nothing recommended (or only $0 lines
+  // recommended) the plan asked for an amount to be typed.
+  function declinedAll(value) {
+    const lines = linesOf(value);
+    if (!lines.length || !lines.every((l) => answerOf(l) === 'no')) return false;
+    return lines.some((l) => isCents(l.priceCents) && l.priceCents > 0);
+  }
+
   // The quoted amount these lines work out to, as the plan stores it
   // ("$3,850.00"), or '' when there are no lines. v214 review: the agreed
   // total once the client has said yes to a line; until then (nothing
-  // answered, or only No) the recommended total. Never "$0.00": the client
-  // page would ask a client to accept a $0 quote. Options that add up to
-  // nothing give '', and the box is typed as it always was.
+  // answered, or a mix of No and not asked yet) the recommended total. Never
+  // "$0.00": the client page would ask a client to accept a $0 quote.
+  // Options that add up to nothing give '', and the box is typed as it
+  // always was. v215: No to every option gives '' too: nothing to quote.
   function quoteFor(value) {
     const t = totals(value);
-    if (!t.lines) return '';
+    if (!t.lines || declinedAll(value)) return '';
     const cents = t.agreed > 0 ? t.agreedCents : t.recommendedCents;
     return cents > 0 ? money(cents) : '';
+  }
+
+  // v215: what the warranty page's quoted amount is, for a plan and the
+  // amount stored on it: { mode, amount }.
+  //   typed     no options, or options that add up to nothing: the box to
+  //             type in, as before (amount '').
+  //   worked    worked out from the options (amount, read-only).
+  //   declined  No to every option: blank and read-only, nothing to quote.
+  // A plan signed before v215 with No to every option was signed with the
+  // recommended total. Signed reports never change: it keeps that amount.
+  function quoteBoxFor(report, stored) {
+    const lines = optionsOfReport(report);
+    if (!lines.length) return { mode: 'typed', amount: '' };
+    if (declinedAll(lines)) {
+      const kept = blankText(stored) ? '' : String(stored);
+      if (report && report.finalizedAt && kept) return { mode: 'worked', amount: kept };
+      return { mode: 'declined', amount: '' };
+    }
+    const q = quoteFor(lines);
+    return q ? { mode: 'worked', amount: q } : { mode: 'typed', amount: '' };
   }
   const optionsOfReport = (report) => linesOf(report && report.sections && report.sections.actions
     ? report.sections.actions.priceOptions : null);
@@ -278,14 +318,21 @@
   // taken away, an amount that was worked out from them is cleared (it is
   // the typed box again, and must not keep a number nobody typed).
   // Returns { changed, from, to }.
+  // v215: No to every option clears the amount (nothing to quote); a Yes
+  // again brings the agreed total back. A signed plan whose options this
+  // save did not change keeps the amount it was signed with.
+  const sameLines = (a, b) => JSON.stringify(linesOf(a)) === JSON.stringify(linesOf(b));
   function applyQuote(report, before) {
     const out = { changed: false, from: '', to: '' };
     if (!isPlan(report) || !report.sections) return out;
     const warranty = { ...(report.sections.warranty || {}) };
     const from = warranty.quotedAmount === undefined || warranty.quotedAmount === null ? '' : String(warranty.quotedAmount);
-    const now = quoteFor(optionsOfReport(report));
+    const lines = optionsOfReport(report);
+    if (report.finalizedAt && before !== undefined && sameLines(before, lines)) return out;
+    const now = quoteFor(lines);
     let to = from;
     if (now) to = now;
+    else if (declinedAll(lines)) to = '';
     // No worked-out amount any more (the last line gone, or the options now
     // add up to nothing): one that was worked out is cleared; one typed by
     // hand is kept.
@@ -300,25 +347,36 @@
   // line saying where it came from when there are options, the plain typed
   // box when there are none.
   const WORKED_OUT_NOTE = 'Worked out from Options and Prices: the agreed total once the client has said yes to a line, the recommended total until then.';
+  // v215: No to every option.
+  const DECLINED_NOTE = 'The client said no to every option, so there is nothing to quote.';
+  const NOTHING_QUOTED = 'None: the client said no to every option';
   function syncQuoteBox(container, values, report) {
-    const lines = optionsOfReport(report);
-    // Options that add up to nothing leave the box to type in (quoteFor).
-    const has = lines.length > 0 && quoteFor(lines) !== '';
-    if (has) values.quotedAmount = quoteFor(lines);
+    // Options that add up to nothing leave the box to type in (quoteBoxFor).
+    const box = quoteBoxFor(report, values.quotedAmount);
+    const has = box.mode !== 'typed';
+    const declined = box.mode === 'declined';
+    if (box.mode === 'worked') values.quotedAmount = box.amount;
+    else if (declined) delete values.quotedAmount;
     if (!container || !container.querySelector) return has;
     const row = container.querySelector('[data-field-row="quotedAmount"]');
     const input = row && row.querySelector('input');
     if (!input) return has;
-    if (has) input.value = values.quotedAmount;
+    if (has) input.value = box.amount;
     input.readOnly = has;
     input.classList.toggle('worked-out', has);
+    if (!('planPlaceholder' in input.dataset)) input.dataset.planPlaceholder = input.placeholder || '';
+    input.placeholder = declined ? 'None' : input.dataset.planPlaceholder;
     let note = row.querySelector('.plan-quote-note');
     if (has && !note) {
       note = document.createElement('p');
       note.className = 'field-from-note worked-out-note plan-quote-note';
-      note.textContent = WORKED_OUT_NOTE;
       row.appendChild(note);
     } else if (!has && note) note.remove();
+    if (has) note.textContent = declined ? DECLINED_NOTE : WORKED_OUT_NOTE;
+    // Nothing to quote is not a missing answer: no "required" star on it.
+    const star = row.querySelector('.field-label .required-dot');
+    if (declined && star) star.remove();
+    row.classList.toggle('plan-quote-declined', declined);
     return has;
   }
 
@@ -489,9 +547,13 @@
         const planMadeAt = Number(planJob.createdAt) || planDate(r, planJob);
         if (!(madeAt >= planMadeAt - DAY && madeAt <= planMadeAt + YEAR_MS)) continue;
       }
-      const agreed = linesOf(r.sections && r.sections.actions ? r.sections.actions.priceOptions : null)
+      const options = r.sections && r.sections.actions ? r.sections.actions.priceOptions : null;
+      const agreed = linesOf(options)
         .filter((l) => answerOf(l) === 'yes' && isCents(l.priceCents) && !blankText(l.description));
-      if (!agreed.length) continue;
+      // v215 review: a plan the client said No to in full is still the plan
+      // for its job and the newest for the property, so an older plan's lines
+      // are not offered in its place. It has nothing to offer (below).
+      if (!agreed.length && !declinedAll(options)) continue;
       const fresh = agreed.filter((l) => !onThis.has(l.id) && !elsewhere.has(l.id));
       // Every job whose invoice could carry these lines: the plan's own, and
       // later jobs for the same client at the same address in its window.
@@ -510,8 +572,9 @@
     if (!offers.length) return null;
     offers.sort((a, b) => (b.own - a.own) || (b.date - a.date));
     // The plan of this invoice's own job first; failing that the newest plan
-    // for the property, whether or not its lines are billed yet.
-    return offers[0];
+    // for the property, whether or not its lines are billed yet. v215 review:
+    // when that plan is one the client said No to in full, nothing.
+    return offers[0].agreed.length ? offers[0] : null;
   }
 
   // The other invoices (not void or deleted) that carry any plan line this
@@ -569,6 +632,17 @@
       row('Total recommended (inc GST)', money(t.recommendedCents), 'plan-total-recommended');
       row('Total agreed (inc GST)', t.anyAnswered ? money(t.agreedCents) : 'Not asked yet', 'plan-total-agreed');
       if (t.unpriced) totalsBox.appendChild(make('p', 'plan-total-note', `${t.unpriced === 1 ? 'One line has' : `${t.unpriced} lines have`} no price yet, so ${t.unpriced === 1 ? 'it is' : 'they are'} not counted.`));
+      // v215: said here too, where the last No is tapped.
+      if (declinedAll(list()) && !keepsSignedAmount()) totalsBox.appendChild(make('p', 'plan-total-note plan-total-declined', DECLINED_NOTE));
+    }
+    // v215 review: a plan signed before v215 with No to every option keeps
+    // the amount it was signed with (quoteBoxFor) until its options are
+    // changed (applyQuote), so it is not said to have nothing to quote.
+    function keepsSignedAmount() {
+      const r = typeof o.report === 'function' ? o.report() : o.report;
+      if (!r || !r.finalizedAt) return false;
+      const stored = r.sections && r.sections.warranty ? r.sections.warranty.quotedAmount : undefined;
+      return !blankText(stored) && sameLines(optionsOfReport(r), list());
     }
 
     function drawOffers() {
@@ -793,5 +867,7 @@
     renderOptions, refreshOffers, groupLabel,
     // v214 review
     shortBy, reworkPlanLines, ROUNDING_WORDS, planLinesAlsoOn, TOO_BIG, ticksFromProposal,
+    // v215
+    declinedAll, quoteBoxFor, DECLINED_NOTE, NOTHING_QUOTED,
   };
 })();
