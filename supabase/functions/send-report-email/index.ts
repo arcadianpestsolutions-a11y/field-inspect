@@ -14,6 +14,15 @@
 // Every request must carry a valid signed-in user's auth token (checked
 // below), same gating as analyze-inspection — this costs real money and
 // sends real email per call.
+//
+// v212 (Formitize comparison: "Email Report To ... also to any extra
+// address"): besides the client, up to three more addresses (extraEmails)
+// and an office copy (officeCopy: true, to the address in the business's own
+// record). Each person gets their own email; the answer lists every address
+// with its Resend id or what went wrong (results). A request from an app
+// older than v212 carries neither and is answered as it always was, with
+// `results` beside the id (which that app does not read). Deploy this BEFORE
+// the v212 app: the v211 app keeps working against it unchanged.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 import { escapeHtml, loadBusiness, orgIdForUser } from '../_shared/business.js';
@@ -34,6 +43,10 @@ import { reportAttachmentName, reportEmailSubject } from '../_shared/report-emai
 // ever a Square https address.
 import { brandFrom } from '../_shared/brand.js';
 import { payButtonHtml, refreshLink, safePayUrl, squareApi } from '../_shared/square-invoice.js';
+// v212: one Send to the client, up to three more addresses and the office.
+// The rules for that list (split, one of each, checked, at most three, test
+// mode) are shared with the app's send sheet and the browser test suite.
+import { officeAddressFrom, officeLineFor, planRecipients, planWords, readSendRequest, sendEach } from '../_shared/send-recipients.js';
 const EMAIL_ALLOWED = parseEmailList(Deno.env.get('EMAIL_ALLOWED_ADDRESSES'));
 
 // Who the email is signed as comes from the signed-in user's own business
@@ -121,6 +134,60 @@ function json(body: unknown, status = 200) {
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// One email to Resend. Too many at once (429): waits what Resend asks (at
+// most 2 seconds) and tries once more, with the same Idempotency-Key so a
+// request Resend did take is never sent twice.
+// deno-lint-ignore no-explicit-any
+async function resendSend(payload: Record<string, unknown>): Promise<any> {
+  const key = crypto.randomUUID();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': key,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 429 && attempt === 0) {
+      const seconds = Number(res.headers.get('retry-after')) || 1;
+      await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(300, seconds * 1000))));
+      continue;
+    }
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Resend API error (${res.status}): ${errText}`);
+    }
+    return await res.json();
+  }
+  throw new Error('Resend API error (429): too many emails at once. Try again in a minute.');
+}
+
+// The office's address, from the caller's own business record (v212): the
+// one set in Settings > Business details, or failing that the business's
+// email. Never anything the app sent. A database without migration 060 has
+// no office_copy_email column: the business's email stands in.
+// v212 review: ONLY that row, read by the caller's own business id. It used
+// to fall back to the BUSINESS_REPLY_TO secret (through loadBusiness) when
+// the row had no email or could not be read, which with more than one
+// business on the project would send one business's client report to
+// another's mailbox. No row, or no address in it: '' ("No office address is
+// set", and nothing goes to the office).
+// deno-lint-ignore no-explicit-any
+async function officeAddress(admin: any, userClient: any, orgId: string): Promise<string> {
+  if (!orgId) return '';
+  const read = (cols: string) => (admin || userClient).from('organisations').select(cols).eq('id', orgId).maybeSingle();
+  try {
+    let { data, error } = await read('office_copy_email, email');
+    if (error) ({ data, error } = await read('email'));
+    if (error || !data) return '';
+    return officeAddressFrom(data, data.email);
+  } catch (_e) {
+    return '';
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
@@ -146,7 +213,8 @@ Deno.serve(async (req) => {
     const admin = SERVICE_ROLE_KEY
       ? createClient(SUPABASE_URL, SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } })
       : null;
-    const biz = await loadBusiness(admin, await orgIdForUser(admin, user.id), BUSINESS_ENV);
+    const orgId = await orgIdForUser(admin, user.id);
+    const biz = await loadBusiness(admin, orgId, BUSINESS_ENV);
     const bizHtml = escapeHtml(biz.name);
 
     const body = await req.json();
@@ -159,6 +227,25 @@ Deno.serve(async (req) => {
       return json({ error: 'Not sent: test mode is on (EMAIL_ALLOWED_ADDRESSES) and that address is not on the test list.' }, 403);
     }
     if (!pdfBase64) return json({ error: 'pdfBase64 is required' }, 400);
+
+    // v212: who else gets it. Up to three more addresses typed in the app (an
+    // agent, a property manager) and, when asked for, a copy to the office at
+    // the address in the business's OWN record (officeAddress below), never
+    // one the app sends. Every address is checked, and in test mode every one
+    // must be on the list, before anything is sent: one refused address and
+    // nobody gets it. An app older than v212 asks for neither and gets exactly
+    // what it always got (one email, to the client).
+    const wanted = readSendRequest(body);
+    const office = wanted.officeWanted ? await officeAddress(admin, supabaseClient, access.orgId || orgId || '') : '';
+    const plan = planRecipients({
+      client: recipientEmail,
+      extras: wanted.extras,
+      office,
+      officeWanted: wanted.officeWanted,
+      allowList: EMAIL_ALLOWED,
+    });
+    if (plan.problems.length) return json({ error: planWords(plan), problems: plan.problems }, 400);
+    if (plan.refused.length) return json({ error: planWords(plan), refused: plan.refused }, 403);
 
     const isInvoice = documentKind === 'invoice';
     const isPestTreatment = jobType === 'pest_treatment';
@@ -189,13 +276,16 @@ Deno.serve(async (req) => {
       ? `${invoiceWord}${jobName ? ' ' + jobName : ''} — ${biz.name}`
       : reportEmailSubject(naming);
 
-    const bodyHtml = isInvoice
-      ? `
+    // The client's words, as they always were. A function of the button so
+    // the office copy can have the same words without it (v212).
+    const invoiceBodyWith = (payHtml: string) => `
       <p>Hi${recipientName ? ' ' + escapeHtml(String(recipientName)) : ''},</p>
       <p>Please find attached your ${invoiceWord.toLowerCase()} from ${bizHtml}.</p>${payHtml}
       <p>If you have any questions about this invoice, please get in touch.</p>
       <p>Kind regards,<br>${bizHtml}</p>
-    `
+    `;
+    const bodyHtml = isInvoice
+      ? invoiceBodyWith(payHtml)
       : `
       <p>Hi${recipientName ? ' ' + escapeHtml(String(recipientName)) : ''},</p>
       <p>Please find attached your ${escapeHtml(reportLabel.toLowerCase())} from ${bizHtml}.</p>
@@ -204,37 +294,89 @@ Deno.serve(async (req) => {
     `;
     const html = emailShell({ business: biz, bodyHtml });
 
+    // v212: an extra address (an agent, a property manager) is not the
+    // client, so is not greeted by the client's name: it is told whose
+    // document it is. The words are the demo's too (demo-send.js bodyFor).
+    // An invoice keeps its "Pay online" button here: a property manager often
+    // pays for the owner.
+    const whose = escapeHtml(naming.address || naming.clientName);
+    const extraBodyWith = (pay: string) => (isInvoice
+      ? `
+      <p>Hello,</p>
+      <p>${bizHtml} has sent you a copy of ${invoiceWord.toLowerCase()} ${escapeHtml(String(jobName || ''))}. It is attached.</p>${pay}
+      <p>If you have any questions about this invoice, please get in touch.</p>
+      <p>Kind regards,<br>${bizHtml}</p>
+    `
+      : `
+      <p>Hello,</p>
+      <p>${bizHtml} has sent you a copy of the ${escapeHtml(reportLabel.toLowerCase())}${whose ? ' for ' + whose : ''}. It is attached.</p>
+      <p>If you have any questions about this report, please get in touch.</p>
+      <p>Kind regards,<br>${bizHtml}</p>
+    `);
+    // The office copy: the client's own email, marked as the office's, with
+    // the list of who it went to, and never a "Pay online" button (the
+    // office does not pay its own invoice, and a button there invites a test
+    // payment). v212 review: written from what actually happened to the
+    // others (it goes last), so an address that failed is listed as NOT sent.
+    // deno-lint-ignore no-explicit-any
+    const officeBodyFor = (done: any[]) => `
+      <p><strong>Office copy.</strong> ${escapeHtml(officeLineFor(done, isInvoice ? 'invoice' : 'report'))}</p>
+      <hr>${isInvoice ? invoiceBodyWith('') : bodyHtml}`;
+    // deno-lint-ignore no-explicit-any
+    const messageFor = (role: string, done: any[]) => {
+      if (role === 'extra') return { subject, html: emailShell({ business: biz, bodyHtml: extraBodyWith(payHtml) }) };
+      if (role === 'office') return { subject: `Copy: ${subject}`, html: emailShell({ business: biz, bodyHtml: officeBodyFor(done) }) };
+      return { subject, html };
+    };
+
     const attachmentFilename = isInvoice
       ? `${(jobName || 'invoice').replace(/[^A-Za-z0-9._-]/g, '-')}.pdf`
       : reportAttachmentName(naming);
 
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${RESEND_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
+    // One email per person, one after the other (v212). Resend's batch
+    // endpoint cannot carry attachments, and every one of these carries the
+    // PDF; separate sends also mean nobody sees anyone else's address. The
+    // client's goes first, and if it fails nobody else is sent one
+    // (_shared/send-recipients.js sendEach). The office copy goes last, once
+    // it is known who got theirs (v212 review).
+    // deno-lint-ignore no-explicit-any
+    const sendTo = (done: any[]) => async (r: { email: string; role: string }) => {
+      const m = messageFor(r.role, done);
+      return await resendSend({
         from: RESEND_FROM_ADDRESS,
-        to: [recipientEmail],
+        to: [r.email],
         // A client who replies to their report should reach a person. Without
         // this a reply went to the sending address, which on a sandbox sender
         // is a mailbox nobody reads. Omitted entirely when there is none,
         // rather than sent blank.
         ...(biz.replyTo ? { reply_to: biz.replyTo } : {}),
-        subject,
-        html,
+        subject: m.subject,
+        html: m.html,
         attachments: [{ filename: attachmentFilename, content: pdfBase64 }],
-      }),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Resend API error (${res.status}): ${errText}`);
+      });
+    };
+    const people = plan.recipients.filter((r: { role: string }) => r.role !== 'office');
+    const officeCopyTo = plan.recipients.filter((r: { role: string }) => r.role === 'office');
+    const sent = await sendEach(people, sendTo([]));
+    const results: Record<string, string>[] = sent.results.slice();
+    if (officeCopyTo.length) {
+      if (sent.clientError) {
+        for (const r of officeCopyTo) results.push({ email: r.email, role: 'office', error: 'Not sent: the email to the client failed first.' });
+      } else {
+        const office = await sendEach(officeCopyTo, sendTo(sent.results));
+        results.push(...office.results);
+      }
     }
-
-    const result = await res.json();
-    return json({ success: true, id: result.id });
+    if (plan.officeMissing) {
+      results.push({ email: '', role: 'office', error: 'No office address is set. Add one in Settings > Business details.' });
+    }
+    // The client's failed: the same answer as before v212 (an error), with
+    // what happened to each address beside it.
+    if (sent.clientError) return json({ error: sent.clientError, results }, 500);
+    // Every address is answered for, sent or not: a partial failure is never
+    // reported as all sent. `results` is how the app knows this server is
+    // v212 or later.
+    return json({ success: true, id: sent.clientId, results, partial: results.some((r) => !!r.error) });
   } catch (err) {
     console.error(err);
     return json({ error: err instanceof Error ? err.message : String(err) }, 500);

@@ -3560,6 +3560,18 @@
       card.append(head, about, wrap);
     }
 
+    // Office copies (v212, migration 060, send-sheet.js): the office gets a
+    // copy of every report and invoice emailed, at this address. The owner's
+    // alone, and only offered once the server has somewhere to keep it.
+    let officeSection = null;
+    if (window.SendSheet && isAdminUser() && !isSubUser() && (current.officeCopySupported || window.IS_DEMO)) {
+      // v212 review: blank means the business email as it is on this form.
+      const emailBox = inputs.email || null;
+      officeSection = window.SendSheet.settingsSection(current, () => (emailBox ? emailBox.value : current.email));
+      if (emailBox && officeSection.redraw) emailBox.addEventListener('input', officeSection.redraw);
+      card.appendChild(officeSection.node);
+    }
+
     // The client page assistant (migration 037, portal-chat). Only offered
     // once the server has somewhere to keep the setting.
     let assistantToggle = null;
@@ -3704,6 +3716,11 @@
       }
       if (partsSection) changes.partsOff = partsSection.value();
       if (squareSection && current.squareSupported) changes.squareOn = squareSection.value();
+      if (officeSection) {
+        const officeProblem = officeSection.problem();
+        if (officeProblem) { toast(officeProblem); save.disabled = false; return; }
+        Object.assign(changes, officeSection.value());
+      }
       if (!changes.name) { toast('A registered business name is required.'); save.disabled = false; return; }
       try {
         await window.Org.save(changes);

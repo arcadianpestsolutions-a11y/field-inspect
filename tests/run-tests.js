@@ -6377,7 +6377,9 @@
   test('Documents: each schema is structurally sound', () => {
     const win = frame.contentWindow;
     const VALID = new Set(['text', 'textarea', 'select', 'yesno', 'multiselect', 'date', 'time',
-      'photos', 'signature', 'static', 'productList', 'stationList', 'sketch', 'sketchData', 'number']);
+      'photos', 'signature', 'static', 'productList', 'stationList', 'sketch', 'sketchData', 'number',
+      // v212 (system-records.js): fill point rows and bait station counts.
+      'fillPointList', 'baitStationCounts']);
     const schemas = [
       ['action plan', win.TERMITE_ACTION_PLAN_SCHEMA],
       ['certificate', win.TERMITE_CERTIFICATE_SCHEMA],
@@ -6668,7 +6670,9 @@
     assert(plain.includes('labelServiceLife'), 'the label service life is required');
     assert(plain.includes('linearMetresTreated'), 'the linear metres treated are required');
     const retic = U.sectionValidationErrors(inst, { systemType: ['Reticulation system'] }).map((e) => e.fieldId);
-    assert(retic.includes('reticMaxPressure') && retic.includes('reticFillPoints'), 'reticulation needs both');
+    // v212: the fill points are a table now (where, pipe length, litres it needs).
+    assert(retic.includes('reticMaxPressure') && retic.includes('reticFillPointTable'), 'reticulation needs both');
+    assert(!retic.includes('reticFillPoints'), 'the old paragraph is not asked on a new certificate');
   });
 
   test('AS 3660.2 cl 5.9 (d): the certificate carries a required diagram', () => {
@@ -16251,7 +16255,7 @@
     assert(D.swallowsTap(tapAt(100, 100), later, null), 'armed by a screen: the next tap on the spot is dropped');
     assert(!D.swallowsTap(tapAt(100, 100), later + 1000, null), 'and a second later it is not');
     const src = await (await fetch('../report.js', { cache: 'reload' })).text();
-    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 4, 'Save & Back, the Back arrow, each finish-step question as it is drawn (v211) and the end of the finish step all arm it');
+    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 6, 'Save & Back, the Back arrow, each finish-step question as it is drawn (v211), the end of the finish step, and a station card\'s or product card\'s ✕ (v212 review) all arm it');
   });
 
   // ---------- v211: the ghost second tap, and the ways out of panels (button-mash run on v209) ----------
@@ -20299,7 +20303,9 @@
     const doc = frame.contentDocument;
     const job = await win.DB.addJob({ name: 'Question Set Job', jobType: 'termite' });
     const sections = fillRequired(win, win.REPORT_SCHEMA);
-    await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: Date.now(), auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION - 1 });
+    // v212 changed only the termite certificate and records, so the inspection
+    // is stamped two question sets back (v211 changed every document).
+    await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: Date.now(), auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION - 2 });
     await win.ReportUI.openReview(job.id);
     await waitFor(() => !doc.getElementById('schema-mismatch-notice').classList.contains('hidden'), 'a signed report written under an older question set says so');
     await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION - 1 });
@@ -20350,8 +20356,12 @@
     await openInspection(win, doc, job, { guided: false });
     const modal = walkModal(doc);
     assert(!modal.classList.contains('walk-mode'), 'not the guided inspection walk');
-    const chips = Array.from(doc.querySelectorAll('#inspection-checklist-row .inspection-checklist-chip')).map((c) => c.textContent);
-    assert(chips.some((t) => /Station \/ Bait Condition/.test(t)), `the monitoring checklist: ${chips.join(' | ')}`);
+    // Read once the checklist has been drawn for the visit (F212: read at
+    // once it was sometimes still the inspection list, a timing flake seen
+    // in the v212 reviews too).
+    const chipText = () => Array.from(doc.querySelectorAll('#inspection-checklist-row .inspection-checklist-chip')).map((c) => c.textContent);
+    await waitFor(() => chipText().some((t) => /Station \/ Bait Condition/.test(t)), `the monitoring checklist: ${chipText().join(' | ')}`);
+    const chips = chipText();
     assert(!chips.some((t) => /Weep Holes|Subfloor/.test(t)), 'with nothing from the inspection walk');
     await closeInspection(win, doc, job);
   });
@@ -29866,6 +29876,2122 @@
       win.hideAllAppViews();
       await win.DB.deleteJob(job.id);
       await win.showJobListView();
+    }
+  });
+
+  // =====================================================================
+  // Send (v212, Builder A): who a report or invoice goes to. One Send to the
+  // client, up to three more addresses and a copy to the office
+  // (send-sheet.js; the rules in supabase/functions/_shared/send-recipients.js,
+  // which send-report-email checks with too). EVERY send in these tests is a
+  // stub: nothing here can reach an email server.
+  // =====================================================================
+  const v212Rules = () => import(`../supabase/functions/_shared/send-recipients.js?cb=${Date.now()}`);
+  const v212Sheet = (doc) => doc.getElementById('send-sheet');
+  const v212Rows = (doc) => Array.from(doc.querySelectorAll('#send-sheet .send-sheet-extra'));
+  const v212Pdf = (win) => new win.Blob(['%PDF-1.4 v212 test'], { type: 'application/pdf' });
+  // What a v212 server answers: every address with an id, or the error named
+  // for it in failFor (email -> message).
+  function v212Answer(args, failFor) {
+    const fail = failFor || {};
+    const list = [
+      { email: args.recipientEmail, role: 'client' },
+      ...(args.extraEmails || []).map((e) => ({ email: e, role: 'extra' })),
+      ...(args.officeCopy === true ? [{ email: 'office@v212.test', role: 'office' }] : []),
+    ];
+    const results = list.map((r, i) => (fail[r.email] ? { ...r, error: fail[r.email] } : { ...r, id: r.role === 'client' ? 're_client' : `re_${r.role}_${i}` }));
+    return { success: true, id: 're_client', results, partial: results.some((r) => r.error) };
+  }
+  // Stands in for the email server, the PDF and the native alert, prompt and
+  // confirm (which a headless run cannot answer: the one-address question of
+  // a page without the send sheet would otherwise stop the run). Records
+  // every call; sends nothing.
+  function v212Stub(win, answer) {
+    const calls = [];
+    const alerts = [];
+    const checks = [];
+    const asked = [];
+    const had = Object.prototype.hasOwnProperty.call(win, 'html2pdf');
+    const real = { es: win.EmailService, pdf: win.ReportPrint.generatePdfBlob, ensure: win.Common.ensureHtml2pdf, h2p: win.html2pdf, alert: win.alert, prompt: win.prompt, confirm: win.confirm };
+    win.prompt = (m) => { asked.push(String(m)); return null; };
+    win.confirm = (m) => { asked.push(String(m)); return false; };
+    win.EmailService = {
+      sendReportEmail: async (args) => { calls.push(args); return answer ? answer(args) : v212Answer(args); },
+      checkEmailStatus: async (id) => { checks.push(id); return { status: 'delivered' }; },
+    };
+    win.ReportPrint.generatePdfBlob = async () => v212Pdf(win);
+    win.Common.ensureHtml2pdf = async () => null;
+    win.html2pdf = () => { const c = { set: () => c, from: () => c, outputPdf: async () => v212Pdf(win) }; return c; };
+    win.alert = (m) => { alerts.push(String(m)); };
+    return {
+      calls, alerts, checks, asked,
+      restore() {
+        win.EmailService = real.es;
+        win.ReportPrint.generatePdfBlob = real.pdf;
+        win.Common.ensureHtml2pdf = real.ensure;
+        if (had) win.html2pdf = real.h2p; else delete win.html2pdf;
+        win.alert = real.alert;
+        win.prompt = real.prompt;
+        win.confirm = real.confirm;
+      },
+    };
+  }
+  // The business as the send sheet sees it, for one test.
+  function v212Org(win, over) {
+    const real = win.Org.get;
+    win.Org.get = () => ({ ...real(), ...over });
+    return () => { win.Org.get = real; };
+  }
+  async function v212ReportJob(win, doc, over) {
+    const job = await win.DB.addJob({ name: 'V212 Client', address: '4 Sheet St Camden', jobType: 'termite', ...over });
+    await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: job.name, propertyAddress: job.address } }, finalizedAt: Date.now() });
+    await win.ReportUI.openReview(job.id);
+    await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'the report is open');
+    return job;
+  }
+  async function v212OpenSheet(doc) {
+    doc.getElementById('report-send-btn').click();
+    await waitFor(() => v212Sheet(doc), 'Send opens the send sheet');
+    return v212Sheet(doc);
+  }
+  async function v212Done(win, doc, ids) {
+    const left = v212Sheet(doc);
+    if (left) left.querySelector('#send-sheet-cancel').click();
+    const panel = doc.getElementById('demo-send-panel');
+    if (panel) panel.remove();
+    win.hideAllAppViews();
+    for (const id of ids) if (id) await win.DB.deleteJob(id).catch(() => {});
+    await win.showJobListView();
+  }
+
+  test('Send (v212 A5): the shared address rules split a paste, drop names, keep one of each, cap at three and name a bad one', async () => {
+    const R = await v212Rules();
+    assertEqual(JSON.stringify(R.splitAddresses('a@x.test; b@y.test')), JSON.stringify(['a@x.test', 'b@y.test']), 'a semicolon between two addresses: two');
+    assertEqual(JSON.stringify(R.splitAddresses('Jo Smith <jo@x.test>, Bo <bo@y.test>\nmailto:cy@z.test')), JSON.stringify(['jo@x.test', 'bo@y.test', 'cy@z.test']),
+      'names in front of <address>, new lines and mailto:, as an email program pastes them');
+    assertEqual(JSON.stringify(R.splitAddresses(['a@x.test b@y.test', ''])), JSON.stringify(['a@x.test', 'b@y.test']), 'a space between two (an address never has one), and a list of boxes');
+    for (const bad of ['agent@realty', 'agent.realty.test', '@x.test', 'a b@x.test', 'a"b@x.test', `${'x'.repeat(250)}@x.test`]) assert(!R.isEmail(bad), `"${bad.slice(0, 30)}" is not an address`);
+    assert(R.isEmail('first.last+jobs@sub.example.com.au'), 'an ordinary long address is');
+    assertEqual(JSON.stringify(R.cleanList('Agent@X.test; agent@x.test, client@home.test, b@x.test, c@x.test, d@x.test', 'Client@Home.test')), JSON.stringify(['Agent@X.test', 'b@x.test', 'c@x.test']),
+      'kept on a job: one of each (capitals do not matter), never the client\'s own, at most three');
+    const plan = R.planRecipients({ client: 'client@home.test', extras: ['agent@realty.test', 'AGENT@realty.test', 'client@home.test'], office: 'office@biz.test', officeWanted: true });
+    assert(plan.ok, 'a good list is ok');
+    assertEqual(plan.recipients.map((r) => `${r.role}:${r.email}`).join(' '), 'client:client@home.test extra:agent@realty.test office:office@biz.test',
+      'the same address twice is sent once: the client first, the office last');
+    assertEqual(plan.duplicates.length, 2, 'and the repeats are noted');
+    const bad = R.planRecipients({ client: 'client@home.test', extras: ['agent@realty'] });
+    assert(!bad.ok, 'a bad address stops the send');
+    assertEqual(R.planWords(bad), '"agent@realty" is not a complete email address. Check it, or remove it.', 'and is named in plain words');
+    assertEqual(R.planWords(R.planRecipients({ client: '' })), 'Type the email address to send it to.', 'no client address: it says so');
+    const four = R.planRecipients({ client: 'c@x.test', extras: 'a@x.test; b@x.test; d@x.test; e@x.test' });
+    assertEqual(R.planWords(four), 'Only 3 extra addresses can be added. Remove one.', 'a fourth extra address is refused, not quietly dropped');
+    const noOffice = R.planRecipients({ client: 'c@x.test', officeWanted: true, office: '' });
+    assert(noOffice.ok && noOffice.officeMissing, 'an office copy asked for with no office address: the others still go, and it is reported');
+    assertEqual(R.officeAddressFrom({ office_copy_email: 'office@biz.test' }, 'biz@biz.test'), 'office@biz.test', 'the office address set in Settings');
+    assertEqual(R.officeAddressFrom({ office_copy_email: '' }, 'biz@biz.test'), 'biz@biz.test', 'or else the business email');
+    assertEqual(R.officeAddressFrom({ officeCopyEmail: 'nope' }, ''), '', 'or nothing');
+    // The app checks with this same file.
+    const win = frame.contentWindow;
+    await win.SendSheet.ready();
+    assert(win.SendSheet.rules() && win.SendSheet.rules().MAX_EXTRA === 3 && typeof win.SendSheet.rules().planRecipients === 'function', 'the app\'s send sheet loads the same rules');
+  });
+
+  test('Send (v212 A5): test mode refuses the whole send when any one address is not on the test list, and names it', async () => {
+    const R = await v212Rules();
+    const allow = new Set(['client@home.test', 'agent@realty.test']);
+    const plan = R.planRecipients({ client: 'client@home.test', extras: ['agent@realty.test', 'pm@manage.test'], office: 'office@biz.test', officeWanted: true, allowList: allow });
+    assert(!plan.ok, 'one address off the list: not ok');
+    assertEqual(plan.refused.map((r) => r.email).join(','), 'pm@manage.test,office@biz.test', 'every refused address is listed, the office copy too');
+    assertEqual(R.planWords(plan), 'Nothing was sent: test mode is on (EMAIL_ALLOWED_ADDRESSES) and pm@manage.test and office@biz.test (the office copy) are not on the test list.',
+      'said plainly: nothing was sent, and who is not on the list');
+    assert(R.planRecipients({ client: 'Client@Home.test', extras: ['agent@realty.test'], allowList: allow }).ok, 'everyone on the list (capitals do not matter): ok');
+    assert(R.planRecipients({ client: 'client@home.test', extras: ['pm@manage.test'] }).ok, 'no test list: anyone');
+    // The server checks the whole list, the test list included, before it sends to anybody.
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(/allowList: EMAIL_ALLOWED,/.test(fn), 'send-report-email hands the test list to the shared rules');
+    const refusedAt = fn.indexOf('if (plan.refused.length) return json({ error: planWords(plan), refused: plan.refused }, 403);');
+    const problemsAt = fn.indexOf('if (plan.problems.length) return json({ error: planWords(plan), problems: plan.problems }, 400);');
+    const sendAt = fn.indexOf('const sent = await sendEach(people, sendTo([]));');
+    assert(refusedAt > 0 && problemsAt > 0 && sendAt > refusedAt && sendAt > problemsAt, 'a refused or bad address is answered before the first email is sent');
+    assert(fn.includes("return json({ error: 'Not sent: test mode is on (EMAIL_ALLOWED_ADDRESSES) and that address is not on the test list.' }, 403);"),
+      'the client\'s own address is still checked first, in the words a v211 app already shows');
+  });
+
+  test('Send (v212 A4): the office address is never taken from the app: the server reads it from the business record', async () => {
+    const R = await v212Rules();
+    const sneaky = {
+      recipientEmail: 'client@home.test', extraEmails: ['agent@realty.test'], officeCopy: true,
+      officeAddress: 'thief@evil.test', officeCopyEmail: 'thief@evil.test', office_copy_email: 'thief@evil.test', officeEmail: 'thief@evil.test', office: 'thief@evil.test',
+    };
+    const asked = R.readSendRequest(sneaky);
+    assertEqual(Object.keys(asked).sort().join(','), 'asked,extras,officeWanted', 'what the server reads about who: the extras and a yes or no, nothing more');
+    assert(!JSON.stringify(asked).includes('thief'), 'an office address in the request, under any name, is never read');
+    assertEqual(asked.officeWanted, true, 'officeCopy: true asks for the copy');
+    assertEqual(R.readSendRequest({ officeCopy: 'true' }).officeWanted, false, 'only true itself does');
+    const old = R.readSendRequest({ recipientEmail: 'client@home.test', extras: { squareLink: 'x' } });
+    assert(!old.asked && old.extras.length === 0, 'a v211 app\'s request asks for nobody else (its "extras" are the Square link, never addresses)');
+    assertEqual(R.readSendRequest({ extraEmails: Array.from({ length: 50 }, (_, i) => `a${i}@x.test`) }).extras.length, 10, 'a flood of addresses is cut short before it is even checked');
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes('const wanted = readSendRequest(body);'), 'send-report-email reads who through the shared rules');
+    assert(fn.includes("const office = wanted.officeWanted ? await officeAddress(admin, supabaseClient, access.orgId || orgId || '') : '';"), 'the office address comes from officeAddress(), on the server, for the caller\'s own business');
+    const office = svcFnSource(fn, 'officeAddress');
+    assert(/from\('organisations'\)\.select\(cols\)\.eq\('id', orgId\)/.test(office), 'which reads the caller\'s own business record');
+    assert(office && !/\bbody\b|\breq\b/.test(office), 'and never the request');
+    assert(!/body\s*\.\s*office(?!Copy\b)|body\s*\[|officeCopyEmail|officeEmail/.test(fn), 'nothing in the function reads an office address from the request');
+    // The app only ever asks.
+    const email = await (await fetch('../email.js', { cache: 'reload' })).text();
+    assert(email.includes('if (officeCopy === true) body.officeCopy = true;'), 'email.js sends a yes, never an address');
+    assert(!/officeAddress|officeCopyEmail|office_copy_email/.test(email), 'and has no office address to send');
+  });
+
+  test('Send (v212 A5): each person gets their own email; every address is answered for; a failed client stops the rest', async () => {
+    const R = await v212Rules();
+    const list = [{ email: 'client@home.test', role: 'client' }, { email: 'agent@realty.test', role: 'extra' }, { email: 'pm@manage.test', role: 'extra' }, { email: 'office@biz.test', role: 'office' }];
+    const sentTo = [];
+    const one = await R.sendEach(list, async (r) => {
+      sentTo.push(r.email);
+      if (r.email === 'agent@realty.test') throw new Error('Resend API error (422): bad address');
+      return { id: `re_${sentTo.length}` };
+    });
+    assertEqual(sentTo.join(','), 'client@home.test,agent@realty.test,pm@manage.test,office@biz.test', 'one email each, the client first');
+    assertEqual(one.results.length, 4, 'every address is in the answer');
+    assertEqual(one.results[1].error, 'Resend API error (422): bad address', 'the failed one says why');
+    assert(one.results[2].id && one.results[3].id, 'one failure after the client\'s is that address alone: the others still went');
+    assert(one.partial && one.clientId === 're_1' && !one.clientError, 'a partial send is never reported as all sent');
+    const tried = [];
+    const two = await R.sendEach(list, async (r) => { tried.push(r.email); throw new Error('Resend API error (500): down'); });
+    assertEqual(tried.join(','), 'client@home.test', 'the client\'s failed: nobody else is sent one');
+    assertEqual(two.results.filter((r) => r.error === 'Not sent: the email to the client failed first.').length, 3, 'and each of them is listed as not sent');
+    assertEqual(two.clientError, 'Resend API error (500): down', 'with the client\'s own error');
+    // The server: one person per email, and an answer for every address.
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes('to: [r.email],') && !/\b(cc|bcc):/.test(fn), 'each email has one person in To and nobody copied in: nobody sees anyone else\'s address');
+    assert(fn.includes('return json({ success: true, id: sent.clientId, results, partial: results.some((r) => !!r.error) });'), 'the answer: the client\'s id (as before) and what happened to each address');
+    assert(fn.includes('if (sent.clientError) return json({ error: sent.clientError, results }, 500);'), 'the client\'s failing is the error it always was');
+    assert(fn.includes("if (role === 'office') return { subject: `Copy: ${subject}`"), 'the office copy\'s subject starts "Copy:"');
+    assert(/const officeBodyFor = \(done: any\[\]\) => `[\s\S]*?\$\{isInvoice \? invoiceBodyWith\(''\) : bodyHtml\}`;/.test(fn), 'an office copy of an invoice has no Pay online button');
+    assert(fn.includes("'Idempotency-Key': key,"), 'and a retry after "too many at once" can never send twice');
+  });
+
+  test('Send (v212 A6): an email server older than v212 sent to the client only, and the app says the others were NOT sent', async () => {
+    const win = frame.contentWindow;
+    const S = win.SendSheet;
+    const asked = { to: 'client@home.test', extras: ['agent@realty.test'], officeCopy: true, officeAddress: 'office@biz.test' };
+    const old = S.outcome({ success: true, id: 're_old' }, asked, 1000);
+    assert(old.oldServer, 'no list in the answer: a server older than v212');
+    assertEqual(JSON.stringify(old.sends), JSON.stringify([{ email: 'client@home.test', role: 'client', id: 're_old', sentAt: 1000 }]), 'it went to the client, and only that is kept');
+    assertEqual(old.failed.map((f) => f.email).join(','), 'agent@realty.test,office@biz.test', 'everyone else is listed as not sent');
+    const realAlert = win.alert;
+    const alerts = [];
+    win.alert = (m) => alerts.push(String(m));
+    try {
+      await S.tell('report', old);
+      assertEqual(alerts.length, 1, 'a message that stays until it is read, not a toast');
+      assert(alerts[0].startsWith('Not everyone got it'), `titled plainly: ${alerts[0]}`);
+      assert(alerts[0].includes('Report emailed to client@home.test only. NOT sent to agent@realty.test and the office (office@biz.test): the email server has not been updated for extra addresses yet. For now, save the PDF and email it to them yourself.'),
+        `who got it, and who did NOT: ${alerts[0]}`);
+      // A v212 server, one address refused.
+      const part = S.outcome({ success: true, id: 're_c', partial: true, results: [
+        { email: 'client@home.test', role: 'client', id: 're_c' },
+        { email: 'agent@realty.test', role: 'extra', error: 'Resend API error (422): {"message":"invalid"}' },
+        { email: 'office@biz.test', role: 'office', id: 're_o' }] }, asked);
+      assert(!part.oldServer && part.sends.length === 2 && part.failed.length === 1, 'a v212 answer: two sent, one not');
+      await S.tell('invoice', part);
+      assert(alerts[1].includes('Invoice emailed to client@home.test and the office (office@biz.test). NOT sent to agent@realty.test: the email service would not take this address. Check the address. Sending again sends everyone a new copy.'),
+        `the one that failed is named, with why: ${alerts[1]}`);
+      const all = S.outcome(v212Answer({ recipientEmail: 'client@home.test', extraEmails: ['agent@realty.test'], officeCopy: true }), asked);
+      const said = await catchToasts(win, async () => { assertEqual(await S.tell('report', all), 'toast', 'everyone got it: a toast'); });
+      assertEqual(said[0], 'Report emailed to client@home.test, agent@realty.test and the office (office@v212.test)', 'naming everyone it went to');
+      assertEqual(alerts.length, 2, 'and no message to read');
+    } finally { win.alert = realAlert; }
+    // The order things go live in, written where the person deploying reads it.
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(fn.includes('Deploy this BEFORE') && fn.includes('the v211 app keeps working against it unchanged'), 'send-report-email says to deploy it before the app, and that v211 keeps working');
+  });
+
+  test('Send (v212 A2/A7): Send Report opens the sheet; nothing goes until Send; then each address is kept, shown and checked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { email: 'biz@v212.test', officeCopyOn: true, officeCopyEmail: 'office@v212.test' });
+    let job = null;
+    try {
+      job = await v212ReportJob(win, doc, { name: 'V212 Send Client', clientEmail: 'send.client@home.test' });
+      await v212OpenSheet(doc);
+      assertEqual(doc.getElementById('send-sheet-to').value, 'send.client@home.test', 'To: the client\'s email, filled in as before');
+      assertEqual(v212Rows(doc).length, 0, 'no extra rows for a job that has none');
+      const tick = doc.getElementById('send-sheet-office');
+      assert(tick && tick.checked, 'the office copy starts ticked: this business has office copies on');
+      assertEqual(doc.querySelector('#send-sheet .send-sheet-office-address').textContent, 'office@v212.test', 'and shows where it goes');
+      const send = doc.getElementById('send-sheet-send');
+      const at = centreOf(send);
+      assertEqual(doc.elementFromPoint(at.x, at.y), send, 'Send is drawn on top, on screen');
+      await wait(200);
+      assertEqual(stub.calls.length, 0, 'nothing is sent while the sheet is up');
+      doc.getElementById('send-sheet-add').click();
+      assertEqual(v212Rows(doc).length, 1, '+ Add an address gives a row');
+      setTextInput(win, v212Rows(doc)[0], 'agent@realty.test');
+      const said = await catchToasts(win, async (list) => {
+        send.click();
+        await waitFor(() => list.some((t) => t.startsWith('Report emailed to')), 'it says who it went to');
+      });
+      assertEqual(stub.calls.length, 1, 'one Send, one request');
+      assert(!v212Sheet(doc), 'and the sheet is gone');
+      assertEqual(stub.asked.join(' | '), '', 'the old one-address question was never asked');
+      const args = stub.calls[0];
+      assertEqual(args.recipientEmail, 'send.client@home.test', 'to the client');
+      assertEqual(JSON.stringify(args.extraEmails), '["agent@realty.test"]', 'and the agent');
+      assertEqual(args.officeCopy, true, 'with an office copy asked for');
+      assert(!JSON.stringify(args).includes('office@v212.test'), 'the office address is not in the request: the server reads its own');
+      assert(said.includes('Report emailed to send.client@home.test, agent@realty.test and the office (office@v212.test)'), `naming everyone: ${said.join(' | ')}`);
+      const rep = await win.DB.getReport(job.id);
+      assertEqual(rep.emailProviderId, 're_client', 'the client\'s id is kept where every older screen and the sync read it');
+      assertEqual(rep.emailSends.map((s) => `${s.role}:${s.email}:${s.id}:${s.status}`).join(' '),
+        'client:send.client@home.test:re_client:sent extra:agent@realty.test:re_extra_1:sent office:office@v212.test:re_office_2:sent', 'and one line per address it went to');
+      assert(rep.emailSends.every((s) => Object.keys(s).length <= 5), 'each line kept small');
+      assertEqual(JSON.stringify((await win.DB.getJob(job.id)).extraEmails), '["agent@realty.test"]', 'the agent is kept on the job, for the next send');
+      // Drawn under the delivery status, one line each.
+      await waitFor(() => doc.querySelectorAll('#email-status-row .email-send').length === 3, 'one line per address under the delivery status');
+      const lines = Array.from(doc.querySelectorAll('#email-status-row .email-send'));
+      assertEqual(lines.map((li) => li.querySelector('.email-send-role').textContent).join(','), 'Client,Also sent to,Office copy', 'each says who it was');
+      assert(lines.every((li) => li.getBoundingClientRect().height > 0), 'and is drawn');
+      // Check status asks after every address.
+      doc.getElementById('email-status-check-btn').click();
+      await waitFor(() => stub.checks.length === 3, 'Check status asks about each address');
+      assertEqual(stub.checks.join(','), 're_client,re_extra_1,re_office_2', 'each by its own id');
+      await waitFor(async () => ((await win.DB.getReport(job.id)).emailSends || []).every((s) => s.status === 'delivered'), 'and keeps what comes back');
+      await waitFor(() => Array.from(doc.querySelectorAll('#email-status-row .email-send-status')).every((s) => /Delivered/.test(s.textContent)), 'shown on each line');
+      // An agent's opened copy is not the client opening it.
+      const probe = doc.createElement('div');
+      win.SendSheet.drawSends(probe, [
+        { email: 'c@x.test', role: 'client', id: 'a', status: 'opened' },
+        { email: 'e@x.test', role: 'extra', id: 'b', status: 'opened' },
+        { email: 'o@x.test', role: 'office', id: 'c', status: 'clicked' },
+      ], { opened: 'Opened by client', clicked: 'Opened by client' });
+      assertEqual(Array.from(probe.querySelectorAll('.email-send-status')).map((s) => s.textContent).join(','), 'Opened by client,Opened,Opened', '"by client" only on the client\'s line');
+      // Sent again: the agent is filled in.
+      await v212OpenSheet(doc);
+      assertEqual(v212Rows(doc).map((b) => b.value).join(','), 'agent@realty.test', 'a second send has the agent filled in');
+      doc.getElementById('send-sheet-cancel').click();
+      await waitFor(() => !v212Sheet(doc), 'Cancel puts it away');
+      assertEqual(stub.calls.length, 1, 'and sends nothing more');
+    } finally {
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v212 A2): Cancel, Back, Esc and a ghost second tap send nothing; a double tap opens one sheet', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { email: 'biz@v212.test', officeCopyOn: true, officeCopyEmail: '' });
+    let job = null;
+    try {
+      job = await v212ReportJob(win, doc, { name: 'V212 Ways Out', clientEmail: 'ways.out@home.test' });
+      const ways = [
+        ['Cancel', () => doc.getElementById('send-sheet-cancel').click()],
+        ['Esc', () => doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))],
+        ['Back', () => assertEqual(win.NavHistory.handleBack(), 'closed a sheet', 'Back closes the sheet, not the report under it')],
+      ];
+      for (const [way, act] of ways) {
+        await v212OpenSheet(doc);
+        doc.getElementById('send-sheet-add').click();
+        setTextInput(win, v212Rows(doc)[0], 'agent@realty.test');
+        act();
+        await waitFor(() => !v212Sheet(doc), `${way} puts the sheet away`);
+        await wait(100);
+        assertEqual(stub.calls.length, 0, `${way}: nothing was sent`);
+        assert(!doc.getElementById('view-report').classList.contains('hidden'), `${way}: still on the report`);
+      }
+      const rep = await win.DB.getReport(job.id);
+      assert(!rep.emailProviderId && !rep.emailSends, 'the report was never marked sent');
+      assert(!Array.isArray((await win.DB.getJob(job.id)).extraEmails), 'and nothing typed into a sheet that was put away is kept');
+
+      // A ghost second tap: the sheet opens under the finger, so the second
+      // tap of a double tap would land on it at once.
+      await v212OpenSheet(doc);
+      assertEqual(doc.querySelector('#send-sheet .send-sheet-office-address').textContent, 'biz@v212.test', 'no office address set: the copy goes to the business email');
+      const sheet = v212Sheet(doc);
+      const sendBtn = doc.getElementById('send-sheet-send');
+      const at = centreOf(sendBtn);
+      assertEqual(doc.elementFromPoint(at.x, at.y), sendBtn, 'the spot is Send');
+      const D = win.__realDialog;
+      assert(sheet.__openedAt > 0, 'the sheet arms the open guard as it opens');
+      assert(D.swallowsTap(ghostAt(doc, at), sheet.__openedAt + 60, at), 'a real tap on Send just as it opens (the second tap of a double tap) is dropped');
+      assert(!D.swallowsTap(ghostAt(doc, at), sheet.__openedAt + 1000, at), 'a second later a tap on Send is a real one');
+      assertEqual(stub.calls.length, 0, 'nothing was sent');
+      doc.getElementById('send-sheet-cancel').click();
+      await waitFor(() => !v212Sheet(doc), 'put away');
+
+      // A double tap on Send Report: one sheet.
+      doc.getElementById('report-send-btn').click();
+      doc.getElementById('report-send-btn').click();
+      await waitFor(() => v212Sheet(doc), 'a sheet opens');
+      await wait(300);
+      assertEqual(doc.querySelectorAll('#send-sheet').length, 1, 'one sheet, not two');
+      doc.getElementById('send-sheet-cancel').click();
+      await waitFor(() => !v212Sheet(doc), 'put away');
+      await wait(100);
+      assertEqual(stub.calls.length, 0, 'and still nothing sent');
+    } finally {
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v212 A2): in the sheet a pasted list becomes rows, the same address twice goes once, and a bad one is named', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { email: '', officeCopyOn: true, officeCopyEmail: '' });
+    let job = null;
+    try {
+      job = await v212ReportJob(win, doc, { name: 'V212 Paste', clientEmail: '' });
+      await v212OpenSheet(doc);
+      assertEqual(doc.getElementById('send-sheet-to').value, '', 'no client email on the job: To is empty');
+      assert(!doc.getElementById('send-sheet-office'), 'no office address anywhere: no office tick');
+      const problem = doc.getElementById('send-sheet-problem');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => problem.textContent === 'Type the email address to send it to.', 'Send with no address says what to do');
+      assertEqual(stub.calls.length, 0, 'and sends nothing');
+      setTextInput(win, doc.getElementById('send-sheet-to'), 'Paste Client <paste.client@home.test>; agent@realty.test, pm@manage.test');
+      assertEqual(doc.getElementById('send-sheet-to').value, 'paste.client@home.test', 'pasted, the first stays in To');
+      assertEqual(v212Rows(doc).map((b) => b.value).join(','), 'agent@realty.test,pm@manage.test', 'and the rest become rows');
+      doc.getElementById('send-sheet-add').click();
+      assert(doc.getElementById('send-sheet-add').classList.contains('hidden'), 'three rows: no more to add');
+      setTextInput(win, v212Rows(doc)[2], 'agent@realty');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => problem.textContent === '"agent@realty" is not a complete email address. Check it, or remove it.', 'a bad address is named in plain words');
+      assertEqual(v212Rows(doc)[2].getAttribute('aria-invalid'), 'true', 'its box is marked');
+      assert(problem.getBoundingClientRect().height > 0 && win.getComputedStyle(problem).visibility !== 'hidden', 'and the words are drawn where they can be read');
+      assertEqual(stub.calls.length, 0, 'nothing sent');
+      // More than fit, pasted into one box.
+      setTextInput(win, v212Rows(doc)[0], 'agent@realty.test; x1@more.test; x2@more.test');
+      const leftOut = doc.getElementById('send-sheet-leftout');
+      assert(!leftOut.classList.contains('hidden') && leftOut.getBoundingClientRect().height > 0, 'what did not fit is drawn under the rows (v212 review)');
+      assertEqual(leftOut.querySelector('.send-sheet-leftout-words').textContent,
+        'These did not fit (3 extra addresses at most): x1@more.test, x2@more.test. Remove an address above to make room, or leave them out.', 'and named, not lost without a word');
+      assertEqual(v212Rows(doc).length, 3, 'still three rows');
+      doc.getElementById('send-sheet-leftout-drop').click();
+      assert(leftOut.classList.contains('hidden'), '"Leave them out" puts them away on purpose');
+      setTextInput(win, v212Rows(doc)[2], 'AGENT@realty.test');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => stub.calls.length === 1, 'fixed: it sends');
+      assertEqual(stub.calls[0].recipientEmail, 'paste.client@home.test', 'to the address in To');
+      assertEqual(JSON.stringify(stub.calls[0].extraEmails), '["agent@realty.test","pm@manage.test"]', 'the same address twice (capitals aside) is sent once');
+      assertEqual(stub.calls[0].officeCopy, false, 'no office copy');
+      await waitFor(async () => Array.isArray((await win.DB.getJob(job.id)).extraEmails), 'kept on the job');
+      assertEqual(JSON.stringify((await win.DB.getJob(job.id)).extraEmails), '["agent@realty.test","pm@manage.test"]', 'once each');
+    } finally {
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v212 A3): addresses from the same client\'s other jobs are offered as chips, never filled in', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { email: '', officeCopyOn: false, officeCopyEmail: '' });
+    let older = null;
+    let job = null;
+    try {
+      // A list is only ever written onto a job that exists (a send, or Edit
+      // details): a new job, the next visit included, starts without one.
+      older = await win.DB.addJob({ name: 'V212 Chips Old', clientId: 'cl-v212-chips', clientEmail: 'chips.owner@home.test' });
+      await win.DB.updateJob(older.id, { extraEmails: ['old.agent@realty.test', 'pm@manage.test'] });
+      job = await v212ReportJob(win, doc, { name: 'V212 Chips New', clientId: 'cl-v212-chips', clientEmail: 'chips.owner@home.test' });
+      await v212OpenSheet(doc);
+      assertEqual(v212Rows(doc).length, 0, 'nothing filled in from another job');
+      const typed = [doc.getElementById('send-sheet-to'), ...v212Rows(doc)].map((b) => b.value).join(' ');
+      assert(!/old\.agent|pm@manage/.test(typed), 'no box holds them: a sold house must not send the new owner\'s report to the old agent');
+      let chips = Array.from(doc.querySelectorAll('#send-sheet .send-sheet-chip'));
+      assertEqual(chips.map((c) => c.dataset.email).join(','), 'old.agent@realty.test,pm@manage.test', 'they are offered');
+      assert(chips.every((c) => c.getBoundingClientRect().height >= 40), 'as chips big enough to tap');
+      assert(/Used before for this client/.test(doc.getElementById('send-sheet-chips').textContent), 'saying where they come from');
+      chips[1].click();
+      assertEqual(v212Rows(doc).map((b) => b.value).join(','), 'pm@manage.test', 'a tap adds one');
+      chips = Array.from(doc.querySelectorAll('#send-sheet .send-sheet-chip'));
+      assertEqual(chips.map((c) => c.dataset.email).join(','), 'old.agent@realty.test', 'and it is no longer offered');
+      v212Rows(doc)[0].closest('.send-sheet-row').querySelector('.send-sheet-remove').click();
+      assertEqual(v212Rows(doc).length, 0, 'the cross removes the row');
+      assertEqual(doc.querySelectorAll('#send-sheet .send-sheet-chip').length, 2, 'and it is offered again');
+      // Typed in by hand instead: the chip goes as the address is typed, not
+      // only when the box is left.
+      doc.getElementById('send-sheet-add').click();
+      const hand = v212Rows(doc)[0];
+      hand.value = 'Old.Agent@realty.test';
+      hand.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'insertText', data: 't' }));
+      chips = Array.from(doc.querySelectorAll('#send-sheet .send-sheet-chip'));
+      assertEqual(chips.map((c) => c.dataset.email).join(','), 'pm@manage.test', 'an address typed in is not offered again below it');
+      hand.closest('.send-sheet-row').querySelector('.send-sheet-remove').click();
+      doc.getElementById('send-sheet-cancel').click();
+      await waitFor(() => !v212Sheet(doc), 'put away');
+      assertEqual(stub.calls.length, 0, 'nothing sent');
+      assert(!Array.isArray((await win.DB.getJob(job.id)).extraEmails), 'nothing kept on this job');
+      // The rule itself: this client's other jobs, newest first, nothing already on the sheet.
+      const S = win.SendSheet;
+      const others = [
+        { id: 'o', clientId: 'c1', updatedAt: 1, extraEmails: ['a@x.test'] },
+        { id: 'p', clientId: 'c1', updatedAt: 2, extraEmails: ['b@x.test', 'A@x.test'] },
+        { id: 'q', clientId: 'c2', updatedAt: 3, extraEmails: ['z@x.test'] },
+        { id: 'n', clientId: 'c1', updatedAt: 4, extraEmails: ['self@x.test'] },
+      ];
+      assertEqual(S.rememberedFor({ id: 'n', clientId: 'c1' }, others, ['b@x.test']).join(','), 'A@x.test', 'one of each, newest first, never another client\'s or this job\'s own');
+    } finally {
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id, older && older.id]);
+    }
+  });
+
+  test('Send (v212 A2/A6): Email invoice uses the same sheet with the job\'s addresses filled in, and an old server\'s answer is said plainly', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const I = win.Invoicing;
+    let serverIsOld = true;
+    const stub = v212Stub(win, (args) => (serverIsOld ? { success: true, id: 're_old_inv' } : v212Answer(args)));
+    const unOrg = v212Org(win, { email: 'biz@v212.test', officeCopyOn: false, officeCopyEmail: 'office@v212.test' });
+    I.setNumberSource(async () => ({ number: 'INV-2026-0712' }));
+    let job = null;
+    try {
+      job = await win.DB.addJob({ name: 'V212 Invoice Client', address: '7 Bill St', clientEmail: 'inv.client@home.test' });
+      await win.DB.updateJob(job.id, { status: 'completed', extraEmails: ['pm@manage.test'] });
+      await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: 'V212 Invoice Client', clientEmail: 'inv.client@home.test' } } });
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      const amt = doc.querySelector('#invoice-lines .invoice-line input[placeholder="0.00"]');
+      amt.value = '220';
+      amt.dispatchEvent(new win.Event('input'));
+      doc.getElementById('invoice-email-btn').click();
+      await waitFor(() => v212Sheet(doc), 'Email invoice opens the send sheet');
+      assertEqual(doc.getElementById('send-sheet-title').textContent, 'Send the invoice', 'titled for an invoice');
+      assert(/INV-2026-0712/.test(doc.querySelector('#send-sheet .send-sheet-summary').textContent), 'with its number');
+      assertEqual(doc.getElementById('send-sheet-to').value, 'inv.client@home.test', 'To: the invoice\'s client');
+      assertEqual(v212Rows(doc).map((b) => b.value).join(','), 'pm@manage.test', 'the property manager kept on the job is filled in');
+      const tick = doc.getElementById('send-sheet-office');
+      assert(tick && !tick.checked, 'office copies are off for this business: the tick starts unticked');
+      tick.click();
+      assert(tick.checked, 'and can be ticked for this one send');
+      assertEqual(stub.calls.length, 0, 'nothing sent yet');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => stub.alerts.length === 1, 'an old server: a message that stays until it is read');
+      const args = stub.calls[0];
+      assertEqual(args.documentKind, 'invoice', 'an invoice');
+      assertEqual(JSON.stringify(args.extraEmails), '["pm@manage.test"]', 'to the property manager too');
+      assertEqual(args.officeCopy, true, 'and the office');
+      assert(stub.alerts[0].includes('Invoice emailed to inv.client@home.test only. NOT sent to pm@manage.test and the office (office@v212.test)'), `said plainly: ${stub.alerts[0]}`);
+      let inv = (await win.DB.getInvoicesForJob(job.id))[0];
+      assertEqual(inv.emailProviderId, 're_old_inv', 'the client\'s send is kept');
+      assertEqual(inv.status, 'sent', 'and the invoice is sent');
+      assertEqual(inv.emailSends.map((s) => s.email).join(','), 'inv.client@home.test', 'only the client is listed as sent to');
+      // The server updated: the same Send reaches everyone.
+      serverIsOld = false;
+      doc.getElementById('invoice-email-btn').click();
+      await waitFor(() => v212Sheet(doc), 'the sheet again');
+      assert(!doc.getElementById('send-sheet-office').checked, 'the office tick starts as the business has it, not as it was last time');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(async () => ((((await win.DB.getInvoicesForJob(job.id))[0]) || {}).emailSends || []).length === 2, 'both addresses are kept');
+      inv = (await win.DB.getInvoicesForJob(job.id))[0];
+      assertEqual(inv.emailSends.map((s) => `${s.role}:${s.email}`).join(' '), 'client:inv.client@home.test extra:pm@manage.test', 'the client and the property manager');
+      assertEqual(stub.calls[1].officeCopy, false, 'no office copy this time');
+      await waitFor(() => doc.querySelectorAll('#invoice-email-status-row .email-send').length === 2, 'one line each under the invoice\'s delivery status');
+      assertEqual(stub.alerts.length, 1, 'everyone got it: no message to read');
+    } finally {
+      I.setNumberSource(null);
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v212 A5): the app asks for extra addresses and an office copy only when there are some: a send to the client alone is the request it always was', async () => {
+    const src = await (await fetch('../email.js', { cache: 'reload' })).text();
+    const bodies = [];
+    const fake = {
+      supabase: {}, SUPABASE_URL: 'http://stub.invalid', SUPABASE_PUBLISHABLE_KEY: 'stub',
+      supabaseClient: { functions: { invoke: async (name, opts) => { bodies.push({ name, body: opts.body }); return { data: { success: true, id: 're_stub' }, error: null }; } } },
+    };
+    new Function('window', src)(fake); // email.js against a stand-in client: nothing leaves the page
+    const ES = fake.EmailService;
+    const pdfBlob = new Blob(['%PDF-1.4'], { type: 'application/pdf' });
+    await ES.sendReportEmail({ recipientEmail: 'client@home.test', jobName: 'J', pdfBlob });
+    await ES.sendReportEmail({ recipientEmail: 'client@home.test', jobName: 'J', pdfBlob, extraEmails: ['agent@realty.test', 'b@x.test', 'c@x.test', 'd@x.test'], officeCopy: true });
+    await ES.sendReportEmail({ recipientEmail: 'client@home.test', jobName: 'J', pdfBlob, extraEmails: [], officeCopy: 'yes' });
+    assert(bodies.length === 3 && bodies.every((b) => b.name === 'send-report-email'), 'all to the one function (a stand-in here)');
+    assert(!('extraEmails' in bodies[0].body) && !('officeCopy' in bodies[0].body), 'the client alone: no new fields, the v211 request');
+    assertEqual(JSON.stringify(bodies[1].body.extraEmails), '["agent@realty.test","b@x.test","c@x.test"]', 'at most three extra addresses');
+    assertEqual(bodies[1].body.officeCopy, true, 'an office copy asked for');
+    assert(!Object.keys(bodies[1].body).some((k) => /office/i.test(k) && k !== 'officeCopy'), 'and no office address');
+    assert(!('extraEmails' in bodies[2].body) && !('officeCopy' in bodies[2].body), 'an empty list, or anything but true, asks for nothing');
+  });
+
+  test('Send (v212 A4): Settings has the office copy switch and address, starting as the business email, once the database has them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    let profile = { name: 'Office Co Pty Ltd', tradingName: 'Office Co', abn: '', licenceNumber: '', phone: '', email: 'biz@officeco.test', address: '', website: '', officeCopySupported: true, officeCopyOn: false, officeCopyEmail: '' };
+    let saved = null;
+    const saveBtn = () => Array.from(doc.querySelectorAll('#business-panel button')).find((b) => b.textContent === 'Save');
+    try {
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; return c; };
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-office-copy'), 'the office copy part is in Settings');
+      const tick = doc.getElementById('business-officeCopyOn');
+      const box = doc.getElementById('business-officeCopyEmail');
+      assert(!tick.checked, 'off to start with');
+      assertEqual(box.value, '', 'the box starts blank (v212 review: filled in, any save pinned the business email of the day)');
+      assertEqual(box.placeholder, 'biz@officeco.test', 'with the business email shown as what blank means');
+      box.scrollIntoView();
+      assert(box.getBoundingClientRect().height >= 36 && tick.getBoundingClientRect().width > 0, 'drawn, the same size as the other boxes');
+      tick.click();
+      setTextInput(win, box, 'office@');
+      saveBtn().click();
+      await waitFor(() => /The office email address does not look right\. Check it\./.test(doc.getElementById('toast').textContent), 'a bad address is not saved, and it says so');
+      assertEqual(saved, null, 'nothing saved');
+      assert(doc.getElementById('business-panel'), 'Settings stays open to fix it');
+      setTextInput(win, box, 'accounts@officeco.test');
+      saveBtn().click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.officeCopyOn, true, 'office copies on');
+      assertEqual(saved.officeCopyEmail, 'accounts@officeco.test', 'to the address typed');
+      // A database without migration 060: no such part, and nothing about it saved.
+      profile = { ...profile, officeCopySupported: false };
+      saved = null;
+      await win.openBusinessDetails();
+      await waitFor(() => saveBtn(), 'Settings opens');
+      assert(!doc.getElementById('business-office-copy'), 'no office copy part until the database has somewhere to keep it');
+      saveBtn().click();
+      await waitFor(() => saved, 'saved');
+      assert(!('officeCopyOn' in saved) && !('officeCopyEmail' in saved), 'and nothing about it is saved');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+    }
+    const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+    assert(app.includes('if (window.SendSheet && isAdminUser() && !isSubUser() && (current.officeCopySupported || window.IS_DEMO)) {'), 'only the owner sees it, not a technician or a subcontractor');
+    const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+    assert(org.includes("officeCopySupported: Object.prototype.hasOwnProperty.call(orgRow, 'office_copy_email'),"), 'whether the database has it is read from the business row');
+    assert(/if \(org\.officeCopySupported && 'officeCopyOn' in changes\) \{\s*row\.office_copy_on = changes\.officeCopyOn === true;\s*row\.office_copy_email = String\(changes\.officeCopyEmail \|\| ''\)\.trim\(\)\.slice\(0, 254\);/.test(org),
+      'and written only to a database that has it');
+  });
+
+  test('Send (v212 A3): Edit details has an "Also send the report to" box; New Job has none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V212 Details', address: '9 Agent Rd', clientEmail: 'details.owner@home.test' });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the details card');
+      assert(!doc.querySelector('#job-details-card .job-details-also'), 'no "Also send to" line on a job with nobody else');
+      doc.getElementById('job-details-edit-btn').click();
+      const box = doc.getElementById('jd-extra');
+      assert(box, 'the box is in Edit details');
+      assert(/Also send the report to/.test(doc.querySelector('label[for="jd-extra"]').textContent), 'labelled plainly');
+      box.value = 'agent@';
+      doc.getElementById('jd-save').click();
+      await waitFor(() => /"agent@" is not a complete email address/.test(doc.getElementById('jd-hint').textContent), 'a bad address is named');
+      assert(!Array.isArray((await win.DB.getJob(job.id)).extraEmails), 'nothing written');
+      doc.getElementById('jd-extra').value = 'Agent <agent@realty.test>; pm@manage.test, details.owner@home.test';
+      doc.getElementById('jd-save').click();
+      await waitFor(async () => Array.isArray((await win.DB.getJob(job.id)).extraEmails), 'saved');
+      assertEqual(JSON.stringify((await win.DB.getJob(job.id)).extraEmails), '["agent@realty.test","pm@manage.test"]', 'one of each, never the client\'s own');
+      await waitFor(() => doc.querySelector('#job-details-card .job-details-also'), 'the details show who else it goes to');
+      assert(doc.querySelector('#job-details-card .job-details-also').textContent.includes('agent@realty.test\npm@manage.test'), 'by address, one to a line (v212 review)');
+      doc.getElementById('job-details-edit-btn').click();
+      assertEqual(doc.getElementById('jd-extra').value, 'agent@realty.test; pm@manage.test', 'filled in when edited again');
+      doc.getElementById('jd-extra').value = '';
+      doc.getElementById('jd-save').click();
+      await waitFor(async () => ((await win.DB.getJob(job.id)).extraEmails || [1]).length === 0, 'cleared on purpose: kept as an empty list, so the other devices clear it too');
+      const J = win.JobDetails;
+      assertEqual(JSON.stringify(J.changesFor({ name: 'A', clientEmail: 'c@x.test' }, { name: 'A', email: 'c@x.test', extra: '' })), '{}', 'a job that never had a list, left blank, gets none');
+      assertEqual(J.validateField({ name: 'A', extra: 'a@x.test; b@x.test; c@x.test; d@x.test' }).field, 'extra', 'four extra addresses is too many');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+    // Booking stays as quick as it was: New Job gets no new box.
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const newJob = idx.slice(idx.indexOf('id="job-form"'), idx.indexOf('id="new-job-btn"'));
+    assert(newJob.length > 500 && !/also send|extra/i.test(newJob), 'New Job has no extra address box: the same taps as before');
+  });
+
+  test('Send (v212 A3/A7): the job\'s addresses sync once migration 060 is in, the app works without it, and each send\'s list stays on the device', async () => {
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const toLocal = new Function('remoteJobFields', `${svcFnSource(sync, 'remoteJobToLocal')}; return remoteJobToLocal;`)((rj) => ({ id: rj.id }));
+    assertEqual(JSON.stringify(toLocal({ id: 'j', extra_emails: ['agent@realty.test'] }, null).extraEmails), '["agent@realty.test"]', 'the server\'s list comes down');
+    assert(!('extraEmails' in toLocal({ id: 'j', extra_emails: [] }, {})), 'an empty one, to a phone that never had a list: nothing (so the two compare equal)');
+    assertEqual(JSON.stringify(toLocal({ id: 'j', extra_emails: [] }, { extraEmails: ['old@x.test'] }).extraEmails), '[]', 'cleared on another device: cleared here');
+    assertEqual(JSON.stringify(toLocal({ id: 'j' }, { extraEmails: ['kept@x.test'] }).extraEmails), '["kept@x.test"]', 'a database without 060 sends no column: this phone\'s list stays');
+    const push = (missing) => new Function('localJobToRemote', 'jobExtraEmailsMissing', `${svcFnSource(sync, 'jobRowForPush')}; return jobRowForPush;`)((j) => ({ id: j.id }), missing);
+    assertEqual(JSON.stringify(push(false)({ id: 'j', extraEmails: [' agent@realty.test ', ''] })), '{"id":"j","extra_emails":["agent@realty.test"]}', 'a phone with a list sends it');
+    assertEqual(JSON.stringify(push(false)({ id: 'j' })), '{"id":"j"}', 'a phone that never had one leaves the server\'s alone');
+    assertEqual(JSON.stringify(push(true)({ id: 'j', extraEmails: ['agent@realty.test'] })), '{"id":"j"}', 'once the database is found to have no column, it is not sent');
+    const pushJob = svcFnSource(sync, 'pushJob');
+    const found = pushJob.indexOf('/extra_emails/.test(');
+    assert(found > 0 && found < pushJob.indexOf('isMissingColumnError(error)'), 'a missing column is caught before the catch-all, which would drop assigned_to with it');
+    assertEqual((pushJob.match(/upsert\(jobRowForPush\(job\)\)/g) || []).length, 5, 'every retry pushes rows from the same builder');
+    assertEqual((sync.match(/\.\.\.sendsStillCurrent\(existingLocal, /g) || []).length, 2,
+      'a pull keeps each report\'s and invoice\'s list of who it went to (it stays on the device that sent it), while it is about the latest send');
+  });
+
+  test('Send (v212): shipped: the sheet and its rules load before app.js and are cached for no signal; migration 060 adds, grants and checks', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    assert(scripts.includes('send-sheet.js'), 'the page loads send-sheet.js');
+    assert(scripts.indexOf('send-sheet.js') < scripts.indexOf('app.js') && scripts.indexOf('send-sheet.js') > scripts.indexOf('dialog.js'), 'after dialog.js, before app.js');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./send-sheet.js',") && sw.includes("'./supabase/functions/_shared/send-recipients.js',"), 'both are cached, so a send started with no signal still opens the sheet');
+    const sql = await (await fetch('../supabase-migration-060-send-copies.sql', { cache: 'reload' })).text();
+    assert(sql.includes("alter table public.jobs add column if not exists extra_emails text[] not null default '{}';"), 'jobs.extra_emails, empty for every job made before, safe to run twice');
+    assert(sql.includes('alter table public.organisations add column if not exists office_copy_on boolean not null default false;')
+      && sql.includes("alter table public.organisations add column if not exists office_copy_email text not null default '';"), 'the office copy switch, off for every business, and its address');
+    assert(/cardinality\(extra_emails\) <= 3/.test(sql) && /jobs_extra_emails_shape/.test(sql) && /organisations_office_copy_email_shape/.test(sql), 'both checked: at most three, and an address that looks like one');
+    assert(sql.includes('grant select (extra_emails), insert (extra_emails), update (extra_emails) on public.jobs to authenticated;'), 'granted plainly');
+    assert(/grant select \(office_copy_on, office_copy_email\), update \(office_copy_on, office_copy_email\)\s+on public\.organisations to authenticated;/.test(sql), 'and the business columns');
+    assert(!/grant [^;]* to anon/i.test(sql), 'nothing for anyone signed out');
+    assert(sql.includes("'extra_emails', '[]'::jsonb,") && sql.includes('revoke execute on function public.sub_my_jobs() from public, anon;'), 'a subcontractor is never handed the agent\'s or property manager\'s address');
+    assert(/as subs_blanked/.test(sql) && /as phones_can_store/.test(sql) && /as owners_can_save/.test(sql), 'it ends with a check that says what it did');
+    assert(!/pg_net|net\.http|http_post/i.test(sql), 'and sends nothing');
+  });
+
+  test('Send (v212 A8): the demo shows everyone the email would go to, the office copy too, and sends nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { name: 'Sample Pest Co', email: 'office@samplepest.example', officeCopyOn: true, officeCopyEmail: '' });
+    const wasDemo = win.IS_DEMO;
+    let job = null;
+    try {
+      job = await v212ReportJob(win, doc, { name: 'V212 Demo Client', clientEmail: 'demo.client@example.test' });
+      win.IS_DEMO = true;
+      await v212OpenSheet(doc);
+      assert(doc.getElementById('send-sheet-office').checked, 'the sample business has office copies on');
+      doc.getElementById('send-sheet-add').click();
+      setTextInput(win, v212Rows(doc)[0], 'agent@example.test');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => doc.getElementById('demo-send-panel'), 'Send shows the sample email');
+      const panel = doc.getElementById('demo-send-panel');
+      assert(/Demo: nothing was sent/.test(panel.textContent) && /all 3 addresses/.test(panel.textContent), 'it says nothing was sent, and that it goes to all three');
+      const meta = panel.querySelector('.demo-send-meta').textContent;
+      assert(meta.includes('To: demo.client@example.test'), `the client: ${meta}`);
+      assert(meta.includes('Also to: agent@example.test'), `the agent: ${meta}`);
+      assert(/Office copy: office@samplepest\.example \(subject "Copy: /.test(meta), `the office copy and its subject: ${meta}`);
+      const others = panel.querySelector('details.demo-send-others iframe');
+      assert(others && /Hello,/.test(others.getAttribute('srcdoc')) && /has sent you a copy of the [a-z ]*report for 4 Sheet St Camden/i.test(others.getAttribute('srcdoc')),
+        'what the agent gets can be opened: greeted "Hello," and told whose report it is');
+      assert(/Hi V212 Demo Client,/.test(panel.querySelector('.demo-send-frame').getAttribute('srcdoc')), 'the client gets their own, by name');
+      const close = doc.getElementById('demo-send-close');
+      close.scrollIntoView();
+      assert(close.getBoundingClientRect().height > 0, 'with a way out');
+      close.click();
+      assert(!doc.getElementById('demo-send-panel'), 'Close puts it away');
+      assertEqual(stub.calls.length, 0, 'nothing was sent');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id]);
+    }
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    const demo = await (await fetch('../demo-send.js', { cache: 'reload' })).text();
+    assert(fn.includes('has sent you a copy of the ${escapeHtml(reportLabel.toLowerCase())}') && demo.includes('has sent you a copy of the ${esc(String(label).toLowerCase())}'),
+      'the demo shows the words the server sends');
+  });
+
+  // =====================================================================
+  // System records (v212, Builder B): the certificate's questions follow
+  // the system installed, bait station counts start the station register,
+  // fill point rows on the certificate and on the refill record
+  // (system-records.js, termite-management-schemas.js, report-schema.js).
+  // =====================================================================
+  const B212_SYS = {
+    chem: 'Chemical soil treated zone', retic: 'Reticulation system', bait: 'Termite baiting system',
+    sheet: 'Physical barrier — sheet', granular: 'Physical barrier — granular', collar: 'Collar / penetration seal',
+  };
+  const B212_CHEM = ['labelServiceLife', 'areaTreatedM2', 'linearMetresTreated', 'underSlabApproval', 'drainRiskChecked',
+    'reapplicationExpected', 'reapplicationProduct', 'reapplicationVolumes'];
+  const B212_WORKS = ['slabWorks', 'pierTreatment'];
+  const B212_ALWAYS = ['standardApplied', 'systemType', 'installationDate', 'areasTreated', 'singleOrIntegrated', 'productsUsed',
+    'installationPhotos', 'partialInstallation', 'installationLimitations', 'floorConstruction', 'slabType', 'slabConformance',
+    'slabInclusions', 'subfloorClearance', 'subfloorDrainage', 'subfloorVentilation', 'noticeInstalled', 'noticeLocation', 'noticePhoto'];
+
+  // The certificate's installation, construction and notice questions that
+  // show for one set of ticks: through visibleSchema, as the list, the check
+  // before signing and the print all see them.
+  function b212CertShows(win, ticked, opts) {
+    const o = opts || {};
+    const U = win.ReportSchemaUtils;
+    const sections = {
+      installation: { systemType: ticked, areasTreated: ['Full under-slab'], ...(o.installation || {}) },
+      construction: { floorConstruction: ['Concrete slab', 'Suspended floor'] },
+      durableNotice: { noticeInstalled: 'Yes', reapplicationExpected: 'Yes' },
+    };
+    const record = { documentType: 'termite_certificate', finalizedAt: o.finalizedAt || null,
+      schemaVersion: o.schemaVersion || win.REPORT_SCHEMA_VERSION, sections };
+    const out = new Set();
+    for (const s of U.visibleSchema(win.TERMITE_CERTIFICATE_SCHEMA, record)) {
+      if (!sections[s.id]) continue;
+      for (const f of s.fields) if (U.isFieldVisible(f, sections[s.id])) out.add(f.id);
+    }
+    return out;
+  }
+  // A row on screen: present, not hidden, and drawn with a height.
+  function b212Shown(win, doc, fieldId) {
+    const row = doc.querySelector(`#report-section-fields [data-field-row="${fieldId}"]`);
+    return !!row && win.getComputedStyle(row).display !== 'none' && row.getBoundingClientRect().height > 0;
+  }
+  function b212Tick(doc, fieldId, option) {
+    const chip = Array.from(doc.querySelectorAll(`#report-section-fields [data-field-row="${fieldId}"] .checkbox-chip`))
+      .find((c) => c.textContent.trim() === option);
+    assert(chip, `the "${option}" tick is on screen`);
+    chip.querySelector('input').click();
+  }
+  async function b212SaveSection(doc) {
+    doc.getElementById('section-save-btn').click();
+    await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved, back on the report');
+  }
+  // Every text the shared toast showed while `fn` ran (another toast may
+  // replace one before it can be read).
+  async function b212Toasts(win, doc, fn) {
+    const el = doc.getElementById('toast');
+    const seen = [];
+    const obs = new win.MutationObserver(() => seen.push(el.textContent));
+    obs.observe(el, { childList: true, characterData: true, subtree: true });
+    try { await fn(seen); } finally { obs.disconnect(); }
+    return seen;
+  }
+  // fillRequired, with a real photo where one is required (a string there
+  // cannot be drawn or printed) and product rows complete enough to sign.
+  async function b212Fill(win, schema) {
+    const sections = fillRequired(win, schema);
+    const blob = await fakePhoto(win, 40, 30);
+    for (const s of schema) {
+      for (const f of s.fields) {
+        const v = sections[s.id][f.id];
+        if (f.type === 'photos' && v === 'filled') sections[s.id][f.id] = [{ id: `ph-${f.id}`, blob }];
+        if (f.type === 'productList' && Array.isArray(v)) sections[s.id][f.id] = [{ id: 'p1', productName: 'X', areaApplied: ['External'], totalMixApplied: '10 L' }];
+      }
+    }
+    return sections;
+  }
+  // A signed certificate at an address, saved straight to the database.
+  async function b212SignedCert(win, { address, name, installation, signedAt, schemaVersion }) {
+    const job = await win.DB.addJob({ name: name || 'B212 Cert', address, jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    const sections = await b212Fill(win, win.TERMITE_CERTIFICATE_SCHEMA);
+    Object.assign(sections.installation, installation || {});
+    await win.DB.saveReport({ jobId: job.id, documentType: 'termite_certificate', sections,
+      finalizedAt: signedAt || Date.now() - 86400000, schemaVersion: schemaVersion || win.REPORT_SCHEMA_VERSION, auditLog: [] });
+    await win.DB.updateJob(job.id, { status: 'completed' });
+    return job;
+  }
+  function b212Input(win, el, value) {
+    const proto = el.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    el.dispatchEvent(new win.Event('input', { bubbles: true }));
+  }
+
+  test('System records (v212, B1): each system type shows its own questions, and ticking more than one shows them all', () => {
+    const win = frame.contentWindow;
+    const shows = (ticked) => b212CertShows(win, ticked);
+    const has = (set, ids, what) => { for (const id of ids) assert(set.has(id), `${what}: "${id}" shows`); };
+    const lacks = (set, ids, what) => { for (const id of ids) assert(!set.has(id), `${what}: "${id}" is not asked`); };
+
+    // Nothing ticked yet: every question shows, as it did before v212.
+    const none = shows([]);
+    has(none, [...B212_ALWAYS, ...B212_CHEM, ...B212_WORKS, 'physicalSystemName', 'baitStationCounts'], 'nothing ticked');
+    lacks(none, ['reticMaxPressure', 'reticFillPointTable', 'reticFillPoints'], 'nothing ticked');
+
+    const chem = shows([B212_SYS.chem]);
+    has(chem, [...B212_ALWAYS, ...B212_CHEM, ...B212_WORKS], 'chemical zone');
+    lacks(chem, ['physicalSystemName', 'baitStationCounts', 'reticMaxPressure', 'reticFillPointTable'], 'chemical zone');
+
+    const retic = shows([B212_SYS.retic]);
+    has(retic, [...B212_ALWAYS, ...B212_CHEM, ...B212_WORKS, 'reticMaxPressure', 'reticFillPointTable'], 'reticulation');
+    lacks(retic, ['physicalSystemName', 'baitStationCounts', 'reticFillPoints'], 'reticulation (the old paragraph is not asked)');
+
+    // A bait-only install answers no chemical-zone question.
+    const bait = shows([B212_SYS.bait]);
+    has(bait, [...B212_ALWAYS.filter((id) => id !== 'partialInstallation'), 'baitStationCounts'], 'bait only');
+    lacks(bait, [...B212_CHEM, ...B212_WORKS, 'physicalSystemName', 'reticMaxPressure', 'reticFillPointTable', 'partialInstallation'], 'bait only (v212 review: no "perimeter left untreated" for bait stations)');
+
+    for (const k of ['sheet', 'granular', 'collar']) {
+      const phys = shows([B212_SYS[k]]);
+      has(phys, [...B212_ALWAYS, ...B212_WORKS, 'physicalSystemName'], k);
+      lacks(phys, [...B212_CHEM, 'baitStationCounts', 'reticFillPointTable'], k);
+    }
+
+    // More than one ticked: the union.
+    const baitSheet = shows([B212_SYS.bait, B212_SYS.sheet]);
+    has(baitSheet, ['baitStationCounts', 'physicalSystemName', ...B212_WORKS], 'bait + sheet');
+    lacks(baitSheet, B212_CHEM, 'bait + sheet');
+    const baitChem = shows([B212_SYS.bait, B212_SYS.chem]);
+    has(baitChem, ['baitStationCounts', ...B212_CHEM, ...B212_WORKS], 'bait + chemical');
+    lacks(baitChem, ['physicalSystemName'], 'bait + chemical');
+    const baitRetic = shows([B212_SYS.retic, B212_SYS.bait]);
+    has(baitRetic, ['baitStationCounts', 'reticFillPointTable', ...B212_CHEM], 'bait + reticulation');
+    // A system typed in under "Add other" is not one the rules know: alone,
+    // nothing is hidden; beside a ticked one, the ticked one decides (v212
+    // review: "Termidor HE" typed beside a chemical zone asked for bait counts).
+    const typed = shows(['Something else typed in']);
+    has(typed, [...B212_CHEM, ...B212_WORKS, 'physicalSystemName', 'baitStationCounts'], 'only a typed-in system');
+    const typedBait = shows([B212_SYS.bait, 'Something else typed in']);
+    has(typedBait, ['baitStationCounts'], 'bait + a typed-in system');
+    lacks(typedBait, [...B212_CHEM, 'physicalSystemName'], 'bait + a typed-in system');
+  });
+
+  test('System records (v212, B1): a hidden question is never required, and the new ones are checked', () => {
+    const win = frame.contentWindow;
+    const U = win.ReportSchemaUtils;
+    const errorsFor = (sectionId, ticked, values) => {
+      const sections = { installation: { systemType: ticked }, [sectionId]: { ...(sectionId === 'installation' ? { systemType: ticked } : {}), ...values } };
+      const record = { documentType: 'termite_certificate', finalizedAt: null, sections };
+      const section = U.visibleSchema(win.TERMITE_CERTIFICATE_SCHEMA, record).find((s) => s.id === sectionId);
+      return U.sectionValidationErrors(section, sections[sectionId]).map((e) => e.fieldId);
+    };
+    const baitInst = errorsFor('installation', [B212_SYS.bait], {});
+    for (const id of ['labelServiceLife', 'linearMetresTreated', 'drainRiskChecked', 'physicalSystemName', 'reticFillPointTable']) {
+      assert(!baitInst.includes(id), `bait only: "${id}" is not required`);
+    }
+    assert(baitInst.includes('baitStationCounts'), 'bait only: the station counts are');
+    const chemInst = errorsFor('installation', [B212_SYS.chem], {});
+    assert(chemInst.includes('labelServiceLife') && chemInst.includes('drainRiskChecked'), 'a chemical zone still needs its own');
+    assert(!chemInst.includes('baitStationCounts'), 'and no station counts');
+    const sheetInst = errorsFor('installation', [B212_SYS.sheet], {});
+    assert(sheetInst.includes('physicalSystemName') && !sheetInst.includes('labelServiceLife'), 'a sheet barrier needs its name and method, not a label service life');
+
+    const notice = { noticeInstalled: 'Yes', noticeLocation: 'Meter box', noticePhoto: [{ id: 'n1', blob: null }] };
+    assert(!errorsFor('durableNotice', [B212_SYS.bait], notice).includes('reapplicationExpected'), 'bait only: the notice asks nothing about reapplying chemical');
+    assert(errorsFor('durableNotice', [B212_SYS.chem], notice).includes('reapplicationExpected'), 'a chemical zone still does');
+
+    // The counts: whole numbers 0 to 500, at least one station in all.
+    const field = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'installation').fields.find((f) => f.id === 'baitStationCounts');
+    const counts = (value) => U.fieldValidationErrors(field, { systemType: [B212_SYS.bait], baitStationCounts: value }).map((e) => e.kind);
+    assertEqual(counts({ soft: 10, hard: 2, above: 1 }).length, 0, '10, 2 and 1 is fine');
+    assertEqual(counts({ soft: '3', hard: '', above: 0 }).length, 0, 'a blank kind counts as none');
+    assert(counts({ soft: 501 }).includes('range'), '501 is too many');
+    assert(counts({ soft: 2.5 }).includes('range'), 'half a station is not a number of stations');
+    assert(counts({ soft: -1 }).includes('range'), 'nor is a negative');
+    assert(counts({ soft: 'ten' }).includes('range'), 'nor words');
+    assert(counts({}).includes('missing') && counts({ soft: 0, hard: 0, above: 0 }).includes('missing'), 'none at all is not an answer');
+    assertEqual(win.SystemRecords.countTotal({ soft: 10, hard: '2', above: 1 }), 13, 'the total is worked out');
+  });
+
+  test('System records (v212, B1): on screen, ticking the bait system takes the chemical questions away, and a second tick brings them back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B212 Ticks', address: '1 Tick Street', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="systemType"]'), 'the installation questions are up');
+      assert(b212Shown(win, doc, 'labelServiceLife') && b212Shown(win, doc, 'baitStationCounts') && b212Shown(win, doc, 'physicalSystemName'),
+        'before anything is ticked every question shows');
+      assert(/change with what you tick/.test(doc.querySelector('[data-field-row="systemType"]').textContent), 'it says the questions follow the ticks');
+
+      b212Tick(doc, 'systemType', B212_SYS.bait);
+      await waitFor(() => !b212Shown(win, doc, 'labelServiceLife'), 'bait ticked: the label service life goes');
+      for (const id of ['areaTreatedM2', 'linearMetresTreated', 'drainRiskChecked', 'physicalSystemName', 'reticMaxPressure']) {
+        assert(!b212Shown(win, doc, id), `bait only: "${id}" is not on screen`);
+      }
+      assert(b212Shown(win, doc, 'baitStationCounts'), 'the station counts are');
+      assertEqual(doc.querySelectorAll('#report-section-fields .bc-input').length, 3, 'one box for each kind of station');
+
+      b212Tick(doc, 'systemType', B212_SYS.chem);
+      await waitFor(() => b212Shown(win, doc, 'labelServiceLife'), 'chemical ticked as well: its questions come back');
+      assert(b212Shown(win, doc, 'linearMetresTreated') && b212Shown(win, doc, 'baitStationCounts'), 'both systems\' questions show together');
+      b212Tick(doc, 'systemType', B212_SYS.chem);
+      await waitFor(() => !b212Shown(win, doc, 'labelServiceLife'), 'and go again when it is unticked');
+      await b212SaveSection(doc);
+
+      // Another section reads the saved ticks.
+      openReportSection(doc, 'Durable Notice');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="noticeInstalled"]'), 'the notice questions are up');
+      assert(b212Shown(win, doc, 'noticeLocation'), 'where the notice is fixed is still asked');
+      assert(!doc.querySelector('#report-section-fields [data-field-row="reapplicationExpected"]') || !b212Shown(win, doc, 'reapplicationExpected'),
+        'bait only: no question about reapplying chemical');
+      await b212SaveSection(doc);
+
+      openReportSection(doc, 'Slab & Subfloor Details');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="floorConstruction"]'), 'the floor questions are up');
+      b212Tick(doc, 'floorConstruction', 'Concrete slab');
+      b212Tick(doc, 'floorConstruction', 'Suspended floor');
+      await waitFor(() => b212Shown(win, doc, 'slabType') && b212Shown(win, doc, 'subfloorClearance'), 'the slab and subfloor details the Standard asks for still show');
+      assert(!b212Shown(win, doc, 'slabWorks') && !b212Shown(win, doc, 'pierTreatment'), 'nothing is done to the slab or piers for bait stations alone');
+      await b212SaveSection(doc);
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B1/B5/B6): a question the ticks hide does not print; an older signed certificate prints as it was signed', async () => {
+    const win = frame.contentWindow;
+    const job = await win.DB.addJob({ name: 'B212 Print', address: '2 Print Street', jobType: 'termite' });
+    try {
+      // Answers left from an earlier tick, then the system changed to bait only.
+      const sections = (await b212Fill(win, win.TERMITE_CERTIFICATE_SCHEMA));
+      Object.assign(sections.installation, {
+        systemType: [B212_SYS.bait], labelServiceLife: 'LEFTOVER label life', linearMetresTreated: 'LEFTOVER metres',
+        baitStationCounts: { soft: 4, hard: 1, above: 0 },
+      });
+      Object.assign(sections.durableNotice, { reapplicationExpected: 'Yes', reapplicationProduct: 'LEFTOVER product' });
+      const now = win.ReportPrint.buildBodyHtml(job, { jobId: job.id, documentType: 'termite_certificate', finalizedAt: Date.now(),
+        schemaVersion: win.REPORT_SCHEMA_VERSION, sections }, []);
+      assert(!/LEFTOVER/.test(now), 'a hidden answer does not print');
+      assert(now.includes('bait-count-table') && now.includes('<th>Total</th><th>5</th>'), 'the station counts print as a table with the total');
+      assert(now.includes('In-ground, soft ground') && now.includes('Above-ground'), 'every kind is a row, a kind with none included');
+
+      // Signed under question set 11: every answer prints as signed, and
+      // nothing new is added.
+      const oldSections = win.structuredClone(sections);
+      delete oldSections.installation.baitStationCounts;
+      Object.assign(oldSections.installation, { labelServiceLife: 'Up to 8 years (as signed)', linearMetresTreated: '52 m (as signed)' });
+      oldSections.durableNotice.reapplicationProduct = 'Product (as signed)';
+      const old = win.ReportPrint.buildBodyHtml(job, { jobId: job.id, documentType: 'termite_certificate', finalizedAt: Date.now() - 400 * 86400000,
+        schemaVersion: 11, sections: oldSections }, []);
+      for (const text of ['Up to 8 years (as signed)', '52 m (as signed)', 'Product (as signed)']) {
+        assert(old.includes(text), `the older certificate prints "${text}"`);
+      }
+      assert(!/Bait stations installed|bait-count-table|fill-point-table/.test(old), 'and nothing it never had');
+
+      // A reticulation certificate signed with the paragraph keeps it.
+      const reticOld = win.structuredClone(oldSections);
+      Object.assign(reticOld.installation, { systemType: [B212_SYS.retic], reticMaxPressure: '200 kPa', reticFillPoints: 'Front 60 L, side 80 L, back 70 L' });
+      const paragraph = win.ReportPrint.buildBodyHtml(job, { jobId: job.id, documentType: 'termite_certificate', finalizedAt: Date.now() - 400 * 86400000,
+        schemaVersion: 11, sections: reticOld }, []);
+      assert(paragraph.includes('Front 60 L, side 80 L, back 70 L') && paragraph.includes('volume of termiticide required at each fill point'),
+        'the fill point paragraph prints as signed');
+      assert(!/fill-point-table|where each is, pipe length/.test(paragraph), 'with no empty table beside it');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B2): the station count boxes take whole numbers on a number keypad and work out the total', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B212 Counts', address: '3 Count Street', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="systemType"]'), 'the installation questions are up');
+      b212Tick(doc, 'systemType', B212_SYS.bait);
+      const box = (kind) => doc.querySelector(`#report-section-fields .bc-input[data-kind="${kind}"]`);
+      await waitFor(() => box('soft') && box('soft').offsetParent, 'the boxes are on screen');
+      assertEqual(box('soft').inputMode, 'numeric', 'a number keypad');
+      assert(box('soft').getBoundingClientRect().height >= 44, 'a box big enough for a thumb');
+      b212Input(win, box('soft'), '10');
+      b212Input(win, box('hard'), '2');
+      b212Input(win, box('above'), '1');
+      const total = () => doc.querySelector('#report-section-fields .bc-total').textContent;
+      await waitFor(() => total() === 'Total: 13 stations', `the total is worked out (${total()})`);
+      b212Input(win, box('hard'), '501');
+      await waitFor(() => box('hard').classList.contains('bc-bad'), '501 is marked as wrong');
+      b212Input(win, box('hard'), '2');
+      await waitFor(() => !box('hard').classList.contains('bc-bad') && total() === 'Total: 13 stations', 'and fixed');
+      await b212SaveSection(doc);
+      const saved = (await win.DB.getReport(job.id)).sections.installation.baitStationCounts;
+      assertEqual(JSON.stringify(saved), JSON.stringify({ soft: 10, hard: 2, above: 1 }), 'saved as numbers');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B2): signing a bait certificate starts the station register when the property has none, with no result filled', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const address = '4 Register Road, Raby NSW 2566';
+    const cert = await win.DB.addJob({ name: 'B212 Register', address, jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    let visit = null;
+    try {
+      const sections = (await b212Fill(win, win.TERMITE_CERTIFICATE_SCHEMA));
+      Object.assign(sections.installation, { systemType: [B212_SYS.bait], baitStationCounts: { soft: 3, hard: 1, above: 1 } });
+      // The chemical questions are left unanswered: they are not asked for bait.
+      for (const id of ['labelServiceLife', 'linearMetresTreated', 'drainRiskChecked', 'physicalSystemName', 'reticFillPointTable']) delete sections.installation[id];
+      delete sections.durableNotice.reapplicationExpected;
+      await win.DB.saveReport({ jobId: cert.id, documentType: 'termite_certificate', sections, finalizedAt: null, auditLog: [] });
+      const toasts = await b212Toasts(win, doc, async (seen) => {
+        await signThroughScreen(win, doc, cert.id);
+        await waitFor(() => seen.some((t) => /station register has started: stations 1 to 5/.test(t)), `it says the register started (${seen.join(' | ')})`);
+      });
+      assert(toasts.length, 'a message was shown');
+      const signed = await win.DB.getReport(cert.id);
+      const rows = signed.sections.stationRegister.stationRecords;
+      assertEqual(rows.map((r) => r.stationNumber).join(), '1,2,3,4,5', 'stations 1 to 5');
+      assertEqual(rows.map((r) => r.stationType).join('|'),
+        'In-ground (soft ground)|In-ground (soft ground)|In-ground (soft ground)|In-ground (hard ground)|Above-ground', 'each with its kind');
+      assert(rows.every((r) => r.assetId && !r.status && !r.action && !r.note), 'every station has its own identity and no result');
+      assertEqual(signed.auditLog.filter((e) => e.event === 'register-started').length, 1, 'the history says so');
+
+      // The first monitoring visit's "The Stations" page lists them.
+      visit = await win.DB.addJob({ name: 'B212 Register', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      await win.ReportUI.openReview(visit.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the visit is open');
+      openReportSection(doc, 'The Stations');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.station-card').length === 5, 'five station cards');
+      const badge = doc.querySelector('.station-card .station-type');
+      assertEqual(badge.textContent, 'In-ground, soft', 'each card shows its kind, short');
+      assertEqual(badge.title, 'In-ground (soft ground)', 'with the full kind under it');
+      assert(badge.scrollWidth <= badge.clientWidth + 1, 'and it fits');
+      assertEqual(doc.querySelectorAll('.station-card .station-chip.active').length, 0, 'and nothing is marked');
+      await b212SaveSection(doc);
+      const report = await win.DB.getReport(visit.id);
+      const listed = report.sections.stations.stationRecords;
+      assertEqual(listed.length, 5, 'the visit starts with the five stations');
+      assertEqual(listed.map((s) => s.assetId).join(), rows.map((r) => r.assetId).join(), 'the same stations, not copies');
+      assert(listed.every((s) => !s.status && !s.action && !s.note), 'with every result blank');
+      assertEqual(report.sections.systemServiced.systemType, B212_SYS.bait, 'the system is described from the certificate');
+      // The property register holds them from the day they went in.
+      const jobs = [await win.DB.getJob(cert.id), await win.DB.getJob(visit.id)];
+      const reg = win.Assets.registerFor({ jobs, reports: [signed, report] });
+      const first = reg.find((a) => a.assetId === rows[0].assetId);
+      assert(first && first.history.some((h) => h.installed), 'the register says the station was installed');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(cert.id);
+      if (visit) await win.DB.deleteJob(visit.id);
+    }
+  });
+
+  test('System records (v212, B2): a property that already has stations keeps its register, and is told so once', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const address = '5 Existing Avenue, Raby NSW 2566';
+    const earlier = await win.DB.addJob({ name: 'B212 Existing', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    const cert = await win.DB.addJob({ name: 'B212 Existing', address, jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      const old = [1, 2, 3, 4].map((n) => ({ id: `e${n}`, assetId: `ea${n}`, stationNumber: String(n), location: `Bed ${n}`, status: 'No activity', action: 'Nothing required', note: '' }));
+      await win.DB.saveReport({ jobId: earlier.id, documentType: 'termite_monitoring', finalizedAt: Date.now() - 30 * 86400000,
+        sections: { stations: { stationRecords: JSON.parse(JSON.stringify(old)) } }, auditLog: [] });
+      const sections = (await b212Fill(win, win.TERMITE_CERTIFICATE_SCHEMA));
+      Object.assign(sections.installation, { systemType: [B212_SYS.bait], baitStationCounts: { soft: 6 } });
+      await win.DB.saveReport({ jobId: cert.id, documentType: 'termite_certificate', sections, finalizedAt: null, auditLog: [] });
+      const toasts = await b212Toasts(win, doc, async (seen) => {
+        await signThroughScreen(win, doc, cert.id);
+        await waitFor(() => seen.some((t) => /already has 4 stations on its register, so the register was left as it is/.test(t)), `it says why (${seen.join(' | ')})`);
+      });
+      assertEqual(toasts.filter((t) => /already has 4 stations/.test(t)).length, 1, 'once');
+      const signed = await win.DB.getReport(cert.id);
+      assert(!signed.sections.stationRegister.stationRecords, 'no second register is started');
+      assertEqual(signed.sections.stationRegister.existing, 4, 'it records what it found');
+      assertEqual(signed.auditLog.filter((e) => e.event === 'register-left').length, 1, 'and the history says so');
+      const untouched = (await win.DB.getReport(earlier.id)).sections.stations.stationRecords;
+      assertEqual(JSON.stringify(untouched), JSON.stringify(old), 'the stations already there are not touched');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(cert.id);
+      await win.DB.deleteJob(earlier.id);
+    }
+  });
+
+  test('System records (v212, B3): the certificate\'s fill point table adds and removes rows and works out the metres and litres', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B212 Fill Points', address: '6 Pipe Street', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="systemType"]'), 'the installation questions are up');
+      b212Tick(doc, 'systemType', B212_SYS.retic);
+      await waitFor(() => b212Shown(win, doc, 'reticFillPointTable'), 'reticulation ticked: the fill point table shows');
+      assert(!b212Shown(win, doc, 'reticFillPoints'), 'the old paragraph is not asked');
+      assert(b212Shown(win, doc, 'reticMaxPressure'), 'the maximum pressure still is');
+      const add = doc.querySelector('[data-field-row="reticFillPointTable"] .fp-add');
+      add.click(); add.click(); add.click();
+      const rows = () => Array.from(doc.querySelectorAll('[data-field-row="reticFillPointTable"] .fp-row'));
+      await waitFor(() => rows().length === 3, 'three rows');
+      assertEqual(rows().map((r) => r.querySelector('.fp-point').value).join(), '1,2,3', 'numbered for you');
+      const fill = (r, where, pipe, litres) => {
+        b212Input(win, r.querySelector('.fp-location'), where);
+        b212Input(win, r.querySelector('.fp-pipe'), pipe);
+        b212Input(win, r.querySelector('.fp-litres'), litres);
+      };
+      fill(rows()[0], 'Front left corner', '14', '70');
+      fill(rows()[1], 'Side gate', '16', '80');
+      fill(rows()[2], 'Rear tap', '12.5', '62.5');
+      assertEqual(rows()[0].querySelector('.fp-pipe').inputMode, 'decimal', 'a number keypad for metres');
+      const totals = () => doc.querySelector('[data-field-row="reticFillPointTable"] .fp-totals').textContent;
+      await waitFor(() => totals() === 'Total: 3 fill points · 42.5 m of pipe · 212.5 L of mix', `the totals (${totals()})`);
+      rows()[1].querySelector('.fp-remove').click();
+      await waitFor(() => rows().length === 2 && totals() === 'Total: 2 fill points · 26.5 m of pipe · 132.5 L of mix', `one removed (${totals()})`);
+      await b212SaveSection(doc);
+      const saved = (await win.DB.getReport(job.id)).sections.installation.reticFillPointTable;
+      assertEqual(saved.map((r) => `${r.point}:${r.location}:${r.pipeLength}:${r.litres}`).join('|'), '1:Front left corner:14:70|3:Rear tap:12.5:62.5', 'saved as typed');
+      const errors = win.ReportSchemaUtils.fieldValidationErrors(
+        win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'installation').fields.find((f) => f.id === 'reticFillPointTable'),
+        { systemType: [B212_SYS.retic], reticFillPointTable: [{ id: 'a', point: '1', location: 'Front', pipeLength: '', litres: '' }, { id: 'b', point: '1', location: 'Back', litres: '40' }] },
+      ).map((e) => e.message);
+      assert(errors.some((m) => /Fill point 1: the litres of mix it needs is blank/.test(m)), `a row without its litres is named (${errors.join(' | ')})`);
+      assert(errors.some((m) => /listed twice/.test(m)), 'and a number used twice');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B3): a certificate started with the fill point paragraph keeps showing it, and does not need the table', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B212 Paragraph', address: '7 Paragraph Street', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      const sections = (await b212Fill(win, win.TERMITE_CERTIFICATE_SCHEMA));
+      Object.assign(sections.installation, { systemType: [B212_SYS.retic], reticMaxPressure: '200 kPa', reticFillPoints: 'Front 60 L, back 80 L' });
+      delete sections.installation.reticFillPointTable;
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_certificate', sections, finalizedAt: null, auditLog: [], schemaVersion: 11 });
+      const U = win.ReportSchemaUtils;
+      const report = await win.DB.getReport(job.id);
+      const inst = U.visibleSchema(win.TERMITE_CERTIFICATE_SCHEMA, report).find((s) => s.id === 'installation');
+      const errs = U.sectionValidationErrors(inst, report.sections.installation).map((e) => e.fieldId);
+      assert(!errs.includes('reticFillPointTable') && !errs.includes('reticFillPoints'), `the paragraph answers it (${errs.join(', ')})`);
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="systemType"]'), 'the installation questions are up');
+      assert(b212Shown(win, doc, 'reticFillPoints'), 'the paragraph is on screen');
+      assertEqual(doc.querySelector('[data-field-row="reticFillPoints"] textarea').value, 'Front 60 L, back 80 L', 'as written');
+      // Not yet signed: the table is there too, to use instead, but not needed.
+      assert(b212Shown(win, doc, 'reticFillPointTable'), 'the fill point table is offered beside it');
+      assert(!doc.querySelector('[data-field-row="reticFillPointTable"] > .field-label .required-dot'), 'with no "must answer" mark, as the paragraph answers it');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B4): a refill record starts with the certificate\'s fill points, descriptions only', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const address = '8 Refill Road, Raby NSW 2566';
+    const cert = await b212SignedCert(win, { address, name: 'B212 Refill', signedAt: Date.now() - 900 * 86400000, installation: {
+      systemType: [B212_SYS.retic], installationDate: '2024-05-20',
+      reticFillPointTable: [
+        { id: 'c1', point: '1', location: 'Front left corner', pipeLength: '14', litres: '70' },
+        { id: 'c2', point: '2', location: 'Side gate', pipeLength: '16', litres: '80' },
+      ],
+    } });
+    // A later refill record with this visit's figures in it: the certificate still comes first.
+    const lastRefill = await win.DB.addJob({ name: 'B212 Refill', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    await win.DB.saveReport({ jobId: lastRefill.id, documentType: 'termite_monitoring', finalizedAt: Date.now() - 30 * 86400000, auditLog: [],
+      sections: { systemServiced: { systemType: B212_SYS.retic }, reticRefill: { refillFillPoints: [
+        { id: 'r1', point: '1', location: 'Front left (renamed)', pipeLength: '14', litresNeeded: '70', litresAdded: '66', pressure: '150', took: 'Yes' },
+      ] } } });
+    const job = await win.DB.addJob({ name: 'B212 Refill', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the refill record is open');
+      openReportSection(doc, 'The Refill');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.fp-row').length === 2, 'two fill point rows on screen');
+      assert(/came from the certificate of installation/.test(doc.querySelector('.fp-carried').textContent), 'it says where they came from');
+      assertEqual(Array.from(doc.querySelectorAll('.fp-location')).map((i) => i.value).join('|'), 'Front left corner|Side gate', 'where each one is');
+      assert(Array.from(doc.querySelectorAll('.fp-added, .fp-pressure')).every((i) => i.value === ''), 'the boxes for this visit are empty');
+      assertEqual(doc.querySelectorAll('.fp-took-btn.active').length, 0, 'and neither Yes nor No is chosen');
+      assertEqual(doc.querySelector('[data-field-row="refillCondition"] select').value, '', 'the condition of the system is not answered for you');
+      await b212SaveSection(doc);
+      const report = await win.DB.getReport(job.id);
+      const rows = report.sections.reticRefill.refillFillPoints;
+      assertEqual(rows.map((r) => `${r.point}:${r.location}:${r.pipeLength}:${r.litresNeeded}`).join('|'), '1:Front left corner:14:70|2:Side gate:16:80',
+        'where each point is, its pipe and the litres it needs, from the certificate');
+      assert(rows.every((r) => r.litresAdded === '' && r.pressure === '' && r.took === ''), 'this visit\'s litres, pressure and "took product" start blank');
+      assert(!report.sections.reticRefill.refillTotalMix && !report.sections.reticRefill.refillPointsDone, 'nothing worked out before anything is answered');
+      assert(!report.sections.reticRefill.refillCondition, 'and the condition is still blank once saved');
+      assertEqual(report.sections.fillPointsFrom.kind, 'certificate', 'it records where the rows came from');
+      assert(report.auditLog.some((e) => e.event === 'carried-forward' && e.sectionId === 'reticRefill'), 'and the history says so');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of [job, lastRefill, cert]) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  test('System records (v212, B4): with no certificate, the rows come from the last refill record, and that visit\'s figures stay behind', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const address = '9 Previous Parade, Raby NSW 2566';
+    const older = await win.DB.addJob({ name: 'B212 Previous', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    const last = await win.DB.addJob({ name: 'B212 Previous', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    const save = (j, at, rows) => win.DB.saveReport({ jobId: j.id, documentType: 'termite_monitoring', finalizedAt: at, auditLog: [],
+      sections: { systemServiced: { systemType: B212_SYS.retic }, reticRefill: { refillFillPoints: rows } } });
+    await save(older, Date.now() - 800 * 86400000, [{ id: 'o1', point: '1', location: 'OLDER', litresNeeded: '10', litresAdded: '9', pressure: '120', took: 'Yes' }]);
+    await save(last, Date.now() - 20 * 86400000, [
+      { id: 'l1', point: '1', location: 'Front corner', pipeLength: '14', litresNeeded: '70', litresAdded: '66', pressure: '150', took: 'Yes' },
+      { id: 'l2', point: '2', location: 'Back corner', pipeLength: '', litresNeeded: '80', litresAdded: '0', pressure: '310', took: 'No' },
+    ]);
+    const job = await win.DB.addJob({ name: 'B212 Previous', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring', serviceId: 'retic-refill' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the refill record is open');
+      openReportSection(doc, 'The Refill');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.fp-row').length === 2, 'two fill point rows on screen');
+      assert(/came from the last refill record/.test(doc.querySelector('.fp-carried').textContent), 'it says where they came from');
+      await b212SaveSection(doc);
+      const report = await win.DB.getReport(job.id);
+      const rows = report.sections.reticRefill.refillFillPoints;
+      assertEqual(rows.map((r) => `${r.point}:${r.location}:${r.litresNeeded}`).join('|'), '1:Front corner:70|2:Back corner:80', 'from the latest signed refill record');
+      assert(rows.every((r) => r.litresAdded === '' && r.pressure === '' && r.took === ''), 'not what went in, the pressure or whether it took product');
+      assertEqual(report.sections.fillPointsFrom.kind, 'refill', 'it records where the rows came from');
+      assert(rows.every((r) => !['l1', 'l2'].includes(r.id)), 'new rows, not the old ones');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of [job, last, older]) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  test('System records (v212, B4): the total litres and "N of M" are worked out from the rows; the condition is never answered for you', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B212 Totals', address: '10 Totals Terrace', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    try {
+      const sections = (await b212Fill(win, win.TERMITE_MONITORING_SCHEMA));
+      sections.systemServiced.systemType = B212_SYS.retic;
+      sections.reticRefill = { refillFillPoints: win.SystemRecords.carryRows([
+        { point: '1', location: 'Front', litres: '70' }, { point: '2', location: 'Side', litres: '80' }, { point: '3', location: 'Back', litres: '60' },
+      ]), refillNotes: '' };
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null, auditLog: [] });
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the refill record is open');
+      openReportSection(doc, 'The Refill');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.fp-row').length === 3, 'three rows');
+      const rows = () => Array.from(doc.querySelectorAll('.fp-row'));
+      const mix = () => doc.querySelector('[data-field-row="refillTotalMix"] input');
+      const done = () => doc.querySelector('[data-field-row="refillPointsDone"] input');
+      assert(mix().readOnly && done().readOnly, 'the two lines are worked out, not typed');
+      assert(/Worked out from the fill points/.test(doc.querySelector('[data-field-row="refillTotalMix"]').textContent), 'and say so');
+      assertEqual(rows()[0].querySelector('.fp-added').inputMode, 'decimal', 'litres on a number keypad');
+      const answer = (r, added, kpa, took) => {
+        b212Input(win, r.querySelector('.fp-added'), added);
+        b212Input(win, r.querySelector('.fp-pressure'), kpa);
+        r.querySelector(`.fp-took-btn[data-took="${took}"]`).click();
+      };
+      answer(rows()[0], '68', '150', 'Yes');
+      answer(rows()[1], '79.5', '160', 'Yes');
+      answer(rows()[2], '0', '320', 'No');
+      await waitFor(() => mix().value === '147.5' && done().value === '2 of 3', `worked out (${mix().value}, ${done().value})`);
+      const notTook = doc.querySelector('.fp-not-took');
+      assert(notTook.offsetParent && /Fill point 3 did not take product/.test(notTook.textContent), 'the point that took nothing is pointed out');
+      assertEqual(doc.querySelector('[data-field-row="refillCondition"] select').value, '', 'the condition of the system is still for the technician');
+      notTook.querySelector('.fp-add-note').click();
+      await waitFor(() => doc.querySelector('[data-field-row="refillNotes"] textarea').value === 'Fill point 3 did not take product.', 'one tap puts it in the notes');
+      await b212SaveSection(doc);
+      const saved = (await win.DB.getReport(job.id)).sections.reticRefill;
+      assertEqual(saved.refillTotalMix, '147.5', 'the total litres is saved as a number of litres');
+      assertEqual(saved.refillPointsDone, '2 of 3', 'and how many took product');
+      assert(!saved.refillCondition, 'the condition is not answered for you');
+      assertEqual(saved.refillFillPoints.map((r) => `${r.litresAdded}/${r.pressure}/${r.took}`).join('|'), '68/150/Yes|79.5/160/Yes|0/320/No', 'each row as answered');
+
+      // No rows: the total is typed, as before.
+      const typed = await win.DB.getReport(job.id);
+      typed.sections.reticRefill = { refillTotalMix: '240' };
+      await win.DB.saveReport(typed);
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'opened again');
+      openReportSection(doc, 'The Refill');
+      await waitFor(() => sectionEditorUp(doc) && mix(), 'the refill questions are up');
+      assert(!mix().readOnly && mix().value === '240', 'with no rows the total is a typed number');
+      assertEqual(mix().inputMode, 'decimal', 'on a number keypad');
+      const field = win.TERMITE_MONITORING_SCHEMA.find((s) => s.id === 'reticRefill').fields.find((f) => f.id === 'refillTotalMix');
+      assert(win.ReportSchemaUtils.fieldValidationErrors(field, { refillTotalMix: '25000' }).some((e) => e.kind === 'range'), 'and a slip of the finger is caught');
+      await b212SaveSection(doc);
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B4): on a 360 px phone the fill point rows fit, with big boxes and no sideways scrolling', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B212 Narrow', address: '11 Narrow Lane', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    const width = frame.style.width;
+    try {
+      const sections = (await b212Fill(win, win.TERMITE_MONITORING_SCHEMA));
+      sections.systemServiced.systemType = B212_SYS.retic;
+      sections.reticRefill = { refillFillPoints: win.SystemRecords.carryRows([
+        { point: '12', location: 'Rear left corner, behind the garden shed by the water tank', litres: '1250.5' },
+        { point: '13', location: 'Front', litres: '70' },
+      ]) };
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null, auditLog: [] });
+      // 360 px inside the frame's own border.
+      frame.style.width = `${360 + (frame.offsetWidth - frame.clientWidth)}px`;
+      await waitFor(() => win.innerWidth === 360, 'the screen is 360 px wide');
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the refill record is open');
+      openReportSection(doc, 'The Refill');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.fp-row').length === 2, 'the rows are up');
+      b212Input(win, doc.querySelector('.fp-added'), '1250.75');
+      b212Input(win, doc.querySelector('.fp-pressure'), '1999');
+      await wait(50);
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, `no sideways scrolling (${doc.documentElement.scrollWidth} in ${win.innerWidth})`);
+      const controls = Array.from(doc.querySelectorAll('.fp-row input, .fp-row button, .fp-add'));
+      for (const c of controls) {
+        const r = c.getBoundingClientRect();
+        assert(r.left >= 0 && r.right <= win.innerWidth, `"${c.getAttribute('aria-label') || c.textContent}" is on screen (${Math.round(r.left)}-${Math.round(r.right)})`);
+        assert(r.height >= 44, `"${c.getAttribute('aria-label') || c.textContent}" is big enough to tap (${Math.round(r.height)} px)`);
+      }
+      for (const i of doc.querySelectorAll('.fp-added, .fp-pressure, .fp-needs')) assertEqual(i.inputMode, 'decimal', 'a number keypad');
+      assertEqual(doc.querySelector('.fp-point').inputMode, 'numeric', 'whole numbers for the point');
+      for (const label of doc.querySelectorAll('.fp-row .fp-cell-label')) {
+        assert(label.scrollWidth <= label.clientWidth + 1, `"${label.textContent}" fits its box`);
+      }
+    } finally {
+      frame.style.width = width;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B4/B5/B6): the refill record prints its rows as a table with totals; an older one prints as signed; no rows, no table', async () => {
+    const win = frame.contentWindow;
+    const job = await win.DB.addJob({ name: 'B212 Refill Print', address: '12 Print Parade', jobType: 'termite' });
+    try {
+      const base = (await b212Fill(win, win.TERMITE_MONITORING_SCHEMA));
+      base.systemServiced.systemType = B212_SYS.retic;
+      const record = (reticRefill, schemaVersion) => ({ jobId: job.id, documentType: 'termite_monitoring', finalizedAt: Date.now(),
+        schemaVersion: schemaVersion || win.REPORT_SCHEMA_VERSION, sections: { ...base, reticRefill: { ...base.reticRefill, ...reticRefill } } });
+      const rows = [
+        { id: 'a', point: '1', location: 'Front', litresNeeded: '70', litresAdded: '68', pressure: '150', took: 'Yes' },
+        { id: 'b', point: '2', location: 'Back', litresNeeded: '80', litresAdded: '0', pressure: '310', took: 'No' },
+      ];
+      const values = { refillFillPoints: rows };
+      win.SystemRecords.applyWorkedOut(values);
+      const html = win.ReportPrint.buildBodyHtml(job, record(values), []);
+      assert(html.includes('fill-point-table'), 'the rows print as a table');
+      assert(html.includes('<th>Fill point</th><th>Where</th><th>Needs (L)</th><th>Added (L)</th><th>Pressure (kPa)</th><th>Took product</th>'), 'with its columns');
+      assert(html.includes('<tfoot><tr><th>Total</th><td>2 fill points</td><th>150</th><th>68</th><td>—</td><th>1 of 2</th></tr></tfoot>'), 'and its totals');
+      assert(/Total mix pumped into the system \(litres\)[\s\S]{0,200}68/.test(html), 'the worked-out total prints');
+
+      const empty = win.ReportPrint.buildBodyHtml(job, record({ refillFillPoints: [], refillTotalMix: '240', refillPointsDone: '12 of 12' }), []);
+      assert(!empty.includes('fill-point-table') && !empty.includes('Fill points this visit'), 'no rows: no table, not even its heading');
+
+      // Signed under question set 11, in words: printed as it was.
+      const old = win.ReportPrint.buildBodyHtml(job, record({ refillTotalMix: 'About 240 L through all points', refillPointsDone: '12 of 12' }, 11), []);
+      assert(old.includes('About 240 L through all points') && old.includes('12 of 12'), 'an older refill record prints its words');
+      assert(!old.includes('fill-point-table') && !old.includes('Fill points this visit'), 'and nothing it never had');
+
+      // The certificate's table, with its totals.
+      const cert = { jobId: job.id, documentType: 'termite_certificate', finalizedAt: Date.now(), schemaVersion: win.REPORT_SCHEMA_VERSION,
+        sections: { ...(await b212Fill(win, win.TERMITE_CERTIFICATE_SCHEMA)) } };
+      Object.assign(cert.sections.installation, { systemType: [B212_SYS.retic], reticFillPointTable: [
+        { id: 'c1', point: '1', location: 'Front & side', pipeLength: '14', litres: '70' },
+        { id: 'c2', point: '2', location: '<b>Back</b>', pipeLength: '16.5', litres: '80' },
+      ] });
+      const certHtml = win.ReportPrint.buildBodyHtml(job, cert, []);
+      assert(certHtml.includes('<tfoot><tr><th>Total</th><td>2 fill points</td><th>30.5</th><th>150</th></tr></tfoot>'), 'the certificate\'s table totals the metres and litres');
+      assert(certHtml.includes('&lt;b&gt;Back&lt;/b&gt;') && certHtml.includes('Front &amp; side'), 'what was typed is printed as text');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212, B5): question set 12 is the termite documents\' only; a signed inspection is not told its questions changed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    assertEqual(win.REPORT_SCHEMA_VERSION, 12, 'question set 12');
+    assert(!U.questionSetChangedFor('timber_pest_inspection', 11), 'the inspection did not change');
+    assert(!U.questionSetChangedFor('general_pest', 11), 'nor the pest report');
+    assert(U.questionSetChangedFor('termite_certificate', 11) && U.questionSetChangedFor('termite_monitoring', 11), 'the certificate and the service record did');
+    assert(U.questionSetChangedFor('timber_pest_inspection', 10), 'set 11 changed every document');
+    const job = await win.DB.addJob({ name: 'B212 Notice', jobType: 'termite' });
+    try {
+      await win.DB.saveReport({ jobId: job.id, sections: fillRequired(win, win.REPORT_SCHEMA), documentType: 'timber_pest_inspection', finalizedAt: Date.now(), auditLog: [], schemaVersion: 11 });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the inspection is open');
+      await wait(100);
+      assert(doc.getElementById('schema-mismatch-notice').classList.contains('hidden'), 'no "question set has changed" on a signed inspection');
+      await win.DB.saveReport({ jobId: job.id, sections: fillRequired(win, win.TERMITE_CERTIFICATE_SCHEMA), documentType: 'termite_certificate', finalizedAt: Date.now(), auditLog: [], schemaVersion: 11 });
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => !doc.getElementById('schema-mismatch-notice').classList.contains('hidden'), 'a signed certificate from set 11 is told');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('System records (v212): system-records.js ships, before the report screens, in the offline copy', async () => {
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    const scripts = Array.from(idx.matchAll(/<script src="([^"]+)"><\/script>/g)).map((m) => m[1]);
+    assert(scripts.includes('system-records.js'), 'index.html loads it');
+    const at = (name) => scripts.indexOf(name);
+    assert(at('system-records.js') > at('termite-management-schemas.js') && at('system-records.js') < at('report.js') && at('system-records.js') < at('app.js'),
+      'after the termite questions, before the report screens and app.js');
+    assert(sw.includes("'./system-records.js',"), 'in the offline cache');
+    assert(/CACHE_NAME = 'field-inspect-v211'/.test(sw), 'the cache name is not bumped');
+    const SR = frame.contentWindow.SystemRecords;
+    assert(SR && typeof SR.renderFillPoints === 'function' && typeof SR.registerRows === 'function', 'and the app has it');
+  });
+
+  test('System records (v212, B6): the demo has a retic certificate with its table, a refill record that carried it, and a bait install that started a register', async () => {
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(/key: 'moffatInstall'[\s\S]{0,400}report: 'reticCertificate'/.test(demo), 'Helen Moffat\'s certificate');
+    assert(/reticFillPointTable: \[\s*\{ id: 'demo-fp-1'/.test(demo), 'with its fill point table');
+    assert(/key: 'moffat'[\s\S]{0,500}report: 'reticRefill'/.test(demo), 'her refill job has its record');
+    assert(demo.includes('SR.carryRows(cert ? cert.sections.installation.reticFillPointTable : [])') && demo.includes("kind: 'certificate'"), 'carried from the certificate');
+    assert(/key: 'bellamy'[\s\S]{0,500}report: 'baitCertificate'/.test(demo) && demo.includes('baitStationCounts: counts'), 'a bait install with its counts');
+    assert(demo.includes('SR.registerRows(counts, () => DB.uid())'), 'that started the register');
+    assert(/key: 'bellamyVisit'[\s\S]{0,300}service: 'monitoring-inspection'/.test(demo), 'and its first monitoring visit is booked');
+  });
+
+  // =====================================================================
+  // v212 fixes (F212): what the four v212 reviews found, each checked on
+  // the real code. EVERY send in these tests is a stub: nothing here can
+  // reach an email server.
+  // =====================================================================
+  const f212Past = (since, ms) => waitFor(() => Date.now() > since + (ms || 650), 'the tap guard has run out', 3000);
+
+  test('Fix (v212 F212, message safety): every person in a named paste is kept, hidden characters are taken out, an address no mail server takes is refused, and an office address typed as an extra gets the office copy', async () => {
+    const R = await v212Rules();
+    assertEqual(JSON.stringify(R.splitAddresses('Jo Agent <jo@agent.test> Bo Manager <bo@pm.test>')), JSON.stringify(['jo@agent.test', 'bo@pm.test']),
+      'two named people with only a space between them: both (v212 build: Bo was dropped without a word)');
+    assertEqual(JSON.stringify(R.splitAddresses('<a@a.test> <b@b.test>')), JSON.stringify(['a@a.test', 'b@b.test']), 'two in angle brackets: both');
+    const zw = `agent@a.test${String.fromCharCode(0x200b)}`;
+    const shy = `pm${String.fromCharCode(0xad)}@manage.test`;
+    assertEqual(JSON.stringify(R.splitAddresses([zw, shy])), JSON.stringify(['agent@a.test', 'pm@manage.test']), 'a zero-width space or soft hyphen pasted with an address is taken out');
+    const zwPlan = R.planRecipients({ client: 'c@x.test', extras: [zw] });
+    assert(zwPlan.ok, 'and the address is fine');
+    assertEqual(zwPlan.recipients.map((r) => r.email).join(','), 'c@x.test,agent@a.test', 'it goes to the address itself, not one with a hidden character in it');
+    for (const bad of ['agent@re..example.com', '.agent@realty.test', 'agent.@realty.test', `jo@ex${String.fromCharCode(0xe4)}mple.com`, `${'a'.repeat(65)}@x.test`, 'agent@-realty.test', 'agent@realty.c0m']) {
+      assert(!R.isEmail(bad), `"${bad.slice(0, 30)}" is refused by name before anything is sent`);
+    }
+    for (const good of ['first.last+jobs@sub.example.com.au', 'o\'brien@realty.test', 'a@xn--80ak6aa92e.com', `${'a'.repeat(64)}@x.test`]) assert(R.isEmail(good), `"${good.slice(0, 30)}" is an address`);
+    const both = R.planRecipients({ client: 'c@x.test', extras: ['Office@Biz.test', 'agent@a.test'], office: 'office@biz.test', officeWanted: true });
+    assertEqual(both.recipients.map((r) => `${r.role}:${r.email.toLowerCase()}`).join(' '), 'client:c@x.test extra:agent@a.test office:office@biz.test',
+      'the office address typed as an extra, with the office copy ticked: it gets the office copy, once (v212 build: the office copy was dropped)');
+    const noCopy = R.planRecipients({ client: 'c@x.test', extras: ['office@biz.test'], office: '', officeWanted: false });
+    assertEqual(noCopy.recipients.map((r) => r.role).join(','), 'client,extra', 'without the office copy it is just another address');
+    assertEqual(R.officeLineFor([
+      { email: 'c@x.test', role: 'client', id: 're_1' },
+      { email: 'agent@a.test', role: 'extra', error: 'Resend API error (422): bad' },
+      { email: 'pm@m.test', role: 'extra', id: 're_3' },
+    ], 'report'), 'This report was sent to: c@x.test, pm@m.test. NOT sent to: agent@a.test (the email service would not take it).',
+    'the office copy says who it actually went to, and who it did NOT');
+    assertEqual(R.officeLineFor([{ email: 'c@x.test', role: 'client', id: 'x' }], 'invoice'), 'This invoice was sent to: c@x.test.', 'everyone got it: no NOT');
+    // The server: the office copy goes last, written from what happened, to the caller's own business only.
+    const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    const people = fn.indexOf('const sent = await sendEach(people, sendTo([]));');
+    const officeSend = fn.indexOf('const office = await sendEach(officeCopyTo, sendTo(sent.results));');
+    assert(people > 0 && officeSend > people, 'the office copy is sent after everyone else, with their results');
+    assert(fn.includes("officeLineFor(done, isInvoice ? 'invoice' : 'report')"), 'and its line is built from those results');
+    const office = svcFnSource(fn, 'officeAddress');
+    assert(office && !/BUSINESS_REPLY_TO|loadBusiness|\bbiz\b/.test(office), 'the office address is only ever the business\'s own row, never the BUSINESS_REPLY_TO secret');
+    assert(office.includes("if (!orgId) return '';") && office.includes("if (error || !data) return '';"), 'no business, or no row: no office copy');
+  });
+
+  test('Fix (v212 F212, data loss): migration 060 applied after the app was used keeps every list typed before it; a list cleared on another device still clears', async () => {
+    const win = frame.contentWindow;
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const toLocal = new Function('remoteJobFields', `${svcFnSource(sync, 'remoteJobToLocal')}; return remoteJobToLocal;`)((rj) => ({ id: rj.id, name: rj.name }));
+    const X = win.SyncJobExtras;
+    // The v212 build had no such step: the rows went straight through.
+    const settle = X ? X.settleExtraEmailRows : (rows) => ({ rows, pushIds: [], heldNow: [], column: null });
+    const M = win.SyncMerge;
+    const kept = (local, base, row, held) => {
+      const s = settle([row], new Map([[local.id, local]]), held || new Set());
+      const remote = toLocal(s.rows[0], local);
+      const r = M.reconcile({ local, remote, base });
+      const extra = r.action === 'pull' ? remote.extraEmails : r.action === 'merge' ? r.merged.extraEmails : local.extraEmails;
+      return { s, r, extra };
+    };
+    const local = { id: 'j', name: 'A', extraEmails: ['a@x.test'] };
+    // While 060 was missing, the last agreed copy held this phone's list.
+    let k = kept(local, { ...local, extraEmails: ['a@x.test'] }, { id: 'j', name: 'A', extra_emails: [] });
+    assertEqual(JSON.stringify(k.extra), '["a@x.test"]', `060 applied after a list was typed: the list stays (v212 build: ${k.r.action}, the list wiped)`);
+    assertEqual(k.s.pushIds.join(','), 'j', 'and the job is sent once, so the server gets it');
+    assertEqual(k.s.column, true, 'the rows show the column');
+    k = kept(local, { ...local, extraEmails: ['a@x.test'] }, { id: 'j', name: 'A', extra_emails: [] }, new Set(['j']));
+    assertEqual(JSON.stringify(k.extra), '[]', 'the server held a list and now holds none: cleared on another device, cleared here');
+    assertEqual(k.s.pushIds.length, 0, 'and not sent back');
+    k = kept(local, { ...local, extraEmails: ['a@x.test'] }, { id: 'j', name: 'A', extra_emails: ['b@x.test'] });
+    assertEqual(JSON.stringify(k.extra), '["b@x.test"]', 'a list on the server comes down');
+    assertEqual(k.s.heldNow.join(','), 'j', 'and is remembered as held, so clearing it later clears it here');
+    // Typed while a push failed: the last agreed copy is from before the list.
+    k = kept(local, { id: 'j', name: 'A' }, { id: 'j', name: 'B', extra_emails: [] });
+    assertEqual(JSON.stringify(k.extra), '["a@x.test"]', 'a list typed while a push failed survives the office changing the job');
+    assertEqual(k.r.action === 'merge' ? k.r.merged.name : k.r.action, 'B', 'the office\'s change comes in too');
+    assertEqual((k.r.conflicts || []).length, 0, 'with no "changed on two devices" note (v212 build: one, for the list)');
+    assert(settle([{ id: 'q' }], new Map()).column === false && settle([], new Map()).column === null, 'no column in the rows: not there yet; no rows: not known');
+    assert(sync.includes('const extras = asSub ? null : await settleJobExtraEmails(remoteJobs, localJobs);') && sync.includes('remoteRows: extras ? extras.rows : remoteJobs')
+      && sync.includes('if (extras) await sendHeldExtraEmails(extras.pushIds, deadJobs);'), 'a full sync settles the rows before matching the jobs, and sends the lists the server has not had after');
+  });
+
+  test('Fix (v212 F212): the database refusing one job\'s list sends that job without it; only a missing column turns the lists off', async () => {
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const make = (answers) => {
+      const sent = [];
+      const held = [];
+      const noted = [];
+      const client = { from: () => ({ upsert: (row) => ({ select: async () => { sent.push(row); return answers[sent.length - 1] || { data: [{ id: row.id }], error: null }; } }) }) };
+      const body = `let jobExtraEmailsMissing = false, jobServiceMissing = false, jobFollowUpMissing = false, jobExtraColumnsMissing = false;
+        const EXTRA_HELD_TABLE = 'jobs-extra-held'; const currentRole = 'admin';
+        const extraListOf = (v) => (Array.isArray(v) ? v.filter((e) => typeof e === 'string' && e.trim()) : []);
+        ${svcFnSource(sync, 'jobRowForPush')}
+        ${svcFnSource(sync, 'pushJob')}
+        return { pushJob, missing: () => jobExtraEmailsMissing };`;
+      const quiet = { warn: () => {}, log: () => {} };
+      const api = new Function('isReady', 'supabaseClient', 'localJobToRemote', 'noteExtraEmailsColumn', 'DB', 'isMissingColumnError', 'refusedByPolicy', 'reportPolicyRefusal', 'pushJobAsSubcontractor', 'console', body)(
+        () => true, client, (j) => ({ id: j.id }), (has) => noted.push(has),
+        { setSyncBase: async (t, id) => { held.push(`${t}:${id}`); }, getSyncBase: async () => null },
+        () => false, () => false, () => {}, () => {}, quiet);
+      return { ...api, sent, held, noted };
+    };
+    const job = { id: 'j1', extraEmails: ['agent@realty.test'] };
+    const a = make([{ data: null, error: { code: '23514', message: 'new row for relation "jobs" violates check constraint "jobs_extra_emails_shape"' } }]);
+    await a.pushJob(job);
+    assertEqual(a.sent.length, 2, 'its own check refused the list: the job is sent once more');
+    assert('extra_emails' in a.sent[0] && !('extra_emails' in a.sent[1]), 'the second time without the list, so the job itself still reaches the server');
+    assertEqual(a.missing(), false, 'the lists are not switched off for the session (v212 build: every later job lost its list too)');
+    assertEqual(a.held.length, 0, 'and the server is not taken to hold this list');
+    const b = make([{ data: null, error: { code: 'PGRST204', message: "Could not find the 'extra_emails' column of 'jobs' in the schema cache" } }]);
+    await b.pushJob(job);
+    assertEqual(b.missing(), true, 'a missing column (060 not applied) turns the lists off for the session');
+    assertEqual(JSON.stringify(b.noted), '[false]', 'and is remembered, so Edit details can say the list stays on this device');
+    assert(!('extra_emails' in b.sent[1]), 'the job goes without it');
+    const c = make([]);
+    await c.pushJob(job);
+    assertEqual(c.held.join(','), 'jobs-extra-held:j1', 'a list the server took is remembered as held');
+  });
+
+  test('Fix (v212 F212, message safety): sent again from another device, the old list of who it went to is dropped, and Check status asks about the new email', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const toLocal = win.SyncInvoices.remoteInvoiceToLocal;
+    const old = { id: 'i1', emailProviderId: 're_old', emailSends: [{ email: 'c@x.test', role: 'client', id: 're_old' }, { email: 'old.agent@x.test', role: 'extra', id: 're_agent' }] };
+    const row = (id) => ({ id: 'i1', job_id: 'j', number: 'INV-1', email_provider_id: id });
+    assert(!('emailSends' in toLocal(row('re_new'), old)), 'the server names a new send: the old list goes (v212 build: the old agent stayed listed under the new send)');
+    assertEqual((toLocal(row('re_old'), old).emailSends || []).length, 2, 'the same send: the list stays on the device that sent it');
+    assertEqual((toLocal(row(null), old).emailSends || []).length, 2, 'no send named by the server: kept');
+    const S = win.SendSheet;
+    assertEqual(S.currentSends({ emailProviderId: 're_new', emailSends: old.emailSends }).length, 0, 'the screens read a list only while it is about the latest send');
+    assertEqual(S.currentSends(old).length, 2, 'as it is here');
+    assertEqual(S.statusHeadline({ emailStatus: 'delivered', emailProviderId: 're_c', emailSends: [{ id: 're_c', role: 'client', status: 'delivered' }, { id: 're_a', role: 'extra', status: 'bounced' }] }, { delivered: 'Delivered' }),
+      'Client: Delivered · 1 problem below', 'the headline is the client\'s and says another address had a problem (v212 build: "Delivered")');
+    assertEqual(S.statusHeadline({ emailStatus: 'delivered', emailProviderId: 're_c' }, { delivered: 'Delivered' }), 'Delivered', 'the client alone: as before');
+    const stub = v212Stub(win);
+    let job = null;
+    try {
+      job = await win.DB.addJob({ name: 'F212 Resent', address: '3 Resent St', jobType: 'termite', clientEmail: 'c@x.test' });
+      await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: job.name } }, finalizedAt: Date.now(), emailProviderId: 're_new', emailStatus: 'sent', emailedAt: Date.now(), emailSends: old.emailSends });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('email-status-row').classList.contains('hidden'), 'the delivery line shows');
+      assertEqual(doc.querySelectorAll('#email-status-row .email-send').length, 0, 'the old list is not drawn under the new send');
+      doc.getElementById('email-status-check-btn').click();
+      await waitFor(() => stub.checks.length >= 1 && !doc.getElementById('email-status-check-btn').disabled, 'Check status asks');
+      assertEqual(stub.checks.join(','), 're_new', 'about the email the report now names, not the old ones');
+    } finally {
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Fix (v212 F212, button mash): in the send sheet a double tap on ✕ removes one address, a double tap on "+ Add" adds one row, and addresses that did not fit stop Send until dealt with', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const D = win.__realDialog;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { email: '', officeCopyOn: false, officeCopyEmail: '' });
+    let job = null;
+    try {
+      job = await v212ReportJob(win, doc, { name: 'F212 Mash', clientEmail: 'mash.client@home.test' });
+      const sheet = await v212OpenSheet(doc);
+      await f212Past(sheet.__openedAt, 800);
+      const add = doc.getElementById('send-sheet-add');
+      add.scrollIntoView({ block: 'center' });
+      const addAt = centreOf(add);
+      add.click();
+      assertEqual(v212Rows(doc).length, 1, '"+ Add" gives a row');
+      assert(D.swallowsTap(ghostAt(doc, addAt), Date.now(), addAt), 'a real second tap on that spot straight away is dropped (v212 build: a second, empty row)');
+      doc.getElementById('send-sheet-add').click();
+      doc.getElementById('send-sheet-add').click();
+      ['a1@x.test', 'a2@x.test', 'a3@x.test'].forEach((e, i) => setTextInput(win, v212Rows(doc)[i], e));
+      await f212Past(Date.now());
+      const first = v212Rows(doc)[0].closest('.send-sheet-row').querySelector('.send-sheet-remove');
+      first.scrollIntoView({ block: 'center' });
+      const xAt = centreOf(first);
+      first.click();
+      assertEqual(v212Rows(doc).map((b) => b.value).join(','), 'a2@x.test,a3@x.test', '✕ removes that address');
+      const under = doc.elementFromPoint(xAt.x, xAt.y);
+      assert(under && under.classList.contains('send-sheet-remove'), 'the next row\'s ✕ has moved up under the finger');
+      assert(D.swallowsTap(ghostAt(doc, xAt), Date.now(), xAt), 'so the second tap of a double tap is dropped (v212 build: it removed a2 as well, with no undo)');
+      const removedAt = Date.now();
+      await f212Past(removedAt);
+      assert(!D.swallowsTap(ghostAt(doc, xAt), Date.now(), xAt), 'a deliberate tap a moment later works');
+      // An address longer than its box is written out in full under it.
+      const long = `${'a'.repeat(60)}@${'b'.repeat(60)}.realestate.com.au`;
+      const box = v212Rows(doc)[0];
+      box.focus();
+      setTextInput(win, box, long);
+      box.blur();
+      await waitFor(() => { const n = box.closest('.send-sheet-row').nextElementSibling; return n && n.classList.contains('send-sheet-full') && !n.classList.contains('hidden'); }, 'a long address is written out in full under its box');
+      const full = box.closest('.send-sheet-row').nextElementSibling;
+      assertEqual(full.textContent, long, 'all of it, so the end can be checked');
+      assert(full.getBoundingClientRect().right <= doc.documentElement.clientWidth + 1 && full.getBoundingClientRect().height > 0, 'wrapped to fit the screen');
+      doc.getElementById('send-sheet-cancel').click();
+      await waitFor(() => !v212Sheet(doc), 'put away');
+      assertEqual(stub.calls.length, 0, 'nothing sent');
+
+      // Five typed (not pasted) into To, then one tap on Send.
+      await v212OpenSheet(doc);
+      const to = doc.getElementById('send-sheet-to');
+      to.focus();
+      to.value = 'mash.client@home.test; b1@x.test; b2@x.test; b3@x.test; b4@x.test';
+      to.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'insertText', data: 't' }));
+      assertEqual(v212Rows(doc).length, 0, 'typed: nothing moves mid-typing');
+      to.blur(); // the tap on Send takes the focus first
+      doc.getElementById('send-sheet-send').click();
+      const problem = doc.getElementById('send-sheet-problem');
+      await waitFor(() => /b4@x\.test did not fit/.test(problem.textContent), `Send says what did not fit (${problem.textContent})`);
+      assertEqual(stub.calls.length, 0, 'and sends nothing (v212 build: it sent to four and dropped b4 without a word)');
+      const left = doc.getElementById('send-sheet-leftout');
+      assert(/b4@x\.test/.test(left.textContent) && left.getBoundingClientRect().height > 0, 'it is named under the rows');
+      v212Rows(doc)[0].closest('.send-sheet-row').querySelector('.send-sheet-remove').click();
+      assertEqual(v212Rows(doc).map((b) => b.value).join(','), 'b2@x.test,b3@x.test,b4@x.test', 'removing one makes room for it');
+      assert(left.classList.contains('hidden'), 'and nothing is left out now');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => stub.calls.length === 1, 'it sends');
+      assertEqual(JSON.stringify(stub.calls[0].extraEmails), '["b2@x.test","b3@x.test","b4@x.test"]', 'to exactly the addresses on the sheet');
+    } finally {
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Fix (v212 F212): Settings never pins office copies to the business email of the day; blank follows the business email', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { name: 'Pin Co Pty Ltd', tradingName: 'Pin Co', abn: '', licenceNumber: '', phone: '', email: 'old@pinco.test', address: '', website: '', officeCopySupported: true, officeCopyOn: true, officeCopyEmail: 'old@pinco.test' };
+    let saved = null;
+    const saveBtn = () => Array.from(doc.querySelectorAll('#business-panel button')).find((b) => b.textContent === 'Save');
+    try {
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; return c; };
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-officeCopyEmail') && doc.getElementById('business-email'), 'Settings is open');
+      const box = doc.getElementById('business-officeCopyEmail');
+      assertEqual(box.value, '', 'an office address the same as the business email shows as blank (v212 build: the business email, written in)');
+      assertEqual(box.placeholder, 'old@pinco.test', 'with the business email as its example');
+      setTextInput(win, doc.getElementById('business-email'), 'new@pinco.test');
+      assertEqual(box.placeholder, 'new@pinco.test', 'the example follows the business email as it is typed');
+      assert(/Leave blank to use the business email \(new@pinco\.test\)\./.test(doc.getElementById('business-office-copy').textContent), 'and says so in words');
+      saveBtn().click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.email, 'new@pinco.test', 'the new business email');
+      assertEqual(saved.officeCopyEmail, '', 'office copies follow it (v212 build: they stayed with old@pinco.test)');
+      const R = await v212Rules();
+      assertEqual(R.officeAddressFrom({ office_copy_email: saved.officeCopyEmail }, saved.email), 'new@pinco.test', 'so the server sends the office copy to the new address');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('Fix (v212 F212): Edit details does not count the client among the three, shows its problem in red, and offers no box while the database has nowhere to keep it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const J = win.JobDetails;
+    assertEqual(J.validateField({ name: 'A', email: 'c@x.test', extra: 'c@x.test; a@x.test; b@x.test; d@x.test' }), null, 'the client and three others: fine, the client is dropped anyway (v212 build: "Up to 3")');
+    assertEqual((J.validateField({ name: 'A', email: 'c@x.test', extra: 'a@x.test; b@x.test; d@x.test; e@x.test' }) || {}).field, 'extra', 'four others is still too many');
+    const KEY = 'scope.jobs.extra-emails-column.v1';
+    let before = null;
+    try { before = win.localStorage.getItem(KEY); } catch (e) { before = null; }
+    const plain = await win.DB.addJob({ name: 'F212 No Column', address: '1 Col St', clientEmail: 'o@home.test' });
+    const listed = await win.DB.addJob({ name: 'F212 Has List', address: '2 Col St', clientEmail: 'o@home.test' });
+    await win.DB.updateJob(listed.id, { extraEmails: ['agent@realty.test'] });
+    try {
+      win.localStorage.setItem(KEY, 'no');
+      await win.showJobViewById(plain.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the details card');
+      doc.getElementById('job-details-edit-btn').click();
+      await waitFor(() => doc.getElementById('jd-save'), 'Edit details is open');
+      assert(!doc.getElementById('jd-extra'), 'no "Also send the report to" box until the database can keep it (v212 build: typed on the PC, it never reached the phone, without a word)');
+      doc.getElementById('jd-cancel').click();
+      await win.showJobViewById(listed.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the other job\'s details card');
+      doc.getElementById('job-details-edit-btn').click();
+      await waitFor(() => doc.getElementById('jd-extra'), 'a job that already has a list keeps its box');
+      assert(/stays on this device/.test(doc.getElementById('jd-extra-local').textContent), 'with a line saying the list stays on this device for now');
+      doc.getElementById('jd-extra').value = 'agent@';
+      doc.getElementById('jd-save').click();
+      const hint = doc.getElementById('jd-hint');
+      await waitFor(() => /not a complete email address/.test(hint.textContent), 'a bad address is named');
+      assertEqual(win.getComputedStyle(hint).color, svcColour(win, 'var(--danger)'), 'in red, not the grey of a hint');
+      doc.getElementById('jd-cancel').click();
+      win.localStorage.setItem(KEY, 'yes');
+      await win.showJobViewById(plain.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the first job again');
+      doc.getElementById('job-details-edit-btn').click();
+      await waitFor(() => doc.getElementById('jd-save'), 'Edit details is open');
+      assert(doc.getElementById('jd-extra') && !doc.getElementById('jd-extra-local'), 'once the database has it: the box, and no "stays on this device" line');
+      doc.getElementById('jd-cancel').click();
+    } finally {
+      try { if (before === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, before); } catch (e) { /* nothing kept */ }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(plain.id);
+      await win.DB.deleteJob(listed.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Fix (v212 F212, button mash): fill point rows: a double tap on ✕ removes one row, "12,5" is not read as 125, a bad number is marked red and left out of the totals', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.SystemRecords;
+    assert(Number.isNaN(SR.num('12,5')), '"12,5" is not a number (v212 build: 125)');
+    assertEqual(SR.num('1,200'), 1200, '"1,200" is twelve hundred');
+    assertEqual(SR.num('12,500.5'), 12500.5, 'and "12,500.5" a thousands comma with a part');
+    assertEqual(SR.certTotals([{ litres: '12,5' }, { litres: '10' }, { litres: '99999999999' }]).litres, 10, 'only numbers that can count are added up');
+    assertEqual(SR.certTotals([{ pipeLength: '-5' }, { pipeLength: '20' }]).metres, 20, 'a negative takes nothing off');
+    assertEqual(SR.badNumbers([{ litres: '12,5', pipeLength: '-5' }, { litresAdded: '99999999999', pressure: '150' }]), 3, 'three boxes cannot count');
+    const field = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'installation').fields.find((f) => f.id === 'reticFillPointTable');
+    const msgs = win.ReportSchemaUtils.fieldValidationErrors(field, { systemType: [B212_SYS.retic], reticFillPointTable: [{ id: 'a', point: '1', location: 'Front', pipeLength: '14', litres: '12,5' }] }).map((e) => e.message);
+    assert(msgs.some((m) => /use a full stop for part of a number, like 12\.5/.test(m)), `the check before signing says how to write it (${msgs.join(' | ')})`);
+    const job = await win.DB.addJob({ name: 'F212 Fill Points', address: '6 Pipe Street', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="systemType"]'), 'the installation questions are up');
+      b212Tick(doc, 'systemType', B212_SYS.retic);
+      await waitFor(() => b212Shown(win, doc, 'reticFillPointTable'), 'the fill point table shows');
+      const add = doc.querySelector('[data-field-row="reticFillPointTable"] .fp-add');
+      add.click(); add.click(); add.click();
+      const rows = () => Array.from(doc.querySelectorAll('[data-field-row="reticFillPointTable"] .fp-row'));
+      await waitFor(() => rows().length === 3, 'three rows');
+      rows().forEach((r, i) => { b212Input(win, r.querySelector('.fp-location'), `Point ${i + 1}`); b212Input(win, r.querySelector('.fp-litres'), '10'); });
+      await f212Past(Date.now());
+      const x = rows()[0].querySelector('.fp-remove');
+      x.scrollIntoView({ block: 'center' });
+      const at = centreOf(x);
+      x.click();
+      await waitFor(() => rows().length === 2, '✕ removes the row');
+      assert(win.__realDialog.swallowsTap(ghostAt(doc, at), Date.now(), at), 'a real second tap on that spot straight away is dropped (v212 build: 4 fill points became 2)');
+      const pipe = rows()[0].querySelector('.fp-pipe');
+      b212Input(win, pipe, '-5');
+      assert(pipe.classList.contains('fp-bad') && pipe.getAttribute('aria-invalid') === 'true', 'a negative is marked on its box');
+      assertEqual(win.getComputedStyle(pipe).borderTopColor, svcColour(win, 'var(--danger)'), 'in red, as the station counts are');
+      const totals = () => doc.querySelector('[data-field-row="reticFillPointTable"] .fp-totals').textContent;
+      await waitFor(() => /a number marked red is left out until fixed/.test(totals()), `and the totals say it is left out (${totals()})`);
+      b212Input(win, pipe, '14');
+      await waitFor(() => !pipe.classList.contains('fp-bad') && !/marked red/.test(totals()), 'fixed: no mark');
+      await b212SaveSection(doc);
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Fix (v212 F212, button mash): removing every fill point row from a refill record clears the worked-out total and "N of M"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F212 Clear Rows', address: '10 Clear Terrace', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    try {
+      const sections = (await b212Fill(win, win.TERMITE_MONITORING_SCHEMA));
+      sections.systemServiced.systemType = B212_SYS.retic;
+      sections.reticRefill = { refillFillPoints: win.SystemRecords.carryRows([{ point: '1', location: 'Front', litres: '70' }]), refillNotes: '' };
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null, auditLog: [] });
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the refill record is open');
+      openReportSection(doc, 'The Refill');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelectorAll('.fp-row').length === 1, 'one row');
+      const mix = () => doc.querySelector('[data-field-row="refillTotalMix"] input');
+      const done = () => doc.querySelector('[data-field-row="refillPointsDone"] input');
+      const r = doc.querySelector('.fp-row');
+      b212Input(win, r.querySelector('.fp-added'), '7.5');
+      r.querySelector('.fp-took-btn[data-took="Yes"]').click();
+      await waitFor(() => mix().value === '7.5' && done().value === '1 of 1', `worked out (${mix().value}, ${done().value})`);
+      doc.querySelector('.fp-row .fp-remove').click();
+      await waitFor(() => doc.querySelectorAll('.fp-row').length === 0, 'the row is gone');
+      await waitFor(() => mix().value === '' && done().value === '', `the worked-out figures go with it (v212 build: "${mix().value}" and "${done().value}" stayed as answers)`);
+      assert(!mix().readOnly && !done().readOnly, 'and the two lines can be typed again');
+      await b212SaveSection(doc);
+      const saved = (await win.DB.getReport(job.id)).sections.reticRefill;
+      assert(!saved.refillTotalMix && !saved.refillPointsDone, 'nothing worked out from rows that are gone is saved');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Fix (v212 F212): a station count of 100 to 500 types without a warning, and a count that cannot be used says why under its box', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F212 Counts', address: '3 Count Street', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="systemType"]'), 'the installation questions are up');
+      b212Tick(doc, 'systemType', B212_SYS.bait);
+      const box = (kind) => doc.querySelector(`#report-section-fields .bc-input[data-kind="${kind}"]`);
+      await waitFor(() => box('soft') && box('soft').offsetParent, 'the boxes are on screen');
+      const said = await b212Toasts(win, doc, async () => { b212Input(win, box('soft'), '150'); b212Input(win, box('hard'), '1,000'); await null; await null; });
+      assert(!said.some((t) => /as much as this box holds/.test(t)), `no "as much as this box holds" for 150 (v212 build: it fired on every count from 100) (${said.join(' | ')})`);
+      assertEqual(box('hard').value, '1,000', '"1,000" is kept as typed, not cut to "1,0"');
+      const why = box('hard').closest('.bc-row').querySelector('.bc-why');
+      assert(why && !why.classList.contains('hidden') && why.getBoundingClientRect().height > 0, 'a count that cannot be used says why, under its box');
+      assertEqual(why.textContent, 'Whole number, 0 to 500.', 'in plain words');
+      assertEqual(win.getComputedStyle(why).color, svcColour(win, 'var(--danger)'), 'in red');
+      assertEqual(box('hard').getAttribute('aria-invalid'), 'true', 'the box is marked for a screen reader');
+      assertEqual(box('hard').getAttribute('aria-describedby'), why.id, 'which reads the words with it');
+      b212Input(win, box('hard'), '2');
+      assert(why.classList.contains('hidden') && !box('hard').hasAttribute('aria-invalid'), 'fixed: the words go');
+      await waitFor(() => doc.querySelector('#report-section-fields .bc-total').textContent === 'Total: 152 stations', 'and the total counts it');
+      await b212SaveSection(doc);
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Fix (v212 F212, button mash): station counts corrected on a signed certificate rebuild the register while no visit has used it, and leave it alone, saying so, once one has', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.SystemRecords;
+    const address = '14 Amend Avenue, Raby NSW 2566';
+    const signedRows = SR.registerRows({ soft: 3, hard: 1, above: 1 }, () => win.DB.uid());
+    const cert = await b212SignedCert(win, { address, name: 'F212 Amend', installation: { systemType: [B212_SYS.bait], baitStationCounts: { soft: 3, hard: 1, above: 1 } } });
+    const rep = await win.DB.getReport(cert.id);
+    rep.sections.stationRegister = { stationRecords: signedRows, startedAt: Date.now() - 86400000, counts: { soft: 3, hard: 1, above: 1 } };
+    await win.DB.saveReport(rep);
+    let visit = null;
+    const amend = async (soft, why) => {
+      await win.ReportUI.openReview(cert.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields .bc-input[data-kind="soft"]'), 'the counts are up');
+      b212Input(win, doc.querySelector('#report-section-fields .bc-input[data-kind="soft"]'), soft);
+      const realPrompt = win.prompt;
+      win.prompt = () => why;
+      try {
+        return await b212Toasts(win, doc, async (seen) => {
+          doc.getElementById('section-save-btn').click();
+          await waitFor(() => seen.some((t) => /Amendment recorded/.test(t)), `the amendment is recorded (${seen.join(' | ')})`);
+        });
+      } finally { win.prompt = realPrompt; }
+    };
+    try {
+      const said = await amend('2', 'One soft-ground station was not put in');
+      assert(said.some((t) => /The station register now has stations 1 to 4\./.test(t)), `it says the register follows (${said.join(' | ')})`);
+      const after = await win.DB.getReport(cert.id);
+      const rows = after.sections.stationRegister.stationRecords;
+      assertEqual(rows.map((r) => `${r.stationNumber}:${r.stationType}`).join('|'), '1:In-ground (soft ground)|2:In-ground (soft ground)|3:In-ground (hard ground)|4:Above-ground',
+        'the register matches the counts (v212 build: still 5 stations beside a certificate that says 4)');
+      assertEqual(rows[0].assetId, signedRows[0].assetId, 'a station still there keeps its identity');
+      assertEqual(rows[2].assetId, signedRows[3].assetId, 'the hard-ground one too, under its new number');
+      assert(rows.every((r) => !r.status && !r.action && !r.note), 'never a result');
+      assert(after.auditLog.some((e) => e.event === 'register-rebuilt'), 'the history says so');
+
+      // A visit has used it since.
+      visit = await win.DB.addJob({ name: 'F212 Amend', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      await win.DB.saveReport({ jobId: visit.id, documentType: 'termite_monitoring', finalizedAt: null, auditLog: [],
+        sections: { stationsFrom: { jobId: cert.id, at: Date.now() }, stations: { stationRecords: rows.map((r) => ({ ...r, id: win.DB.uid() })) } } });
+      const said2 = await amend('3', 'Found the third soft-ground station after all');
+      assert(said2.some((t) => /A monitoring visit has already used the station register, so it still has stations 1 to 4\. Fix the stations on the next visit\./.test(t)), `it says why the register is left (${said2.join(' | ')})`);
+      const again = await win.DB.getReport(cert.id);
+      assertEqual(again.sections.stationRegister.stationRecords.length, 4, 'the register is left as the visit used it');
+      assert(again.sections.stationRegister.inUseAt > 0, 'and notes why');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields .bc-register-note'), 'the counts are up again');
+      const note = doc.querySelector('#report-section-fields .bc-register-note').textContent;
+      assert(/a monitoring visit had already used the register, so it still has 1 to 4: add the new station on the next monitoring visit\./.test(note), `the note under the counts says what to do (${note})`);
+    } finally {
+      win.hideAllAppViews();
+      if (visit) await win.DB.deleteJob(visit.id);
+      await win.DB.deleteJob(cert.id);
+    }
+  });
+
+  test('Fix (v212 F212): the first station visit after a bait install gets the register even when a refill record without stations came before it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const address = '15 Refill Then Bait Road, Raby NSW 2566';
+    const cert = await b212SignedCert(win, { address, name: 'F212 Order', installation: { systemType: [B212_SYS.bait], baitStationCounts: { soft: 2, hard: 1 } } });
+    const rep = await win.DB.getReport(cert.id);
+    const reg = win.SystemRecords.registerRows({ soft: 2, hard: 1 }, () => win.DB.uid());
+    rep.sections.stationRegister = { stationRecords: reg, startedAt: Date.now() - 2 * 86400000, counts: { soft: 2, hard: 1 } };
+    await win.DB.saveReport(rep);
+    const refill = await win.DB.addJob({ name: 'F212 Order', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    await win.DB.saveReport({ jobId: refill.id, documentType: 'termite_monitoring', finalizedAt: Date.now() - 86400000, auditLog: [],
+      sections: { systemServiced: { systemType: B212_SYS.retic }, reticRefill: { refillTotalMix: '240' } } });
+    const byHand = await win.DB.addJob({ name: 'F212 Order', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    const booked = await win.DB.addJob({ name: 'F212 Order', address, jobType: 'termite', preferredDocumentType: 'termite_monitoring', recurringFromId: refill.id });
+    try {
+      for (const [job, how] of [[byHand, 'booked by hand'], [booked, 'booked from the refill record']]) {
+        await win.ReportUI.openReview(job.id, 'termite_monitoring');
+        await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), `the visit is open (${how})`);
+        openReportSection(doc, 'The Stations');
+        await waitFor(() => sectionEditorUp(doc), 'the stations page is up');
+        await waitFor(() => doc.querySelectorAll('.station-card').length === 3, `${how}: the three stations the certificate started (v212 build: none)`, 2500);
+        await b212SaveSection(doc);
+        const saved = (await win.DB.getReport(job.id)).sections.stations.stationRecords;
+        assertEqual(saved.map((s) => s.assetId).join(), reg.map((s) => s.assetId).join(), `${how}: the same stations, not copies`);
+        assert(saved.every((s) => !s.status && !s.action && !s.note), `${how}: with every result blank`);
+      }
+    } finally {
+      win.hideAllAppViews();
+      for (const j of [booked, byHand, refill, cert]) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  test('Fix (v212 F212): a record signed before question set 12 is checked as it was signed, a retired box stays while it is retyped, and a typed-in system beside a ticked one changes nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    const certErrors = (record) => {
+      const inst = U.visibleSchema(win.TERMITE_CERTIFICATE_SCHEMA, record).find((s) => s.id === 'installation');
+      return U.sectionValidationErrors(inst, record.sections.installation).map((e) => e.fieldId);
+    };
+    const oldChem = { documentType: 'termite_certificate', finalizedAt: Date.now() - 400 * 86400000, schemaVersion: 11, sections: { installation: { systemType: [B212_SYS.chem] } } };
+    assert(!certErrors(oldChem).includes('physicalSystemName'), 'a chemical certificate signed under set 11 is not asked for a physical barrier\'s name (v212 build: every old certificate went yellow)');
+    const oldBait = { ...oldChem, sections: { installation: { systemType: [B212_SYS.bait] } } };
+    assert(!certErrors(oldBait).includes('physicalSystemName') && !certErrors(oldBait).includes('baitStationCounts'), 'nor a bait one, nor for station counts it never had');
+    const nowSheet = { documentType: 'termite_certificate', finalizedAt: null, schemaVersion: win.REPORT_SCHEMA_VERSION, sections: { installation: { systemType: [B212_SYS.sheet] } } };
+    assert(certErrors(nowSheet).includes('physicalSystemName'), 'a new sheet-barrier certificate still needs it');
+
+    const mixField = win.TERMITE_MONITORING_SCHEMA.find((s) => s.id === 'reticRefill').fields.find((f) => f.id === 'refillTotalMix');
+    const mixErrs = (v) => U.fieldValidationErrors(mixField, { refillTotalMix: v });
+    assertEqual(mixErrs('240').length + mixErrs('240 L').length + mixErrs('1,200 litres').length, 0, '"240", "240 L" and "1,200 litres" are numbers of litres');
+    const words = mixErrs('240L across 12 fill points');
+    assertEqual(words.map((e) => e.message).join(' | '), 'Total mix pumped into the system (litres) should be just a number of litres, like 240. It reads "240L across 12 fill points".',
+      'words are not read as 24012 litres, and the message says what to type');
+    assert(mixErrs('12,5').length && mixErrs('25000').some((e) => e.kind === 'range'), '"12,5" is not a number; 25000 is too many');
+    const oldRefill = { documentType: 'termite_monitoring', finalizedAt: Date.now() - 400 * 86400000, schemaVersion: 11,
+      sections: { systemServiced: { systemType: B212_SYS.retic }, reticRefill: { refillTotalMix: '240L across 12 fill points', refillPointsDone: '12 of 12' } } };
+    const refillPage = U.visibleSchema(win.TERMITE_MONITORING_SCHEMA, oldRefill).find((s) => s.id === 'reticRefill');
+    assert(!U.sectionValidationErrors(refillPage, oldRefill.sections.reticRefill).some((e) => e.fieldId === 'refillTotalMix'), 'a refill record signed under set 11 in words is not checked as a number (v212 build: it went yellow)');
+    assertEqual(refillPage.fields.find((f) => f.id === 'refillPointsDone').label, 'Fill points refilled (for example: 12 of 12)', 'and keeps the label it was signed with');
+    const newPage = U.visibleSchema(win.TERMITE_MONITORING_SCHEMA, { ...oldRefill, finalizedAt: null, schemaVersion: win.REPORT_SCHEMA_VERSION }).find((s) => s.id === 'reticRefill');
+    const doneField = newPage.fields.find((f) => f.id === 'refillPointsDone');
+    assert(doneField.label === 'Fill points refilled' && doneField.help === 'For example: 12 of 12.', 'a new one has the short label, the example under it');
+
+    const baitVisit = { documentType: 'termite_monitoring', finalizedAt: Date.now() - 30 * 86400000, schemaVersion: 11, sections: { systemServiced: { systemType: B212_SYS.bait } } };
+    assert(!U.questionSetChangedFor('termite_monitoring', 11, undefined, baitVisit), 'a station visit signed under set 11 is not told its questions changed (only The Refill did)');
+    assert(U.questionSetChangedFor('termite_monitoring', 11, undefined, oldRefill), 'a refill record is');
+
+    const draft = { documentType: 'termite_certificate', finalizedAt: null, schemaVersion: 11, sections: { installation: { systemType: [B212_SYS.retic], reticFillPoints: 'Front 60 L, back 80 L' } } };
+    const held = U.visibleSchema(win.TERMITE_CERTIFICATE_SCHEMA, draft).find((s) => s.id === 'installation').fields.find((f) => f.id === 'reticFillPoints');
+    assert(U.isFieldVisible(held, { systemType: [B212_SYS.retic], reticFillPoints: '' }), 'an older draft\'s fill point paragraph stays on screen while it is cleared to be retyped (v212 build: the box vanished mid-edit)');
+    const fresh = { ...draft, schemaVersion: win.REPORT_SCHEMA_VERSION, sections: { installation: { systemType: [B212_SYS.retic] } } };
+    const freshField = U.visibleSchema(win.TERMITE_CERTIFICATE_SCHEMA, fresh).find((s) => s.id === 'installation').fields.find((f) => f.id === 'reticFillPoints');
+    assert(!U.isFieldVisible(freshField, { systemType: [B212_SYS.retic], reticFillPoints: '' }), 'a new certificate is not asked the retired paragraph');
+
+    const mixed = b212CertShows(win, [B212_SYS.chem, 'Termidor HE']);
+    assert(mixed.has('labelServiceLife') && !mixed.has('baitStationCounts') && !mixed.has('physicalSystemName'), 'a product typed under "Add other" beside a ticked chemical zone shows the chemical questions only (v212 build: every system\'s)');
+    const mixedErr = certErrors({ documentType: 'termite_certificate', finalizedAt: null, schemaVersion: win.REPORT_SCHEMA_VERSION, sections: { installation: { systemType: [B212_SYS.chem, 'Termidor HE'] } } });
+    assert(!mixedErr.includes('baitStationCounts') && !mixedErr.includes('physicalSystemName'), 'and does not require bait station counts or a physical barrier\'s name');
+
+    // On screen: a signed station visit from set 11 opens with no notice.
+    const job = await win.DB.addJob({ name: 'F212 Notice', jobType: 'termite' });
+    try {
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', finalizedAt: Date.now() - 30 * 86400000, auditLog: [], schemaVersion: 11,
+        sections: { systemServiced: { systemType: B212_SYS.bait }, stations: { stationRecords: [] } } });
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the visit is open');
+      assert(doc.getElementById('schema-mismatch-notice').classList.contains('hidden'), 'no "question set has changed" on a signed station visit');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Fix (v212 F212, button mash): a system typed in under "Add other" and added with "+ Add" changes the questions straight away', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F212 Add Other', address: '1 Other Street', jobType: 'termite', preferredDocumentType: 'termite_certificate' });
+    try {
+      await win.ReportUI.openReview(job.id, 'termite_certificate');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the certificate is open');
+      openReportSection(doc, 'System Installed');
+      await waitFor(() => editorOpen(doc) && doc.querySelector('#report-section-fields [data-field-row="systemType"] .multiselect-add-row'), 'the installation questions are up');
+      const row = doc.querySelector('#report-section-fields [data-field-row="systemType"]');
+      assert(!b212Shown(win, doc, 'reticMaxPressure'), 'nothing ticked: no reticulation pressure question');
+      row.querySelector('.multiselect-add-row input').value = 'Reticulation system';
+      row.querySelector('.multiselect-add-row button').click();
+      assert(b212Shown(win, doc, 'reticMaxPressure'), 'typed in and added: its questions show at once (v212 build: not until the next tick)');
+      await b212SaveSection(doc);
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Fix (v212 F212): the next visit after a bait certificate is a station visit, not an inspection', async () => {
+    const win = frame.contentWindow;
+    const bait = await b212SignedCert(win, { address: '16 Next Visit Way', name: 'F212 Next', installation: { systemType: [B212_SYS.bait], baitStationCounts: { soft: 2 } } });
+    const chem = await b212SignedCert(win, { address: '17 Next Visit Way', name: 'F212 Next Chem', installation: { systemType: [B212_SYS.chem] } });
+    try {
+      assertEqual(await win.DB.nextVisitDocumentType(await win.DB.getJob(bait.id)), 'termite_monitoring', 'a bait install is followed by a monitoring visit, as the toast says (v212 build: an inspection)');
+      assertEqual(await win.DB.nextVisitDocumentType(await win.DB.getJob(chem.id)), '', 'a chemical zone install is not booked as one');
+      assertEqual((await win.DB.nextVisitPlan(await win.DB.getJob(bait.id))).nextDoc, 'termite_monitoring', 'the booking uses it');
+    } finally {
+      for (const j of [bait, chem]) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  test('Fix (v212 F212): on a PC the refill line gives "Where" room and keeps "Pressure (kPa)" on one line', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F212 PC Refill', address: '11 Wide Lane', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    try {
+      const sections = (await b212Fill(win, win.TERMITE_MONITORING_SCHEMA));
+      sections.systemServiced.systemType = B212_SYS.retic;
+      sections.reticRefill = { refillFillPoints: win.SystemRecords.carryRows([{ point: '1', location: 'Rear left corner, behind the garden shed by the water tank', litres: '70' }]) };
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null, auditLog: [] });
+      await deskOn(win, doc);
+      await win.ReportUI.openReview(job.id, 'termite_monitoring');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the refill record is open');
+      openReportSection(doc, 'The Refill');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('.fp-row .fp-location') && doc.querySelector('.fp-row').getBoundingClientRect().width > 0, 'the row is up');
+      const rowW = doc.querySelector('.fp-row').getBoundingClientRect().width;
+      const whereW = doc.querySelector('.fp-row .fp-location').getBoundingClientRect().width;
+      assert(whereW >= rowW * 0.4, `"Where" has room (${Math.round(whereW)} of ${Math.round(rowW)} px; v212 build: about a quarter)`);
+      for (const label of doc.querySelectorAll('.fp-row .fp-cell-label')) assert(label.scrollWidth <= label.clientWidth + 1, `"${label.textContent}" fits on one line`);
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scrolling');
+    } finally {
+      win.hideAllAppViews();
+      await deskOff(win, doc);
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Fix (v212 F212): the demo says "both" for two addresses', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { name: 'Sample Pest Co', email: 'office@samplepest.example', officeCopyOn: false, officeCopyEmail: '' });
+    const wasDemo = win.IS_DEMO;
+    let job = null;
+    try {
+      job = await v212ReportJob(win, doc, { name: 'F212 Demo Two', clientEmail: 'demo.two@example.test' });
+      win.IS_DEMO = true;
+      await v212OpenSheet(doc);
+      doc.getElementById('send-sheet-add').click();
+      setTextInput(win, v212Rows(doc)[0], 'agent@example.test');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => doc.getElementById('demo-send-panel'), 'Send shows the sample email');
+      const words = doc.getElementById('demo-send-panel').textContent;
+      assert(/goes to both addresses below/.test(words) && !/all 2/.test(words), `"both", not "all 2" (${words.slice(0, 160)})`);
+      assertEqual(stub.calls.length, 0, 'nothing was sent');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [job && job.id]);
     }
   });
 

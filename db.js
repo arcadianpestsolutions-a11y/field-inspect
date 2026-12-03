@@ -465,16 +465,29 @@ const DB = {
   // (the job screen can change it after booking); failing that, what the job
   // was booked as. A plan or a certificate is followed by an inspection, not
   // by another plan or certificate, so those give the usual default ('').
+  // v212 review: a bait install's certificate is followed by the first
+  // monitoring visit (its stations are checked, and the register it started
+  // lists them), not by an inspection. "Book the next visit" after signing a
+  // bait certificate opened a timber pest inspection.
   async nextVisitDocumentType(previous) {
     if (!previous) return '';
     let doc = '';
+    let report = null;
     try {
-      const report = await this.getReport(previous.id);
+      report = await this.getReport(previous.id);
       doc = (report && report.documentType) || '';
     } catch (e) { doc = ''; }
     if (doc === 'termite_service_record') doc = 'termite_monitoring';
     doc = doc || previous.preferredDocumentType || '';
-    if (doc === 'termite_action_plan' || doc === 'termite_certificate') return '';
+    if (doc === 'termite_certificate') {
+      const sections = (report && report.sections) || {};
+      const ticked = (sections.installation || {}).systemType;
+      const register = sections.stationRegister;
+      const baited = (Array.isArray(ticked) && ticked.includes('Termite baiting system'))
+        || !!(register && Array.isArray(register.stationRecords) && register.stationRecords.length);
+      return baited ? 'termite_monitoring' : '';
+    }
+    if (doc === 'termite_action_plan') return '';
     return doc;
   },
 

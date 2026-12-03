@@ -50,6 +50,12 @@
     // the starting list. servicesSupported: whether the server has the
     // column, as above.
     servicesSupported: false, services: null,
+    // Office copies (v212, migration 060, send-sheet.js): whether the send
+    // sheet's "copy to the office" tick starts ticked, and the office's
+    // address ('' means the business email). The server reads the address
+    // from the row itself; the app never sends it. officeCopySupported:
+    // whether the server has the columns, as above.
+    officeCopySupported: false, officeCopyOn: false, officeCopyEmail: '',
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -87,6 +93,9 @@
     logoSupported: true, colourSupported: true, referralSupported: true,
     // v210: the services can be changed for the session too.
     servicesSupported: true,
+    // v212: office copies on, to the sample business's email, so the demo's
+    // send sheet shows the office tick.
+    officeCopySupported: true, officeCopyOn: true,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -249,6 +258,9 @@
             squareOn: orgRow.square_on === true,
             servicesSupported: Object.prototype.hasOwnProperty.call(orgRow, 'services'),
             services: Array.isArray(orgRow.services) && orgRow.services.length ? orgRow.services : null,
+            officeCopySupported: Object.prototype.hasOwnProperty.call(orgRow, 'office_copy_email'),
+            officeCopyOn: orgRow.office_copy_on === true,
+            officeCopyEmail: typeof orgRow.office_copy_email === 'string' ? orgRow.office_copy_email : '',
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -376,6 +388,12 @@
       // v210 (migration 059): the whole list, or null for the starting list.
       if (org.servicesSupported && 'services' in changes) {
         row.services = Array.isArray(changes.services) && changes.services.length ? changes.services.slice(0, 100) : null;
+      }
+      // v212 (migration 060): office copies. Only written to a database that
+      // has the columns; the address within the database's limit.
+      if (org.officeCopySupported && 'officeCopyOn' in changes) {
+        row.office_copy_on = changes.officeCopyOn === true;
+        row.office_copy_email = String(changes.officeCopyEmail || '').trim().slice(0, 254);
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');

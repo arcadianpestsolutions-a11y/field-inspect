@@ -94,7 +94,7 @@
         <span class="section-info">
           <span class="section-name">Station ${escapeHtml(a.stationNumber || '?')}${a.location ? ` — ${escapeHtml(a.location)}` : ''}</span>
           <span class="section-sub">${last
-            ? `${escapeHtml(last.status || 'not recorded')} · ${escapeHtml(fmtDate(last.at))}`
+            ? `${escapeHtml(last.status || (last.installed ? 'installed' : 'not recorded'))} · ${escapeHtml(fmtDate(last.at))}`
             : 'no visits recorded'}</span>
         </span>
         <span class="section-status ${active ? 'status-dot-yellow' : 'status-dot-green'}">${a.history.length}</span>`;
@@ -116,7 +116,7 @@
       ? asset.history.map((h) => `
           <div class="asset-history-row">
             <span class="asset-history-date">${escapeHtml(fmtDate(h.at))}</span>
-            <span class="asset-history-what">${escapeHtml(h.status || '—')}${h.action ? ` · ${escapeHtml(h.action)}` : ''}</span>
+            <span class="asset-history-what">${escapeHtml(h.status || (h.installed ? 'Installed' : '—'))}${h.action ? ` · ${escapeHtml(h.action)}` : ''}</span>
             ${h.note ? `<span class="asset-history-note">${escapeHtml(h.note)}</span>` : ''}
           </div>`).join('')
       : '<div class="asset-history-row"><span class="asset-history-what">Nothing recorded yet.</span></div>';

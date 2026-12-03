@@ -433,6 +433,18 @@
     return out;
   }
 
+  // v212 review: a report's or invoice's list of who its email went to
+  // (emailSends, kept on the device that sent it) is kept by a pull only
+  // while it is about the latest send: one of its lines is the client email
+  // the record now names (emailProviderId). Sent again from another device,
+  // the phone showed the old agent's line under the new send, and "Check
+  // status" asked about the old emails and never the new one.
+  function sendsStillCurrent(existingLocal, providerId) {
+    const list = existingLocal && Array.isArray(existingLocal.emailSends) ? existingLocal.emailSends : null;
+    if (!list || !providerId || !list.some((s) => s && s.id && s.id === providerId)) return {};
+    return { emailSends: list };
+  }
+
   // An invoice row from the cloud, as this device keeps it.
   // Paid (v211, button-mash H6): a null paid_at or paid_method in the row
   // means not paid. Only a database without the column at all (before
@@ -441,6 +453,7 @@
   // paid back up.
   function remoteInvoiceToLocal(ri, existingLocal) {
     const has = (col) => Object.prototype.hasOwnProperty.call(ri, col);
+    const emailProviderId = ri.email_provider_id || (existingLocal ? existingLocal.emailProviderId : null);
     return {
       id: ri.id,
       jobId: ri.job_id,
@@ -456,9 +469,13 @@
       status: ri.status || 'draft',
       xeroInvoiceId: ri.xero_invoice_id || null,
       xeroStatus: ri.xero_status || null,
-      emailProviderId: ri.email_provider_id || (existingLocal ? existingLocal.emailProviderId : null),
+      emailProviderId,
       emailedAt: ri.emailed_at || (existingLocal ? existingLocal.emailedAt : null),
       emailStatus: ri.email_status || (existingLocal ? existingLocal.emailStatus : null),
+      // v212: one line per address, kept on the device that sent it, while
+      // it is still the latest send (v212 review: sent again from another
+      // device, the old list described an email that is no longer the one).
+      ...sendsStillCurrent(existingLocal, emailProviderId),
       paidAt: has('paid_at') ? (ri.paid_at || null) : (existingLocal ? existingLocal.paidAt || null : null),
       paidMethod: has('paid_method') ? (ri.paid_method || '') : (existingLocal ? existingLocal.paidMethod || '' : ''),
       // The Square copy (v209, migration 058): read only, never pushed.
@@ -473,6 +490,55 @@
     SQUARE_COLUMNS, SQUARE_FIELDS, squareFieldsFromRow, adoptServerInvoiceFields, remoteInvoiceToLocal,
   };
 
+
+  // ---------- v212 review: a job's extra addresses and migration 060 ----------
+  // Before 060 the server has no extra_emails column: a pull hands this
+  // device's list back (remoteJobToLocal), so the last agreed copy (the sync
+  // base) holds it. Once 060 is applied, every job reads '{}', and that was
+  // taken as "cleared on another device": the first sync wiped every list.
+  // A list typed while a push failed raised a false clash the same way, or
+  // was lost when the office had changed the job meanwhile.
+  //
+  // So '{}' from the server only means "cleared" when this device knows the
+  // server held a list for that job (it pulled one, or pushed one that was
+  // taken). Otherwise the server has not been told yet: the row is handled
+  // as if it had no column (this device's list stands) and the job is pushed
+  // once, so the server gets it. Pure, so the suite can check it: the rows to
+  // reconcile, the jobs to push, the jobs whose list the server now holds,
+  // and whether the rows show the column (true, false, or null for no rows).
+  const EXTRA_HELD_TABLE = 'jobs-extra-held';
+  const EXTRA_COLUMN_KEY = 'scope.jobs.extra-emails-column.v1';
+  const extraListOf = (v) => (Array.isArray(v) ? v.filter((e) => typeof e === 'string' && e.trim()) : []);
+  function settleExtraEmailRows(remoteRows, localById, held) {
+    const rows = [];
+    const pushIds = [];
+    const heldNow = [];
+    let column = (remoteRows || []).length ? false : null;
+    for (const r of remoteRows || []) {
+      if (!r || !Object.prototype.hasOwnProperty.call(r, 'extra_emails')) { rows.push(r); continue; }
+      column = true;
+      if (extraListOf(r.extra_emails).length) { heldNow.push(r.id); rows.push(r); continue; }
+      const l = localById ? localById.get(r.id) : null;
+      if (l && extraListOf(l.extraEmails).length && !(held && held.has(r.id))) {
+        const copy = { ...r };
+        delete copy.extra_emails;
+        rows.push(copy);
+        pushIds.push(r.id);
+        continue;
+      }
+      rows.push(r);
+    }
+    return { rows, pushIds, heldNow, column };
+  }
+  // Whether this business's database has the column, as last seen: 'yes',
+  // 'no', or '' (not known yet). Edit details asks before offering its box.
+  function extraEmailsColumn() {
+    try { return localStorage.getItem(EXTRA_COLUMN_KEY) || ''; } catch (e) { return ''; }
+  }
+  function noteExtraEmailsColumn(has) {
+    try { localStorage.setItem(EXTRA_COLUMN_KEY, has ? 'yes' : 'no'); } catch (e) { /* asked again next pull */ }
+  }
+  window.SyncJobExtras = { settleExtraEmailRows, column: extraEmailsColumn, noteColumn: noteExtraEmailsColumn, HELD_TABLE: EXTRA_HELD_TABLE };
 
   // Test and demo modes never touch the cloud. Syncing from a browser that
   // holds a real session would pull production records into the sandbox and
@@ -817,7 +883,34 @@
     // writeActionPlan). Kept on this device only, so a pull keeps it; another
     // device finds the plan by its client and property instead.
     if (local && local.planForJobId) out.planForJobId = String(local.planForJobId);
+    // v212 (migration 060): who else the report goes to. The server's list
+    // when the database has the column. An empty one comes down as nothing
+    // for a phone that never had a list (so the two compare equal), and as
+    // an empty list for one that did (cleared on another device: cleared
+    // here). A database without 060 sends no column, and this phone's list
+    // stays.
+    if (Object.prototype.hasOwnProperty.call(rj, 'extra_emails')) {
+      const list = (Array.isArray(rj.extra_emails) ? rj.extra_emails : [])
+        .filter((e) => typeof e === 'string' && e.trim()).map((e) => e.trim()).slice(0, 3);
+      if (list.length) out.extraEmails = list;
+      else if (local && Array.isArray(local.extraEmails)) out.extraEmails = [];
+    } else if (local && Array.isArray(local.extraEmails)) {
+      out.extraEmails = local.extraEmails.slice(0, 3);
+    }
     return out;
+  }
+
+  // The job row as it is pushed: localJobToRemote, plus (v212, migration 060)
+  // the extra addresses. Sent only by a phone that has a list (an empty one
+  // is a list cleared on purpose); a phone that never had one leaves the
+  // server's alone, so it can never blank one the office typed in.
+  function jobRowForPush(job) {
+    const row = localJobToRemote(job);
+    if (!jobExtraEmailsMissing && job && Array.isArray(job.extraEmails)) {
+      row.extra_emails = job.extraEmails.filter((e) => typeof e === 'string' && e.trim())
+        .map((e) => e.trim().slice(0, 254)).slice(0, 3);
+    }
+    return row;
   }
 
   // v210 review: jobs booked as a service before migration 059 reached the
@@ -1050,6 +1143,10 @@
       emailProviderId: rr.email_provider_id || (existingLocal ? existingLocal.emailProviderId : null),
       emailedAt: rr.emailed_at || (existingLocal ? existingLocal.emailedAt : null),
       emailStatus: rr.email_status || (existingLocal ? existingLocal.emailStatus : null),
+      // v212: one line per address it went to, kept on the device that sent
+      // it (the client's line above is what the server keeps), while it is
+      // still the latest send (v212 review).
+      ...sendsStillCurrent(existingLocal, rr.email_provider_id || (existingLocal ? existingLocal.emailProviderId : null)),
       // The audit log only ever grows, and each device may hold events the
       // other has never seen — a plain last-write-wins overwrite here would
       // erase exactly the history the log exists to preserve. Union by
@@ -1266,33 +1363,99 @@
   let jobFollowUpMissing = false;
   // Migration 059 (v210): jobs.service_id / service_name.
   let jobServiceMissing = false;
+  // Migration 060 (v212): jobs.extra_emails.
+  let jobExtraEmailsMissing = false;
   async function pushJob(job) {
     if (!isReady()) return;
     if (currentRole === 'subcontractor') return pushJobAsSubcontractor(job);
     try {
-      let { data, error } = await supabaseClient.from('jobs').upsert(localJobToRemote(job)).select('id');
+      let { data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id');
+      let extrasSent = !jobExtraEmailsMissing && extraListOf(job && job.extraEmails).length > 0;
+      // v212: checked before everything else, for the same reason as the
+      // service columns below: the catch-all would drop assigned_to with it.
+      if (error && !jobExtraEmailsMissing && /extra_emails/.test(String(error.message || ''))) {
+        // v212 review: only a column that is not there turns the list off
+        // for the session. Its own check refusing a list (23514) is about
+        // this job's list alone: the job is sent once more without it.
+        const absent = error.code === 'PGRST204' || error.code === '42703'
+          || (!error.code && /could not find|does not exist/i.test(String(error.message || '')));
+        extrasSent = false;
+        if (absent) {
+          jobExtraEmailsMissing = true;
+          noteExtraEmailsColumn(false);
+          console.warn('[sync] jobs.extra_emails not in the database yet — run supabase-migration-060-send-copies.sql. Job sync continues without it; the addresses stay on this device.');
+          ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
+        } else {
+          console.warn('[sync] the database refused this job\'s extra addresses; the job is sent without them:', error.message || error);
+          ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush({ ...job, extraEmails: undefined })).select('id'));
+        }
+      }
       // Checked first (v210): PostgREST names an unknown column with the
       // generic PGRST204, which the catch-all below would read as "no 011-013"
       // and drop assigned_to and the rest along with it.
       if (error && !jobServiceMissing && /service_id|service_name/.test(String(error.message || ''))) {
         jobServiceMissing = true;
         console.warn('[sync] jobs.service_id / service_name not in the database yet — run supabase-migration-059-services.sql. Job sync continues without them.');
-        ({ data, error } = await supabaseClient.from('jobs').upsert(localJobToRemote(job)).select('id'));
+        ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
       }
       if (error && !jobFollowUpMissing && /follow_up/.test(String(error.message || ''))) {
         jobFollowUpMissing = true;
         console.warn('[sync] jobs.follow_up not in the database yet — run supabase-migration-046-follow-ups.sql. Job sync continues without it.');
-        ({ data, error } = await supabaseClient.from('jobs').upsert(localJobToRemote(job)).select('id'));
+        ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
       }
       if (error && !jobExtraColumnsMissing && isMissingColumnError(error)) {
         jobExtraColumnsMissing = true;
         console.warn('[sync] jobs.assigned_to / reinspection_interval_months / reminder_sent_for_due_at not in the database yet — run migrations 011-013. Job sync continues without them.');
-        ({ data, error } = await supabaseClient.from('jobs').upsert(localJobToRemote(job)).select('id'));
+        ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
       }
       if (error) throw error;
-      if (refusedByPolicy(data)) reportPolicyRefusal('job', job.id);
+      if (refusedByPolicy(data)) { reportPolicyRefusal('job', job.id); return; }
+      // v212 review: the server holds this job's list now, so a '{}' from it
+      // later means the list was cleared on another device.
+      if (extrasSent && !jobExtraEmailsMissing) await DB.setSyncBase(EXTRA_HELD_TABLE, job.id, { held: true }).catch(() => {});
     } catch (e) {
       console.warn('[sync] push job failed, will retry on next sync:', e.message || e);
+    }
+  }
+
+  // v212 review: before the jobs are matched up, the rows whose '{}' only
+  // means "not told yet" (settleExtraEmailRows above). Reads which jobs this
+  // device knows the server held a list for, and remembers the ones it holds
+  // now. A pull that shows the column also ends "no column" for the session
+  // (migration 060 applied while the app was open).
+  async function settleJobExtraEmails(remoteJobs, localJobs) {
+    const localById = new Map((localJobs || []).map((j) => [j.id, j]));
+    const held = new Set();
+    for (const r of remoteJobs || []) {
+      if (!r || !Object.prototype.hasOwnProperty.call(r, 'extra_emails') || extraListOf(r.extra_emails).length) continue;
+      const l = localById.get(r.id);
+      if (!l || !extraListOf(l.extraEmails).length) continue;
+      if (await DB.getSyncBase(EXTRA_HELD_TABLE, r.id).catch(() => null)) held.add(r.id);
+    }
+    const out = settleExtraEmailRows(remoteJobs, localById, held);
+    for (const id of out.heldNow) {
+      if (!(await DB.getSyncBase(EXTRA_HELD_TABLE, id).catch(() => null))) await DB.setSyncBase(EXTRA_HELD_TABLE, id, { held: true }).catch(() => {});
+    }
+    if (out.column !== null) noteExtraEmailsColumn(out.column);
+    if (out.column) jobExtraEmailsMissing = false;
+    return out;
+  }
+  // The jobs whose list the server has not been told, sent once. Only jobs
+  // this login may write, as for the services above.
+  async function sendHeldExtraEmails(ids, dead) {
+    try {
+      if (!ids || !ids.length || currentRole === 'subcontractor' || jobExtraEmailsMissing) return;
+      const me = String((currentSession && currentSession.user && currentSession.user.email) || '').toLowerCase();
+      for (const id of ids) {
+        if (dead && dead.has(id)) continue;
+        const job = await DB.getJob(id).catch(() => null);
+        if (!job || !extraListOf(job.extraEmails).length) continue;
+        if (currentRole !== 'admin' && String(job.assignedTo || '').toLowerCase() !== me) continue;
+        if (await DB.isDeleted('jobs', job.id)) continue;
+        await pushJob(job);
+      }
+    } catch (e) {
+      console.warn('[sync] could not send the jobs\' extra addresses:', e.message || e);
     }
   }
 
@@ -2030,13 +2193,16 @@
         if (gone.size) localJobs = allLocalJobs.filter((j) => !gone.has(j.id));
       }
 
+      // v212 review: a '{}' list the server was never told is not a clear.
+      const extras = asSub ? null : await settleJobExtraEmails(remoteJobs, localJobs);
       await reconcileTable({
-        table: 'jobs', remoteRows: remoteJobs, localRows: localJobs,
+        table: 'jobs', remoteRows: extras ? extras.rows : remoteJobs, localRows: localJobs,
         remoteId: (r) => r.id, localId: (l) => l.id,
         toLocal: (r, local) => remoteJobToLocal(r, local), putRaw: (rec) => DB.putJobRaw(rec), push: pushJob,
         dead: deadJobs, label: (j) => j.name || j.address || 'A job',
       });
       await sendMissingServices(remoteJobs, deadJobs);
+      if (extras) await sendHeldExtraEmails(extras.pushIds, deadJobs);
 
       const [remoteReports, localReports] = await Promise.all([
         fetchAllRows(supabaseClient, 'reports'),

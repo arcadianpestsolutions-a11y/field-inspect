@@ -20,7 +20,7 @@
 
   // Upper bounds on what one text box may hold. Nothing legitimate is longer, and
   // an unbounded box lets a paste of a whole document into "phone" through.
-  const LIMITS = { name: 120, address: 200, phone: 20, email: 120, notes: 2000 };
+  const LIMITS = { name: 120, address: 200, phone: 20, email: 120, notes: 2000, extra: 800 };
 
   const str = (v) => String(v == null ? '' : v);
 
@@ -52,7 +52,43 @@
     if (v.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.email)) {
       return { field: 'email', message: 'That email address does not look right. Check it, or clear it.' };
     }
+    const extra = extraProblem(values && values.extra, v.email);
+    if (extra) return { field: 'extra', message: extra };
     return null;
+  }
+
+  // "Also send the report to" (v212): up to three more addresses for this
+  // job's report and invoice, typed with ; or , between them. The office
+  // enters an agent's email here at booking; the send sheet then has it
+  // filled in. Checked with the same rules the send sheet and the server use
+  // (supabase/functions/_shared/send-recipients.js, through SendSheet), or a
+  // plain shape check in the moment before those have loaded.
+  const rulesNow = () => (window.SendSheet && window.SendSheet.rules ? window.SendSheet.rules() : null);
+  function extraParts(text) {
+    const R = rulesNow();
+    return R ? R.splitAddresses(str(text)) : str(text).split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+  }
+  // The client's own address does not count toward the three (v212 review):
+  // it is dropped from the list anyway (extraList), so "the client and three
+  // others" is three extra addresses.
+  function extraProblem(text, clientEmail) {
+    if (!str(text).trim()) return null;
+    const R = rulesNow();
+    const parts = extraParts(text);
+    const bad = parts.find((p) => !(R ? R.isEmail(p) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p)));
+    if (bad) return `"${bad}" is not a complete email address. Check it, or remove it.`;
+    const max = R ? R.MAX_EXTRA : 3;
+    const client = str(clientEmail).trim().toLowerCase();
+    if (new Set(parts.map((p) => p.toLowerCase()).filter((p) => p !== client)).size > max) return `Up to ${max} extra addresses. Remove one.`;
+    return null;
+  }
+  // The list to keep on the job: one of each, at most three, never the
+  // client's own address.
+  function extraList(text, clientEmail) {
+    const R = rulesNow();
+    if (R) return R.cleanList(str(text), clientEmail);
+    const seen = new Set([str(clientEmail).trim().toLowerCase()]);
+    return extraParts(text).filter((p) => { const k = p.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 3);
   }
   function validate(values) {
     const problem = validateField(values);
@@ -76,6 +112,14 @@
     if ('address' in out) {
       out.addressLat = null;
       out.addressLng = null;
+    }
+    // v212: only when the form has the box, and only when the list changed.
+    // A job that never had one, left blank, stays without one.
+    if (values && 'extra' in values) {
+      const next = extraList(values.extra, 'clientEmail' in out ? out.clientEmail : j.clientEmail);
+      const had = Array.isArray(j.extraEmails) ? j.extraEmails : null;
+      const same = had && had.length === next.length && had.every((e, i) => str(e).toLowerCase() === next[i].toLowerCase());
+      if ((had || next.length) && !same) out.extraEmails = next;
     }
     return out;
   }
@@ -206,6 +250,16 @@
           /^[^\s@]+@[^\s@]+$/.test(str(current.clientEmail)) ? `mailto:${current.clientEmail}` : '', 'Email'));
       }
       view.appendChild(line('Address', current.address, directionsUrl(current), 'Directions'));
+      // v212: who else the report goes to, when anyone.
+      if (!(hooks && hooks.hideEmail) && Array.isArray(current.extraEmails) && current.extraEmails.length) {
+        // One address a line (v212 review: at 360 wide they broke mid-word,
+        // with only commas between them).
+        const also = line('Also send to', current.extraEmails.join('\n'));
+        also.classList.add('job-details-also');
+        const alsoValue = also.querySelector('.job-details-value');
+        if (alsoValue) { alsoValue.style.overflowWrap = 'anywhere'; alsoValue.style.whiteSpace = 'pre-line'; }
+        view.appendChild(also);
+      }
       if (str(current.notes).trim()) view.appendChild(line('Notes', current.notes));
       if (canEdit) {
         const edit = el('button', { type: 'button', id: 'job-details-edit-btn', class: 'btn btn-outline full', text: 'Edit details' });
@@ -224,9 +278,27 @@
       parts.push(...field('jd-phone', 'Client phone', str(current.clientPhone), { attrs: { type: 'tel', maxlength: String(LIMITS.phone) } }));
       parts.push(...field('jd-email', 'Client email', str(current.clientEmail), { attrs: { type: 'email', maxlength: String(LIMITS.email), autocapitalize: 'none' } }));
       parts.push(...field('jd-notes', 'Notes', str(current.notes), { tag: 'textarea', attrs: { maxlength: String(LIMITS.notes) } }));
+      // v212: under the job's other details, never on New Job. Not for a
+      // subcontractor, who is not given the client's email either.
+      // v212 review: not while this business's database has no place for it
+      // (migration 060 not applied yet, as the last sync found): typed on
+      // the office PC, the agent's address would never reach the phone, and
+      // nothing said so. A job that already has a list keeps the box, with a
+      // line saying the list stays on this device for now.
+      const hasList = Array.isArray(current.extraEmails) && current.extraEmails.length > 0;
+      const columnMissing = !!(window.SyncJobExtras && window.SyncJobExtras.column && window.SyncJobExtras.column() === 'no');
+      const withExtra = !(hooks && hooks.hideEmail) && (!columnMissing || hasList);
+      if (withExtra) {
+        parts.push(...field('jd-extra', 'Also send the report to (agent or property manager, up to 3)',
+          (Array.isArray(current.extraEmails) ? current.extraEmails : []).join('; '),
+          // Two lines, so two or three addresses can all be read before saving.
+          { tag: 'textarea', attrs: { rows: '2', inputmode: 'email', maxlength: String(LIMITS.extra), autocapitalize: 'none', spellcheck: 'false', placeholder: 'agent@example.com; pm@example.com' } }));
+        if (columnMissing) parts.push(el('p', { class: 'calendar-feed-hint', id: 'jd-extra-local', text: 'This list stays on this device for now: the online database has not been updated for it yet.' }));
+      }
       parts.forEach((p) => form.appendChild(p));
 
-      const note = el('p', { class: 'calendar-feed-hint', id: 'jd-hint', text: '' });
+      // A problem is drawn red (v212 review: it was the grey of a hint).
+      const note = el('p', { class: 'calendar-feed-hint jd-problem', id: 'jd-hint', text: '', role: 'alert' });
       form.appendChild(note);
       const cancel = el('button', { type: 'button', id: 'jd-cancel', class: 'btn btn-secondary flex1', text: 'Cancel' });
       const save = el('button', { type: 'button', id: 'jd-save', class: 'btn btn-primary flex1', text: 'Save' });
@@ -239,6 +311,7 @@
         phone: form.querySelector('#jd-phone').value,
         email: form.querySelector('#jd-email').value,
         notes: form.querySelector('#jd-notes').value,
+        ...(withExtra ? { extra: form.querySelector('#jd-extra').value } : {}),
       });
       let saving = false;
       // Returns true once saved (or there was nothing to save).

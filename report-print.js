@@ -169,6 +169,10 @@
     .limits-box ul{margin:4px 0 6px 18px;padding:0;}
     .fine-print{font-size:10px;color:#555;line-height:1.35;}
     .ai-note{font-size:11px;color:#444;border-left:3px solid #999;padding:4px 10px;margin-top:10px;}
+    .system-record-table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px;page-break-inside:avoid;}
+    .system-record-table th,.system-record-table td{border:1px solid #ccc;padding:5px 6px;text-align:left;vertical-align:top;}
+    .system-record-table thead th{background:#f2f2f2;}
+    .system-record-table tfoot th,.system-record-table tfoot td{background:#f7f7f7;font-weight:bold;}
     @media print { .no-print{display:none;} }
   `;
 
@@ -305,6 +309,13 @@
                 + `</tr>`;
             }
             html += `</tbody></table></div>`;
+          } else if (field.type === 'fillPointList' || field.type === 'baitStationCounts') {
+            // v212 (system-records.js): the fill point table and the bait
+            // station counts, as tables with their totals. Nothing to print,
+            // nothing printed.
+            const table = window.SystemRecords ? window.SystemRecords.printHtml(field, val) : '';
+            if (!table) continue;
+            html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div>${table}</div>`;
           } else if (field.type === 'stationList') {
             const stations = val || [];
             if (!stations.length) continue;
@@ -332,14 +343,18 @@
             // when any of them says. A register with no places keeps its
             // four columns.
             const withPlace = stations.some((s) => String(s.location || '').trim());
+            // v212: each station's kind, when the register started from a
+            // certificate says. A register without kinds keeps its columns.
+            const withKind = stations.some((s) => String(s.stationType || '').trim());
             html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div>`;
             html += `<div class="field-value">${escapeHtml(tally)}</div>`;
             html += `<table class="product-pdf-table"><thead><tr>`
-              + `<th>Station</th>${withPlace ? '<th>Where</th>' : ''}<th>Found</th><th>Action taken</th><th>Notes</th>`
+              + `<th>Station</th>${withKind ? '<th>Kind</th>' : ''}${withPlace ? '<th>Where</th>' : ''}<th>Found</th><th>Action taken</th><th>Notes</th>`
               + `</tr></thead><tbody>`;
             for (const s of stations) {
               html += `<tr>`
                 + `<td>${escapeHtml(s.stationNumber || '')}</td>`
+                + (withKind ? `<td>${escapeHtml(s.stationType || '')}</td>` : '')
                 + (withPlace ? `<td>${escapeHtml(s.location || '')}</td>` : '')
                 + `<td>${escapeHtml(marked(s) ? s.status : 'Not recorded')}</td>`
                 + `<td>${escapeHtml(s.action || '')}</td>`

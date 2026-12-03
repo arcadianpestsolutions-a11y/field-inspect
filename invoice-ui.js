@@ -422,8 +422,14 @@
     if (!current || !current.emailProviderId) { emailStatusRow.classList.add('hidden'); return; }
     emailStatusRow.classList.remove('hidden');
     const when = current.emailedAt ? new Date(current.emailedAt).toLocaleString([], { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' }) : '';
-    const label = EMAIL_STATUS_LABELS[current.emailStatus] || (current.emailStatus || 'Sent');
+    // v212 review: with more than one address the headline is the client's.
+    const label = window.SendSheet && window.SendSheet.statusHeadline
+      ? window.SendSheet.statusHeadline(current, EMAIL_STATUS_LABELS)
+      : (EMAIL_STATUS_LABELS[current.emailStatus] || (current.emailStatus || 'Sent'));
     emailStatusText.textContent = `📧 ${label}${when ? ' · ' + when : ''}`;
+    // v212: one line per address, when it went to more than the client and
+    // that list is about the latest send.
+    if (window.SendSheet) window.SendSheet.drawSends(emailStatusRow, window.SendSheet.currentSends ? window.SendSheet.currentSends(current) : current.emailSends, EMAIL_STATUS_LABELS);
   }
 
   // ---------- paid (v121) ----------
@@ -686,6 +692,17 @@
       emailStatusCheckBtn.disabled = true;
       emailStatusCheckBtn.textContent = 'Checking…';
       try {
+        // v212: every address it went to, when it went to more than one, and
+        // that list is about the latest send (v212 review).
+        const sends = window.SendSheet && window.SendSheet.currentSends ? window.SendSheet.currentSends(current) : [];
+        if (sends.length > 1 && window.SendSheet) {
+          current.emailSends = await window.SendSheet.checkSends(sends, (id) => window.EmailService.checkEmailStatus(id));
+          const mine = current.emailSends.find((s) => s.id === current.emailProviderId);
+          if (mine && mine.status) current.emailStatus = mine.status;
+          current = await save();
+          renderEmailStatus();
+          return;
+        }
         const result = await window.EmailService.checkEmailStatus(current.emailProviderId);
         current.emailStatus = result.status || current.emailStatus;
         current = await save();
@@ -952,23 +969,62 @@
     }
   });
 
+  // Who it goes to (v212, send-sheet.js): the invoice's client email, the
+  // addresses kept on its job (job.extraEmails), and the office copy. Its
+  // client's other jobs' addresses are offered, never filled in. Resolves
+  // null for Cancel, Back or Esc. A page with no send sheet (a stale cached
+  // copy) asks the one question it always asked.
+  async function askWhoToSendInvoice(to, totals) {
+    const summary = `${current.number || 'Invoice'} · ${I.formatMoney(totals.totalCents)}`;
+    const job = current.jobId ? await DB.getJob(current.jobId).catch(() => null) : null;
+    if (window.SendSheet) {
+      const jobs = job ? await DB.getJobs().catch(() => []) : [];
+      const extras = job && Array.isArray(job.extraEmails) ? job.extraEmails : [];
+      const who = await window.SendSheet.open({
+        kind: 'invoice',
+        title: 'Send the invoice',
+        summary,
+        to,
+        extras,
+        remembered: job ? window.SendSheet.rememberedFor(job, jobs, [to, job.clientEmail, ...extras]) : [],
+      });
+      return who ? { ...who, job } : null;
+    }
+    const yes = await askConfirm(`Email ${current.number} for ${I.formatMoney(totals.totalCents)} to ${to}?`,
+      { title: 'Send this invoice?', okLabel: 'Send' });
+    return yes ? { to, extras: [], officeCopy: false, officeAddress: '', job } : null;
+  }
+
+  let invoiceSending = false;
   emailBtn.addEventListener('click', async () => {
+    if (invoiceSending) return;
     // v198: the demo shows the email the client would get, and sends nothing.
+    // v212: after the same send sheet, listing everyone it would have gone to.
     if (window.IS_DEMO && window.DemoSend) {
-      try { await window.DemoSend.invoiceEmail({ invoice: current, gstRegistered: current.gstRegistered }); } catch (e) { toast('The sample email could not be shown.'); }
+      try {
+        let who = null;
+        if (window.SendSheet) {
+          who = await askWhoToSendInvoice((current.clientEmail || '').trim(), I.computeTotals(current));
+          if (!who) return;
+          if (who.job) await window.SendSheet.rememberOnJob(who.job, who).catch(() => null);
+        }
+        await window.DemoSend.invoiceEmail({ invoice: current, gstRegistered: current.gstRegistered, who });
+      } catch (e) { toast('The sample email could not be shown.'); }
       return;
     }
     if (!window.EmailService) { toast('Email sending is not set up.'); return; }
-    const to = (current.clientEmail || '').trim();
-    if (!to) { toast('Add the client email address first.'); return; }
+    const toOnInvoice = (current.clientEmail || '').trim();
+    if (!toOnInvoice) { toast('Add the client email address first.'); return; }
     const problems = invoiceProblems(current, true);
     if (problems.length) { toast(problems[0]); return; }
     if (!await ensureNumberNow()) return;
     const totals = I.computeTotals(current);
-    if (!await askConfirm(`Email ${current.number} for ${I.formatMoney(totals.totalCents)} to ${to}?`,
-      { title: 'Send this invoice?', okLabel: 'Send' })) return;
+    const who = await askWhoToSendInvoice(toOnInvoice, totals);
+    if (!who || !who.to) return;
+    const to = who.to;
 
     await save();
+    invoiceSending = true;
     emailBtn.disabled = true;
     const originalLabel = emailBtn.textContent;
     emailBtn.textContent = 'Sending…';
@@ -987,28 +1043,41 @@
         taxInvoice: totals.gstRegistered,
         pdfBlob,
         extras,
+        // v212: the others, and the office copy (to the address the server
+        // reads from the business record, never one sent from here).
+        extraEmails: who.extras || [],
+        officeCopy: who.officeCopy === true,
       });
+      // What happened to each address (v212); an older server sent to the
+      // client only, and that is said plainly.
+      const out = window.SendSheet
+        ? window.SendSheet.outcome(sendResult, who)
+        : { clientId: (sendResult && sendResult.id) || '', sends: [], failed: [] };
       // Same reasoning as report.js's emailReport: the id Resend hands back
       // is the only way to ever ask "did this arrive" later, via
-      // check-email-status.
-      if (sendResult && sendResult.id) {
-        current.emailProviderId = sendResult.id;
+      // check-email-status. emailProviderId stays the client's.
+      if (out.clientId) {
+        current.emailProviderId = out.clientId;
         current.emailedAt = Date.now();
         current.emailStatus = 'sent';
+        current.emailSends = out.sends.map((s) => ({ ...s, status: 'sent' }));
         // Emailed is sent: it is owed from now on (v157). It stayed a draft,
         // so it never showed as outstanding or on the client's page.
         current.status = 'sent';
         current = await save();
         renderEmailStatus();
       }
-      toast('Invoice emailed to ' + to);
+      if (window.SendSheet && who.job) await window.SendSheet.rememberOnJob(who.job, who).catch(() => null);
       // The sent invoice also goes in the client's SharePoint folder
       // (sharepoint.js; silent until SharePoint is set up).
       if (window.SharePoint) window.SharePoint.copyInvoiceQuietly(current, pdfBlob);
+      if (window.SendSheet) await window.SendSheet.tell('invoice', out);
+      else toast('Invoice emailed to ' + to);
     } catch (err) {
       if (window.ErrorLog) window.ErrorLog.note(err, 'invoice: email the invoice');
       toast('Could not email the invoice: ' + (err.message || err));
     } finally {
+      invoiceSending = false;
       emailBtn.disabled = false;
       emailBtn.textContent = originalLabel;
     }

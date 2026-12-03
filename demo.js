@@ -287,15 +287,42 @@
       clientPhone: '0407 119 425', clientEmail: 'p.harrington@example.com',
       unbooked: true, status: 'completed', report: 'termiteClean', dueOffset: 11, dayOffset: -354, hour: 10, mins: 90, invoice: 'paid',
     },
+    // v212: the certificate for Helen Moffat's reticulation system, with its
+    // fill point table. Her refill record below started from these rows.
+    {
+      key: 'moffatInstall', name: 'Helen Moffat', address: '17 Thunderbolt Drive, Raby NSW 2566',
+      lat: -34.0198, lng: 150.8183, jobType: 'termite', service: 'termite-installation',
+      clientPhone: '0419 664 207', clientEmail: 'h.moffat@example.com',
+      unbooked: true, status: 'completed', report: 'reticCertificate', dayOffset: -2076, hour: 8, mins: 240, invoice: 'paid',
+      lines: [{ description: 'Reticulation system installation', quantity: 1, unitAmountCents: 286000 }],
+    },
     // v210: a reticulation system refilled about 32 months ago, on a
     // three-yearly plan. Its service reminds the client at 32 months, so the
     // demo has a service reminder that is due now.
+    // v212: its refill record, with the fill points carried from the
+    // certificate above and what went into each one that visit.
     {
       key: 'moffat', name: 'Helen Moffat', address: '17 Thunderbolt Drive, Raby NSW 2566',
       lat: -34.0198, lng: 150.8183, jobType: 'termite', service: 'retic-refill', plan: 36,
       clientPhone: '0419 664 207', clientEmail: 'h.moffat@example.com',
-      unbooked: true, status: 'completed', dueOffset: 116, dayOffset: -980, hour: 9, mins: 90, invoice: 'paid',
+      unbooked: true, status: 'completed', report: 'reticRefill', dueOffset: 116, dayOffset: -980, hour: 9, mins: 90, invoice: 'paid',
       lines: [{ description: 'Reticulation system refill', quantity: 1, unitAmountCents: 42000 }],
+    },
+    // v212: a bait system put in last month. Signing its certificate started
+    // the station register from the counts on it, and the first monitoring
+    // visit (next week) lists those stations.
+    {
+      key: 'bellamy', name: 'Grace Bellamy', address: '26 Lantana Avenue, Mount Annan NSW 2567',
+      lat: -34.0526, lng: 150.7618, jobType: 'termite', service: 'termite-installation',
+      clientPhone: '0427 318 554', clientEmail: 'g.bellamy@example.com',
+      status: 'completed', report: 'baitCertificate', dayOffset: -26, hour: 8, mins: 240, invoice: 'paid',
+      lines: [{ description: 'Termite baiting system installation (13 stations)', quantity: 1, unitAmountCents: 268000 }],
+    },
+    {
+      key: 'bellamyVisit', name: 'Grace Bellamy', address: '26 Lantana Avenue, Mount Annan NSW 2567',
+      lat: -34.0526, lng: 150.7618, jobType: 'termite', service: 'monitoring-inspection',
+      clientPhone: '0427 318 554', clientEmail: 'g.bellamy@example.com',
+      dayOffset: 5, hour: 10, mins: 60,
     },
     // The week ahead, so the scheduler and calendar aren't empty.
     {
@@ -645,7 +672,129 @@
       Object.assign(s.acknowledgement, { clientAckName: 'Site Supervisor' });
       return s;
     },
+
+    // v212: a certificate for a reticulation system, with its fill point
+    // table (where each point is, its pipe length, the litres it needs).
+    reticCertificate(spec, media) {
+      const s = baseSections(window.TERMITE_CERTIFICATE_SCHEMA);
+      const day = localDate(spec.dayOffset || 0);
+      const shot = () => [{ id: DB.uid(), blob: media.accessPhotos[0].blob }];
+      Object.assign(s.clientDetails, {
+        clientName: spec.name, clientPhone: spec.clientPhone, clientEmail: spec.clientEmail,
+        propertyAddress: spec.address, inspectionDate: day,
+      });
+      Object.assign(s.installation, {
+        standardApplied: 'AS 3660.2-2017 — existing structure',
+        systemType: ['Reticulation system'],
+        installationDate: day,
+        areasTreated: ['External perimeter'],
+        singleOrIntegrated: 'Single system',
+        productsUsed: [{ id: 'rc1', productName: 'Bifenthrin 100 SC (sample)', activeConstituent: 'Bifenthrin 100 g/L', areaApplied: ['External'], concentrateUsed: '1.45 L', totalMixApplied: '290 L', dilutionRate: '5 mL / L', batchNumber: 'BF-2021-0310' }],
+        labelServiceLife: 'Up to 3 years',
+        areaTreatedM2: 'About 17 m²: a 300 mm trench along the slab edge',
+        linearMetresTreated: '58 m external perimeter, along the slab edge',
+        reticMaxPressure: '200 kPa',
+        reticFillPointTable: [
+          { id: 'demo-fp-1', point: '1', location: 'Front left corner, by the meter box', pipeLength: '14', litres: '70' },
+          { id: 'demo-fp-2', point: '2', location: 'Right side, by the side gate', pipeLength: '16', litres: '80' },
+          { id: 'demo-fp-3', point: '3', location: 'Rear right corner, under the garden tap', pipeLength: '13', litres: '65' },
+          { id: 'demo-fp-4', point: '4', location: 'Rear left corner, by the clothes line', pipeLength: '15', litres: '75' },
+        ],
+        drainRiskChecked: 'Yes',
+        installationPhotos: media.propertyPhotos,
+        partialInstallation: 'No',
+        installationLimitations: 'None',
+      });
+      s.systemDiagram.systemSketch = media.mudMap;
+      Object.assign(s.construction, {
+        floorConstruction: ['Concrete slab'], slabType: 'Raft', slabConformance: 'Yes',
+        slabInclusions: 'None known', slabWorks: 'No penetrations or joints treated. Pipe laid along the whole slab edge.',
+      });
+      Object.assign(s.durableNotice, {
+        noticeInstalled: 'Yes', noticeLocation: 'Meter box', noticePhoto: shot(),
+        reapplicationExpected: 'Yes',
+        reapplicationProduct: 'Bifenthrin 100 SC (sample), or another product registered for reticulation systems',
+        reapplicationVolumes: 'Pumped in through the four fill points: the litres each one needs are in the fill point table. No more than 200 kPa.',
+      });
+      Object.assign(s.warranty, {
+        warrantyPeriod: '3 years', warrantyStart: day, reinspectionInterval: '12 months',
+        nextInspectionDue: localDate((spec.dayOffset || 0) + 365),
+        maintenanceAdvice: 'Keep soil, mulch and paving off the strip along the slab edge. Do not dig along the walls. Tell us before any building or garden works near the house. Book the refill when it is due.',
+      });
+      Object.assign(s.inspector, inspectorBlock(media.techSignature), { signatureDate: day });
+      Object.assign(s.acknowledgement, { clientAckName: spec.name, clientSignature: media.clientSignature, clientAckDate: day });
+      return s;
+    },
+
+    // v212: the refill record for that system. Where each fill point is and
+    // the litres it needs came from the certificate (descriptions only);
+    // what went in, the pressure and whether it took product are this
+    // visit's, and the two totals are worked out from the rows.
+    reticRefill(spec, media, ctx) {
+      const SR = window.SystemRecords;
+      const s = baseSections(window.TERMITE_MONITORING_SCHEMA);
+      const day = localDate(spec.dayOffset || 0);
+      const cert = ctx.seeded.moffatInstall;
+      const installed = cert ? localDate(cert.spec.dayOffset) : '';
+      Object.assign(s.clientDetails, {
+        clientName: spec.name, clientPhone: spec.clientPhone, clientEmail: spec.clientEmail,
+        propertyAddress: spec.address, inspectionDate: day,
+      });
+      Object.assign(s.systemServiced, {
+        systemType: 'Reticulation system', installedDate: installed, serviceNumber: '1st refill', lastServiceDate: installed,
+      });
+      const added = ['68', '80', '62', '75'];
+      const pressure = ['150', '160', '150', '170'];
+      const rows = SR ? SR.carryRows(cert ? cert.sections.installation.reticFillPointTable : []) : [];
+      rows.forEach((r, i) => Object.assign(r, { litresAdded: added[i] || '', pressure: pressure[i] || '', took: 'Yes' }));
+      Object.assign(s.reticRefill, {
+        refillPhotos: media.propertyPhotos.slice(0, 1),
+        refillFillPoints: rows,
+        refillProducts: [{ id: 'rr1', productName: 'Bifenthrin 100 SC (sample)', activeConstituent: 'Bifenthrin 100 g/L', areaApplied: ['External'], concentrateUsed: '1.43 L', totalMixApplied: '285 L', dilutionRate: '5 mL / L', batchNumber: 'BF-2024-0127' }],
+        refillCondition: 'Every fill point took product',
+        refillWarrantyStatus: 'Current — maintained by this service',
+        refillInterval: '36 months',
+        nextRefillDue: localDate((spec.dayOffset || 0) + 1096),
+      });
+      if (SR) SR.applyWorkedOut(s.reticRefill);
+      if (cert) s.fillPointsFrom = { jobId: cert.jobId, kind: 'certificate', date: installed, at: atLocal(spec.dayOffset || 0, spec.hour || 8) };
+      Object.assign(s.inspector, inspectorBlock(media.techSignature), { signatureDate: day });
+      Object.assign(s.acknowledgement, { clientAckName: spec.name, clientSignature: media.clientSignature, clientAckDate: day });
+      return s;
+    },
+
+    // v212: a bait install certificate with its station counts. Signing it
+    // started the property's register (report.js startStationRegister, done
+    // here the same way): stations 1 to 13 with their kinds, no results.
+    baitCertificate(spec, media, ctx) {
+      const SR = window.SystemRecords;
+      const s = REPORTS.reticCertificate(spec, media);
+      const day = localDate(spec.dayOffset || 0);
+      const counts = { soft: 10, hard: 2, above: 1 };
+      s.installation = {
+        ...s.installation,
+        systemType: ['Termite baiting system'],
+        productsUsed: [{ id: 'bc1', productName: 'Termite bait matrix (sample)', activeConstituent: 'Chlorfluazuron 1 g/kg', areaApplied: ['External'], totalMixApplied: 'Placed in the above-ground station only', batchNumber: 'TB-2026-0912' }],
+        baitStationCounts: counts,
+        installationLimitations: 'Stations sit about 3 m apart around the house. Two go through the paving at the back patio.',
+      };
+      for (const id of ['labelServiceLife', 'areaTreatedM2', 'linearMetresTreated', 'reticMaxPressure', 'reticFillPointTable', 'drainRiskChecked']) delete s.installation[id];
+      Object.assign(s.construction, { slabWorks: '' });
+      s.durableNotice = { noticeInstalled: 'Yes', noticeLocation: 'Meter box', noticePhoto: s.durableNotice.noticePhoto };
+      Object.assign(s.warranty, {
+        warrantyPeriod: '12 months', reinspectionInterval: '3 months', nextInspectionDue: localDate((spec.dayOffset || 0) + 31),
+        maintenanceAdvice: 'Do not move, cover or open the stations. Keep mulch and stored things clear of them. Tell us if one is damaged or goes missing.',
+      });
+      if (SR) {
+        const started = ctx.finalizedAt || atLocal(spec.dayOffset || 0, (spec.hour || 8) + 2);
+        s.stationRegister = { stationRecords: SR.registerRows(counts, () => DB.uid()), startedAt: started, counts: { ...counts } };
+      }
+      Object.assign(s.inspector, { signatureDate: day });
+      return s;
+    },
   };
+  // v212: which document each sample report is (the others are the job's own).
+  const REPORT_DOCUMENT = { reticCertificate: 'termite_certificate', baitCertificate: 'termite_certificate', reticRefill: 'termite_monitoring' };
 
   // ---------- gallery captures ----------
   const CAPTURE_PLAN = {
@@ -759,14 +908,20 @@
     const start = atLocal(spec.dayOffset || 0, spec.hour || 8);
     const v = window.REPORT_SCHEMA_VERSION || null;
     const base = { userId: null, userEmail: tech, schemaVersion: v, afterFinalize: false };
-    const log = [
-      { ...base, at: start, event: 'created' },
-      { ...base, at: start + 22 * 60000, event: 'field-changed', sectionId: 'clientDetails',
+    const log = [{ ...base, at: start, event: 'created' }];
+    // v212: the certificates and the refill record have no weather question.
+    if (spec.report === 'reticRefill') {
+      log.push({ ...base, at: start, event: 'carried-forward', sectionId: 'reticRefill', to: 'Fill points (4)', basis: localDate(-2076), kind: 'certificate' });
+    } else if (!REPORT_DOCUMENT[spec.report]) {
+      log.push({ ...base, at: start + 22 * 60000, event: 'field-changed', sectionId: 'clientDetails',
         sectionTitle: 'Client Details', fieldId: 'weather', label: 'Weather Conditions at time of inspection',
-        from: '(blank)', to: 'Partly cloudy, 19°C, wind 11 km/h NE', reason: '' },
-    ];
+        from: '(blank)', to: 'Partly cloudy, 19°C, wind 11 km/h NE', reason: '' });
+    }
     if (!finalizedAt) return log;
 
+    if (spec.report === 'baitCertificate') {
+      log.push({ ...base, at: finalizedAt, event: 'register-started', sectionId: 'installation', to: 'Stations 1 to 13' });
+    }
     log.push({ ...base, at: finalizedAt, event: 'finalized' });
 
     if (spec.key === 'okafor') {
@@ -792,11 +947,18 @@
   async function buildMedia(spec) {
     const isTermite = spec.jobType === 'termite';
     const outline = isTermite ? (spec.key === 'okafor' ? HOUSE_RECT : HOUSE_L) : SHED_UNIT;
-    const labels = isTermite
+    // v212: the certificates' diagrams mark what was installed, not a finding.
+    const SYSTEM_LABELS = {
+      reticCertificate: [[0.16, 0.18, 'Fill point 1', 'note'], [0.80, 0.30, 'Fill point 2', 'note'],
+        [0.80, 0.50, 'Fill point 3', 'note'], [0.16, 0.84, 'Fill point 4', 'note']],
+      baitCertificate: [[0.16, 0.18, 'Station 1', 'note'], [0.50, 0.18, 'Station 4', 'note'],
+        [0.80, 0.40, 'Station 7', 'note'], [0.40, 0.60, 'Station 13 (above-ground)', 'note']],
+    };
+    const labels = SYSTEM_LABELS[spec.report] || (isTermite
       ? [[0.30, 0.34, 'Living', 'note'], [0.60, 0.32, 'Kitchen', 'note'],
          [0.28, 0.68, 'Subfloor access', 'note'], [0.70, 0.46, 'Active workings', 'alert']]
       : [[0.28, 0.30, 'Staff kitchen', 'note'], [0.62, 0.30, 'Storage', 'note'],
-         [0.30, 0.54, 'Amenities', 'note'], [0.66, 0.52, 'Bait station 3', 'alert']];
+         [0.30, 0.54, 'Amenities', 'note'], [0.66, 0.52, 'Bait station 3', 'alert']]);
 
     const [p1, p2, a1] = await Promise.all([
       samplePhotoBlob('Front Elevation', spec.address.split(',')[0], 205),
@@ -820,6 +982,9 @@
     if (existing.length) return;
 
     const numbers = invoiceNumbers(SEED_JOBS);
+    // v212: the reports made so far, by key (the refill record starts from
+    // the certificate's fill points).
+    const seeded = {};
     for (const spec of SEED_JOBS) {
       // v210: each sample job is booked as one of the starting services, so
       // the lists, the diary's colours and the reminders have them to show.
@@ -871,19 +1036,22 @@
 
       if (spec.report) {
         const media = await buildMedia(spec);
-        const sections = REPORTS[spec.report](spec, media);
+        // Two hours after the start, or half an hour after a long visit
+        // ends (v208: a three-hour job was signed before it finished).
+        const finalizedAt = spec.status === 'completed'
+          ? Math.max(atLocal(spec.dayOffset || 0, (spec.hour || 8) + 2), visitEndsAt(spec) + 30 * 60000)
+          : undefined;
+        const sections = REPORTS[spec.report](spec, media, { seeded, finalizedAt });
         const report = {
           jobId: job.id,
           sections,
           schemaVersion: window.REPORT_SCHEMA_VERSION || null,
         };
-        if (spec.status === 'completed') {
-          // Two hours after the start, or half an hour after a long visit
-          // ends (v208: a three-hour job was signed before it finished).
-          report.finalizedAt = Math.max(atLocal(spec.dayOffset || 0, (spec.hour || 8) + 2), visitEndsAt(spec) + 30 * 60000);
-        }
+        if (REPORT_DOCUMENT[spec.report]) report.documentType = REPORT_DOCUMENT[spec.report];
+        if (finalizedAt) report.finalizedAt = finalizedAt;
         report.auditLog = seedAuditLog(spec, report.finalizedAt);
         await DB.saveReport(report);
+        seeded[spec.key] = { spec, jobId: job.id, sections };
       }
 
       if (spec.status && !spec.unbooked) {

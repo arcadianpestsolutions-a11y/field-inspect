@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v211';
+const CACHE_NAME = 'field-inspect-v212';
 const APP_SHELL = [
   './',
   './index.html',
@@ -31,6 +31,7 @@ const APP_SHELL = [
   './finish-step.js',
   './pest-products.js',
   './termite-management-schemas.js',
+  './system-records.js',
   './swms-schema.js',
   './invoicing.js',
   './availability.js',
@@ -95,6 +96,10 @@ const APP_SHELL = [
   './ai.js',
   './email.js',
   './demo-send.js',
+  './send-sheet.js',
+  // The send sheet's address rules (v212), shared with send-report-email.
+  // Loaded by send-sheet.js with import(), so cached here for no signal.
+  './supabase/functions/_shared/send-recipients.js',
   './comms.js',
   './booking-notice.js',
   './tester.js',

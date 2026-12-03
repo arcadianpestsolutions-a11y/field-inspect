@@ -360,8 +360,13 @@
   // mandatory reason for amending a finalized one.
   const { toast, askConfirm, askPrompt, escapeHtml } = window.Common;
 
+  // v212: with its questions fitted to the open report (resolveSection in
+  // report-schema.js): a certificate's questions follow the system ticked,
+  // and a signed report keeps the questions it was signed under.
   function findSection(sectionId) {
-    return currentSchema().find((s) => s.id === sectionId);
+    const section = currentSchema().find((s) => s.id === sectionId);
+    const U = window.ReportSchemaUtils;
+    return section && U && U.resolveSection ? U.resolveSection(section, currentReport) : section;
   }
 
   // ---------- Audit trail ----------
@@ -388,6 +393,9 @@
   // what kind, without turning the report row into a media archive.
   function summariseValue(value) {
     if (value === undefined || value === null || value === '') return '(blank)';
+    // v212: fill point rows and bait station counts (system-records.js).
+    const sr = window.SystemRecords && window.SystemRecords.summarise(value);
+    if (sr) return sr;
     if (Array.isArray(value)) {
       if (!value.length) return '(none)';
       if (value.every((v) => typeof v === 'string')) {
@@ -950,6 +958,8 @@
     // from the interval and the visit date rather than typed. Editable.
     fillWorkedOutNextDue(report);
     await carryForwardStations(job, report);
+    // v212: a refill record's fill points, from the certificate (descriptions only).
+    await carryForwardFillPoints(job, report);
     appendAudit(report, { event: 'created' });
     if (systemFilled) appendAudit(report, systemFilled);
     applyServicePpe(job, report);
@@ -1438,6 +1448,16 @@
         previous = await previousMonitoringFor(job);
         foundByAddress = !!previous;
       }
+      // v212: no monitoring visit here with termite stations yet. The first
+      // one starts from the register a signed bait certificate started
+      // (system-records.js). v212 review: also when the visit before was a
+      // signed record with no stations (a retic refill, a chemical zone
+      // check), whether found by address or booked from it: that visit had
+      // no register to give, and the certificate's was never looked at.
+      if (report.documentType === 'termite_monitoring' && !termiteStationsOf(previous).length) {
+        if (await carryRegisterFromCertificate(job, report)) return;
+        if (!previous) return;
+      }
       if (!previous || !previous.sections) return;
       // v207 review (group C): which visit the register came from, when it
       // was found by address rather than by the job's link. The Assets
@@ -1470,6 +1490,8 @@
             // Where it is only changes when somebody moves it, so unlike a
             // finding it comes forward.
             location: s.location || '',
+            // v212: so does its kind (in-ground soft, hard, above-ground).
+            ...(s.stationType ? { stationType: s.stationType } : {}),
             status: '',
             action: '',
             note: '',
@@ -1490,6 +1512,258 @@
       // A register that fails to copy is an inconvenience, not a reason to
       // refuse to open the report — the technician adds the stations by hand.
       console.warn('[report] could not carry stations forward:', e.message || e);
+    }
+  }
+
+  // ---------- v212: what a certificate hands on (system-records.js) ----------
+  // Signed certificates of installation for this property, newest first: the
+  // one this job was booked from, then any at the same address (the same
+  // client where both jobs name one).
+  async function signedCertificatesFor(job) {
+    if (!job || job.jobType !== 'termite') return [];
+    const isCert = (r) => !!r && !!r.finalizedAt && !!r.sections && r.documentType === 'termite_certificate';
+    const out = [];
+    const seen = new Set();
+    if (job.recurringFromId) {
+      const linked = await DB.getReport(job.recurringFromId).catch(() => null);
+      if (isCert(linked)) { out.push(linked); seen.add(linked.jobId); }
+    }
+    if (job.address) {
+      const byAddress = [];
+      for (const other of await DB.getJobs().catch(() => [])) {
+        if (other.id === job.id || seen.has(other.id) || other.jobType !== 'termite' || !sameAddress(other.address, job.address)) continue;
+        if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
+        const r = await DB.getReport(other.id).catch(() => null);
+        if (isCert(r)) byAddress.push(r);
+      }
+      byAddress.sort((a, b) => b.finalizedAt - a.finalizedAt);
+      out.push(...byAddress);
+    }
+    return out;
+  }
+
+  // A description of the system the visit is to, from the certificate: only
+  // into a blank answer, only when the certificate names one system the
+  // service record offers, and recorded in the audit log.
+  function applySystemFromCertificate(report, cert) {
+    const sys = report.sections.systemServiced || {};
+    const ticked = ((cert.sections.installation || {}).systemType) || [];
+    const ONE = { 'Reticulation system': 'Reticulation system', 'Termite baiting system': 'Termite baiting system', 'Chemical soil treated zone': 'Chemical soil treated zone' };
+    const next = { ...sys };
+    const when = String((cert.sections.installation || {}).installationDate || '');
+    let changed = false;
+    if (!sys.systemType && Array.isArray(ticked) && ticked.length === 1 && ONE[ticked[0]]) {
+      next.systemType = ONE[ticked[0]];
+      changed = true;
+      appendAudit(report, {
+        event: 'auto-filled', sectionId: 'systemServiced', sectionTitle: 'The System Being Monitored',
+        fieldId: 'systemType', label: 'System installed', from: '(blank)', to: next.systemType,
+        basis: `Certificate of installation${when ? ` of ${carriedDate(when) || when}` : ''}`, confident: true,
+      });
+    }
+    if (!sys.installedDate && /^\d{4}-\d{2}-\d{2}$/.test(when)) {
+      next.installedDate = when;
+      changed = true;
+      // Recorded like the system above (v212 review: it was filled silently).
+      appendAudit(report, {
+        event: 'auto-filled', sectionId: 'systemServiced', sectionTitle: 'The System Being Monitored',
+        fieldId: 'installedDate', label: 'Date system installed', from: '(blank)', to: when,
+        basis: 'Certificate of installation', confident: true,
+      });
+    }
+    if (changed) report.sections.systemServiced = next;
+  }
+
+  // A report's termite stations (a monitoring visit's register), or [].
+  function termiteStationsOf(r) {
+    const rows = r && r.sections && r.sections.stations ? r.sections.stations.stationRecords : null;
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  // The first monitoring visit after a bait install: the register the signed
+  // certificate started (numbers, kinds, identities; never a result).
+  // Returns true when it carried one.
+  async function carryRegisterFromCertificate(job, report) {
+    const certs = await signedCertificatesFor(job);
+    const cert = certs.find((r) => r.sections.stationRegister && Array.isArray(r.sections.stationRegister.stationRecords)
+      && r.sections.stationRegister.stationRecords.length);
+    if (!cert) return false;
+    const rows = cert.sections.stationRegister.stationRecords;
+    report.sections.stations = {
+      ...(report.sections.stations || {}),
+      stationRecords: rows.map((s) => ({
+        id: DB.uid(),
+        assetId: s.assetId || DB.uid(),
+        stationNumber: s.stationNumber || '',
+        location: s.location || '',
+        ...(s.stationType ? { stationType: s.stationType } : {}),
+        status: '',
+        action: '',
+        note: '',
+      })),
+    };
+    // The Assets screen follows this to the certificate's job, so the
+    // stations keep the one history they started with.
+    if (cert.jobId) report.sections.stationsFrom = { jobId: cert.jobId, at: Date.now() };
+    applySystemFromCertificate(report, cert);
+    appendAudit(report, { event: 'carried-forward', sectionId: 'stations', to: `Station register (${rows.length})`, basis: String((cert.sections.installation || {}).installationDate || '') });
+    return true;
+  }
+
+  // B4: the refill record's fill points, from the latest certificate for the
+  // property, or failing that the last signed refill record. Descriptions
+  // only (system-records.js carryRows): this visit's litres, pressure and
+  // whether each point took product start blank.
+  async function carryForwardFillPoints(job, report) {
+    try {
+      if (!job || report.documentType !== 'termite_monitoring') return;
+      const already = (report.sections.reticRefill || {}).refillFillPoints;
+      if (Array.isArray(already) && already.length) return;
+      const SR = window.SystemRecords;
+      if (!SR) return;
+      let source = (await signedCertificatesFor(job)).find((r) => SR.sourceRowsOf(r).length) || null;
+      let kind = 'certificate';
+      if (!source) {
+        kind = 'refill';
+        const jobs = await DB.getJobs().catch(() => []);
+        for (const other of jobs) {
+          if (other.id === job.id || other.jobType !== 'termite' || !sameAddress(other.address, job.address)) continue;
+          if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
+          const r = await DB.getReport(other.id).catch(() => null);
+          if (!r || !r.finalizedAt || !isMonitoringReport(r) || !SR.sourceRowsOf(r).length) continue;
+          if (!source || r.finalizedAt > source.finalizedAt) source = r;
+        }
+      }
+      if (!source) return;
+      const rows = SR.carryRows(SR.sourceRowsOf(source));
+      if (!rows.length) return;
+      report.sections.reticRefill = { ...(report.sections.reticRefill || {}), refillFillPoints: rows };
+      const date = kind === 'certificate'
+        ? String((source.sections.installation || {}).installationDate || (source.sections.clientDetails || {}).inspectionDate || '')
+        : String((source.sections.clientDetails || {}).inspectionDate || '');
+      // Kept under sections because sections sync; no schema has a section
+      // called this, so nothing prints it. The rows' note on screen reads it.
+      report.sections.fillPointsFrom = { jobId: source.jobId, kind, date, at: Date.now() };
+      if (kind === 'certificate') applySystemFromCertificate(report, source);
+      appendAudit(report, { event: 'carried-forward', sectionId: 'reticRefill', to: `Fill points (${rows.length})`, basis: date, kind });
+    } catch (e) {
+      // Rows that fail to copy are typed in by hand, as before v212.
+      console.warn('[report] could not carry the fill points forward:', e.message || e);
+    }
+  }
+
+  // "Where each fill point is ... came from the certificate of 3 Mar 2024."
+  function systemRecordsMissing() {
+    const p = document.createElement('p');
+    p.className = 'field-help';
+    p.textContent = 'This part needs the latest version of Scope. Close the app and open it again.';
+    return p;
+  }
+
+  function fillPointsCarriedNote() {
+    const from = currentReport && currentReport.sections ? currentReport.sections.fillPointsFrom : null;
+    if (!from) return '';
+    const when = carriedDate(from.date);
+    const what = from.kind === 'certificate' ? 'the certificate of installation' : 'the last refill record';
+    return `Where each fill point is and the litres it needs came from ${what}${when ? ` of ${when}` : ''}. This visit's figures start blank.`;
+  }
+
+  // B2: does this property already have termite stations on a register?
+  // Any other termite report at the address (the same client where both name
+  // one) with stations: a monitoring visit's, or another certificate's.
+  async function propertyHasStations(job) {
+    if (!job || !job.address) return 0;
+    let most = 0;
+    for (const other of await DB.getJobs().catch(() => [])) {
+      if (other.id === job.id || other.jobType !== 'termite' || !sameAddress(other.address, job.address)) continue;
+      if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
+      const r = await DB.getReport(other.id).catch(() => null);
+      if (!r || !r.sections) continue;
+      for (const id of ['stations', 'stationRegister']) {
+        const rows = (r.sections[id] || {}).stationRecords;
+        if (Array.isArray(rows) && rows.length > most) most = rows.length;
+      }
+    }
+    return most;
+  }
+
+  // B2: signing a bait install certificate starts the station register from
+  // its counts: stations 1..N with their kinds, every result blank. Only when
+  // the property has none; a register already there is left as it is, and
+  // that is said once. Returns the words to say, or ''.
+  async function startStationRegister(job, report) {
+    try {
+      if (!report || report.documentType !== 'termite_certificate' || !window.SystemRecords) return '';
+      const SR = window.SystemRecords;
+      const inst = report.sections.installation || {};
+      const ticked = Array.isArray(inst.systemType) ? inst.systemType : [];
+      if (!ticked.includes('Termite baiting system')) return '';
+      const existing = report.sections.stationRegister;
+      if (existing && (existing.startedAt || existing.leftAt)) return '';
+      const total = SR.countTotal(inst.baitStationCounts);
+      if (!total) return '';
+      const already = await propertyHasStations(job);
+      if (already) {
+        report.sections.stationRegister = { leftAt: Date.now(), existing: already };
+        appendAudit(report, { event: 'register-left', sectionId: 'installation', to: `${already} station${already === 1 ? '' : 's'} already on the register` });
+        return `This property already has ${already} station${already === 1 ? '' : 's'} on its register, so the register was left as it is.`;
+      }
+      const rows = SR.registerRows(inst.baitStationCounts, () => DB.uid());
+      report.sections.stationRegister = { stationRecords: rows, startedAt: Date.now(), counts: { ...inst.baitStationCounts } };
+      appendAudit(report, { event: 'register-started', sectionId: 'installation', to: `Stations 1 to ${rows.length}` });
+      return `The station register has started: stations 1 to ${rows.length}. The first monitoring visit lists them.`;
+    } catch (e) {
+      console.warn('[report] could not start the station register:', e.message || e);
+      return '';
+    }
+  }
+
+  // v212 review: has a monitoring visit used this certificate's register? Any
+  // other termite report at the property (signed or not) that took its
+  // stations from it, or holds one of its stations.
+  async function registerInUse(job, cert) {
+    const reg = cert && cert.sections ? cert.sections.stationRegister : null;
+    const ids = new Set((reg && Array.isArray(reg.stationRecords) ? reg.stationRecords : []).map((s) => s && s.assetId).filter(Boolean));
+    if (!job || !job.address) return false;
+    for (const other of await DB.getJobs().catch(() => [])) {
+      if (other.id === job.id || other.jobType !== 'termite' || !sameAddress(other.address, job.address)) continue;
+      if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
+      const r = await DB.getReport(other.id).catch(() => null);
+      if (!r || !r.sections) continue;
+      if (r.sections.stationsFrom && r.sections.stationsFrom.jobId === cert.jobId) return true;
+      if (termiteStationsOf(r).some((s) => s && ids.has(s.assetId))) return true;
+    }
+    return false;
+  }
+
+  // v212 review (button mash): counts corrected on a signed bait certificate
+  // left its register as it was signed: the certificate printed 4 stations,
+  // the register held 5, and the first visit would list a station that is not
+  // there. While no visit has used the register it follows the new counts
+  // (numbers and kinds; a station still there keeps its identity, never a
+  // result). Once a visit has used it, it is left alone and the note on the
+  // counts says what to do on the next visit. Returns the words to say, or ''.
+  async function followRegisterCounts(job, report, reason) {
+    try {
+      const SR = window.SystemRecords;
+      const reg = report && report.sections ? report.sections.stationRegister : null;
+      if (!SR || !SR.rebuildRegisterRows || !reg || !reg.startedAt || report.documentType !== 'termite_certificate') return '';
+      const counts = (report.sections.installation || {}).baitStationCounts;
+      const rows = Array.isArray(reg.stationRecords) ? reg.stationRecords : [];
+      const next = SR.rebuildRegisterRows(rows, counts, () => DB.uid());
+      const shape = (list) => list.map((s) => `${s.stationNumber}:${s.stationType}`).join('|');
+      if (shape(next) === shape(rows)) return '';
+      if (await registerInUse(job, report)) {
+        report.sections.stationRegister = { ...reg, inUseAt: Date.now() };
+        appendAudit(report, { event: 'register-left', sectionId: 'installation', to: `A monitoring visit has used it: still stations 1 to ${rows.length}`, reason });
+        return `A monitoring visit has already used the station register, so it still has stations 1 to ${rows.length}. Fix the stations on the next visit.`;
+      }
+      report.sections.stationRegister = { ...reg, stationRecords: next, counts: { ...(counts || {}) }, rebuiltAt: Date.now(), inUseAt: null };
+      appendAudit(report, { event: 'register-rebuilt', sectionId: 'installation', to: next.length ? `Stations 1 to ${next.length}` : 'No stations', reason });
+      return next.length ? `The station register now has stations 1 to ${next.length}.` : 'The station register now has no stations.';
+    } catch (e) {
+      console.warn('[report] could not follow the new station counts:', e.message || e);
+      return '';
     }
   }
 
@@ -2509,6 +2783,31 @@
         + (entry.note ? `<br><span class="audit-reason">Reason: ${escapeHtml(entry.note)}</span>` : '');
     }
     if (entry.event === 'reviewed') return `<strong>Reviewed by the business</strong> — ${when} by ${who}`;
+    // v212: a certificate's fill points or station register, brought to a
+    // service record (descriptions only), and the register a bait
+    // certificate started, or left alone, when it was signed.
+    if (entry.event === 'carried-forward' && (entry.sectionId === 'reticRefill' || entry.sectionId === 'stations')) {
+      const of = carriedDate(entry.basis);
+      const fromWhat = entry.kind === 'refill' ? 'the last refill record' : 'the certificate of installation';
+      const head = entry.sectionId === 'reticRefill' ? 'Fill points carried forward' : 'Station register carried forward';
+      const meta = entry.sectionId === 'reticRefill'
+        ? 'Where each fill point is and the litres it needs only. This visit\'s figures start blank.'
+        : 'Station numbers and kinds only. Every result starts blank.';
+      return `<strong>${head}</strong> from ${fromWhat}${of ? ` of ${escapeHtml(of)}` : ''}<br>`
+        + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
+        + `<span class="audit-meta">${when}. ${meta}</span>`;
+    }
+    if (entry.event === 'register-started' || entry.event === 'register-left') {
+      return `<strong>${entry.event === 'register-started' ? 'Station register started' : 'Station register left as it was'}</strong><br>`
+        + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
+        + `<span class="audit-meta">${when}, ${entry.afterFinalize ? 'when the counts were changed' : 'when the certificate was signed'}</span>`;
+    }
+    // v212 review: the counts corrected on a signed certificate.
+    if (entry.event === 'register-rebuilt') {
+      return '<strong>Station register updated to the new counts</strong><br>'
+        + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
+        + `<span class="audit-meta">${when}, before any monitoring visit had used it</span>`;
+    }
     // v171: the description of the property, brought from the last inspection.
     if (entry.event === 'carried-forward') {
       const of = carriedDate(entry.basis);
@@ -2602,8 +2901,15 @@
     if (!currentReport.emailProviderId) { emailStatusRow.classList.add('hidden'); return; }
     emailStatusRow.classList.remove('hidden');
     const when = currentReport.emailedAt ? fmtAuditTime(currentReport.emailedAt) : '';
-    const label = EMAIL_STATUS_LABELS[currentReport.emailStatus] || (currentReport.emailStatus || 'Sent');
+    // v212 review: with more than one address the headline is the client's
+    // and says so, with any problem an other address had (send-sheet.js).
+    const label = window.SendSheet && window.SendSheet.statusHeadline
+      ? window.SendSheet.statusHeadline(currentReport, EMAIL_STATUS_LABELS)
+      : (EMAIL_STATUS_LABELS[currentReport.emailStatus] || (currentReport.emailStatus || 'Sent'));
     emailStatusText.textContent = `📧 ${label}${when ? ' · ' + when : ''}`;
+    // v212: sent to more than the client, one line per address underneath
+    // (send-sheet.js), while that list is about the latest send.
+    if (window.SendSheet) window.SendSheet.drawSends(emailStatusRow, window.SendSheet.currentSends ? window.SendSheet.currentSends(currentReport) : currentReport.emailSends, EMAIL_STATUS_LABELS);
   }
 
   if (emailStatusCheckBtn) {
@@ -2616,6 +2922,18 @@
       emailStatusCheckBtn.disabled = true;
       emailStatusCheckBtn.textContent = 'Checking…';
       try {
+        // v212: every address it went to, when it went to more than one, and
+        // that list is about the latest send (v212 review: otherwise the
+        // client's own email below is checked, as before).
+        const sends = window.SendSheet && window.SendSheet.currentSends ? window.SendSheet.currentSends(currentReport) : [];
+        if (sends.length > 1 && window.SendSheet) {
+          currentReport.emailSends = await window.SendSheet.checkSends(sends, (id) => window.EmailService.checkEmailStatus(id));
+          const mine = currentReport.emailSends.find((s) => s.id === currentReport.emailProviderId);
+          if (mine && mine.status) currentReport.emailStatus = mine.status;
+          await DB.saveReport(currentReport);
+          renderEmailStatus();
+          return;
+        }
         const result = await window.EmailService.checkEmailStatus(currentReport.emailProviderId);
         currentReport.emailStatus = result.status || currentReport.emailStatus;
         await DB.saveReport(currentReport);
@@ -2641,7 +2959,12 @@
     // it is being finished against the questions on screen now, and is
     // stamped with them when it is signed (see the finalize handler). The
     // warning is for a signed document read under a later question set.
-    if (stamped == null || current == null || stamped === current || !currentReport.finalizedAt) {
+    // v212: nor when the change was to other documents only (a general pest
+    // report is not warned about the certificate's new questions).
+    const U = window.ReportSchemaUtils;
+    const ownChanged = !U || !U.questionSetChangedFor
+      || U.questionSetChangedFor(currentReport && currentReport.documentType, stamped, current, currentReport);
+    if (stamped == null || current == null || stamped === current || !currentReport.finalizedAt || !ownChanged) {
       schemaMismatchNotice.classList.add('hidden');
       return;
     }
@@ -3428,6 +3751,8 @@
     // Signed against the questions as they are today, whichever set it was
     // started under: this is the set the pre-flight check just passed.
     if (window.REPORT_SCHEMA_VERSION) currentReport.schemaVersion = window.REPORT_SCHEMA_VERSION;
+    // v212: a bait install starts the property's station register (B2).
+    const registerNote = await startStationRegister(currentJob, currentReport);
     currentReport.finalizedAt = Date.now();
     await DB.saveReport(currentReport);
     let { dueAt, intervalMonths } = computeNextDueAt(currentJob, currentReport);
@@ -3471,6 +3796,8 @@
     toast(asSub ? `Submitted to ${subHost}` : 'Report finalized');
     // v199: circle, then tick (motion.js). The toast above is the message.
     if (window.Motion) window.Motion.successTick();
+    // v212: what signing did to the station register, said this once.
+    if (registerNote) toast(`${asSub ? `Submitted to ${subHost}` : 'Report finalized'}. ${registerNote}`);
     // A business trialling Scope is asked what it thought of this report
     // (tester.js). Not awaited: nothing about the report waits on it.
     if (window.Tester && window.Tester.active()) {
@@ -3796,31 +4123,59 @@
   // confirm they're done without being forced through the send flow.
   if (reportSaveBtn) reportSaveBtn.addEventListener('click', () => toast('Report saved'));
 
+  // Who it goes to (v212, send-sheet.js): the client's email filled in as
+  // before, up to three more addresses, and a copy to the office. Cancel,
+  // Back or Esc sends nothing. A page that somehow has no send sheet (a stale
+  // cached copy) falls back to the one-address question it always asked.
+  async function askWhoToSend(job, title, address) {
+    if (window.SendSheet) {
+      const jobs = await DB.getJobs().catch(() => []);
+      const extras = Array.isArray(job.extraEmails) ? job.extraEmails : [];
+      return window.SendSheet.open({
+        kind: 'report',
+        title: 'Send the report',
+        summary: [title, address].filter(Boolean).join(' · '),
+        to: job.clientEmail || '',
+        extras,
+        remembered: window.SendSheet.rememberedFor(job, jobs, [job.clientEmail, ...extras]),
+      });
+    }
+    const typed = await askPrompt('Enter their email address, or Cancel to skip.', job.clientEmail || '',
+      { title: 'Send the report to the client', okLabel: 'Send', inputType: 'email', placeholder: 'client@example.com' });
+    return typed && typed.trim() ? { to: typed.trim(), extras: [], officeCopy: false, officeAddress: '' } : null;
+  }
+
   // Emails the finalized report's PDF to the client, prefilled with the
-  // job's saved clientEmail if there is one. Cancelling the prompt (or
-  // leaving it blank) skips sending entirely — this is a real message to a
-  // real client, so it's always an explicit per-report confirmation, never
+  // job's saved clientEmail if there is one. Cancelling (or leaving it
+  // blank) skips sending entirely — this is a real message to a real
+  // client, so it's always an explicit per-report confirmation, never
   // silent/automatic.
+  let reportSending = false;
   async function emailReport(jobId) {
+    if (reportSending) { toast('Already sending the report…'); return; }
     // v198: the demo shows the email the client would get, and sends nothing.
+    // v212: after the same send sheet, listing everyone it would have gone to.
     if (window.IS_DEMO && window.DemoSend) {
       try {
         const job = await DB.getJob(jobId);
         const cd = (currentReport && currentReport.sections && currentReport.sections.clientDetails) || {};
-        await window.DemoSend.reportEmail({ job, title: reportTitleFor(job.jobType, currentReport), address: cd.propertyAddress || job.address, serviceDate: cd.inspectionDate });
+        const title = reportTitleFor(job.jobType, currentReport);
+        const address = cd.propertyAddress || job.address;
+        const who = window.SendSheet ? await askWhoToSend(job, title, address) : { to: job.clientEmail || '', extras: [], officeCopy: false };
+        if (!who) return;
+        if (window.SendSheet) await window.SendSheet.rememberOnJob(job, who).catch(() => null);
+        await window.DemoSend.reportEmail({ job, title, address, serviceDate: cd.inspectionDate, who });
       } catch (e) { toast('The sample email could not be shown.'); }
       return;
     }
     if (!window.EmailService) { toast('Email sending is not set up.'); return; }
     try {
       const job = await DB.getJob(jobId);
-      const defaultEmail = job.clientEmail || '';
-      const recipientEmail = await askPrompt(
-        'Enter their email address, or Cancel to skip.',
-        defaultEmail,
-        { title: 'Send the report to the client', okLabel: 'Send', inputType: 'email', placeholder: 'client@example.com' }
-      );
-      if (!recipientEmail || !recipientEmail.trim()) return;
+      const cdNow = (currentReport && currentReport.sections && currentReport.sections.clientDetails) || {};
+      const who = await askWhoToSend(job, reportTitleFor(job.jobType, currentReport), cdNow.propertyAddress || job.address || '');
+      if (!who || !who.to) return;
+      const recipientEmail = who.to;
+      reportSending = true;
 
       // toast() auto-hides after ~2.2s, but PDF generation + uploading a
       // multi-MB attachment over a real mobile connection can genuinely take
@@ -3848,19 +4203,31 @@
           propertyAddress: clientDetails.propertyAddress || job.address || '',
           serviceDate: clientDetails.inspectionDate || '',
           pdfBlob,
+          // v212: the others, and whether the office gets a copy. Only sent
+          // when there are some (email.js), so a send to the client alone is
+          // the request it always was.
+          extraEmails: who.extras || [],
+          officeCopy: who.officeCopy === true,
         });
       } finally {
         clearInterval(keepAlive);
       }
+      // What happened to each address (v212). A server older than v212 sent
+      // to the client only: said so, never that the others went.
+      const out = window.SendSheet
+        ? window.SendSheet.outcome(sendResult, who)
+        : { clientId: (sendResult && sendResult.id) || '', sends: [], failed: [] };
       // The id Resend hands back is the only way to ever ask "did this
       // arrive" later — see check-email-status. Saved on the report itself
       // (not the job) since a job can be re-emailed as its report changes,
-      // and each send should overwrite the last id, not accumulate a list
-      // nothing reads yet.
-      if (sendResult && sendResult.id) {
-        currentReport.emailProviderId = sendResult.id;
+      // and each send overwrites the last. emailProviderId stays the
+      // client's (what every older screen and sync reads); emailSends (v212)
+      // is one line per address it went to.
+      if (out.clientId) {
+        currentReport.emailProviderId = out.clientId;
         currentReport.emailedAt = Date.now();
         currentReport.emailStatus = 'sent';
+        currentReport.emailSends = out.sends.map((s) => ({ ...s, status: 'sent' }));
         // Sending a subcontractor's report to the client is the business
         // having reviewed it (v166).
         if (jobIsSubcontractors(job) && currentReport.finalizedAt) {
@@ -3869,10 +4236,15 @@
         await DB.saveReport(currentReport);
         renderSectionList();
       }
-      toast('Report emailed to ' + recipientEmail.trim());
+      // Kept on the job for the next send of it, or its invoice (v212).
+      if (window.SendSheet) await window.SendSheet.rememberOnJob(job, who).catch(() => null);
+      if (window.SendSheet) await window.SendSheet.tell('report', out);
+      else toast('Report emailed to ' + recipientEmail.trim());
     } catch (err) {
       console.error('[report] email send failed:', err);
       toast('Could not email the report: ' + (err.message || err));
+    } finally {
+      reportSending = false;
     }
   }
 
@@ -4149,6 +4521,8 @@
       }
     }
     sectionFieldsEl.classList.toggle('finish-fields', !!finishRun);
+    // v212: the refill record's two totals follow its fill point rows.
+    if (section.id === 'reticRefill' && window.SystemRecords) window.SystemRecords.syncWorkedOut(sectionFieldsEl, pendingSectionValues);
   }
 
   // Called after a triggersAiFill photos field's background analysis
@@ -4810,6 +5184,21 @@
       sketch: (field) => renderSketchField(field),
       productList: (field) => renderProductListField(field),
       stationList: (field) => renderStationListField(field),
+      // v212 (system-records.js): fill point rows and bait station counts.
+      // A device holding an older cached copy without system-records.js gets
+      // a line saying so instead of a broken page.
+      fillPointList: (field) => (window.SystemRecords
+        ? window.SystemRecords.renderFillPoints(field, pendingSectionValues, {
+          container: sectionFieldsEl,
+          carriedNote: field.mode === 'refill' ? fillPointsCarriedNote() : '',
+          onChange: () => window.SystemRecords.syncWorkedOut(sectionFieldsEl, pendingSectionValues),
+        })
+        : systemRecordsMissing()),
+      baitStationCounts: (field) => (window.SystemRecords
+        ? window.SystemRecords.renderStationCounts(field, pendingSectionValues, {
+          register: currentReport && currentReport.sections ? currentReport.sections.stationRegister : null,
+        })
+        : systemRecordsMissing()),
     },
 
     // Everything the AI draft puts on a row. A report gets this; a safety
@@ -5100,9 +5489,22 @@
         removeBtn.type = 'button';
         removeBtn.className = 'product-card-remove';
         removeBtn.textContent = '✕';
-        removeBtn.addEventListener('click', () => { stations.splice(idx, 1); redraw(); });
+        // v212 review (button mash): the next card's ✕ moves up under the
+        // finger; the second tap of a double tap must not remove it too.
+        removeBtn.addEventListener('click', () => { stations.splice(idx, 1); redraw(); if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard(); });
         header.appendChild(label);
         header.appendChild(numberInput);
+        // v212: its kind, from the certificate that started the register.
+        // Short on the card ("In-ground, soft") so it fits beside the number
+        // on a 360 px phone; the full kind is its title and what prints.
+        if (station.stationType) {
+          const kind = String(station.stationType);
+          const badge = Object.assign(document.createElement('span'), {
+            className: 'station-type', textContent: kind.replace(/^In-ground \((soft|hard) ground\)$/, 'In-ground, $1'), title: kind,
+          });
+          badge.setAttribute('aria-label', `Kind: ${kind}`);
+          header.appendChild(badge);
+        }
         header.appendChild(removeBtn);
         card.appendChild(header);
 
@@ -5327,7 +5729,7 @@
         removeBtn.type = 'button';
         removeBtn.className = 'product-card-remove';
         removeBtn.textContent = '✕ Remove';
-        removeBtn.addEventListener('click', () => { products.splice(idx, 1); redraw(); });
+        removeBtn.addEventListener('click', () => { products.splice(idx, 1); redraw(); if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard(); });
         header.appendChild(title);
         header.appendChild(removeBtn);
         card.appendChild(header);
@@ -5981,6 +6383,8 @@
       }
     }
     const section = findSection(currentSectionId);
+    // v212: the refill record's totals, worked out from its fill point rows.
+    if (currentSectionId === 'reticRefill' && window.SystemRecords) window.SystemRecords.applyWorkedOut(pendingSectionValues);
     // v207: a name or date filled in for a signature nobody gave is not saved.
     const signedOnly = withoutUnsignedPrefill(pendingSectionValues);
     if (signedOnly !== pendingSectionValues) {
@@ -6052,11 +6456,16 @@
     // Saving the section the carried answers are in counts as having looked.
     // v207 review (group C): every one of them, when they went into several.
     if (currentReport.sections.carried) noteCarriedSectionSaved(currentSectionId);
+    // v212 review: bait station counts corrected on a signed certificate.
+    let registerWords = '';
+    if (currentReport.finalizedAt && currentSectionId === 'installation' && changes.some((c) => c.fieldId === 'baitStationCounts')) {
+      registerWords = await followRegisterCounts(currentJob, currentReport, reason);
+    }
     await DB.saveReport(currentReport);
     stopAutosave();
     DB.deleteSectionDraft(currentReport.jobId, currentSectionId).catch(() => {});
     keepSignatureIfAsked();
-    return { section, changes, reason, sectionsBefore };
+    return { section, changes, reason, sectionsBefore, registerWords };
   }
 
   sectionSaveBtn.addEventListener('click', async () => {
@@ -6076,7 +6485,7 @@
     hide(viewReportSection);
     renderSectionList();
     show(viewReport);
-    if (saved.reason) toast(`Amendment recorded (${saved.changes.length} field${saved.changes.length === 1 ? '' : 's'}).`);
+    if (saved.reason) toast(`Amendment recorded (${saved.changes.length} field${saved.changes.length === 1 ? '' : 's'}).${saved.registerWords ? ` ${saved.registerWords}` : ''}`);
 
     announceSectionChanges(saved.sectionsBefore, saved.section);
   });

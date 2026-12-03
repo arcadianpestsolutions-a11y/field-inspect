@@ -8,7 +8,10 @@
 //           by the same frame the real emails use (supabase/functions/
 //           _shared/email-shell.js) in the business's own colour, with the
 //           same words as send-report-email. Nothing is sent.
-// EXPOSES   window.DemoSend = { reportEmail, invoiceEmail, bodyFor }
+//           v212: after the send sheet (send-sheet.js), the panel lists every
+//           address it would have gone to and the office copy.
+// EXPOSES   window.DemoSend = { reportEmail, invoiceEmail, bodyFor,
+//           extraBodyFor, whoLines }
 // DEPENDS   Org (who is sending), the shared email frame (imported).
 // TESTS     tests/run-tests.js - "Demo send" test.
 //
@@ -44,12 +47,47 @@
       + `<p>Kind regards,<br>${esc(bizName)}</p>`;
   }
 
+  // What an extra address (an agent, a property manager) is sent, as
+  // send-report-email words it (v212): not greeted by the client's name, told
+  // whose document it is.
+  function extraBodyFor(kind, { label, where, invoiceWord, number, bizName }) {
+    if (kind === 'invoice') {
+      return `<p>Hello,</p><p>${esc(bizName)} has sent you a copy of ${esc(String(invoiceWord).toLowerCase())} ${esc(number)}. It is attached.</p>`
+        + '<p>If you have any questions about this invoice, please get in touch.</p>'
+        + `<p>Kind regards,<br>${esc(bizName)}</p>`;
+    }
+    return `<p>Hello,</p><p>${esc(bizName)} has sent you a copy of the ${esc(String(label).toLowerCase())}${where ? ' for ' + esc(where) : ''}. It is attached.</p>`
+      + '<p>If you have any questions about this report, please get in touch.</p>'
+      + `<p>Kind regards,<br>${esc(bizName)}</p>`;
+  }
+
   async function frame() {
     const mod = await import('./supabase/functions/_shared/email-shell.js');
     return mod.emailShell;
   }
 
-  function showPanel({ subject, to, attachment, html }) {
+  // v212: everyone the send sheet named, and the office copy. `who` is what
+  // the sheet resolved ({ to, extras, officeCopy, officeAddress }), or
+  // nothing for a caller older than the sheet.
+  function whoLines(who, fallbackTo, subject) {
+    const w = who || {};
+    const lines = [`To: ${w.to || fallbackTo || 'the client'}`];
+    const extras = Array.isArray(w.extras) ? w.extras : [];
+    if (extras.length) lines.push(`Also to: ${extras.join(', ')} (each gets their own email, greeted "Hello," and told whose it is)`);
+    if (w.officeCopy) lines.push(`Office copy: ${w.officeAddress || 'the office'} (subject "Copy: ${subject}")`);
+    return lines;
+  }
+
+  const sample = (html, title) => {
+    const view = document.createElement('iframe');
+    view.className = 'demo-send-frame';
+    view.title = title;
+    view.setAttribute('sandbox', '');
+    view.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;padding:10px;background:#f4f6f5">${html}</body>`;
+    return view;
+  };
+
+  function showPanel({ subject, to, attachment, html, who, extraHtml }) {
     const old = document.getElementById('demo-send-panel');
     if (old) old.remove();
     const panel = document.createElement('section');
@@ -61,28 +99,38 @@
     h.textContent = 'What the client would get';
     const note = document.createElement('p');
     note.className = 'job-readonly-notice';
-    note.textContent = 'Demo: nothing was sent. Signed in, this goes to the client\'s email with the PDF attached.';
+    const count = 1 + ((who && Array.isArray(who.extras)) ? who.extras.length : 0) + (who && who.officeCopy ? 1 : 0);
+    note.textContent = count > 1
+      ? `Demo: nothing was sent. Signed in, this goes to ${count === 2 ? 'both' : `all ${count}`} addresses below, each with the PDF attached.`
+      : 'Demo: nothing was sent. Signed in, this goes to the client\'s email with the PDF attached.';
     const meta = document.createElement('p');
     meta.className = 'business-hint demo-send-meta';
-    meta.textContent = `To: ${to || 'the client'}\nSubject: ${subject}\nAttached: ${attachment}`;
-    const view = document.createElement('iframe');
-    view.className = 'demo-send-frame';
-    view.title = 'The email the client would get';
-    view.setAttribute('sandbox', '');
-    view.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;padding:10px;background:#f4f6f5">${html}</body>`;
+    meta.textContent = `${whoLines(who, to, subject).join('\n')}\nSubject: ${subject}\nAttached: ${attachment}`;
+    const view = sample(html, 'The email the client would get');
+    // v212: what an extra address gets, folded away under the client's.
+    let others = null;
+    if (extraHtml) {
+      others = document.createElement('details');
+      others.className = 'demo-send-others';
+      const sum = document.createElement('summary');
+      sum.textContent = 'What the other addresses get';
+      others.append(sum, sample(extraHtml, 'The email an extra address would get'));
+    }
     const close = document.createElement('button');
     close.type = 'button';
     close.id = 'demo-send-close';
     close.className = 'btn btn-secondary full';
     close.textContent = 'Close';
     close.addEventListener('click', () => panel.remove());
-    card.append(h, note, meta, view, close);
+    card.append(h, note, meta, view);
+    if (others) card.append(others);
+    card.append(close);
     panel.appendChild(card);
     document.body.appendChild(panel);
     return panel;
   }
 
-  async function reportEmail({ job, title, address, serviceDate }) {
+  async function reportEmail({ job, title, address, serviceDate, who }) {
     const biz = business();
     const label = title || 'Termite Inspection Report';
     const emailShell = await frame();
@@ -90,27 +138,33 @@
     // v207: the subject and the PDF's name, as send-report-email makes them.
     const names = await import('./supabase/functions/_shared/report-email-names.js');
     const naming = { title: label, address: address || (job && job.address) || '', clientName: (job && job.name) || '', serviceDate: serviceDate || '' };
+    const hasExtras = !!(who && Array.isArray(who.extras) && who.extras.length);
     return showPanel({
       subject: names.reportEmailSubject(naming),
       to: job && job.clientEmail,
       attachment: names.reportAttachmentName(naming),
       html,
+      who,
+      extraHtml: hasExtras ? emailShell({ business: biz, bodyHtml: extraBodyFor('report', { label, where: naming.address || naming.clientName, bizName: biz.name }) }) : '',
     });
   }
 
-  async function invoiceEmail({ invoice, gstRegistered }) {
+  async function invoiceEmail({ invoice, gstRegistered, who }) {
     const biz = business();
     const word = gstRegistered === false ? 'Invoice' : 'Tax Invoice';
     const emailShell = await frame();
     const inv = invoice || {};
     const html = emailShell({ business: biz, bodyHtml: bodyFor('invoice', { recipientName: inv.clientName, invoiceWord: word, bizName: biz.name }) });
+    const hasExtras = !!(who && Array.isArray(who.extras) && who.extras.length);
     return showPanel({
       subject: `${word}${inv.number ? ' ' + inv.number : ''} — ${biz.name}`,
       to: inv.clientEmail,
       attachment: `${String(inv.number || 'invoice').replace(/[^A-Za-z0-9._-]/g, '-')}.pdf`,
       html,
+      who,
+      extraHtml: hasExtras ? emailShell({ business: biz, bodyHtml: extraBodyFor('invoice', { invoiceWord: word, number: inv.number || '', bizName: biz.name }) }) : '',
     });
   }
 
-  window.DemoSend = { reportEmail, invoiceEmail, bodyFor };
+  window.DemoSend = { reportEmail, invoiceEmail, bodyFor, extraBodyFor, whoLines };
 })();

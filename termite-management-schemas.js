@@ -314,6 +314,40 @@
     },
   ];
 
+  // ---------- v212: the system installed decides the questions ----------
+  // Formitize comparison ("System type decides which sections show"). Until
+  // v212 only the reticulation lines followed the System installed ticks, so
+  // a bait install still answered the chemical treated zone's questions
+  // (label service life, linear metres, drains, reapplication). Each question
+  // below that belongs to some systems only says which (`systems`), and
+  // report-schema.js shows it when one of those is ticked: the union for an
+  // integrated system, and everything, as before, until the question is
+  // answered or when a system is typed in that is not one of these six.
+  // Questions with no `systems` are for every system. A certificate signed
+  // before question set 12 keeps its questions as they were (`since`).
+  //
+  // Why each one is where it is, in the code's own clause references:
+  //   chemical (soil treated zone, reticulation): cl 5.9 (a)(i) service life
+  //     on the label, area in m², linear metres; cl 5.5.2.2 drains and
+  //     under-slab drilling; cl 5.10 (e)-(g) reapplication on the notice.
+  //   reticulation: cl 5.9 (a)(i) maximum pressure and the volume per fill
+  //     point (the fill point table).
+  //   physical (sheet, granular, collars): cl 5.9 (a)(ii) its name and how it
+  //     was installed.
+  //   baiting: the station counts, which start the station register.
+  //   every system: the slab and subfloor details (cl 5.9 (i)-(l)), the
+  //     diagram (d), single or integrated (c), limitations (f), the notice.
+  const SYS_CHEMICAL = 'Chemical soil treated zone';
+  const SYS_RETIC = 'Reticulation system';
+  const SYS_BAIT = 'Termite baiting system';
+  const SYS_SHEET = 'Physical barrier — sheet';
+  const SYS_GRANULAR = 'Physical barrier — granular';
+  const SYS_COLLAR = 'Collar / penetration seal';
+  const ALL_SYSTEMS = [SYS_CHEMICAL, SYS_RETIC, SYS_BAIT, SYS_SHEET, SYS_GRANULAR, SYS_COLLAR];
+  const forSystems = (...names) => ({ section: 'installation', field: 'systemType', anyOf: names, known: ALL_SYSTEMS, since: 12 });
+  const CHEMICAL_ONLY = () => forSystems(SYS_CHEMICAL, SYS_RETIC);
+  const NOT_BAITING = () => forSystems(SYS_CHEMICAL, SYS_RETIC, SYS_SHEET, SYS_GRANULAR, SYS_COLLAR);
+
   // ---------- TM 4 / TM 5 — Certificate of Installation ----------
   // Issued once a termite management system is in. This is the document a
   // conveyancer or a builder's certifier asks for years later, so it records
@@ -331,8 +365,9 @@
         },
         {
           id: 'systemType', label: 'System installed', type: 'multiselect', required: true,
-          options: ['Chemical soil treated zone', 'Reticulation system', 'Termite baiting system',
-            'Physical barrier — sheet', 'Physical barrier — granular', 'Collar / penetration seal'],
+          options: ALL_SYSTEMS,
+          // v212: said on screen only (the label is what prints).
+          help: 'The questions below change with what you tick here.',
         },
         { id: 'installationDate', label: 'Date installation completed', type: 'date', required: true },
         {
@@ -354,11 +389,12 @@
         {
           id: 'labelServiceLife', since: 10, label: 'Service life stated on the product label (e.g. "up to 8 years")',
           type: 'text', required: true, quickPicks: ['Up to 3 years', 'Up to 5 years', 'Up to 8 years', 'Up to 10 years'],
+          systems: CHEMICAL_ONLY(),
         },
-        { id: 'areaTreatedM2', since: 10, label: 'Area of chemical application (m²) and where', type: 'text' },
+        { id: 'areaTreatedM2', since: 10, label: 'Area of chemical application (m²) and where', type: 'text', systems: CHEMICAL_ONLY() },
         {
           id: 'linearMetresTreated', since: 10, label: 'Perimeter / linear treatment (m) — internal and external, and where',
-          type: 'text', required: true,
+          type: 'text', required: true, systems: CHEMICAL_ONLY(),
         },
         // Cl 5.9 (a)(i): for reticulation, the maximum replenishing pressure
         // SHALL be shown prominently, with the termiticide volume per fill point.
@@ -366,14 +402,44 @@
           id: 'reticMaxPressure', since: 10, label: 'Reticulation: maximum pressure for replenishing (per the manufacturer)',
           type: 'text', required: true, showIf: { field: 'systemType', includes: 'Reticulation system' },
         },
+        // v212: the paragraph gave way to the fill point table below on new
+        // certificates (`retiredIn`). A certificate that has it written keeps
+        // showing and printing it, as signed; a new one is not asked it.
         {
           id: 'reticFillPoints', since: 10, label: 'Reticulation: volume of termiticide required at each fill point',
           type: 'textarea', required: true, showIf: { field: 'systemType', includes: 'Reticulation system' },
+          retiredIn: 12,
+        },
+        // v212 (Formitize comparison): one row per fill point, with where it
+        // is, its pipe length and the litres of mix it needs, and the totals
+        // worked out. These rows are what the next refill record starts from
+        // (descriptions only). Not needed where the paragraph above was
+        // written (a certificate started before the table).
+        {
+          id: 'reticFillPointTable', since: 12, label: 'Reticulation: fill points (where each is, pipe length and litres of mix it needs)',
+          type: 'fillPointList', mode: 'certificate', required: true, requiredUnless: 'reticFillPoints',
+          showIf: { field: 'systemType', includes: 'Reticulation system' },
         },
         // Cl 5.9 (a)(ii): for a physical system, its name and how it was installed.
+        // v212: asked for the physical systems only, so now required for them.
+        // v212 review: required when a physical system is TICKED
+        // (requiredWhenTicked), not when a system typed under "Add other"
+        // shows it, and not on a certificate signed before set 12, which did
+        // not require it (every old signed certificate showed it unfinished).
         {
           id: 'physicalSystemName', since: 10, label: 'Physical system: name and method of installation (physical barriers only)',
-          type: 'textarea',
+          type: 'textarea', systems: forSystems(SYS_SHEET, SYS_GRANULAR, SYS_COLLAR),
+          requiredWhenTicked: { field: 'systemType', anyOf: [SYS_SHEET, SYS_GRANULAR, SYS_COLLAR] },
+        },
+        // v212 (Formitize comparison): how many bait stations went in, of each
+        // kind, with the total worked out. Signing the certificate starts the
+        // property's station register from these (numbers and kinds only, no
+        // results), unless the property already has stations.
+        // v212 review: required when the baiting system is ticked, the same way.
+        {
+          id: 'baitStationCounts', since: 12, label: 'Bait stations installed',
+          type: 'baitStationCounts', systems: forSystems(SYS_BAIT),
+          requiredWhenTicked: { field: 'systemType', anyOf: [SYS_BAIT] },
         },
         // Cl 5.5.2.2 (b)(iii): drilling to treat under the entire slab only
         // with a builder's or engineer's approval, and that advice goes in the
@@ -381,24 +447,29 @@
         {
           id: 'underSlabApproval', since: 10, label: 'Builder / engineer harm-minimisation advice for under-slab drilling (who, date, what they approved)',
           type: 'textarea', required: true, showIf: { field: 'areasTreated', includes: 'Full under-slab' },
+          systems: CHEMICAL_ONLY(),
         },
         // Cl 5.5.2.2: no chemical where there is a risk of it entering a drain,
         // or before weather that could wash it in.
         {
           id: 'drainRiskChecked', since: 10, label: 'Chemical kept clear of drains (rubble / agricultural drains) and no rain expected to wash it in',
-          type: 'yesno', required: true,
+          type: 'yesno', required: true, systems: CHEMICAL_ONLY(),
         },
         {
           id: 'installationPhotos', label: 'Photos of the installed system', type: 'photos',
           required: true, triggersAiFill: true,
         },
+        // v212 review: "left untreated" is the treated zone's and a barrier's
+        // question; a bait install alone has no perimeter to treat. Where its
+        // stations went is the counts and the diagram; anything it could not
+        // cover is under the limitations below.
         {
           id: 'partialInstallation', label: 'Any part of the perimeter left untreated?', type: 'yesno',
-          required: true, default: 'No',
+          required: true, default: 'No', systems: NOT_BAITING(),
         },
         {
           id: 'partialDetail', label: 'Which parts, and why', type: 'textarea', required: true,
-          showIf: { field: 'partialInstallation', equals: 'Yes' },
+          showIf: { field: 'partialInstallation', equals: 'Yes' }, systems: NOT_BAITING(),
         },
         // v9, cl 5.9 (f) and 5.2.2.2: limitations caused by the building's
         // design or construction, or by what the client asked for, and the
@@ -449,6 +520,8 @@
         {
           id: 'slabWorks', label: 'Slab works: number of penetrations treated; number and total length (m) of joints treated; works to slab edges or discontinuities',
           type: 'textarea', showIf: { field: 'floorConstruction', includes: 'Concrete slab' },
+          // v212: nothing is done to the slab for bait stations alone.
+          systems: NOT_BAITING(),
         },
         {
           id: 'subfloorClearance', label: 'Minimum clearance under the floor (mm), and under fixtures (mm)',
@@ -466,6 +539,7 @@
         {
           id: 'pierTreatment', label: 'Treatment applied to piers / stumps / pillars', type: 'textarea',
           showIf: { field: 'floorConstruction', includes: 'Suspended floor' },
+          systems: NOT_BAITING(),
         },
       ],
     },
@@ -493,17 +567,19 @@
         // be reapplied, the product recommended for it, and the volume and
         // method at each location (including reticulation volume and pressure).
         // Recorded here so the certificate and the notice say the same thing.
+        // v212: chemical systems only. The two under it carry the same
+        // systems, so a Yes left from an earlier tick cannot bring them back.
         {
           id: 'reapplicationExpected', since: 10, label: 'Is reapplication of chemical expected (spray, injection or reticulation)?',
-          type: 'yesno', required: true,
+          type: 'yesno', required: true, systems: CHEMICAL_ONLY(),
         },
         {
           id: 'reapplicationProduct', label: 'Product recommended for reapplication', type: 'text', required: true,
-          showIf: { field: 'reapplicationExpected', equals: 'Yes' },
+          showIf: { field: 'reapplicationExpected', equals: 'Yes' }, systems: CHEMICAL_ONLY(),
         },
         {
           id: 'reapplicationVolumes', label: 'Volume of diluted product and method at each location (and pressure at any reticulation point)',
-          type: 'textarea', required: true, showIf: { field: 'reapplicationExpected', equals: 'Yes' },
+          type: 'textarea', required: true, showIf: { field: 'reapplicationExpected', equals: 'Yes' }, systems: CHEMICAL_ONLY(),
         },
       ],
     },
@@ -586,9 +662,36 @@
       showIf: { section: 'systemServiced', field: 'systemType', equals: 'Reticulation system' },
       fields: [
         { id: 'refillPhotos', label: 'Photos from this visit', type: 'photos' },
-        { id: 'refillPointsDone', label: 'Fill points refilled (for example: 12 of 12)', type: 'text', required: true },
+        // v212 (Formitize comparison): one row per fill point. Where each is
+        // and the litres it needs come from the property's certificate (or
+        // the last refill record): descriptions only. What went in this
+        // visit, the pressure and whether it took product always start blank.
+        // With rows, the two lines under it are worked out from them.
+        {
+          id: 'refillFillPoints', since: 12, label: 'Fill points this visit',
+          type: 'fillPointList', mode: 'refill',
+        },
+        // v212: `workedOutFrom`: with fill point rows this line is worked out
+        // from them (system-records.js), and the rows are what get checked.
+        // v212 review: the example is a hint on screen, not part of the label
+        // (it printed beside a worked-out "3 of 4"). A record signed before
+        // set 12 prints the label it was signed under (formerLabel).
+        {
+          id: 'refillPointsDone', label: 'Fill points refilled', type: 'text', required: true,
+          help: 'For example: 12 of 12.', formerLabel: { label: 'Fill points refilled (for example: 12 of 12)', before: 12 },
+          workedOutFrom: 'refillFillPoints',
+        },
         { id: 'refillProducts', label: 'Product used', type: 'productList', required: true },
-        { id: 'refillTotalMix', label: 'Total mix pumped into the system (litres)', type: 'text', required: true },
+        // v212: a number of litres (worked out from the rows when there are
+        // rows; typed when there are none). An answer that was words still
+        // shows and prints as written.
+        // v212 review: read as a number and nothing else (strict; "240 L" is
+        // fine), and not checked at all on a record signed before set 12.
+        {
+          id: 'refillTotalMix', label: 'Total mix pumped into the system (litres)', type: 'text', required: true,
+          inputMode: 'decimal', workedOutFrom: 'refillFillPoints', rangeSince: 12,
+          range: { min: 0, max: 20000, unit: 'litres', strict: true, unitWords: ['l', 'litre', 'litres', 'liter', 'liters'], example: 240 },
+        },
         {
           id: 'refillCondition', label: 'Condition of the system', type: 'select', required: true,
           options: ['Every fill point took product', 'Some fill points would not take product — see notes',
@@ -724,6 +827,8 @@
 
   window.TERMITE_ACTION_PLAN_SCHEMA = TERMITE_ACTION_PLAN_SCHEMA;
   window.TERMITE_CERTIFICATE_SCHEMA = TERMITE_CERTIFICATE_SCHEMA;
+  // v212: the six systems a certificate can tick, in the form's order.
+  window.TERMITE_SYSTEM_TYPES = ALL_SYSTEMS.slice();
   window.TERMITE_MONITORING_SCHEMA = TERMITE_MONITORING_SCHEMA;
   // Old name kept pointing at the same schema: a report stamped
   // 'termite_service_record' resolves to the monitoring type now, and this

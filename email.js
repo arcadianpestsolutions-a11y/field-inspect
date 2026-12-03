@@ -58,10 +58,19 @@
   // subject. A server older than v207 ignores them.
   // extras (v209): anything the invoice's hooks add (Invoicing.emailExtras),
   // passed through as it is. The function reads what it knows of it.
-  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob, extras }) {
+  // extraEmails and officeCopy (v212, the send sheet): up to three more
+  // addresses, and whether the office gets a copy. Sent only when there are
+  // some, so a send to the client alone is the same request as before. The
+  // office's ADDRESS is never sent: the server reads it from the business
+  // record. The answer then lists every address (data.results); a server
+  // older than v212 sends to the client only and lists nothing, which the
+  // send sheet says plainly (SendSheet.outcome).
+  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob, extras, extraEmails, officeCopy }) {
     const pdfBase64 = await blobToBase64(pdfBlob);
     const body = { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBase64 };
     if (extras && typeof extras === 'object' && Object.keys(extras).length) body.extras = extras;
+    if (Array.isArray(extraEmails) && extraEmails.length) body.extraEmails = extraEmails.slice(0, 3).map(String);
+    if (officeCopy === true) body.officeCopy = true;
     const { data, error } = await supabaseClient.functions.invoke('send-report-email', { body });
     if (error) throw await failureFrom(error, 'Could not send the email.');
     if (data && data.error) throw new Error(data.error);

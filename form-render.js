@@ -35,7 +35,14 @@
   // v207 review: a question can be required only once another is ticked
   // (requiredWhenTicked: "What did you do about it?" after a real risk). Its
   // asterisk follows the ticks, as the check on Sign and finish does.
-  const requiredNow = (field, values) => !!field.required || !!(window.ReportSchemaUtils
+  // v212: `requiredUnless` - not needed once that other answer is written
+  // (the fill point table, beside a paragraph written before it existed).
+  const excusedBy = (field, values) => {
+    if (!field.requiredUnless) return false;
+    const v = (values || {})[field.requiredUnless];
+    return !(v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length));
+  };
+  const requiredNow = (field, values) => (!!field.required && !excusedBy(field, values)) || !!(window.ReportSchemaUtils
     && window.ReportSchemaUtils.requiredByTicks && window.ReportSchemaUtils.requiredByTicks(field, values));
 
   function create(opts) {
@@ -216,7 +223,7 @@
         const row = container.querySelector(`[data-field-row="${field.id}"]`);
         if (!row) continue;
         row.classList.toggle('hidden', !fieldVisible(field, values));
-        if (field.requiredWhenTicked) syncRequiredDot(row, field);
+        if (field.requiredWhenTicked || field.requiredUnless) syncRequiredDot(row, field);
       }
     }
 
@@ -697,6 +704,9 @@
           current.add(val);
           setValue(field, Array.from(current));
           addChip(val, true);
+          // v212 review (button mash): a typed-in answer can change which
+          // questions show (the certificate's systems), the same as a tick.
+          refreshVisibility();
           return true;
         };
         addBtn.addEventListener('click', addTyped);

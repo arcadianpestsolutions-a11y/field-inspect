@@ -721,7 +721,57 @@ function missingMessage(label) {
   return `Needs an answer: ${l.replace(/[.:]+$/, '')}`;
 }
 
+const isBlankAnswer = (v) => v === undefined || v === null || v === ''
+  || (Array.isArray(v) && v.length === 0);
+
+// v212 review: a number and nothing else, with one of `unitWords` allowed
+// after it ("240 L"). A comma only between thousands ("1,200"; "12,5" is not
+// a number). NaN when it is anything more.
+function strictNumber(value, unitWords) {
+  let s = String(value == null ? '' : value).trim();
+  const units = Array.isArray(unitWords) ? unitWords : [];
+  const tail = /^(.*?)\s*([A-Za-z]+)$/.exec(s);
+  if (tail && units.includes(tail[2].toLowerCase())) s = tail[1];
+  if (s.includes(',')) {
+    if (!/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(s)) return NaN;
+    s = s.replace(/,/g, '');
+  }
+  return /^-?\d+(\.\d+)?$/.test(s) || /^-?\.\d+$/.test(s) ? Number(s) : NaN;
+}
+
+// v212: `systems: { section, field, anyOf, known, since }` names the systems
+// a question belongs to (the certificate: termite-management-schemas.js). It
+// shows while nothing is ticked, while a system that is not one of `known` is
+// ticked (one typed in), or once one of `anyOf` is ticked: the union for an
+// integrated system. In the section that holds the answer it is read live
+// from `values`; elsewhere resolveSection() has put the answer on the field
+// (`_chosen`). On a report signed before `since` the rule is off (`_rulesOff`).
+// v212 review (button mash): a system typed in under "Add other" beside a
+// ticked one ("Chemical" and "Termidor HE") switched every system's
+// questions on. Only when nothing but typed-in systems is chosen does
+// everything show; with a known one ticked, its questions show.
+function systemsAllow(field, values) {
+  const sys = field.systems;
+  if (!sys || field._rulesOff) return true;
+  const chosen = Object.prototype.hasOwnProperty.call(field, '_chosen') ? field._chosen : (values || {})[sys.field];
+  if (!Array.isArray(chosen) || !chosen.length) return true;
+  const known = Array.isArray(sys.known) ? sys.known : null;
+  const ticked = known ? chosen.filter((c) => known.includes(c)) : chosen;
+  if (!ticked.length) return true;
+  return ticked.some((c) => (sys.anyOf || []).includes(c));
+}
+
 function isFieldVisible(field, values) {
+  // v212: a question signed before it existed, left blank, is not shown on
+  // that report (resolveSection marks it), the same as its print.
+  if (field._predates && isBlankAnswer((values || {})[field.id])) return false;
+  // v212: `retiredIn: N` is a question given up in question set N. A report
+  // that holds an answer to it keeps showing it; a new one is not asked.
+  // v212 review: decided by the answer the report held when the section was
+  // opened (`_heldRetired`, resolveSection), so clearing the box to retype
+  // it does not take the box away mid-edit.
+  if (field.retiredIn && !field._rulesOff && !field._heldRetired && isBlankAnswer((values || {})[field.id])) return false;
+  if (field.systems && !systemsAllow(field, values)) return false;
   if (!field.showIf) return true;
   // `notEquals` (v161): shown unless the answer is that one. A report saved
   // before the question existed has no answer at all, and keeps showing
@@ -792,11 +842,19 @@ function noPhotoReason(field, values) {
 // it other than the `except` answers. "What did you do about it?" is needed
 // when a risk was ticked, and not when the only answer is "Nothing of
 // concern". Nothing ticked yet asks nothing: that list is asked first.
+// v212 review: `requiredWhenTicked: { field, anyOf }` is required only once
+// one of those answers is ticked: a system's own question (the physical
+// system's name, the bait station counts) is required when that system is
+// ticked, not when another system or one typed in under "Add other" shows it.
+// On a report signed before the rule (`_rulesOff`) it is not required, as it
+// was not then.
 function requiredByTicks(field, values) {
   const rule = field && field.requiredWhenTicked;
   if (!rule || !rule.field) return false;
+  if (field._rulesOff) return false;
   const ticked = (values || {})[rule.field];
   const list = Array.isArray(ticked) ? ticked : (ticked ? [ticked] : []);
+  if (Array.isArray(rule.anyOf)) return list.some((v) => rule.anyOf.includes(v));
   const except = Array.isArray(rule.except) ? rule.except : (rule.except ? [rule.except] : []);
   return list.some((v) => v !== undefined && v !== null && v !== '' && !except.includes(v));
 }
@@ -833,16 +891,48 @@ function fieldValidationErrors(field, values) {
     return errors;
   }
 
-  if ((field.required || requiredByTicks(field, values)) && blank) {
+  // v212: `workedOutFrom: '<field id>'` is worked out from those rows while
+  // there are any (the refill record's two totals); the rows are checked.
+  if (field.workedOutFrom && Array.isArray(values[field.workedOutFrom])
+    && values[field.workedOutFrom].some((r) => r && typeof r === 'object')) return errors;
+  // v212: `requiredUnless: '<field id>'` is not needed once that other answer
+  // is there (the fill point table, on a certificate whose paragraph about
+  // the fill points was written before the table existed).
+  const excused = !!field.requiredUnless && !isBlankAnswer(values[field.requiredUnless]);
+  // v212: the fill point rows and the bait station counts check themselves
+  // (system-records.js), required or not.
+  if (field.type === 'fillPointList' || field.type === 'baitStationCounts') {
+    const SR = typeof window !== 'undefined' ? window.SystemRecords : null;
+    const needed = (!!field.required || requiredByTicks(field, values)) && !excused;
+    if (SR && SR.fieldErrors) {
+      for (const e of SR.fieldErrors(field, value, { required: needed })) {
+        errors.push({ fieldId: field.id, label: field.label, ...e });
+      }
+    } else if (needed && blank) {
+      errors.push({ fieldId: field.id, label: field.label, kind: 'missing', message: missingMessage(field.label) });
+    }
+    return errors;
+  }
+
+  if ((field.required || requiredByTicks(field, values)) && blank && !excused) {
     errors.push({ fieldId: field.id, label: field.label, kind: 'missing', message: missingMessage(field.label) });
     return errors; // no point range-checking something that isn't there
   }
   if (blank) return errors;
 
   if (field.range && (field.type === 'number' || field.type === 'text')) {
-    const num = Number(String(value).replace(/[^0-9.\-]/g, ''));
+    // v212 review: `range.strict` reads only a number, with its unit after it
+    // if the unit is given ("240", "240 L", "1,200 litres"). Every digit
+    // used to be kept, so "240L across 12 fill points" was read as 24012 and
+    // the message contradicted itself.
+    const num = field.range.strict ? strictNumber(value, field.range.unitWords) : Number(String(value).replace(/[^0-9.\-]/g, ''));
     if (!Number.isFinite(num)) {
-      errors.push({ fieldId: field.id, label: field.label, kind: 'notNumber', message: `${field.label} should be a number.` });
+      errors.push({
+        fieldId: field.id, label: field.label, kind: 'notNumber',
+        message: field.range.strict
+          ? `${field.label} should be just a number${field.range.unit ? ' of ' + field.range.unit : ''}, like ${field.range.example || 240}. It reads "${String(value).slice(0, 60)}".`
+          : `${field.label} should be a number.`,
+      });
     } else if (num < field.range.min || num > field.range.max) {
       errors.push({
         fieldId: field.id,
@@ -1033,7 +1123,52 @@ function defaultValuesForSection(section, org) {
 //       do about it?" (riskActions) is required once a risk other than
 //       "Nothing of concern" is ticked (`requiredWhenTicked`). No field
 //       added, removed or renamed; the internal notes no longer print.
-const SCHEMA_VERSION = 11;
+//  12 — certificate of installation and service record (v212, Formitize
+//       comparison). Certificate: the system installed decides which
+//       installation, slab and notice questions show (`systems`); a bait
+//       install no longer answers the chemical zone's. Added the fill point
+//       table (reticFillPointTable; the reticFillPoints paragraph is retired
+//       for new certificates, `retiredIn`) and the bait station counts
+//       (baitStationCounts); the physical system's name and method is
+//       required when a physical system is ticked. Service record: fill point
+//       rows on The Refill (refillFillPoints); the total mix is checked as a
+//       number of litres. No other document changed (SCHEMA_CHANGED_DOCUMENTS).
+const SCHEMA_VERSION = 12;
+
+// v212: which documents each question set changed, from 12 on. A signed
+// report is told its questions changed only when its own document's did, so
+// a general pest report signed under 11 is not warned about a change to the
+// certificate. A set not listed here (11 and before) counts as changing every
+// document, which is what the warning always assumed.
+const SCHEMA_CHANGED_DOCUMENTS = {
+  12: ['termite_certificate', 'termite_monitoring', 'termite_service_record'],
+};
+// v212 review: within a document, the records a set changed. Set 12 changed
+// the service record's Refill page only, so a station visit (bait stations,
+// a chemical zone check) signed under 11 is not told its questions changed.
+// Read with the record in hand; without one, the whole document counts.
+function refillPageShows(record) {
+  const schema = (typeof window !== 'undefined' && window.TERMITE_MONITORING_SCHEMA) || [];
+  const page = schema.find((s) => s && s.id === 'reticRefill');
+  return page ? isSectionVisible(page, record) : true;
+}
+const SCHEMA_CHANGED_WHEN = {
+  12: { termite_monitoring: refillPageShows, termite_service_record: refillPageShows },
+};
+function questionSetChangedFor(documentType, stamped, current, record) {
+  const from = Number(stamped);
+  const to = Number(current == null ? SCHEMA_VERSION : current);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) return false;
+  const doc = documentType || 'timber_pest_inspection';
+  for (let v = from + 1; v <= to; v++) {
+    const changed = SCHEMA_CHANGED_DOCUMENTS[v];
+    if (!changed) return true;
+    if (!changed.includes(doc)) continue;
+    const when = record && SCHEMA_CHANGED_WHEN[v] ? SCHEMA_CHANGED_WHEN[v][doc] : null;
+    if (!when || when(record)) return true;
+  }
+  return false;
+}
 
 window.REPORT_SCHEMA = REPORT_SCHEMA;
 window.REPORT_SCHEMA_VERSION = SCHEMA_VERSION;
@@ -1071,11 +1206,49 @@ function isSectionVisible(section, record) {
   return false;
 }
 
+// v212: a section with its questions fitted to one report. A question that
+// follows the system installed (`systems`) and sits in a different section
+// from that answer gets the answer put on it (`_chosen`), so isFieldVisible
+// can decide with only its own section's values in hand. On a report signed
+// under an earlier question set, the v212 rules are off for it (`_rulesOff`)
+// and a question newer than the signature with no answer is left off
+// (`_predates`), the same as its print. Fields are copied, never changed in
+// place; a section that needs none of this is handed back as it is.
+function resolveSection(section, record) {
+  if (!section || !Array.isArray(section.fields) || !record) return section;
+  const signedUnder = record.finalizedAt ? (Number(record.schemaVersion) || 0) : Infinity;
+  const sections = record.sections || {};
+  const mine = sections[section.id] || {};
+  let changed = false;
+  const fields = section.fields.map((f) => {
+    let out = f;
+    const copy = () => { if (out === f) { out = { ...f }; changed = true; } return out; };
+    const ruleSince = f.systems ? Number(f.systems.since) || 0 : (f.retiredIn ? Number(f.retiredIn) : 0);
+    if (ruleSince && signedUnder < ruleSince) copy()._rulesOff = true;
+    if (f.systems && f.systems.section && f.systems.section !== section.id && !out._rulesOff) {
+      const answer = (sections[f.systems.section] || {})[f.systems.field];
+      copy()._chosen = Array.isArray(answer) ? answer.slice() : undefined;
+    }
+    if (f.since && signedUnder < Number(f.since) && isBlankAnswer(mine[f.id])) copy()._predates = true;
+    // v212 review: a check or a label newer than the signature is not used on
+    // that report. `rangeSince: N`: the number check began with set N (an old
+    // refill record's "About 240 L through all points" went yellow).
+    // `formerLabel: { label, before: N }`: the label the question printed
+    // under before set N, so an old signed report prints as it was signed.
+    if (f.range && f.rangeSince && signedUnder < Number(f.rangeSince)) copy().range = undefined;
+    if (f.retiredIn && !isBlankAnswer(mine[f.id])) copy()._heldRetired = true;
+    if (f.formerLabel && f.formerLabel.label && signedUnder < Number(f.formerLabel.before)) copy().label = f.formerLabel.label;
+    return out;
+  });
+  return changed ? { ...section, fields } : section;
+}
+
 // The schema as the technician actually sees it. Everything that counts
 // sections — the list, the finalize check, validation and the PDF — works
 // from this, so a hidden section cannot block finalizing or print blank.
+// v212: each section's questions fitted to this report (resolveSection).
 function visibleSchema(schema, record) {
-  return (schema || []).filter((s) => isSectionVisible(s, record));
+  return (schema || []).filter((s) => isSectionVisible(s, record)).map((s) => resolveSection(s, record));
 }
 
 // Which sections an answer to THIS field decides. Derived from the schema's own
@@ -1175,4 +1348,6 @@ window.ReportSchemaUtils = { inspectionStandard, INSPECTION_STANDARDS,
   fieldValidationErrors, sectionValidationErrors, reportValidationErrors,
   photoRequiredNow, noPhotoReason, noPhotoReasonKey,
   requiredByTicks, formerDefaultFor,
+  // v212
+  resolveSection, systemsAllow, questionSetChangedFor, SCHEMA_CHANGED_DOCUMENTS,
 };

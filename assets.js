@@ -128,6 +128,8 @@
           status: row.status || '',
           action: row.action || '',
           note: row.note || '',
+          // v212: the stations a signed certificate put in (no result yet).
+          installed: !!row.installed,
         });
         asset.history.sort((a, b) => b.at - a.at);
       }

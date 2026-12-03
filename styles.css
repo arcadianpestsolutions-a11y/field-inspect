@@ -3685,6 +3685,41 @@ body:has(#inspection-modal:not(.hidden)) .toast { bottom: calc(190px + var(--saf
 .tester-feedback-history li { margin-bottom: 6px; overflow-wrap: anywhere; }
 @media (min-width: 768px) { .tester-feedback { align-items: center; } .tester-feedback-card { border-radius: 16px; } }
 
+/* ---------- Send sheet (v212, send-sheet.js): To, Also send to, the office copy ---------- */
+.send-sheet-summary { overflow-wrap: anywhere; }
+.send-sheet-label { margin-bottom: 6px; }
+.send-sheet-input { min-height: 48px; font-size: 16px; box-sizing: border-box; min-width: 0; }
+.send-sheet-input[aria-invalid="true"] { border-color: var(--danger); }
+.send-sheet-rows { display: flex; flex-direction: column; gap: 8px; }
+.send-sheet-row { display: flex; align-items: center; gap: 8px; }
+.send-sheet-row .send-sheet-input { flex: 1 1 auto; width: auto; }
+.send-sheet-remove { flex: none; width: 48px; height: 48px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elev); color: var(--text); font-size: 18px; font-family: inherit; cursor: pointer; }
+.send-sheet-add { display: block; margin: 6px 0 0; padding: 10px 0; min-height: 44px; font-size: 0.92rem; text-align: left; }
+.send-sheet-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
+.send-sheet-chips-label { flex: 1 0 100%; font-size: 13px; color: var(--text-dim); }
+.send-sheet-chip { display: inline-block; max-width: 100%; min-height: 40px; padding: 9px 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: inherit; cursor: pointer; }
+.send-sheet-office { display: flex; align-items: flex-start; gap: 10px; margin: 14px 0 4px; min-height: 44px; font-size: 15px; line-height: 1.35; cursor: pointer; }
+.send-sheet-office input[type="checkbox"] { flex: none; width: 22px; height: 22px; margin: 1px 0 0; accent-color: var(--accent); }
+.send-sheet-office-address { color: var(--text-dim); overflow-wrap: anywhere; }
+.send-sheet-actions { margin-top: 14px; }
+.send-sheet-actions .btn { min-height: 48px; }
+/* v212 review: a red box keeps a red ring while typing in it, an address
+   too long for its box is written out in full under it, and addresses that
+   did not fit are named with a way to leave them out. */
+.send-sheet-input[aria-invalid="true"]:focus,
+.send-sheet-input[aria-invalid="true"]:focus-visible { outline: 2px solid var(--danger); outline-offset: 1px; border-color: var(--danger); }
+.send-sheet-full { margin: 4px 2px 0; font-size: 13px; line-height: 1.35; color: var(--text-dim); overflow-wrap: anywhere; }
+.send-sheet-leftout { margin: 8px 0 0; padding: 10px 12px; border: 1px solid var(--danger); border-radius: 10px; }
+.send-sheet-leftout-words { margin: 0; font-size: 14px; line-height: 1.4; color: var(--danger); overflow-wrap: anywhere; }
+.send-sheet-leftout-drop { display: block; margin: 4px 0 0; padding: 8px 0; min-height: 44px; font-size: 0.92rem; text-align: left; }
+.email-status-row { flex-wrap: wrap; }
+.email-sends { flex: 1 0 100%; list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.email-send { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.email-send-role { font-weight: 600; color: var(--text); }
+.email-send-address { overflow-wrap: anywhere; min-width: 0; }
+.email-send-status { margin-left: auto; }
+.job-details-also .job-details-value { min-width: 0; }
+
 /* ---- Follow-ups (followups-ui.js, v162) ---- */
 .followups-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; border: 1px solid var(--warning); }
 .followups-banner-bad { border-color: var(--danger); box-shadow: var(--glow-danger); }
@@ -3934,6 +3969,12 @@ body.is-sub #subs-notice { display: none !important; }
 /* The demo's "what the client would get" (v198, demo-send.js). */
 .demo-send-meta { white-space: pre-wrap; overflow-wrap: anywhere; }
 .demo-send-frame { width: 100%; height: 360px; border: 1px solid var(--border); border-radius: 10px; background: #f4f6f5; margin: 0 0 12px; }
+.demo-send-others { margin: 0 0 12px; }
+.demo-send-others > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--accent); list-style: none; }
+.demo-send-others > summary::-webkit-details-marker { display: none; }
+/* A flex summary loses the browser's arrow: draw one, so it reads as openable. */
+.demo-send-others > summary::before { content: '\25B8'; display: inline-block; transition: transform 0.15s; }
+.demo-send-others[open] > summary::before { transform: rotate(90deg); }
 
 /* Partner business (v197, partners-ui.js). */
 .partners-stage { border-left: 4px solid var(--warning); padding-left: 10px; }
@@ -4512,6 +4553,97 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 /* "Write the action plan" on a finished inspection, and the plan's way back. */
 .plan-from-inspection-link { display: block; width: 100%; margin-top: 8px; text-align: left; font-size: 0.85rem; color: var(--accent); min-height: 44px; }
 
+/* ---------- v212: fill point rows and bait station counts ----------
+   One card per fill point. On a phone the point's number and its ✕ share
+   the top line, then where it is, then the number boxes in a grid that
+   shrinks to the screen (no sideways scrolling at 360 px), then "Took
+   product?" beside its Yes / No. Every tap target is 44 px. On a PC
+   (body.desk) each fill point is one line. */
+.fill-points, .bait-counts { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.fp-rows { display: flex; flex-direction: column; gap: 10px; }
+.fp-row {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  grid-template-areas: "point remove" "where where" "nums nums" "took took";
+  gap: 8px 10px;
+  align-items: end;
+  min-width: 0;
+}
+.fp-cell { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fp-cell-label { font-size: 0.78rem; color: var(--text-dim); }
+.fp-point-cell { grid-area: point; flex-direction: row; align-items: center; gap: 10px; }
+.fp-point-cell .fp-input { width: 84px; flex: 0 0 auto; }
+.fp-where { grid-area: where; }
+.fp-grid { grid-area: nums; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
+.fill-points-refill .fp-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.fp-took { grid-area: took; display: flex; align-items: center; gap: 10px; }
+.fp-took .fp-cell-label { flex: 0 0 auto; }
+.fp-took-toggle { flex: 1 1 auto; }
+.fp-took .yesno-btn { min-height: 44px; }
+.fp-remove { grid-area: remove; min-width: 44px; align-self: center; }
+.fp-input { width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px; }
+.fp-point, .fp-pipe, .fp-litres, .fp-needs, .fp-added, .fp-pressure { font-family: var(--font-readout); }
+.fp-totals { margin: 0; font-weight: 600; font-family: var(--font-readout); font-size: 0.88rem; line-height: 1.4; overflow-wrap: anywhere; }
+.fp-not-took { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--accent-2); border-radius: 10px; }
+.fp-not-took-text { margin: 0; font-size: 0.86rem; line-height: 1.4; }
+.fp-add, .fp-add-note { min-height: 44px; }
+.fp-carried { margin: 0; }
+body.desk .fp-row {
+  grid-template-columns: 84px minmax(0, 3fr) minmax(0, 2fr) 44px;
+  grid-template-areas: "point where nums remove";
+}
+/* v212 review: on a PC the refill line gave "Where" a third of the width and
+   cut short what was typed in it. The number boxes now sit on a second line
+   under it, so "Where" runs the full width and "Pressure (kPa)" stays on one
+   line. */
+body.desk .fill-points-refill .fp-row {
+  grid-template-columns: 84px minmax(0, 1fr) minmax(150px, 190px) 44px;
+  grid-template-areas: "point where took remove" ". nums nums .";
+}
+body.desk .fill-points-refill .fp-grid { grid-template-columns: repeat(3, minmax(120px, 1fr)); }
+body.desk .fp-point-cell { flex-direction: column; align-items: stretch; gap: 4px; }
+body.desk .fp-took { flex-direction: column; align-items: stretch; gap: 4px; }
+body.desk .fp-remove { align-self: end; }
+.bc-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.bc-label { display: flex; flex-direction: column; gap: 2px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.bc-hint { font-weight: 400; font-size: 0.78rem; color: var(--text-dim); }
+.bc-input { min-height: 44px; text-align: center; font-family: var(--font-readout); font-size: 1.1rem; padding: 8px; }
+.bc-input.bc-bad { border-color: var(--danger); }
+.bc-why { grid-column: 1 / -1; font-size: 0.82rem; color: var(--danger); }
+.fp-input.fp-bad { border-color: var(--danger); }
+.fp-input.fp-bad:focus, .fp-input.fp-bad:focus-visible { outline: 2px solid var(--danger); outline-offset: 1px; }
+.calendar-feed-hint.jd-problem { color: var(--danger); }
+.bc-total { margin: 0; font-weight: 700; font-family: var(--font-readout); }
+.bc-register-note { margin: 0; }
+input.worked-out { color: var(--text-dim); border-style: dashed; }
+.station-type {
+  display: inline-block;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--text-dim);
+  vertical-align: middle;
+}
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */
@@ -4802,4 +4934,3 @@ body.desk .home-pick-row {
 body.desk .home-pick-row:hover, body.desk .home-pick-row:focus-visible { border-color: var(--accent-dim); outline: none; }
 body.desk .home-pick-name { font-weight: 700; overflow-wrap: anywhere; }
 body.desk .home-pick-meta { font-size: 0.84rem; color: var(--text-dim); overflow-wrap: anywhere; }
-
