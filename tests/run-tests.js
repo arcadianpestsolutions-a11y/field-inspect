@@ -6407,7 +6407,9 @@
     const VALID = new Set(['text', 'textarea', 'select', 'yesno', 'multiselect', 'date', 'time',
       'photos', 'signature', 'static', 'productList', 'stationList', 'sketch', 'sketchData', 'number',
       // v212 (system-records.js): fill point rows and bait station counts.
-      'fillPointList', 'baitStationCounts']);
+      'fillPointList', 'baitStationCounts',
+      // v214 (plan-options.js): the action plan's Options and Prices lines.
+      'priceOptions']);
     const schemas = [
       ['action plan', win.TERMITE_ACTION_PLAN_SCHEMA],
       ['certificate', win.TERMITE_CERTIFICATE_SCHEMA],
@@ -16299,7 +16301,7 @@
     assert(D.swallowsTap(tapAt(100, 100), later, null), 'armed by a screen: the next tap on the spot is dropped');
     assert(!D.swallowsTap(tapAt(100, 100), later + 1000, null), 'and a second later it is not');
     const src = await (await fetch('../report.js', { cache: 'reload' })).text();
-    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 6, 'Save & Back, the Back arrow, each finish-step question as it is drawn (v211), the end of the finish step, and a station card\'s or product card\'s ✕ (v212 review) all arm it');
+    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 7, 'Save & Back, the Back arrow, each finish-step question as it is drawn (v211), the end of the finish step, a station card\'s or product card\'s ✕ (v212 review) and "Work it out from Options and Prices" (v214 review) all arm it');
   });
 
   // ---------- v211: the ghost second tap, and the ways out of panels (button-mash run on v209) ----------
@@ -20347,9 +20349,12 @@
     const doc = frame.contentDocument;
     const job = await win.DB.addJob({ name: 'Question Set Job', jobType: 'termite' });
     const sections = fillRequired(win, win.REPORT_SCHEMA);
-    // v212 changed only the termite certificate and records, so the inspection
-    // is stamped two question sets back (v211 changed every document).
-    await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: Date.now(), auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION - 2 });
+    // v212 changed only the termite certificate and records, and v214 only the
+    // action plan, so the inspection is stamped at the newest question set
+    // older than the last one that changed it (v211 changed every document).
+    let olderSet = win.REPORT_SCHEMA_VERSION - 1;
+    while (olderSet > 1 && !win.ReportSchemaUtils.questionSetChangedFor('timber_pest_inspection', olderSet, win.REPORT_SCHEMA_VERSION)) olderSet -= 1;
+    await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: Date.now(), auditLog: [], schemaVersion: olderSet });
     await win.ReportUI.openReview(job.id);
     await waitFor(() => !doc.getElementById('schema-mismatch-notice').classList.contains('hidden'), 'a signed report written under an older question set says so');
     await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION - 1 });
@@ -30585,7 +30590,8 @@
     const pushJob = svcFnSource(sync, 'pushJob');
     const found = pushJob.indexOf('/extra_emails/.test(');
     assert(found > 0 && found < pushJob.indexOf('isMissingColumnError(error)'), 'a missing column is caught before the catch-all, which would drop assigned_to with it');
-    assertEqual((pushJob.match(/upsert\(jobRowForPush\(job\)\)/g) || []).length, 5, 'every retry pushes rows from the same builder');
+    // v214 review: the sixth is the retry without the link to a client the server no longer has (23503).
+    assertEqual((pushJob.match(/upsert\(jobRowForPush\(job\)\)/g) || []).length, 6, 'every retry pushes rows from the same builder');
     assertEqual((sync.match(/\.\.\.sendsStillCurrent\(existingLocal, /g) || []).length, 2,
       'a pull keeps each report\'s and invoice\'s list of who it went to (it stays on the device that sent it), while it is about the latest send');
   });
@@ -31345,7 +31351,8 @@
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const U = win.ReportSchemaUtils;
-    assertEqual(win.REPORT_SCHEMA_VERSION, 12, 'question set 12');
+    // v214: set 13 (the action plan's Options and Prices) came after; what set 12 changed is unchanged.
+    assert(win.REPORT_SCHEMA_VERSION >= 12, 'question set 12 or later');
     assert(!U.questionSetChangedFor('timber_pest_inspection', 11), 'the inspection did not change');
     assert(!U.questionSetChangedFor('general_pest', 11), 'nor the pest report');
     assert(U.questionSetChangedFor('termite_certificate', 11) && U.questionSetChangedFor('termite_monitoring', 11), 'the certificate and the service record did');
@@ -34073,6 +34080,2737 @@
       if (savedColours === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, savedColours);
       T.technicians(await win.DB.getJobs());
     }
+  });
+
+  // ---------- v214 (builder A): the action plan's Options and Prices, its
+  // quoted amount, its agreed lines on the invoice, and the business's own
+  // terms on its reports (plan-options.js, report-terms.js, migration 061).
+  // Every plan line id is made fresh per test: an invoice left by one test
+  // must never make another test's lines read as "already invoiced".
+  let a214Seq = 0;
+  function a214Options(tag) {
+    const p = `a214-${tag}-${++a214Seq}`;
+    return [
+      { id: `${p}-1`, group: 'work', description: 'Bait stations around the house', priceCents: 249000, recommended: true, agreed: 'yes' },
+      { id: `${p}-2`, group: 'work', description: 'Chemical zone along the slab edge', priceCents: 385000, recommended: false, agreed: 'no' },
+      { id: `${p}-3`, group: 'work', description: 'Dust the live workings', priceCents: 22000, recommended: true, agreed: 'yes' },
+      { id: `${p}-4`, group: 'future', description: 'Station checks for the first year', priceCents: 66000, recommended: true, agreed: '' },
+    ];
+  }
+  // A plan saved for a new job: every required answer filled, the options
+  // given (or none), signed or not, under the question set given.
+  async function a214Plan(win, opts) {
+    const o = opts || {};
+    const job = await win.DB.addJob({ name: o.name || 'A214 Plan Client', address: o.address || '3 Option Street, Testville NSW 2999',
+      jobType: 'termite', preferredDocumentType: 'termite_action_plan', clientId: o.clientId });
+    const sections = fillRequired(win, win.TERMITE_ACTION_PLAN_SCHEMA);
+    sections.clientDetails.inspectionDate = o.date || '2026-11-01';
+    if (o.options) sections.actions = { ownerActions: [], ourActions: [], priceOptions: o.options };
+    else delete sections.actions;
+    if (o.quote !== undefined) sections.warranty.quotedAmount = o.quote;
+    if (o.products) sections.proposedWorks.productsProposed = o.products;
+    if (o.proposed) Object.assign(sections.proposedWorks, o.proposed);
+    await win.DB.saveReport({ jobId: job.id, documentType: 'termite_action_plan', sections, auditLog: [],
+      finalizedAt: o.signed ? Date.now() - 1000 : null, schemaVersion: o.schemaVersion || win.REPORT_SCHEMA_VERSION });
+    if (o.signed) await win.DB.updateJob(job.id, { status: 'completed' });
+    return win.DB.getJob(job.id);
+  }
+  const a214OpenSection = (doc, label) => {
+    const li = Array.from(doc.querySelectorAll('#report-section-list .report-section-item')).find((el) => el.textContent.includes(label));
+    assert(li, `section not found: ${label}`);
+    // The fields an earlier test left behind are cleared first, so every wait
+    // after this sees only the section this click opens.
+    doc.getElementById('report-section-fields').replaceChildren();
+    li.click();
+  };
+  const a214Parse = (win, html) => { const box = win.document.createElement('div'); box.innerHTML = html; return box; };
+
+  test('Action plan options (v214 A214): the totals add the recommended and the agreed lines, a No line is not agreed, and prices are whole cents read as text', () => {
+    const P = frame.contentWindow.PlanOptions;
+    assert(P, 'plan-options.js is loaded');
+    const L = (cents, recommended, agreed) => ({ id: `t${Math.random()}`, group: 'work', description: 'A line', priceCents: cents, recommended, agreed });
+    const lines = [L(10000, true, 'yes'), L(5050, true, 'no'), L(3333, false, ''), L(null, true, '')];
+    const t = P.totals(lines);
+    assertEqual(t.recommendedCents, 15050, 'recommended: the recommended lines that have a price');
+    assertEqual(t.agreedCents, 10000, 'agreed: the Yes line only; a No line is not agreed');
+    assert(t.anyAnswered, 'a line has an answer');
+    assertEqual(t.unpriced, 1, 'a line with no price yet is counted as such, not as $0');
+    assertEqual(P.quoteFor(lines), '$100.00', 'with an answer, the quoted amount is the agreed total');
+    const asked = [L(10000, true, ''), L(5055, true, ''), L(999, false, '')];
+    assert(!P.totals(asked).anyAnswered, 'nothing answered yet');
+    assertEqual(P.quoteFor(asked), '$150.55', 'nothing answered: the recommended total');
+    // F214 (review P5): never "$0.00", which the client page would offer to accept.
+    assertEqual(P.quoteFor([L(10000, true, 'no')]), '$100.00', 'every line declined: still the recommended total, never $0.00');
+    assertEqual(P.quoteFor([L(0, true, 'no')]), '', 'options that come to nothing: no worked-out amount');
+    assertEqual(P.quoteFor([]), '', 'no lines: no worked-out amount');
+    assertEqual(P.totals([L(10, true, 'yes'), L(20, true, 'yes')]).agreedCents, 30, 'ten cents and twenty cents make thirty, not 0.30000000000000004');
+    assertEqual(P.toCents('450'), 45000, 'dollars');
+    assertEqual(P.toCents('450.5'), 45050, 'one decimal place');
+    assertEqual(P.toCents('$1,250.50'), 125050, 'a dollar sign and a thousands comma are tidied');
+    assertEqual(P.toCents('0.1'), 10, 'never through floating point');
+    assertEqual(P.toCents('1234.565'), 123457, 'half a cent rounds up');
+    assertEqual(P.toCents('19.994'), 1999, 'under half a cent rounds down');
+    assertEqual(P.toCents(''), null, 'blank is no price');
+    assert(Number.isNaN(P.toCents('abc')) && Number.isNaN(P.toCents('-5')) && Number.isNaN(P.toCents('1,25')), 'words, a minus and a decimal comma are not prices');
+    assert(Number.isNaN(P.toCents('100001')), 'more than $100,000 on one line is a slip, not a price');
+  });
+
+  test('Action plan options (v214 A214): on screen each line is a card with a number box, the totals add up as prices are typed, and the quoted amount follows them, read-only, saying where it came from', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await a214Plan(win, { quote: '' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelector('.plan-options .plan-add-line'), 'Options and Prices is on screen');
+      const totalOf = (cls) => (doc.querySelector(`.plan-totals .${cls} .plan-total-value`) || {}).textContent;
+      doc.querySelector('.plan-add-line').click();
+      doc.querySelector('.plan-add-line').click();
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 2, 'two lines');
+      const [a, b] = doc.querySelectorAll('.plan-line');
+      const price = a.querySelector('.plan-line-price');
+      assertEqual(price.type, 'number', 'the price is a number box');
+      assertEqual(price.inputMode, 'decimal', 'with the number keypad and a decimal point on a phone');
+      assertEqual(price.step, '0.01', 'in cents');
+      assert(a.querySelector('.plan-line-recommended input').checked, 'a new line starts recommended');
+      assertEqual(a.querySelector('.plan-agree-none').getAttribute('aria-pressed'), 'true', 'and not asked yet');
+      setTextInput(win, a.querySelector('.plan-line-desc'), 'Bait stations around the house');
+      setTextInput(win, price, '2490');
+      setTextInput(win, b.querySelector('.plan-line-desc'), 'Station checks for the first year');
+      setTextInput(win, b.querySelector('.plan-line-price'), '660.50');
+      await waitFor(() => totalOf('plan-total-recommended') === '$3,150.50', 'the recommended total adds up as prices are typed');
+      assertEqual(totalOf('plan-total-agreed'), 'Not asked yet', 'nothing agreed yet');
+      a.querySelector('.plan-agree-yes').click();
+      b.querySelector('.plan-agree-no').click();
+      await waitFor(() => totalOf('plan-total-agreed') === '$2,490.00', 'the agreed total: the Yes line only');
+      assertEqual(a.querySelector('.plan-agree-yes').getAttribute('aria-pressed'), 'true', 'the answer is said to a screen reader too');
+      const r44 = a.querySelector('.plan-agree-yes').getBoundingClientRect();
+      assert(r44.height >= 44, `the answer buttons are a 44px target (${r44.height})`);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => { const r = await win.DB.getReport(job.id); return r.sections.actions && (r.sections.actions.priceOptions || []).length === 2; }, 'the options are saved');
+      const saved = await win.DB.getReport(job.id);
+      const lines = saved.sections.actions.priceOptions;
+      assertEqual(lines[0].priceCents, 249000, 'as whole cents');
+      assertEqual(lines[1].priceCents, 66050, 'cents kept');
+      assertEqual(saved.sections.warranty.quotedAmount, '$2,490.00', 'the quoted amount is the agreed total');
+      const logged = saved.auditLog.find((e) => e.event === 'field-changed' && e.fieldId === 'quotedAmount');
+      assert(logged && logged.to === '$2,490.00' && logged.sectionId === 'warranty', 'and the change to it is in the audit trail');
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'back on the plan');
+      a214OpenSection(doc, 'Warranty');
+      await waitFor(() => doc.querySelector('.plan-quote-note'), 'the quoted amount says where it came from');
+      const box = doc.querySelector('[data-field-row="quotedAmount"] input');
+      assert(box.readOnly, 'and cannot be typed over');
+      assertEqual(box.value, '$2,490.00', 'it shows the worked-out amount');
+      assert(/Worked out from Options and Prices/.test(doc.querySelector('.plan-quote-note').textContent), 'in plain words');
+      const accept = await Accept();
+      assertEqual(accept.quoteFrom(saved.sections).amount, '$2,490.00', 'the client page reads the same amount (acceptance.js quoteFrom, unchanged)');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v214 A214): with no options the quoted amount stays a box to type in, and taking the last line away clears an amount that was worked out', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const job = await a214Plan(win, { quote: '$4,180 inc GST' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Warranty');
+      await waitFor(() => doc.querySelector('[data-field-row="quotedAmount"] input'), 'the warranty page');
+      const box = doc.querySelector('[data-field-row="quotedAmount"] input');
+      assert(!box.readOnly && !doc.querySelector('.plan-quote-note'), 'no options: a plain box, no note');
+      assertEqual(box.value, '$4,180 inc GST', 'holding what was typed');
+      setTextInput(win, box, '$5,000 inc GST');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => (await win.DB.getReport(job.id)).sections.warranty.quotedAmount === '$5,000 inc GST', 'what is typed is kept as typed');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+    const line = { id: 'q1', group: 'work', description: 'Bait stations', priceCents: 249000, recommended: true, agreed: '' };
+    const plan = (lines, quote) => ({ documentType: 'termite_action_plan', sections: { actions: { priceOptions: lines }, warranty: { quotedAmount: quote } } });
+    let r = plan([line], '');
+    assert(P.applyQuote(r, []).changed && r.sections.warranty.quotedAmount === '$2,490.00', 'a line added: the amount follows');
+    r = plan([], '$2,490.00');
+    assert(P.applyQuote(r, [line]).changed && !r.sections.warranty.quotedAmount, 'the last line taken away: the worked-out amount goes, so the box is empty to type in');
+    r = plan([], '$9,999 typed');
+    assert(!P.applyQuote(r, [line]).changed && r.sections.warranty.quotedAmount === '$9,999 typed', 'an amount someone typed is never cleared');
+    r = { documentType: 'timber_pest_inspection', sections: { warranty: { quotedAmount: 'x' } } };
+    assert(!P.applyQuote(r, [line]).changed, 'only an action plan');
+  });
+
+  test('Action plan options (v214 A214): two tick lists in Scope\'s own words, each with Other; a ticked "we will do" item offers "+ Add a price"; both are proposals that start empty', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const section = win.TERMITE_ACTION_PLAN_SCHEMA.find((s) => s.id === 'actions');
+    assert(section && section.title === 'Options and Prices', 'the plan has an Options and Prices page');
+    const owner = section.fields.find((f) => f.id === 'ownerActions');
+    const ours = section.fields.find((f) => f.id === 'ourActions');
+    assertEqual(owner.label, 'What the owner needs to do');
+    assertEqual(ours.label, 'What we will do');
+    assert(owner.type === 'multiselect' && ours.type === 'multiselect' && owner.options.length >= 10 && ours.options.length >= 10, 'two tick lists');
+    assert(!owner.required && !ours.required && !owner.default && !ours.default, 'nothing required and nothing ticked to start: they are proposals, not findings');
+    for (const o of owner.options.concat(ours.options)) {
+      assert(!/found|no live termites|evidence of/i.test(o), `a proposal, never a finding: ${o}`);
+      assert(o.length <= 90, `short: ${o}`);
+    }
+    assertEqual(P.lineFromAction('Carry out an invasive inspection where damage may be hidden').group, 'inspection', 'an inspection item prices under Inspection items');
+    assertEqual(P.lineFromAction('Inspect again after the works').group, 'future', 'a later visit under Future inspections');
+    // F214: a method with no matching "we will do" item, so nothing starts ticked (the pre-ticks have their own test).
+    const job = await a214Plan(win, { proposed: { managementMethod: ['Physical barrier'], drillingRequired: 'No' } });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelector('.plan-options'), 'the page is open');
+      assertEqual(doc.querySelectorAll('#report-section-fields .multiselect-add-row').length, 2, 'each list has a box for Other');
+      assert(!doc.querySelector('.plan-offer-add'), 'nothing ticked, nothing offered');
+      const chip = Array.from(doc.querySelectorAll('#report-section-fields label.checkbox-chip')).find((l) => l.textContent.trim() === 'Install bait stations around the house');
+      assert(chip, 'the item is in the list');
+      chip.querySelector('input').click();
+      await waitFor(() => doc.querySelector('.plan-offer-add'), 'ticking it offers "+ Add a price"');
+      const offer = doc.querySelector('.plan-offer');
+      assert(/Install bait stations around the house/.test(offer.textContent) && /\+ Add a price/.test(offer.textContent), 'naming the item');
+      const add = offer.querySelector('.plan-offer-add');
+      assert(add.getBoundingClientRect().height >= 44, 'a 44px target');
+      add.click();
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 1, 'a line is made for it');
+      const card = doc.querySelector('.plan-line');
+      assertEqual(card.querySelector('.plan-line-desc').value, 'Install bait stations around the house', 'with its words');
+      assertEqual(card.querySelector('.plan-line-group').value, 'work', 'under Our work');
+      assertEqual(doc.activeElement, card.querySelector('.plan-line-price'), 'and the price box ready to type in');
+      assert(!doc.querySelector('.plan-offer-add'), 'the offer goes once it has a line');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v214 A214): a line can come from the business\'s services, at its price with GST added', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const svc = P.lineFromService({ id: 's1', name: 'Termite inspection', priceCents: 30000, documentType: 'timber_pest_inspection' });
+    assert(svc.group === 'future' && svc.priceCents === 33000 && svc.description === 'Termite inspection' && svc.recommended && svc.agreed === '', 'an inspection service: a future inspection at its price plus GST');
+    assertEqual(P.lineFromService({ id: 's2', name: 'Bait station install', priceCents: null }).priceCents, null, 'a service with no price: the price is left to type');
+    const services = win.Services.list();
+    assert(services.length > 0, 'the business has services');
+    const job = await a214Plan(win, {});
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelector('.plan-add-service'), 'a list of the services to add from');
+      const pick = doc.querySelector('.plan-add-service');
+      // F214 (review U10): a termite plan offers the termite services, not the general pest ones.
+      const termite = services.filter((x) => x.documentType !== 'general_pest');
+      assertEqual(pick.options.length, termite.length + 1, 'every termite service is offered');
+      assert(!Array.from(pick.options).some((op) => services.some((x) => x.id === op.value && x.documentType === 'general_pest')), 'and no general pest service');
+      const s = termite.find((x) => Number.isInteger(x.priceCents)) || termite[0];
+      pick.value = s.id;
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 1, 'a line is made from it');
+      assertEqual(doc.querySelector('.plan-line .plan-line-desc').value, s.name, 'named after the service');
+      if (Number.isInteger(s.priceCents)) assertEqual(Number(doc.querySelector('.plan-line .plan-line-price').value), P.incFromEx(s.priceCents) / 100, 'at its price including GST');
+      assertEqual(pick.value, '', 'the list is ready to add another');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v214 A214): the plan prints a table of the options, grouped, with both totals including GST', async () => {
+    const win = frame.contentWindow;
+    const options = a214Options('pdf');
+    options[0].description = '<b>Bait</b> stations & checks';
+    const job = await a214Plan(win, { options, signed: true });
+    try {
+      const report = await win.DB.getReport(job.id);
+      report.sections.actions.ownerActions = ['Move stored items, timber and rubbish away from the walls'];
+      const box = a214Parse(win, win.ReportPrint.buildBodyHtml(job, report, []));
+      const heads = Array.from(box.querySelectorAll('.section-head h2')).map((h) => h.textContent);
+      assert(heads.includes('6. Options and Prices'), `the page prints in its place: ${heads.join(' | ')}`);
+      const table = box.querySelector('table.plan-options-table');
+      assert(table, 'a table');
+      assertEqual(Array.from(table.querySelectorAll('thead th')).map((t) => t.textContent).join('|'), 'Option|Price inc GST|Recommended|Client agrees', 'its columns');
+      assertEqual(Array.from(table.querySelectorAll('tr.plan-group th')).map((t) => t.textContent).join('|'), 'Our work|Future inspections', 'grouped, in order');
+      const rows = Array.from(table.querySelectorAll('tbody tr:not(.plan-group)')).map((tr) => Array.from(tr.children).map((c) => c.textContent).join('|'));
+      assertEqual(rows[0], '<b>Bait</b> stations & checks|$2,490.00|Yes|Yes', 'each line: words (escaped), price, recommended, answer');
+      assertEqual(rows[1], 'Chemical zone along the slab edge|$3,850.00|No|No', 'a declined line');
+      assertEqual(rows[3], 'Station checks for the first year|$660.00|Yes|Not asked yet', 'a line not asked yet');
+      assert(!table.querySelector('b'), 'typed words are never read as HTML');
+      const foot = Array.from(table.querySelectorAll('tfoot tr')).map((tr) => Array.from(tr.children).slice(0, 2).map((c) => c.textContent).join('|'));
+      assertEqual(foot.join(' / '), 'Total recommended (includes GST)|$3,370.00 / Total agreed (includes GST)|$2,710.00', 'both totals, including GST');
+      assert(box.querySelector('ul.print-list') && /Move stored items/.test(box.querySelector('ul.print-list').textContent), 'the tick lists print as lists');
+      report.sections.actions.priceOptions.forEach((l) => { l.agreed = ''; });
+      const none = a214Parse(win, win.ReportPrint.buildBodyHtml(job, report, []));
+      assert(/Total agreed \(includes GST\)Not asked yet/.test(none.querySelector('table.plan-options-table tfoot').textContent), 'nothing answered: the agreed total says so');
+    } finally {
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v214 A214): proposed products need only the product and an optional note, and nothing about quantities stops the plan being signed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const field = win.TERMITE_ACTION_PLAN_SCHEMA.find((s) => s.id === 'proposedWorks').fields.find((f) => f.id === 'productsProposed');
+    assert(field.proposed, 'the plan\'s products are proposed ones');
+    const job = await a214Plan(win, { options: a214Options('sign'), products: [{ id: 'pp1', productName: 'Termite bait matrix (sample)', note: '' }] });
+    try {
+      await signThroughScreen(win, doc, job.id);
+      const signed = await win.DB.getReport(job.id);
+      assert(signed.finalizedAt, 'signed, with no area, concentrate, mix or batch on the product');
+      assertEqual(signed.sections.actions.priceOptions.length, 4, 'with its options');
+    } finally {
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v214 A214): a plan signed before v214 shows and prints exactly as it did, with no "question set changed" notice; inspection reports did not change', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    assert(win.REPORT_SCHEMA_VERSION >= 13, 'question set 13');
+    for (const doc2 of ['timber_pest_inspection', 'general_pest', 'termite_certificate', 'termite_monitoring']) {
+      assert(!U.questionSetChangedFor(doc2, 12, 13), `set 13 did not change ${doc2}`);
+    }
+    for (const schema of [win.REPORT_SCHEMA, win.PEST_TREATMENT_SCHEMA]) {
+      for (const s of schema) {
+        assert(!(Number(s.since) >= 13) && !(s.fields || []).some((f) => Number(f.since) >= 13), `the inspection and pest reports are unchanged (${s.id})`);
+      }
+    }
+    const job = await a214Plan(win, { signed: true, schemaVersion: 12, quote: '$4,180 inc GST' });
+    try {
+      const report = await win.DB.getReport(job.id);
+      assert(!U.visibleSchema(win.TERMITE_ACTION_PLAN_SCHEMA, report).some((s) => s.id === 'actions'), 'no Options and Prices page on it');
+      assert(!U.questionSetChangedFor('termite_action_plan', 12, win.REPORT_SCHEMA_VERSION, report), 'and it is not told its questions changed');
+      const html = win.ReportPrint.buildBodyHtml(job, report, []);
+      const heads = Array.from(a214Parse(win, html).querySelectorAll('.section-head h2')).map((h) => h.textContent);
+      assertEqual(heads.join(' | '), ['1. Client & Property', '2. Basis for This Plan', '3. Risk Assessment', '4. Proposed Management', '5. Anticipated Outcome',
+        '6. Warranty & Ongoing Requirements', '7. Terms & Conditions', '8. Technician Details', '9. Client Acceptance'].join(' | '), 'it prints the pages it printed in v213, numbered the same');
+      assert(!/Options and Prices|Total recommended|plan-options-table/.test(html), 'nothing of the new page');
+      assert(html.includes('$4,180 inc GST'), 'its typed quoted amount prints as typed');
+      assert(html.includes(win.ReportPrint.termsHtmlFor(report)), 'with Scope\'s built-in terms');
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      await wait(100);
+      const items = Array.from(doc.querySelectorAll('#report-section-list .report-section-item')).map((li) => li.textContent);
+      assert(!items.some((t) => /Options and Prices/.test(t)), 'the screen does not list the new page');
+      assert(doc.getElementById('schema-mismatch-notice').classList.contains('hidden'), 'and shows no "question set has changed"');
+      win.hideAllAppViews();
+      // Not signed yet: it is signed against today's questions, so it has the page.
+      report.finalizedAt = null;
+      assert(U.visibleSchema(win.TERMITE_ACTION_PLAN_SCHEMA, report).some((s) => s.id === 'actions'), 'an unsigned plan from set 12 gets the new page');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Plan lines on the invoice (v214 A214): one tap adds the agreed lines to the plan job\'s invoice, GST as invoicing works it out; never by itself, never twice, not once it is paid', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const I = win.Invoicing;
+    const options = a214Options('own');
+    const job = await a214Plan(win, { options, signed: true });
+    const row = () => doc.getElementById('invoice-plan-row');
+    const planLines = async () => ((await win.DB.getInvoicesForJob(job.id))[0] || { lineItems: [] }).lineItems.filter((l) => l.planLineId);
+    try {
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      await waitFor(() => row() && !row().classList.contains('hidden'), 'the agreed lines are offered');
+      assertEqual((await planLines()).length, 0, 'nothing is added by itself');
+      const btn = doc.getElementById('invoice-plan-btn');
+      assertEqual(btn.textContent, 'Add the agreed lines from the action plan (1 Nov 2026)', 'the button names the plan by its date');
+      assert(/2 lines/.test(doc.getElementById('invoice-plan-text').textContent) && /\$2,710\.00 including GST/.test(doc.getElementById('invoice-plan-text').textContent), 'and says what they come to');
+      btn.click();
+      btn.click();
+      await waitFor(async () => (await planLines()).length === 2, 'the two agreed lines are on the invoice');
+      await wait(300);
+      const added = await planLines();
+      assertEqual(added.length, 2, 'once, even tapped twice');
+      assertEqual(added.map((l) => l.description).join('|'), 'Bait stations around the house|Dust the live workings', 'the Yes lines only: not the No line, not the one not asked');
+      assertEqual(added.map((l) => l.planLineId).join('|'), `${options[0].id}|${options[2].id}`, 'each knows the plan line it came from');
+      for (const l of added) {
+        assertEqual(l.unitAmountCents + I.lineGstCents(l, true), l.planPriceCents, `ex GST plus GST is the agreed price exactly (${l.description})`);
+      }
+      const inv = (await win.DB.getInvoicesForJob(job.id))[0];
+      assertEqual(I.computeTotals({ ...inv, lineItems: added }).totalCents, 271000, 'the invoice charges what was agreed, including GST');
+      await waitFor(() => row().classList.contains('hidden'), 'the offer goes once they are on');
+      const said = await catchToasts(win, async () => { btn.click(); await wait(400); });
+      assertEqual((await planLines()).length, 2, 'a forced tap adds nothing more');
+      assert(said.includes('Those lines are already on an invoice.'), `and says why: ${said.join(' / ')}`);
+      // "Apply GST" off: the agreed price is still what is charged.
+      const gst = doc.getElementById('invoice-gst-registered');
+      gst.checked = false;
+      gst.dispatchEvent(new win.Event('change', { bubbles: true }));
+      doc.getElementById('invoice-save-btn').click();
+      await waitFor(async () => (await win.DB.getInvoicesForJob(job.id))[0].gstRegistered === false, 'saved without GST');
+      const noGst = await planLines();
+      assertEqual(noGst.map((l) => l.unitAmountCents).join('|'), '249000|22000', 'without GST each line is the agreed price');
+      win.hideAllAppViews();
+      // A paid invoice is not added to.
+      const saved = (await win.DB.getInvoicesForJob(job.id))[0];
+      saved.lineItems = saved.lineItems.filter((l) => !l.planLineId);
+      saved.paidAt = Date.now();
+      await win.DB.saveInvoice(saved, { paidChanged: true });
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the paid invoice opens');
+      await wait(400);
+      assert(row().classList.contains('hidden'), 'a paid invoice is not offered the lines');
+      const inv2 = await win.DB.getInvoicesForJob(job.id);
+      assert(!inv2[0].lineItems.some((l) => l.planLineId), 'and nothing is added to it');
+      const rates = JSON.parse(win.localStorage.getItem('field-inspect-last-rates') || '{}');
+      assert(!JSON.stringify(rates).includes('Dust the live workings'), 'one client\'s agreed lines never start the next invoice (not remembered as rates)');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Plan lines on the invoice (v214 A214): a later job for the same client at the same address within 12 months is offered them; not after 12 months, before the plan, at another address or for someone else', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const DAY = 86400000;
+    const name = 'A214 Window Client';
+    const address = '9 Window Street, Testville NSW 2999';
+    const plan = await a214Plan(win, { name, address, options: a214Options('window'), signed: true });
+    const made = [plan.id];
+    const job = async (n, a, offsetDays) => {
+      const j = await win.DB.addJob({ name: n, address: a, jobType: 'termite' });
+      await win.DB.updateJob(j.id, { createdAt: plan.createdAt + offsetDays * DAY });
+      made.push(j.id);
+      return win.DB.getJob(j.id);
+    };
+    try {
+      const later = await job(name, '9 window street, testville nsw 2999', 30);
+      const lastDay = await job(name, address, 360);
+      const tooLate = await job(name, address, 400);
+      const before = await job(name, address, -10);
+      const elsewhere = await job(name, '11 Other Street, Testville NSW 2999', 30);
+      const stranger = await job('Someone Else Entirely', address, 30);
+      const [jobs, reports, invoices] = [await win.DB.getJobs(), await win.DB.getAllReports(), await win.DB.getAllInvoices()];
+      const offer = (j) => P.planOfferFor({ invoice: { id: `probe-${j.id}`, jobId: j.id, lineItems: [] }, job: j, jobs, reports, invoices });
+      assert(offer(later) && offer(later).fresh.length === 2 && !offer(later).own, 'a month later, the same client and address (written differently): offered');
+      assert(offer(lastDay), 'just inside 12 months: offered');
+      assert(!offer(tooLate), 'after 12 months: not offered');
+      assert(!offer(before), 'a job from before the plan: not offered');
+      assert(!offer(elsewhere), 'another address: not offered');
+      assert(!offer(stranger), 'someone else at the address: not offered');
+      // On screen: the later job's invoice takes them, and the plan's own job is then told they are on another invoice.
+      await win.InvoiceUI.open(later.id);
+      await waitFor(() => !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'offered on the later job\'s invoice');
+      assert(/for this property/.test(doc.getElementById('invoice-plan-text').textContent), 'saying they are from the plan for this property');
+      doc.getElementById('invoice-plan-btn').click();
+      await waitFor(async () => ((await win.DB.getInvoicesForJob(later.id))[0].lineItems || []).filter((l) => l.planLineId).length === 2, 'added there');
+      win.hideAllAppViews();
+      await win.InvoiceUI.open(plan.id);
+      await waitFor(() => /already on another invoice/.test(doc.getElementById('invoice-plan-text').textContent) && !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'the plan\'s own invoice is told where they went');
+      assert(doc.getElementById('invoice-plan-btn').classList.contains('hidden'), 'with nothing to tap');
+    } finally {
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+    }
+  });
+
+  test('Plan lines on the invoice (v214 A214): a technician adds the agreed lines on the invoice of their own job', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const plan = await a214Plan(win, { name: 'A214 Tech Plan', options: a214Options('tech'), signed: true });
+    await win.DB.updateJob(plan.id, { assignedTo: 'tech@example.com' });
+    try {
+      await asTechnician(win, 'tech@example.com', async () => {
+        assert(win.Invoicing.access().technician, 'signed in as a technician');
+        await win.InvoiceUI.open(plan.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'their invoice opens');
+        await waitFor(() => !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'the agreed lines are offered');
+        doc.getElementById('invoice-plan-btn').click();
+        await waitFor(async () => ((await win.DB.getInvoicesForJob(plan.id))[0].lineItems || []).filter((l) => l.planLineId).length === 2, 'and added');
+      });
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(plan.id).catch(() => {});
+    }
+  });
+
+  test('Report terms (v214 A214): Scope\'s built-in terms for each kind are exactly what that kind of report printed before', () => {
+    const win = frame.contentWindow;
+    const P = win.ReportPrint;
+    const T = win.ReportTerms;
+    assert(T && typeof P.termsFor === 'function', 'report-terms.js is loaded and the print asks it');
+    const restore = svcWithOrg(win, { reportTerms: null });
+    try {
+      const pre = { clientDetails: { inspectionClassification: 'Pre-purchase / one-off inspection' } };
+      const regular = { clientDetails: { inspectionClassification: 'Regular inspection (recommended at least every 12 months)' } };
+      const cases = [
+        [{ documentType: 'timber_pest_inspection', sections: pre }, { jobType: 'termite' }, 'inspection_4349'],
+        [{ documentType: 'timber_pest_inspection', sections: regular }, { jobType: 'termite' }, 'inspection_3660'],
+        [{ documentType: 'general_pest', sections: {} }, { jobType: 'pest_treatment' }, 'general_pest'],
+        [{ documentType: 'termite_action_plan', sections: { basis: { standardApplied: 'AS 3660.2 — in and around existing buildings' } } }, { jobType: 'termite' }, 'action_plan'],
+        [{ documentType: 'termite_action_plan', sections: { basis: { standardApplied: 'AS 3660.1 — new building work' } } }, { jobType: 'termite' }, 'action_plan_new'],
+        [{ documentType: 'termite_certificate', sections: { installation: { standardApplied: 'AS 3660.2-2017 — existing structure', systemType: ['Termite baiting system'] } } }, { jobType: 'termite' }, 'certificate'],
+        [{ documentType: 'termite_certificate', sections: { installation: { standardApplied: 'AS 3660.1-2014 — new construction' } } }, { jobType: 'termite' }, 'certificate_new'],
+        [{ documentType: 'termite_monitoring', sections: {} }, { jobType: 'termite' }, 'monitoring'],
+        [{ documentType: 'termite_service_record', sections: {} }, { jobType: 'termite' }, 'monitoring'],
+      ];
+      for (const [report, job, key] of cases) {
+        const before = job.jobType === 'pest_treatment' ? P.FIXED_TERMS_HTML_PEST : P.termsHtmlFor(report);
+        assertEqual(T.keyFor(report, job), key, `${report.documentType} uses the ${key} text`);
+        assertEqual(P.builtinTermsHtml(key), before, `Scope's ${key} text is the one it printed before`);
+        assertEqual(P.termsFor(report, job), before, `with no terms of its own, ${key} prints exactly as before`);
+        assertEqual(P.termsFor({ ...report, finalizedAt: Date.now() }, job), before, `signed before v214, ${key} prints exactly as before`);
+        const plain = T.scopeText(key);
+        assert(plain.length > 300 && !/<|&amp;|empty-hint/.test(plain), `${key} starts the editor as plain text`);
+        assert(!/not legal advice/.test(plain), 'Scope\'s note about its own wording is not one of the terms');
+      }
+      assertEqual(T.scopeText('certificate_bait'), '', 'the baiting-only certificate text starts blank: blank means the certificate text');
+      assertEqual(T.KINDS.length, 9, 'nine texts');
+    } finally {
+      restore();
+    }
+  });
+
+  test('Report terms (v214 A214): a report signed before v214 prints Scope\'s built-in terms exactly, whatever the business writes later; one not signed yet prints the business\'s own', async () => {
+    const win = frame.contentWindow;
+    const P = win.ReportPrint;
+    const own = { inspection_4349: 'OWN timber pest terms.', inspection_3660: 'OWN termite terms.', general_pest: 'OWN pest terms.',
+      action_plan: 'OWN plan terms.', certificate: 'OWN certificate terms.', monitoring: 'OWN monitoring terms.' };
+    const restore = svcWithOrg(win, { termsSupported: true, reportTerms: { v: 1, texts: own } });
+    const job = await win.DB.addJob({ name: 'A214 Old Signed', jobType: 'termite', address: '4 Old Terms Street, Testville NSW 2999' });
+    try {
+      const report = { jobId: job.id, documentType: 'timber_pest_inspection', sections: { clientDetails: { inspectionClassification: 'Regular inspection (recommended at least every 12 months)' } }, auditLog: [], finalizedAt: Date.now() - 5 * 86400000 };
+      const builtIn = P.termsHtmlFor(report);
+      const html = P.buildBodyHtml(job, report, []);
+      assert(html.includes(builtIn), 'the signed report prints Scope\'s built-in terms, character for character');
+      assert(!html.includes('OWN termite terms.'), 'not the business\'s later wording');
+      for (const [doc, jobType] of [['general_pest', 'pest_treatment'], ['termite_action_plan', 'termite'], ['termite_certificate', 'termite'], ['termite_monitoring', 'termite']]) {
+        const r = { documentType: doc, sections: {}, finalizedAt: Date.now() - 1000 };
+        const exact = jobType === 'pest_treatment' ? P.FIXED_TERMS_HTML_PEST : P.termsHtmlFor(r);
+        assertEqual(P.termsFor(r, { jobType }), exact, `a signed ${doc} from before v214 prints exactly as before`);
+        assert(/OWN .* terms\./.test(P.termsFor({ ...r, finalizedAt: null }, { jobType })), `an unsigned ${doc} prints the business's own`);
+      }
+      const unsigned = { ...report, finalizedAt: null };
+      const box = a214Parse(win, P.buildBodyHtml(job, unsigned, []));
+      assert(Array.from(box.querySelectorAll('p.terms-own')).some((p) => p.textContent === 'OWN termite terms.'), 'not signed yet: the business\'s own terms print');
+      assert(!box.innerHTML.includes(builtIn), 'instead of Scope\'s');
+    } finally {
+      restore();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Report terms (v214 A214): the terms are frozen into a report as it is signed; changing them in Settings later does not change what it prints', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.ReportPrint;
+    const T = win.ReportTerms;
+    const profile = { termsSupported: true, reportTerms: { v: 1, texts: { action_plan: 'Version one of our plan terms.' } } };
+    const restore = svcWithOrg(win, profile);
+    const made = [];
+    try {
+      const plan = await a214Plan(win, {});
+      made.push(plan.id);
+      await signThroughScreen(win, doc, plan.id);
+      const signed = await win.DB.getReport(plan.id);
+      assert(signed.finalizedAt, 'signed');
+      const frozen = signed.sections.signedTerms;
+      assert(frozen && frozen.key === 'action_plan' && frozen.source === 'business' && frozen.text === 'Version one of our plan terms.', `frozen with it: ${JSON.stringify(frozen)}`);
+      profile.reportTerms = { v: 1, texts: { action_plan: 'Version two, written later.' } };
+      const printed = P.buildBodyHtml(plan, signed, []);
+      assert(printed.includes('Version one of our plan terms.') && !printed.includes('Version two'), 'it prints what it was signed under');
+      const draft = await a214Plan(win, {});
+      made.push(draft.id);
+      assert(P.buildBodyHtml(draft, await win.DB.getReport(draft.id), []).includes('Version two, written later.'), 'a plan not signed yet prints today\'s terms');
+      // Signed under Scope's wording: kept as Scope's, printed in Scope's own layout exactly.
+      profile.reportTerms = null;
+      const plain = await a214Plan(win, {});
+      made.push(plain.id);
+      await signThroughScreen(win, doc, plain.id);
+      const pr = await win.DB.getReport(plain.id);
+      assertEqual(pr.sections.signedTerms.source, 'scope', 'kept as Scope\'s wording');
+      assertEqual(pr.sections.signedTerms.text, T.scopeText('action_plan'), 'the words themselves kept with the report');
+      profile.reportTerms = { v: 1, texts: { action_plan: 'Changed after it was signed.' } };
+      assertEqual(P.termsFor(pr, plain), P.termsHtmlFor(pr), 'it prints Scope\'s built-in terms exactly');
+      const reworded = { ...pr, sections: { ...pr.sections, signedTerms: { ...pr.sections.signedTerms, text: 'Scope\'s words as they were then.' } } };
+      assertEqual(a214Parse(win, P.termsFor(reworded, plain)).textContent.trim(), 'Scope\'s words as they were then.', 'were Scope\'s wording ever changed, the report keeps the words it was signed under');
+      // On screen too.
+      await win.ReportUI.openReview(plan.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the signed plan is open');
+      a214OpenSection(doc, 'Terms');
+      await waitFor(() => doc.querySelector('#report-section-fields .terms-text'), 'its terms are on screen');
+      assert(/Version one of our plan terms\./.test(doc.querySelector('#report-section-fields .terms-text').textContent), 'the screen shows the frozen terms');
+    } finally {
+      restore();
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+    }
+  });
+
+  test('Report terms (v214 A214): a certificate for a baiting system only prints the baiting text when there is one; blank means the certificate text', () => {
+    const win = frame.contentWindow;
+    const P = win.ReportPrint;
+    const T = win.ReportTerms;
+    const profile = { termsSupported: true, reportTerms: { v: 1, texts: { certificate: 'OWN certificate text.', certificate_bait: 'OWN baiting text.' } } };
+    const restore = svcWithOrg(win, profile);
+    const cert = (systems, std) => ({ documentType: 'termite_certificate', sections: { installation: { systemType: systems, standardApplied: std || 'AS 3660.2-2017 — existing structure' } } });
+    const job = { jobType: 'termite' };
+    try {
+      assert(T.isBaitOnly(cert(['Termite baiting system'])), 'a baiting system on its own');
+      assertEqual(T.keyFor(cert(['Termite baiting system']), job), 'certificate_bait');
+      assert(P.termsFor(cert(['Termite baiting system']), job).includes('OWN baiting text.'), 'prints the baiting text');
+      assert(P.termsFor(cert(['Termite baiting system', 'Reticulation system']), job).includes('OWN certificate text.'), 'with another system too: the certificate text');
+      assert(P.termsFor(cert(['Termite baiting system', 'Monitoring only (typed)']), job).includes('OWN baiting text.'), 'something typed under Other is not a system Scope knows');
+      assert(P.termsFor(cert(['Termite baiting system'], 'AS 3660.1-2014 — new construction'), job).includes('OWN baiting text.'), 'new building work too');
+      assert(P.termsFor(cert(['Reticulation system']), job).includes('OWN certificate text.'), 'no baiting system: the certificate text');
+      profile.reportTerms = { v: 1, texts: { certificate: 'OWN certificate text.' } };
+      assertEqual(T.keyFor(cert(['Termite baiting system']), job), 'certificate', 'no baiting text: the certificate text');
+      assert(P.termsFor(cert(['Termite baiting system']), job).includes('OWN certificate text.'));
+      profile.reportTerms = null;
+      assertEqual(P.termsFor(cert(['Termite baiting system']), job), P.termsHtmlFor(cert(['Termite baiting system'])), 'and with no texts at all, Scope\'s certificate terms exactly');
+    } finally {
+      restore();
+    }
+  });
+
+  test('Report terms (v214 A214): the business\'s own words print escaped, one paragraph per blank line, never read as HTML', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.ReportPrint;
+    const text = 'First line & more\nsecond line\n\n<img src=x onerror="window.__a214pwn=1"> <script>window.__a214pwn=2</script>\n\n\n\nLast "quoted" paragraph.';
+    const restore = svcWithOrg(win, { termsSupported: true, reportTerms: { v: 1, texts: { general_pest: text } } });
+    const job = await win.DB.addJob({ name: 'A214 Escape Pest', jobType: 'pest_treatment', preferredDocumentType: 'general_pest', address: '5 Escape Street, Testville NSW 2999' });
+    try {
+      const html = P.termsFor({ documentType: 'general_pest', sections: {} }, job);
+      const box = a214Parse(win, html);
+      assert(!box.querySelector('img, script'), 'no element is made from the words');
+      const ps = Array.from(box.querySelectorAll('p.terms-own'));
+      assertEqual(ps.length, 3, 'three paragraphs (several blank lines are one)');
+      assertEqual(ps[0].innerHTML, 'First line &amp; more<br>second line', 'a single line break stays a line break');
+      assert(ps[1].textContent.includes('<img src=x onerror="window.__a214pwn=1">'), 'the words show as typed');
+      assertEqual(win.ReportTerms.paragraphs(''), '', 'nothing: nothing');
+      // On screen, in the report's own Terms page.
+      const sections = fillRequired(win, win.PEST_TREATMENT_SCHEMA);
+      await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', sections, auditLog: [], finalizedAt: null });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      const termsItem = Array.from(doc.querySelectorAll('#report-section-list .report-section-item')).find((li) => /Terms/.test(li.textContent));
+      if (termsItem) {
+        termsItem.click();
+        await waitFor(() => doc.querySelector('#report-section-fields .terms-text'), 'the terms page');
+        assert(doc.querySelector('#report-section-fields .terms-text p.terms-own'), 'shows the business\'s own terms');
+        assert(!doc.querySelector('#report-section-fields .terms-text img'), 'escaped on screen too');
+      }
+      await wait(100);
+      assertEqual(win.__a214pwn, undefined, 'nothing typed ever ran');
+    } finally {
+      restore();
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Report terms (v214 A214): Settings > Terms on your reports is the owner\'s: one text per kind, Scope\'s wording to start, put back, a preview, and a limit', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTerms;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { ...real.get(), id: 'org-a214-terms', name: 'Terms Co Pty Ltd', termsSupported: true, reportTerms: null };
+    let saved = null;
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; Object.assign(profile, c); return { ...profile }; };
+      await win.openBusinessDetails();
+      const open = doc.getElementById('business-terms-open');
+      assert(open, 'the owner has Terms on your reports in Settings');
+      assertEqual(open.textContent, 'Change the terms');
+      assert(/Scope.s wording/.test(doc.getElementById('business-terms-state').textContent), 'saying every report prints Scope\'s wording for now');
+      open.click();
+      await waitFor(() => doc.getElementById('terms-panel'), 'the terms screen opens');
+      const card = doc.querySelector('#terms-panel .terms-card');
+      const r = card.getBoundingClientRect();
+      assert(doc.elementFromPoint(r.left + r.width / 2, r.top + 12).closest('#terms-panel'), 'drawn on top of Settings');
+      const pick = doc.getElementById('terms-kind');
+      const box = doc.getElementById('terms-text');
+      assertEqual(pick.options.length, 9, 'one text per kind of report');
+      assertEqual(Array.from(pick.options).map((o) => o.textContent).slice(0, 3).join('|'), 'Timber pest inspection (AS 4349.3)|Termite inspection (AS 3660.2)|General pest treatment report');
+      assertEqual(box.value, T.scopeText('inspection_4349'), 'each starts as Scope\'s wording');
+      assertEqual(box.maxLength, 15000, 'with a limit');
+      assert(/agreement clients accept before a visit/.test(doc.getElementById('terms-agreement-note').textContent), 'one line says the pre-visit agreement is not changed here');
+      assertEqual(doc.getElementById('terms-state').textContent, 'Scope\'s wording.');
+      setTextInput(win, box, 'Something else entirely.');
+      assertEqual(doc.getElementById('terms-state').textContent, 'Your own wording.', 'changed: said so');
+      doc.getElementById('terms-reset').click();
+      assertEqual(box.value, T.scopeText('inspection_4349'), 'Put back Scope\'s wording puts it back');
+      pick.value = 'general_pest';
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assertEqual(box.value, T.scopeText('general_pest'), 'the next kind, Scope\'s pest wording');
+      setTextInput(win, box, 'Our pest terms.\n\nPayment within 14 days.');
+      doc.getElementById('terms-preview-btn').click();
+      await waitFor(() => !doc.getElementById('terms-preview').classList.contains('hidden'), 'the preview');
+      assertEqual(doc.querySelectorAll('#terms-preview p.terms-own').length, 2, 'shows the words as they will print');
+      // Back to the first kind: unchanged, so it is not kept.
+      pick.value = 'inspection_4349';
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      doc.getElementById('terms-save').click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(JSON.stringify(saved.reportTerms), JSON.stringify({ v: 1, texts: { general_pest: 'Our pest terms.\n\nPayment within 14 days.' } }), 'only the text that differs from Scope\'s is kept');
+      await waitFor(() => !doc.getElementById('terms-panel'), 'the screen closes');
+      // A text over the limit is refused before anything is sent.
+      saved = null;
+      let err = null;
+      try { await T.save({ general_pest: 'x'.repeat(15001) }, {}); } catch (e) { err = e; }
+      assert(err && /too long/.test(err.message) && !saved, 'too long: refused, nothing sent');
+      // A technician has nothing to change.
+      doc.getElementById('business-panel').remove();
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.openBusinessDetails();
+        await wait(50);
+        assert(!doc.getElementById('business-terms-open'), 'a technician has no Terms on your reports in Settings');
+        assertEqual(T.canEdit(), false, 'and cannot change them');
+        await T.openEditor();
+        await wait(50);
+        assert(!doc.getElementById('terms-panel'), 'even by asking for the screen');
+      });
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      for (const id of ['terms-panel', 'business-panel']) { const left = doc.getElementById(id); if (left) left.remove(); }
+    }
+  });
+
+  test('Report terms (v214 A214): before migration 061 the terms can be read, not saved, and reports print Scope\'s wording; with no signal they come from the saved profile', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTerms;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { ...real.get(), id: 'org-a214-no061', name: 'No 061 Pty Ltd', termsSupported: false, reportTerms: null };
+    let saved = null;
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => { throw new Error('Failed to fetch'); };
+      win.Org.save = async (c) => { saved = c; return { ...profile }; };
+      await win.openBusinessDetails();
+      assertEqual(doc.getElementById('business-terms-open').textContent, 'See the terms', 'before 061 the button says See the terms');
+      doc.getElementById('business-terms-open').click();
+      await waitFor(() => doc.getElementById('terms-panel'), 'the screen opens with no signal');
+      assert(/next update/.test(doc.getElementById('terms-locked').textContent) && !/061/.test(doc.getElementById('terms-locked').textContent), 'it says saving needs the server\'s next update, without a migration number');
+      assert(doc.getElementById('terms-text').readOnly && !doc.getElementById('terms-save') && !doc.getElementById('terms-reset'), 'nothing to change or save');
+      assertEqual(doc.getElementById('terms-cancel').textContent, 'Close');
+      doc.getElementById('terms-cancel').click();
+      await waitFor(() => !doc.getElementById('terms-panel'), 'Close closes');
+      let err = null;
+      try { await T.save({ general_pest: 'Ours.' }, {}); } catch (e) { err = e; }
+      assert(err && /next update/.test(err.message) && !saved, 'a save is refused before anything is sent');
+      const r = { documentType: 'termite_action_plan', sections: {} };
+      assertEqual(win.ReportPrint.termsFor(r, { jobType: 'termite' }), win.ReportPrint.termsHtmlFor(r), 'every report prints Scope\'s wording');
+      // With no signal: printed from the profile kept on the phone.
+      profile.termsSupported = true;
+      profile.reportTerms = { v: 1, texts: { action_plan: 'Kept on this phone.' } };
+      assert(win.ReportPrint.termsFor(r, { jobType: 'termite' }).includes('Kept on this phone.'), 'the saved profile\'s terms print, with no server asked');
+      const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+      assert(org.includes("termsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'report_terms'),"), 'whether the database has the column is read from the business row');
+      assert(/if \(org\.termsSupported && 'reportTerms' in changes\) \{\s*row\.report_terms = /.test(org), 'and the terms are only written to a database that has it');
+      assert(org.includes('reportTerms: termsValue(orgRow.report_terms),') && org.includes('termsSupported: false, reportTerms: null,'), 'kept with the profile this phone saves (scope.org.v1)');
+      assert(org.includes('reportTerms: termsValue(b.reportTerms),'), 'a subcontractor gets their host\'s terms');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      for (const id of ['terms-panel', 'business-panel']) { const left = doc.getElementById(id); if (left) left.remove(); }
+    }
+  });
+
+  test('Report terms (v214 A214): migration 061 adds the terms column additively, checks its size, grants it explicitly and gives subcontractors their host\'s terms', async () => {
+    const sql = await (await fetch('../supabase-migration-061-office-records.sql', { cache: 'reload' })).text();
+    assert(/alter table public\.organisations add column if not exists report_terms jsonb;/.test(sql), 'a new column, added only if missing');
+    assert(/create or replace function public\.report_terms_shape_ok\(t jsonb\)/.test(sql) && /octet_length\(t::text\) <= 262144/.test(sql) && /<= 15000/.test(sql), 'a size and shape check');
+    assert(/if not exists \(select 1 from pg_constraint where conname = 'organisations_report_terms_shape'\)/.test(sql), 'added once, safe to run twice');
+    assert(/grant select \(report_terms\), update \(report_terms\) on public\.organisations to authenticated;/.test(sql), 'granted explicitly');
+    assert(/grant execute on function public\.report_terms_shape_ok\(jsonb\) to authenticated, service_role;/.test(sql), 'the check function too');
+    assert(/'reportTerms', o\.report_terms\)/.test(sql), 'a subcontractor is handed the host\'s terms');
+    assert(!/\bdrop\s+(table|column|function|policy)\b/i.test(sql) && !/\bdelete\s+from\b/i.test(sql), 'nothing is dropped or deleted');
+  });
+
+  test('What ships (v214 A214): plan-options.js and report-terms.js load in the right order and are in the offline copy', async () => {
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    const scripts = Array.from(idx.matchAll(/<script src="([^"]+)"><\/script>/g)).map((m) => m[1]);
+    const at = (name) => scripts.indexOf(name);
+    assert(at('plan-options.js') >= 0 && at('plan-options.js') < at('termite-management-schemas.js'), 'the options before the plan\'s questions, which list its tick items');
+    assert(at('report-terms.js') >= 0 && at('report-terms.js') < at('report-print.js') && at('report-terms.js') < at('app.js'), 'the terms before the print and app.js');
+    assert(sw.includes("'./plan-options.js',") && sw.includes("'./report-terms.js',"), 'both in the offline copy');
+    const harness = await (await fetch('run-tests.html', { cache: 'reload' })).text();
+    assert(harness.indexOf('../plan-options.js') > 0 && harness.indexOf('../plan-options.js') < harness.indexOf('../termite-management-schemas.js'), 'and in this page, before the plan\'s questions');
+    const win = frame.contentWindow;
+    assert(win.PlanOptions && win.ReportTerms, 'the app has both');
+  });
+
+  // ---------- v214 B214: contact import, the client record's office side, 3,500 clients ----------
+  // Every file here is made up in the test: made-up names, example.test
+  // emails, 0491 570 8xx/9xx phones, made-up streets.
+  const B214_MEMORY = 'scope.contact-imports.v1';
+  const b214Csv = (lines) => lines.join('\r\n') + '\r\n';
+  const b214File = (win, name, content, type) => new win.File([content], name, { type: type || 'text/csv' });
+  async function b214Open(win, doc) {
+    // F214: the screen now picks up where it was left (within 30 minutes);
+    // each test starts from step 1.
+    const opened = await win.ContactsImportUI.open({ fresh: true });
+    assert(opened, 'the import screen opens for the owner');
+    await waitFor(() => !doc.getElementById('view-contacts-import').classList.contains('hidden') && doc.getElementById('contacts-import-file'), 'step 1: choose the file');
+  }
+  // A file chosen in the real file box, as a person would.
+  function b214Pick(win, doc, file) {
+    const input = doc.getElementById('contacts-import-file');
+    const dt = new win.DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+  async function b214ToColumns(win, doc, file) {
+    await b214Open(win, doc);
+    b214Pick(win, doc, file);
+    await waitFor(() => doc.getElementById('contacts-import-cols'), 'step 2: the columns');
+  }
+  async function b214ToPreview(win, doc, file) {
+    await b214ToColumns(win, doc, file);
+    doc.getElementById('contacts-import-check').click();
+    await waitFor(() => doc.getElementById('contacts-import-counts'), 'step 3: the preview');
+  }
+  const b214Count = (doc, key) => Number(doc.querySelector(`#contacts-import-counts [data-count="${key}"] .import-count-num`).textContent.replace(/,/g, ''));
+  async function b214Import(win, doc) {
+    doc.getElementById('contacts-import-go').click();
+    await waitFor(() => doc.getElementById('contacts-import-done-title'), 'the import finishes', 20000);
+  }
+  async function b214Cleanup(win, match) {
+    const ids = (await win.DB.getClients()).filter(match).map((c) => c.id);
+    if (ids.length) await win.DB.deleteClientsBatch(ids);
+    try { win.localStorage.removeItem(B214_MEMORY); } catch (e) { /* fine */ }
+    win.hideAllAppViews();
+  }
+  const b214Shown = (node) => !!node && node.getClientRects().length > 0 && frame.contentWindow.getComputedStyle(node).display !== 'none' && frame.contentWindow.getComputedStyle(node).visibility !== 'hidden';
+  // Everything that could send or alert, watched (srWatchSends, v210) plus
+  // the alert, payment, accounts and reminder senders.
+  function b214WatchSends(win) {
+    const w = srWatchSends(win);
+    const undo = [];
+    const more = [
+      ['TechAlert', ['queue', 'flush']], ['SquareCopy', ['copyNow', 'processQueue']], ['Xero', ['createInvoice']],
+      ['ServiceReminders', ['sendFromItem', 'openLink']], ['BookingNotice', ['ask', 'offer']],
+    ];
+    for (const [name, keys] of more) {
+      const obj = win[name];
+      for (const k of keys) {
+        if (!obj || typeof obj[k] !== 'function') continue;
+        const real = obj[k];
+        obj[k] = function (...args) { w.calls.push(`${name}.${k}`); return real.apply(this, args); };
+        undo.push(() => { obj[k] = real; });
+      }
+    }
+    return { calls: w.calls, stop: () => { while (undo.length) undo.pop()(); w.stop(); } };
+  }
+
+  test('Contact import (v214 B214): a CSV is read with quotes, commas and line breaks inside quotes, doubled quotes, CRLF, a byte-order mark, semicolons, tabs and blank lines at the end', () => {
+    const CI = frame.contentWindow.ContactsImport;
+    assert(CI, 'contacts-import.js is loaded');
+    const t = CI.table('\uFEFFName,Address,Notes\r\n"Lane, Harriet","Unit 3, 18 Ironbark Road","Gate code\r\n1234"\r\n"Ben ""Benno"" Ruiz",9 Lilly Pilly Close,"She said ""hi"""\r\n\r\n\r\n');
+    assertEqual(t.headers.join('|'), 'Name|Address|Notes', 'the byte-order mark is not part of the first heading');
+    assertEqual(t.rows.length, 2, 'two rows: blank lines at the end are not rows');
+    assertEqual(t.rows[0][0], 'Lane, Harriet', 'a comma inside quotes stays in the field');
+    assertEqual(t.rows[0][1], 'Unit 3, 18 Ironbark Road');
+    assertEqual(t.rows[0][2], 'Gate code\r\n1234', 'a line break inside quotes stays in the field');
+    assertEqual(t.rows[1][0], 'Ben "Benno" Ruiz', 'doubled quotes are one quote');
+    assertEqual(t.rows[1][2], 'She said "hi"');
+    const semi = CI.table('Name;Phone;Email\nAda Quill;0491 570 801;ada@example.test\n');
+    assertEqual(semi.separator, ';', 'semicolons are found');
+    assertEqual(semi.rows[0].join('|'), 'Ada Quill|0491 570 801|ada@example.test');
+    const hinted = CI.table('sep=;\r\nName;Phone\r\nAda Quill;0491 570 802\r\n');
+    assertEqual(`${hinted.separator} ${hinted.headers.join('|')} ${hinted.rows.length}`, '; Name|Phone 1', 'Excel\'s "sep=;" line says it and is not a row');
+    const tabs = CI.table('Name\tPhone\nAda Quill\t0491 570 803\n');
+    assertEqual(`${tabs.separator === '\t'} ${tabs.rows[0][1]}`, 'true 0491 570 803', 'tabs are found');
+    assertEqual(CI.table('Name,Phone\rAda,1\rBo,2').rows.length, 2, 'a lone CR ends a row');
+    assertEqual(CI.table('A,B,C\nx\n').rows[0].join('|'), 'x||', 'a short row is filled out to the headings');
+    assertEqual(CI.table('\n\nName,Phone\nAda,1\n').headers.join('|'), 'Name|Phone', 'empty lines before the headings are passed over');
+    assertEqual(CI.table('Name,,Phone\nAda,x,1\n').headers.join('|'), 'Name|Column 2|Phone', 'a heading left empty gets a name');
+
+    const bytes = (s) => new Uint8Array(Array.from(s, (ch) => ch.charCodeAt(0)));
+    const w1252 = CI.decode(bytes('Name\r\nRen\xe9e O\x92Brien\r\n'));
+    assertEqual(w1252.encoding, 'Windows-1252', 'Excel\'s plain CSV on Windows is read as Windows-1252');
+    assertEqual(w1252.text, 'Name\r\nRen\u00e9e O\u2019Brien\r\n', 'an accent and a curly apostrophe come out right');
+    const enc = new TextEncoder().encode('Name\nRen\u00e9e');
+    const bom = CI.decode(new Uint8Array([0xEF, 0xBB, 0xBF, ...enc]));
+    assertEqual(`${bom.encoding} ${bom.text}`, 'UTF-8 Name\nRen\u00e9e', 'UTF-8 with its byte-order mark');
+    assertEqual(CI.decode(enc).encoding, 'UTF-8', 'and without one');
+    const u16 = [0xFF, 0xFE];
+    for (const ch of 'Name\nAda') u16.push(ch.charCodeAt(0), 0);
+    assertEqual(`${CI.decode(new Uint8Array(u16)).encoding} ${CI.decode(new Uint8Array(u16)).text}`, 'UTF-16 Name\nAda', 'Excel\'s "Unicode text"');
+  });
+
+  test('Contact import (v214 B214): columns are guessed from their headings, Formitize\'s and other systems\', and nothing depends on the exact names', () => {
+    const CI = frame.contentWindow.ContactsImport;
+    const formitize = ['Contact ID', 'Contact Name', 'Business Name', 'Email Address', 'Phone Number', 'Mobile', 'Street', 'Suburb', 'State', 'Postcode', 'Contact Type', 'Last Service', 'Next Due', 'Notes'];
+    assertEqual(CI.guessColumns(formitize).join(','), 'ref,name,company,email,phone,mobile,street,suburb,state,postcode,contactType,lastService,nextDue,notes', 'the headings Formitize\'s import help suggests');
+    const other = ['First Name', 'Last Name', 'Company', 'Mobile Phone', 'Home Phone', 'E-mail', 'Address Line 1', 'Address Line 2', 'Suburb/Town', 'State', 'Post Code', 'Customer Type', 'Last Visit', 'Next Service Date', 'Comments', 'Customer ID', 'Favourite colour'];
+    assertEqual(CI.guessColumns(other).join(','), 'firstName,lastName,company,mobile,phone,email,street,street,suburb,state,postcode,contactType,lastService,nextDue,notes,ref,',
+      'another system\'s headings; two address lines both street; an unknown column ignored');
+    assertEqual(CI.guessColumns(['Email', 'Name', 'State', 'State']).join(','), 'email,name,state,', 'a second State is not used twice');
+    assertEqual(CI.guessColumns(['Billing Name', 'Client', 'Tel', 'Site Address']).join(','), 'company,name,phone,address', 'billing name, client, tel and one address column');
+    assertEqual(CI.guessColumns(['CUSTOMER  EMAIL ', 'next inspection due', 'Date last serviced']).join(','), 'email,nextDue,lastService', 'any capitals and spacing');
+    assertEqual(CI.FIELDS[0].label, 'Ignore this column', 'every column can be ignored');
+  });
+
+  test('Contact import (v214 B214): a row becomes a client: names, a mobile first, other numbers and emails kept in the notes, an address put together, dates, a contact type', () => {
+    const CI = frame.contentWindow.ContactsImport;
+    const nine = (y, m, d) => new Date(y, m - 1, d, 9, 0, 0, 0).getTime();
+    const mapping = ['name', 'company', 'mobile', 'phone', 'email', 'street', 'suburb', 'state', 'postcode', 'contactType', 'lastService', 'nextDue', 'notes', 'ref'];
+    const r = CI.rowToClient(['Priya Nand', 'Gumleaf Realty', '491570803', '+61 491 570 804', 'PRIYA@gumleaf.example.test; accounts@gumleaf.example.test', '22 Tallowwood Street', 'Testville', 'NSW', '2999', 'Real estate agent', '14/03/2025', '03/14/2026', 'Keys at the office', 'F-77'], mapping);
+    const c = r.client;
+    assertEqual(c.name, 'Priya Nand (Gumleaf Realty)', 'a person and their business');
+    assertEqual(c.phone, '0491 570 803', 'the mobile first, its lost leading zero put back');
+    assertEqual(c.email, 'PRIYA@gumleaf.example.test', 'the first email, as written');
+    assertEqual(c.notes, 'Keys at the office\nOther phone: +61 491 570 804\nOther email: accounts@gumleaf.example.test', 'the other number and email kept in the notes');
+    assertEqual(c.address, '22 Tallowwood Street, Testville NSW 2999', 'the address from its parts');
+    assertEqual(c.contactType, 'agent', 'an agent');
+    assertEqual(c.lastServiceAt, nine(2025, 3, 14), 'day/month/year, at 9am');
+    assertEqual(c.nextDueAt, nine(2026, 3, 14), 'a month over 12 means the file was month/day');
+    assertEqual(c.importRef, 'id:F-77', 'the file\'s own number is remembered');
+    const damaged = CI.rowToClient(['Bo Moss', '', '4.9157E+08', '', 'bo at example', '', '', '', '', '', '31/02/2025', 'soon', '', ''], mapping);
+    assertEqual(damaged.client.phone, '', 'a number Excel turned into 4.9157E+08 is left out: its last digits are lost');
+    assert(damaged.problems.includes('phone') && damaged.problems.includes('date') && damaged.problems.includes('email'), `each problem counted (${damaged.problems.join(',')})`);
+    assertEqual(damaged.client.notes, 'Email as written: bo at example', 'an email that is not one is kept in the notes');
+    assertEqual(`${damaged.client.lastServiceAt} ${damaged.client.nextDueAt}`, 'null null', 'a day that does not exist, or words, are not dates');
+    assert(/^row:[0-9a-f]{8}$/.test(damaged.client.importRef), 'with no number of its own, a row is known by a fingerprint');
+    assertEqual(CI.rowToClient(['Harriet', 'Lane'], ['firstName', 'lastName']).client.name, 'Harriet Lane', 'first and last name');
+    assertEqual(CI.rowToClient(['Gumleaf Realty', 'Gumleaf Realty'], ['name', 'company']).client.name, 'Gumleaf Realty', 'a name that is the business is not said twice');
+    assertEqual(CI.rowToClient(['', 'Ridgeview Strata'], ['name', 'company']).client.name, 'Ridgeview Strata', 'a business alone');
+    // F214 (review U1): a second street is kept in the notes, not lost and not glued on.
+    const both = CI.rowToClient(['7 Wattle Way, Testville NSW 2999', '9 Other St'], ['address', 'street']).client;
+    assertEqual(`${both.address}|${both.notes}`, '7 Wattle Way, Testville NSW 2999|Other address: 9 Other St', 'one address column wins over a second street, which goes in the notes');
+    for (const [v, want] of [['2025-03-14', nine(2025, 3, 14)], ['14 Mar 2025', nine(2025, 3, 14)], ['Mar 14, 2025', nine(2025, 3, 14)], ['45730', nine(2025, 3, 14)], ['14.03.25', nine(2025, 3, 14)], ['1/1/1980', null],
+      // A spreadsheet day number before 1990 or after 2100 is not a date the server keeps (061's check).
+      ['31000', null], ['74000', null], ['73415', nine(2100, 12, 31)]]) {
+      assertEqual(CI.parseDate(v), want, `the date "${v}"`);
+    }
+    for (const [v, want] of [['Body Corporate', 'strata'], ['Builder', 'builder'], ['Residential', 'owner'], ['Commercial', 'business'], ['Property Manager', 'agent'], ['VIP', 'other'], ['', ''], ['owner', 'owner']]) {
+      assertEqual(CI.contactTypeFrom(v), want, `the type "${v}"`);
+    }
+  });
+
+  test('Contact import (v214 B214): matching is by email in any capitals, an Australian phone however it is written, or the same name at the same address; a match only has its empty fields filled and two clients are never merged', () => {
+    const CI = frame.contentWindow.ContactsImport;
+    for (const p of ['0491 570 805', '+61 491 570 805', '61491570805', '(04) 9157 0805', '491570805', '+61 (0) 491 570 805', '0491-570-805']) {
+      assertEqual(CI.phoneKey(p), '0491570805', `"${p}" is one number`);
+    }
+    assertEqual(CI.phoneKey('12345'), '', 'too short to match on');
+    const existing = [
+      { id: 'e1', name: 'Ada Quill', email: 'ada.quill@example.test', phone: '', address: '', notes: '' },
+      { id: 'e2', name: 'Bo Moss', phone: '0491 570 805', email: '', address: '', notes: '' },
+      { id: 'e3', name: 'Cy Hale', phone: '', email: '', address: '7 Wattle Way, Testville NSW 2999', notes: 'Has a dog' },
+    ];
+    // F214 (reviews C2, U3, M1; decision E11 changed): an email or phone match
+    // is the same client only when the names agree too (an initial counts).
+    // A different name with the same email or phone is a new client, said so.
+    const tbl = { headers: ['Name', 'Email', 'Phone', 'Address', 'Notes'], rows: [
+      ['A. Quill', 'ADA.QUILL@EXAMPLE.TEST', '', '', ''],
+      ['bo moss', '', '+61 491 570 805', '', ''],
+      ['cy hale', '', '0491 570 806', '7 Wattle Way Testville NSW 2999', 'A different note'],
+      ['Dee Rowe', 'dee.rowe@example.test', '', '', ''],
+      ['Someone Else', 'ada.quill@example.test', '', '', ''],
+      ['Robert Moss', '', '0491570805', '', ''],
+    ] };
+    const map = CI.guessColumns(tbl.headers);
+    const p = CI.plan(tbl, map, existing);
+    assertEqual(p.items.map((i) => `${i.status}:${i.match ? i.match.id : '-'}:${i.how}`).join(' '), 'match:e1:email match:e2:phone match:e3:nameAddr new:-: new:-:email new:-:phone', 'email in capitals, +61 phone, name and address written differently, one new, and two different names sharing an email or phone added as their own clients');
+    assertEqual(`${p.items[4].shares.id} ${p.items[5].shares.id}`, 'e1 e2', 'each says whose email or phone it shares');
+    assertEqual(p.items[0].fills.join(','), '', 'Ada keeps her own name: the row\'s "A. Quill" fills nothing');
+    assertEqual(p.items[2].fills.join(','), 'phone', 'Cy Hale gets the phone; the notes he has are not touched');
+    const filled = CI.withFills(existing[2], p.items[2].client, p.items[2].fills);
+    assertEqual(`${filled.name}|${filled.notes}|${filled.phone}|${filled.address}`, 'Cy Hale|Has a dog|0491 570 806|7 Wattle Way, Testville NSW 2999', 'only the empty phone is filled: name, notes and address are as they were');
+    assertEqual(JSON.stringify(CI.fillsFor({ name: 'X', phone: ' ', email: 'x@example.test', contactType: 'owner', nextDueAt: 5 }, { name: 'Y', phone: '0491 570 807', email: 'y@example.test', contactType: 'agent', nextDueAt: 9 })), '["phone"]',
+      'a blank phone is filled; a name, email, type or due date that has a value never is');
+    assertEqual(`${p.counts.new} ${p.counts.match} ${p.counts.fill} ${p.counts.shares}`, '3 3 1 2', 'counted');
+    // One row matching two different clients (one by email, one by phone):
+    // it is matched to one of them only, and the other is left alone.
+    const two = CI.plan({ headers: ['Name', 'Email', 'Phone'], rows: [['Ada Quill', 'ada.quill@example.test', '0491 570 805']] }, ['name', 'email', 'phone'], existing);
+    assertEqual(`${two.items[0].status} ${two.items[0].match.id} ${two.items[0].how}`, 'match e1 email', 'matched to the client with that email');
+    assertEqual(two.items[0].fills.join(','), 'phone', 'it fills that client\'s empty phone');
+    assertEqual(two.items.filter((i) => i.match && i.match.id === 'e2').length, 0, 'and the client with the phone is not touched: two clients are never merged');
+    // Repeats inside the file.
+    const rep = CI.plan({ headers: ['Name', 'Email'], rows: [['Eve Penn', 'eve@example.test'], ['Eve P.', 'EVE@example.test'], ['', ''], ['', 'no.name@example.test']] }, ['name', 'email'], []);
+    assertEqual(rep.items.map((i) => i.status + (i.repeatOf ? `@${i.repeatOf}` : '')).join(' '), 'new repeat@2 skipped noname', 'a repeat says which row it repeats; an empty row and a row with no name are left out');
+  });
+
+  test('Contact import (v214 B214): the owner picks a file, checks and changes the columns, sees the preview counts, imports, and nothing is sent, no job or reminder is made, and a filled field is never overwritten', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const existing = await win.DB.addClient({ name: 'B214 Existing Quill', email: 'quill.b214@example.test', notes: 'Keep this note' });
+    const csv = b214Csv([
+      'Contact ID,Contact Name,Business Name,Email Address,Phone Number,Street,Suburb,State,Postcode,Contact Type,Last Service,Next Due,Notes,Extra',
+      'B214-1,B214 Harriet Lane,,harriet.b214@example.test,0491 570 811,4 Quandong Way,Testville,NSW,2999,Owner,14/03/2025,14/03/2027,Side gate,Blue door',
+      'B214-2,B214 Owen Pascoe,,owen.b214@example.test,491570812,"Unit 3, 18 Ironbark Road",Testville,NSW,2999,Agent,,,"Line one\nline two",',
+      // F214: the same email and a name that agrees (review C2: a different name is a new client).
+      'B214-3,B214 Quill,,QUILL.B214@EXAMPLE.TEST,0491 570 813,,,,,Builder,,,A new note,',
+      'B214-1,B214 Harriet Lane,,harriet.b214@example.test,0491 570 811,4 Quandong Way,Testville,NSW,2999,Owner,14/03/2025,14/03/2027,Side gate,Blue door',
+      ',,,,,,,,,,,,,',
+      'B214-4,,,,0491 570 814,,,,,,,,,',
+    ]);
+    const jobsBefore = await win.DB.getJobs();
+    const followUpsBefore = JSON.stringify(jobsBefore.map((j) => [j.id, j.followUp || null]));
+    const alertsBefore = win.TechAlert && win.TechAlert.pending ? JSON.stringify(win.TechAlert.pending()) : '';
+    const mine = (c) => /b214@example\.test$/i.test(c.email || '') || /^B214 (Harriet|Owen|Someone)/.test(c.name || '');
+    let watch = null;
+    try {
+      await b214ToColumns(win, doc, b214File(win, 'b214-contacts.csv', csv));
+      assert(/b214-contacts\.csv · 6 rows · read as UTF-8 · columns separated by commas/.test(doc.querySelector('.import-file-line').textContent), 'it says what file it read and how');
+      const sel = (i) => doc.getElementById(`contacts-import-col-${i}`);
+      assertEqual(Array.from({ length: 14 }, (_, i) => sel(i).value).join(','), 'ref,name,company,email,phone,street,suburb,state,postcode,contactType,lastService,nextDue,notes,', 'each guess is shown on screen; "Extra" is ignored');
+      assert(b214Shown(sel(13)) && /e\.g\. Blue door/.test(sel(13).closest('.import-col').textContent), 'with an example from the file');
+      // A guess changed: "Extra" is notes too.
+      sel(13).value = 'notes';
+      sel(13).dispatchEvent(new win.Event('change', { bubbles: true }));
+      // The name and business name columns ignored: a plain warning, and no preview.
+      for (const i of [1, 2]) {
+        sel(i).value = '';
+        sel(i).dispatchEvent(new win.Event('change', { bubbles: true }));
+      }
+      const warning = doc.getElementById('contacts-import-name-warning');
+      assert(b214Shown(warning) && /column with the client's name/.test(warning.textContent), 'no name column: it says so');
+      doc.getElementById('contacts-import-check').click();
+      await wait(150);
+      assertEqual(win.ContactsImportUI.state().step, 'columns', 'and it does not go on');
+      sel(2).value = 'company';
+      sel(2).dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert(!b214Shown(warning), 'the warning goes when a name column (here the business name) is chosen');
+      sel(1).value = 'name';
+      sel(1).dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert(!b214Shown(warning), 'and stays gone');
+      doc.getElementById('contacts-import-check').click();
+      await waitFor(() => doc.getElementById('contacts-import-counts'), 'the preview');
+      assertEqual(['new', 'match', 'repeat', 'noname', 'skipped'].map((k) => b214Count(doc, k)).join(' '), '2 1 1 1 1', 'new / already in Scope / repeated / no name / empty');
+      assert(/1 gets empty details filled/.test(doc.querySelector('[data-count="match"]').textContent), 'it says one match gets empty details filled');
+      assertEqual(doc.querySelector('[data-count="skipped"] .import-count-label').textContent, 'empty row (left out)', 'one empty row is said as one');
+      const matchText = doc.getElementById('contacts-import-matches').textContent;
+      assert(/Matches B214 Existing Quill \(same email\)\. Adds their empty phone, contact type\. Nothing they have is changed\./.test(matchText), `the preview says what a match gets: ${matchText}`);
+      const first = doc.querySelector('#contacts-import-rows .import-row-new').textContent;
+      assert(/B214 Harriet Lane/.test(first) && /0491 570 811/.test(first) && /4 Quandong Way, Testville NSW 2999/.test(first) && /Owner · last service 14 Mar 2025 · next due 14 Mar 2027/.test(first), `the first rows as they will be saved: ${first}`);
+      assert(/Same client as row 2/.test(doc.querySelector('#contacts-import-rows .import-row-repeat').textContent), 'a repeated row says which row it repeats');
+      assert(/Importing sends nothing to anyone/.test(doc.querySelector('.import-safe').textContent), 'and that importing sends nothing');
+      assertEqual(doc.getElementById('contacts-import-go').textContent, 'Import 2 clients', 'the button says how many');
+
+      watch = b214WatchSends(win);
+      await b214Import(win, doc);
+      assertEqual(doc.getElementById('contacts-import-done-title').textContent, 'Import finished');
+      const words = doc.getElementById('contacts-import-done-words').textContent;
+      assert(/2 new clients added\./.test(words) && /1 client already in Scope had empty details filled/.test(words), `what happened: ${words}`);
+      assert(/Nothing was sent to anyone, and no jobs or reminders were made\./.test(words), 'and that nothing was sent');
+      assertEqual(watch.calls.join(' | '), '', 'not one call to anything that could send or alert');
+      const jobsAfter = await win.DB.getJobs();
+      assertEqual(jobsAfter.length, jobsBefore.length, 'no job was made');
+      assertEqual(JSON.stringify(jobsAfter.map((j) => [j.id, j.followUp || null])), followUpsBefore, 'no reminder or follow-up was set on any job');
+      if (alertsBefore) assertEqual(JSON.stringify(win.TechAlert.pending()), alertsBefore, 'no technician alert queued');
+
+      const all = await win.DB.getClients();
+      const harriet = all.filter((c) => c.name === 'B214 Harriet Lane');
+      assertEqual(harriet.length, 1, 'the repeated row made one client');
+      const h = harriet[0];
+      const nine = (y, m, d) => new Date(y, m - 1, d, 9, 0, 0, 0).getTime();
+      assertEqual(`${h.phone}|${h.email}|${h.address}|${h.contactType}|${h.notes}`, '0491 570 811|harriet.b214@example.test|4 Quandong Way, Testville NSW 2999|owner|Side gate\nBlue door', 'saved as previewed, the changed column included');
+      assertEqual(`${h.lastServiceAt} ${h.nextDueAt}`, `${nine(2025, 3, 14)} ${nine(2027, 3, 14)}`, 'with the old system\'s dates');
+      assert(/^imp-\d{8}-\d{4}-[a-z0-9]{4}$/.test(h.importBatch) && h.importRef === 'id:B214-1', `it remembers its import and the file's own number (${h.importBatch} ${h.importRef})`);
+      const o = all.find((c) => c.name === 'B214 Owen Pascoe');
+      assertEqual(`${o.phone}|${o.address}|${o.contactType}|${o.notes}`, '0491 570 812|Unit 3, 18 Ironbark Road, Testville NSW 2999|agent|Line one\nline two', 'a comma and a line break inside quotes survive');
+      assertEqual(o.importBatch, h.importBatch, 'one batch for the import');
+      const q = await win.DB.getClient(existing.id);
+      assertEqual(`${q.name}|${q.email}|${q.notes}|${q.phone}|${q.contactType}|${q.importBatch || ''}`, 'B214 Existing Quill|quill.b214@example.test|Keep this note|0491 570 813|builder|',
+        'the client already in Scope: name, email and notes untouched, only the empty phone and type filled, and not part of the import');
+      assert(!all.some((c) => c.name === 'B214-4' || (c.phone === '0491 570 814')), 'the row with no name was left out');
+      assert(all.filter(mine).every((c) => !c.followUp), 'no follow-up on an imported client');
+    } finally {
+      if (watch) watch.stop();
+      await b214Cleanup(win, mine);
+      await win.DB.deleteClient(existing.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v214 B214): running the same file again adds nobody twice, whether the file has its own numbers or not', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^B214 Again /.test(c.name || '');
+    const withIds = b214Csv(['Client ID,Name,Email,Mobile', 'A-1,B214 Again One,again1.b214@example.test,0491 570 821', 'A-2,B214 Again Two,again2.b214@example.test,0491 570 822']);
+    const noIds = b214Csv(['Name,Address', 'B214 Again Three,3 Bottlebrush Avenue Testville NSW 2999', 'B214 Again Four,4 Bottlebrush Avenue Testville NSW 2999']);
+    try {
+      for (const [name, csv] of [['with-ids.csv', withIds], ['no-ids.csv', noIds]]) {
+        await b214ToPreview(win, doc, b214File(win, name, csv));
+        assertEqual(b214Count(doc, 'new'), 2, `${name}: two new`);
+        await b214Import(win, doc);
+        const count = (await win.DB.getClients()).filter(mine).length;
+        await b214ToPreview(win, doc, b214File(win, name, csv));
+        assertEqual(`${b214Count(doc, 'new')} ${b214Count(doc, 'match')}`, '0 2', `${name} again: both already in Scope`);
+        const go = doc.getElementById('contacts-import-go');
+        assert(go.disabled && go.textContent === 'Nothing to import', 'nothing to import');
+        go.click();
+        await wait(200);
+        assertEqual((await win.DB.getClients()).filter(mine).length, count, `${name}: nobody added twice, even with the button forced`);
+      }
+    } finally {
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Contact import (v214 B214): two rows that match the same client by different details (one by email, one by phone) both fill its empty details, and neither fill is lost', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^B214 Twice /.test(c.name || '');
+    const id = win.DB.uid();
+    await win.DB.saveClient({ id, name: 'B214 Twice Existing', email: 'twice.b214@example.test', phone: '0491 570 831', address: '', notes: '' });
+    const csv = b214Csv(['Name,Email,Mobile,Address,Notes',
+      // F214: names that agree with the client's (review C2: a different name is a new client).
+      'B214 Twice Existing,TWICE.B214@example.test,,8 Wattle Lane Testville NSW 2999,',
+      'b214 twice existing,,0491570831,,Side gate code 4821']);
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'twice.csv', csv));
+      assertEqual(`${b214Count(doc, 'new')} ${b214Count(doc, 'match')} ${b214Count(doc, 'repeat')}`, '0 2 0', 'both rows are the client already in Scope, and neither is a repeat of the other');
+      await b214Import(win, doc);
+      const after = await win.DB.getClient(id);
+      assertEqual(after.address, '8 Wattle Lane Testville NSW 2999', 'the first row\'s address is kept');
+      assert(/Side gate code 4821/.test(after.notes || ''), `the second row's notes are kept too (${after.notes})`);
+      assertEqual(`${after.name}|${after.email}|${after.phone}`, 'B214 Twice Existing|twice.b214@example.test|0491 570 831', 'nothing the client already had is changed');
+      assertEqual((await win.DB.getClients()).filter(mine).length, 1, 'still one client, nobody added');
+    } finally {
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Contact import (v214 B214): Stop part way keeps what was saved; choosing the file again brings in the rest and adds nobody twice', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^B214 Stop /.test(c.name || '');
+    const lines = ['Contact ID,Name,Email'];
+    for (let i = 0; i < 250; i++) lines.push(`S-${i},B214 Stop ${String(i).padStart(3, '0')},stop${i}.b214@example.test`);
+    const csv = b214Csv(lines);
+    const real = win.DB.saveClientsBatch;
+    let release = null;
+    let held = 0;
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'stop.csv', csv));
+      assertEqual(b214Count(doc, 'new'), 250);
+      win.DB.saveClientsBatch = async function (list) {
+        held++;
+        if (held === 1) await new Promise((r) => { release = r; });
+        return real.call(this, list);
+      };
+      doc.getElementById('contacts-import-go').click();
+      await waitFor(() => release && doc.getElementById('contacts-import-stop'), 'saving, with a Stop button');
+      assert(b214Shown(doc.getElementById('contacts-import-bar')) && doc.getElementById('contacts-import-bar').getAttribute('role') === 'progressbar', 'a progress bar');
+      assertEqual(doc.getElementById('contacts-import-progress-words').textContent, '0 of 250 saved');
+      doc.getElementById('contacts-import-stop').click();
+      assert(doc.getElementById('contacts-import-stop').disabled, 'Stop is pressed once');
+      release();
+      await waitFor(() => doc.getElementById('contacts-import-done-title'), 'it stops', 15000);
+      win.DB.saveClientsBatch = real;
+      assertEqual(doc.getElementById('contacts-import-done-title').textContent, 'Import stopped');
+      assert(/Stopped after 100 of 250\. Choose the same file again to bring in the rest: nobody is added twice\./.test(doc.getElementById('contacts-import-done-words').textContent), 'it says how far it got and what to do');
+      assertEqual((await win.DB.getClients()).filter(mine).length, 100, 'the first batch is kept');
+      await b214ToPreview(win, doc, b214File(win, 'stop.csv', csv));
+      assertEqual(`${b214Count(doc, 'new')} ${b214Count(doc, 'match')}`, '150 100', 'the second time: 150 new, 100 already in Scope');
+      await b214Import(win, doc);
+      const got = (await win.DB.getClients()).filter(mine);
+      assertEqual(got.length, 250, 'all 250, once each');
+      assertEqual(new Set(got.map((c) => c.email)).size, 250, 'no email twice');
+      // F214 (review U14): the second run carries on the stopped import, so one Undo undoes it all.
+      assertEqual(new Set(got.map((c) => c.importBatch)).size, 1, 'one import: the run that was stopped, carried on');
+    } finally {
+      win.DB.saveClientsBatch = real;
+      if (release) release();
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Contact import (v214 B214): "Undo this import" asks first, then removes only that import\'s clients that still have no jobs; another import, a client with a job and details filled on an existing client stay', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^B214 Undo /.test(c.name || '');
+    const existing = await win.DB.addClient({ name: 'B214 Undo Existing', email: 'undo.existing.b214@example.test' });
+    const realConfirm = win.confirm;
+    let job = null;
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'first.csv', b214Csv(['Name,Email,Phone', 'B214 Undo A1,undo.a1.b214@example.test,', 'B214 Undo A2,undo.a2.b214@example.test,', 'B214 Undo A3,undo.a3.b214@example.test,', 'Undo Existing,UNDO.EXISTING.B214@example.test,0491 570 831'])));
+      await b214Import(win, doc);
+      await b214ToPreview(win, doc, b214File(win, 'second.csv', b214Csv(['Name,Email', 'B214 Undo B1,undo.b1.b214@example.test', 'B214 Undo B2,undo.b2.b214@example.test'])));
+      await b214Import(win, doc);
+      const clients = (await win.DB.getClients()).filter(mine);
+      const a3 = clients.find((c) => c.name === 'B214 Undo A3');
+      const batchA = a3.importBatch;
+      const batchB = clients.find((c) => c.name === 'B214 Undo B1').importBatch;
+      assert(batchA && batchB && batchA !== batchB, 'two imports, two batches');
+      job = await win.DB.addJob({ name: 'B214 Undo A3', address: '3 Undo Street, Testville NSW 2999', clientId: a3.id, jobType: 'termite' });
+      assertEqual((await win.DB.getClient(existing.id)).phone, '0491 570 831', 'the existing client had its empty phone filled');
+
+      // Owner only.
+      await asTechnician(win, 'tech@example.com', async () => {
+        const said = await catchToasts(win, async () => { assertEqual(await win.ContactsImportUI.undo(batchA), false, 'a technician cannot undo'); });
+        assert(said.includes('Only the business owner can undo an import.'), `and is told why: ${said.join(' / ')}`);
+      });
+      await b214Open(win, doc);
+      const row = (id) => doc.querySelector(`#contacts-import-past .import-past-row[data-batch="${id}"]`);
+      await waitFor(() => row(batchA) && row(batchB), 'both imports are listed with an undo');
+      assert(/first\.csv/.test(row(batchA).textContent) && /3 clients from this import in your list/.test(row(batchA).textContent), `each says its file and how many: ${row(batchA).textContent}`);
+      // The question (the suite's dialog double hands it to window.confirm).
+      assert(win.__realDialog, 'the suite\'s dialog double is in place');
+      const asked = [];
+      let yes = false;
+      win.confirm = (m) => { asked.push(String(m)); return yes; };
+      // No: nothing removed.
+      row(batchA).querySelector('.import-undo-btn').click();
+      await waitFor(() => asked.length === 1, 'it asks first');
+      await wait(200);
+      assertEqual((await win.DB.getClients()).filter(mine).length, 6, 'answering no removes nothing');
+      assert(/^Undo this import\?/.test(asked[0]) && /Removes the 2 clients this import added that have no jobs\. 1 client has a job since and is kept\. Details it added to clients already in Scope stay\. Nothing is sent to anyone\./.test(asked[0]),
+        `the question says what goes and what stays: ${asked[0]}`);
+      // Yes.
+      yes = true;
+      const said = await catchToasts(win, async () => {
+        row(batchA).querySelector('.import-undo-btn').click();
+        await waitFor(async () => !(await win.DB.getClients()).some((c) => c.name === 'B214 Undo A1'), 'removed');
+        await wait(100);
+      });
+      assertEqual(asked.length, 2, 'asked again');
+      assert(said.includes('2 clients removed.'), `it says how many: ${said.join(' / ')}`);
+      const left = (await win.DB.getClients()).filter(mine).map((c) => c.name).sort();
+      assertEqual(left.join(','), 'B214 Undo A3,B214 Undo B1,B214 Undo B2,B214 Undo Existing', 'A1 and A2 gone; A3 (it has a job) and the other import stay');
+      assertEqual((await win.DB.getClient(existing.id)).phone, '0491 570 831', 'what the import filled on an existing client stays');
+      assertEqual((await win.DB.getJob(job.id)).clientId, a3.id, 'the job keeps its client');
+      assert(await win.DB.isDeleted('clients', clients.find((c) => c.name === 'B214 Undo A1').id), 'a removed client leaves a tombstone, so another device does not bring it back');
+    } finally {
+      win.confirm = realConfirm;
+      if (job) await win.DB.deleteJob(job.id).catch(() => {});
+      await b214Cleanup(win, mine);
+      await win.DB.deleteClient(existing.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v214 B214): only the owner can import; a technician\'s client list is as it was, and the screen refuses them in words', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      await win.ClientsUI.open();
+      const btn = doc.getElementById('clients-import-btn');
+      assert(b214Shown(btn) && btn.textContent === 'Import contacts', 'the owner sees Import contacts on Clients');
+      const r = btn.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2), btn, 'drawn where it can be tapped');
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.ClientsUI.open();
+        assert(!doc.getElementById('clients-import-btn') && !doc.getElementById('clients-tools'), 'a technician has no Import contacts');
+        assertEqual(win.ContactsImportUI.canImport(), false);
+        const said = await catchToasts(win, async () => { assertEqual(await win.ContactsImportUI.open(), false, 'opening it anyway does nothing'); });
+        assert(said.includes('Only the business owner can import contacts.'), `and says why: ${said.join(' / ')}`);
+        assert(doc.getElementById('view-contacts-import').classList.contains('hidden'), 'the screen stays shut');
+      });
+      const realSub = win.Subcontractor && win.Subcontractor.isSub;
+      if (realSub) {
+        win.Subcontractor.isSub = () => true;
+        try { assertEqual(win.ContactsImportUI.canImport(), false, 'nor a subcontractor'); } finally { win.Subcontractor.isSub = realSub; }
+      }
+    } finally {
+      win.hideAllAppViews();
+    }
+  });
+
+  test('Contact import (v214 B214): an Excel file is refused in words ("Save it as CSV first"), by its name or its first bytes; so are other files that are not a CSV', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      await b214Open(win, doc);
+      assert(/\.csv/.test(doc.getElementById('contacts-import-file').accept), 'the file box asks for a CSV');
+      const zip = new Uint8Array([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00]);
+      const ole = new Uint8Array([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+      for (const [name, content, want] of [
+        ['contacts.xlsx', zip, /This is a spreadsheet file, not a CSV\. Save it as CSV first: in Excel choose File, Save As, and pick "CSV UTF-8 \(Comma delimited\)"\./],
+        ['renamed.csv', zip, /Save it as CSV first/],
+        ['old.xls', ole, /Save it as CSV first/],
+        ['scan.pdf', 'Name,Phone\nAda,1\n', /Scope reads a CSV file \(a spreadsheet saved as CSV\)\. This file is not one\./],
+        ['empty.csv', 'Name,Phone\n', /no rows under its headings/],
+      ]) {
+        b214Pick(win, doc, b214File(win, name, content, 'application/octet-stream'));
+        await waitFor(() => doc.getElementById('contacts-import-error') && want.test(doc.getElementById('contacts-import-error').textContent), `${name}: refused in words`);
+        assert(b214Shown(doc.getElementById('contacts-import-error')), `${name}: the words are on screen`);
+        assertEqual(win.ContactsImportUI.state().step, 'pick', `${name}: still at step 1`);
+      }
+    } finally {
+      await b214Cleanup(win, () => false);
+    }
+  });
+
+  test('Clients (v214 B214): 3,500 clients: the list opens with a first screenful, more on demand, the jobs read once, and typing a letter re-draws well under 200 ms (measured); on a PC each row is columns', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const N = 3500;
+    const list = [];
+    const now = Date.now();
+    for (let i = 0; i < N; i++) {
+      list.push({ id: `b214-speed-${i}`, name: `B214 Speed ${String(i).padStart(4, '0')}`, phone: `0491 570 ${String(900 + (i % 100)).padStart(3, '0')}`,
+        email: `speed${i}.b214@example.test`, address: `${1 + (i % 200)} Ironbark Road, Testville NSW 2999`, contactType: ['owner', 'agent', 'strata', 'business', 'builder', 'other'][i % 6],
+        lastServiceAt: now - (i % 400) * 86400000, nextDueAt: now + ((i % 500) - 100) * 86400000, createdAt: now, updatedAt: now });
+    }
+    const realGetJobs = win.DB.getJobs;
+    let jobReads = 0;
+    try {
+      const saveStarted = performance.now();
+      await win.DB.saveClientsBatch(list);
+      const saveMs = Math.round(performance.now() - saveStarted);
+      win.DB.getJobs = function (...a) { jobReads++; return realGetJobs.apply(this, a); };
+      const openStarted = performance.now();
+      await win.ClientsUI.open();
+      await waitFor(() => doc.querySelectorAll('#clients-list .client-row').length > 0, 'the list draws');
+      const openMs = Math.round(performance.now() - openStarted);
+      const shown = win.ClientsUI.shownCount();
+      assert(shown >= N, `every client is in the list (${shown})`);
+      const drawn = doc.querySelectorAll('#clients-list .client-row').length;
+      assert(drawn <= 120 && drawn === win.ClientsUI.drawnRows(), `only a first screenful is drawn (${drawn} rows of ${shown})`);
+      const more = doc.querySelector('#clients-more button');
+      assert(b214Shown(more) && /^Show more \([\d,]+ left\)$/.test(more.textContent), `and a way to more: ${more && more.textContent}`);
+      assertEqual(jobReads, 1, 'the jobs are read once, when the list opens');
+      more.click();
+      await waitFor(() => win.ClientsUI.drawnRows() === drawn + 120, 'Show more draws the next rows');
+      // Typing: searched when typing pauses, not on every key.
+      const search = doc.getElementById('clients-search');
+      const timings = [];
+      for (const q of ['s', 'B214 Speed 12', 'speed3499', '0491570 901']) {
+        const before = win.ClientsUI.renders();
+        const started = performance.now();
+        setTextInput(win, search, q);
+        await waitFor(() => win.ClientsUI.renders() === before + 1, `"${q}" searched once typing paused`);
+        const total = Math.round(performance.now() - started);
+        assert(total >= win.ClientsUI.SEARCH_PAUSE_MS - 5, `not on the key itself, but when typing pauses (${total} ms)`);
+        timings.push(`${q}: draw ${Math.round(win.ClientsUI.lastRenderMs())} ms, ${total} ms from the key`);
+        assert(win.ClientsUI.lastRenderMs() < 200, `re-drawn well under 200 ms (${timings.join('; ')})`);
+      }
+      setTextInput(win, search, 'B214 Speed 12');
+      await waitFor(() => win.ClientsUI.shownCount() === 100 && doc.querySelectorAll('#clients-list .client-row').length === 100, `"B214 Speed 12" finds the 100 that start so (${win.ClientsUI.shownCount()})`);
+      setTextInput(win, search, 'speed3499.b214');
+      await waitFor(() => win.ClientsUI.shownCount() === 1, 'an email finds one');
+      // Four quick keys: one search, when typing pauses.
+      const rendersBefore = win.ClientsUI.renders();
+      for (const q of ['s', 'sp', 'spe', 'spee']) setTextInput(win, search, q);
+      await waitFor(() => win.ClientsUI.renders() > rendersBefore, 'searched');
+      await wait(win.ClientsUI.SEARCH_PAUSE_MS + 80);
+      assertEqual(win.ClientsUI.renders(), rendersBefore + 1, 'four quick keys: one search');
+      assertEqual(jobReads, 1, `typing never read the jobs again (${jobReads})`);
+      console.log(`[v214 B214] 3,500 clients: saved in ${saveMs} ms, list opened in ${openMs} ms; ${timings.join('; ')}`);
+      const firstRow = (id) => { const li = doc.querySelector('#clients-list .client-row'); return li && li.dataset.clientId === id ? li : null; };
+
+      // An overdue one says so on a phone's line (the due column is a PC's).
+      setTextInput(win, search, 'speed7.b214');
+      await waitFor(() => firstRow('b214-speed-7'), 'client 7');
+      assert(/^Agent \/ property manager · no jobs yet · overdue since \d{1,2} [A-Z][a-z]{2,4} 2026 · 8 Ironbark Road/.test(firstRow('b214-speed-7').querySelector('.section-sub').textContent),
+        `overdue, said on the phone's line: ${firstRow('b214-speed-7').querySelector('.section-sub').textContent}`);
+      // On a phone the PC columns are not drawn.
+      setTextInput(win, search, 'speed104.b214');
+      await waitFor(() => firstRow('b214-speed-104'), 'client 104');
+      const phoneRow = firstRow('b214-speed-104');
+      assert(!b214Shown(phoneRow.querySelector('.client-col-phone')) && !b214Shown(doc.querySelector('#clients-list .clients-head')), 'no columns on a phone');
+      assert(/^Strata · no jobs yet · 105 Ironbark Road, Testville NSW 2999$/.test(phoneRow.querySelector('.section-sub').textContent), `the type and address on the phone's line: ${phoneRow.querySelector('.section-sub').textContent}`);
+      await deskOn(win, doc);
+      try {
+        await win.ClientsUI.open();
+        setTextInput(win, search, 'speed104.b214');
+        await waitFor(() => win.ClientsUI.shownCount() === 1 && firstRow('b214-speed-104'), 'one row on the PC');
+        const head = doc.querySelector('#clients-list .clients-head');
+        assert(b214Shown(head), 'the column names are drawn');
+        assertEqual(Array.from(head.children).map((n) => n.textContent.trim()).filter(Boolean).join('|'), 'Name|Phone|Email|Address|Last job|Next due', 'name, phone, email, address, last job, next due');
+        const row = doc.querySelector('#clients-list .client-row');
+        const rr = row.getBoundingClientRect();
+        for (const [cls, want] of [['.client-col-phone', '0491 570 904'], ['.client-col-email', 'speed104.b214@example.test'], ['.client-col-address', '105 Ironbark Road, Testville NSW 2999']]) {
+          const cell = row.querySelector(cls);
+          const cr = cell.getBoundingClientRect();
+          assert(b214Shown(cell) && cell.textContent === want && cr.top >= rr.top - 1 && cr.bottom <= rr.bottom + 1, `${cls} drawn in the row: "${cell.textContent}"`);
+        }
+        assert(b214Shown(row.querySelector('.client-type-badge')) && row.querySelector('.client-type-badge').textContent === 'Strata', 'the contact type as a badge');
+        assert(!b214Shown(row.querySelector('.section-sub')), 'the phone\'s line is not repeated');
+        const heads = Array.from(head.children).filter((n) => n.textContent.trim());
+        const cells = ['.section-info', '.client-col-phone', '.client-col-email', '.client-col-address', '.client-col-last', '.client-col-due'].map((s) => row.querySelector(s));
+        heads.forEach((h, i) => assert(Math.abs(h.getBoundingClientRect().left - cells[i].getBoundingClientRect().left) < 24, `"${h.textContent}" sits over its column`));
+        assertEqual(doc.documentElement.scrollWidth <= win.innerWidth + 1, true, 'no sideways scroll');
+      } finally {
+        await deskOff(win, doc);
+      }
+    } finally {
+      win.DB.getJobs = realGetJobs;
+      const search = doc.getElementById('clients-search');
+      if (search) setTextInput(win, search, '');
+      await win.DB.deleteClientsBatch(list.map((c) => c.id));
+      win.hideAllAppViews();
+    }
+  });
+
+  // A client with two jobs and three invoices, one job a technician's.
+  async function b214InvoiceClient(win) {
+    const client = await win.DB.addClient({ name: 'B214 Invoice Client', email: 'invoice.client.b214@example.test' });
+    const job1 = await win.DB.addJob({ name: client.name, address: '1 Ledger Lane, Testville NSW 2999', clientId: client.id, jobType: 'termite' });
+    await win.DB.updateJob(job1.id, { assignedTo: 'tech@example.com' });
+    const job2 = await win.DB.addJob({ name: client.name, address: '1 Ledger Lane, Testville NSW 2999', clientId: client.id, jobType: 'termite' });
+    await win.DB.updateJob(job2.id, { assignedTo: 'other@example.com' });
+    const line = () => [{ id: win.DB.uid(), description: 'Termite inspection', quantity: 1, unitAmountCents: 10000, taxExempt: false }];
+    const base = { clientName: client.name, clientEmail: client.email, propertyAddress: '1 Ledger Lane, Testville NSW 2999', gstRegistered: true, createdAt: Date.now() };
+    const draft = { ...base, id: win.DB.uid(), jobId: job1.id, number: 'INV-B214-01', issueDate: '2026-10-28', dueDate: '2026-11-11', status: 'draft', lineItems: line() };
+    const overdue = { ...base, id: win.DB.uid(), jobId: job2.id, number: 'INV-B214-02', issueDate: '2026-10-01', dueDate: '2026-10-15', status: 'sent', lineItems: line() };
+    const paid = { ...base, id: win.DB.uid(), jobId: job2.id, number: 'INV-B214-03', issueDate: '2026-10-25', dueDate: '2026-11-08', status: 'sent', paidAt: Date.now() - 86400000, paidMethod: 'Cash', lineItems: line() };
+    for (const inv of [draft, overdue, paid]) await win.DB.saveInvoice(inv);
+    return { client, job1, job2, draft, overdue, paid };
+  }
+
+  test('Client record (v214 B214): Invoices lists number, date, total including GST and Draft, Sent, Paid or Overdue; tapping one opens it and Back returns; the owner sees all, a technician those on their own jobs', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const s = await b214InvoiceClient(win);
+    const rows = () => Array.from(doc.querySelectorAll('#client-invoices li.client-invoice'));
+    const read = () => rows().map((li) => `${li.querySelector('.section-name').textContent} ${li.querySelector('.section-sub').textContent} ${li.querySelector('.client-invoice-state').textContent}`);
+    try {
+      await win.ClientsUI.openClient(s.client.id);
+      await waitFor(() => rows().length === 3, 'three invoices on the owner\'s record');
+      assertEqual(read().join(' / '), 'INV-B214-01 28 Oct 2026 · $110.00 inc GST Draft / INV-B214-03 25 Oct 2026 · $110.00 inc GST Paid / INV-B214-02 1 Oct 2026 · $110.00 inc GST Overdue',
+        'newest first, each with its number, date, total including GST and state');
+      const overdueRow = rows().find((li) => li.dataset.invoiceId === s.overdue.id);
+      assert(b214Shown(overdueRow), 'drawn on screen');
+      assert(win.getComputedStyle(overdueRow.querySelector('.client-invoice-state')).color !== win.getComputedStyle(rows()[1].querySelector('.client-invoice-state')).color, 'Overdue does not look like Paid');
+      overdueRow.click();
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'tapping it opens the invoice');
+      assert(doc.getElementById('view-client').classList.contains('hidden'), 'in place of the record');
+      doc.getElementById('invoice-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-client').classList.contains('hidden') && doc.getElementById('client-title').textContent === 'B214 Invoice Client', 'Back comes back to the client');
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.ClientsUI.openClient(s.client.id);
+        await waitFor(() => rows().length === 1, 'a technician sees one');
+        assertEqual(read().join(' / '), 'INV-B214-01 28 Oct 2026 · $110.00 inc GST Draft', 'the invoice on their own job only');
+      });
+      await asTechnician(win, 'nobody@example.com', async () => {
+        await win.ClientsUI.openClient(s.client.id);
+        await waitFor(() => /No invoices on your jobs for this client\./.test(doc.getElementById('client-invoices-section').textContent), 'none on their jobs: said so');
+        assertEqual(rows().length, 0);
+      });
+      const realSub = win.Subcontractor && win.Subcontractor.isSub;
+      if (realSub) {
+        win.Subcontractor.isSub = () => true;
+        try {
+          await win.ClientsUI.openClient(s.client.id);
+          await waitFor(() => doc.getElementById('client-invoices-section').classList.contains('hidden'), 'a subcontractor has no Invoices');
+        } finally { win.Subcontractor.isSub = realSub; }
+      }
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(s.job1.id).catch(() => {});
+      await win.DB.deleteJob(s.job2.id).catch(() => {});
+      await win.DB.deleteClient(s.client.id).catch(() => {});
+    }
+  });
+
+  test('Client record (v214 B214): Messages and calls, newest first: reports and invoices emailed, calls logged, reminders sent, and the server\'s notices and text replies read with a plain select; offline it shows the device\'s and says the rest could not load', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const DAY = 86400000;
+    const T = Date.now();
+    const client = await win.DB.addClient({ name: 'B214 Message Client', email: 'msg.b214@example.test', phone: '0491 570 841' });
+    await win.DB.saveClient({ ...(await win.DB.getClient(client.id)), followUp: { log: [{ at: T - 5 * DAY, outcome: 'no_answer', note: 'Left a message' }] } });
+    const jobA = await win.DB.addJob({ name: client.name, address: '9 Message Mews, Testville NSW 2999', clientId: client.id, jobType: 'termite' });
+    const jobB = await win.DB.addJob({ name: client.name, address: '9 Message Mews, Testville NSW 2999', clientId: client.id, jobType: 'termite' });
+    const other = await win.DB.addJob({ name: 'B214 Someone Else', address: '1 Elsewhere Street, Testville NSW 2999', jobType: 'termite' });
+    await win.DB.updateJob(jobA.id, { status: 'completed', followUp: { log: [{ at: T - 3 * DAY, outcome: 'call_back' }], serviceReminder: { dueAt: T + 300 * DAY, months: 12, serviceId: 'termite-inspection', serviceName: 'Termite Inspection', setAt: T - 10 * DAY, sentAt: T - 2 * DAY, sentBy: 'text' } } });
+    await win.DB.saveReport({ jobId: jobA.id, sections: { clientDetails: { clientEmail: 'msg.b214@example.test' } }, emailedAt: T - 4 * DAY, emailStatus: 'delivered' });
+    await win.DB.saveReport({ jobId: other.id, sections: {}, emailedAt: T - 1000, emailStatus: 'sent' });
+    const inv = { id: win.DB.uid(), jobId: jobA.id, number: 'INV-B214-M1', issueDate: '2026-10-30', dueDate: '2026-11-13', status: 'sent', gstRegistered: true, clientEmail: 'msg.b214@example.test',
+      lineItems: [{ id: win.DB.uid(), description: 'Inspection', quantity: 1, unitAmountCents: 10000, taxExempt: false }], emailedAt: T - 1 * DAY, emailStatus: 'opened', createdAt: T - 1 * DAY };
+    await win.DB.saveInvoice(inv);
+    // The server, stubbed: every call written down.
+    const calls = [];
+    let reply = 'ok';
+    const rows = [
+      { id: 'cm1', job_id: jobA.id, kind: 'booking_confirmation', channel: 'email', recipient: 'msg.b214@example.test', subject: 'Booked', sent_at: T - 6 * DAY, status: 'delivered' },
+      { id: 'cm2', job_id: jobA.id, kind: 'day_before', channel: 'sms', recipient: '0491 570 841', sent_at: String(Math.round(T - 5.5 * DAY)), status: 'sent' },
+    ];
+    const sms = [{ id: 's1', job_id: jobA.id, kind: 'reply', body: 'See you then', received_at: T - 5.4 * DAY }];
+    const fakeClient = {
+      from(table) {
+        const q = { table, ops: [] };
+        calls.push(q);
+        const b = {};
+        for (const op of ['select', 'in', 'order', 'eq']) b[op] = (...args) => { q.ops.push([op, ...args]); return b; };
+        for (const op of ['insert', 'update', 'upsert', 'delete']) b[op] = () => { q.ops.push([op]); throw new Error(`${op} must never be called`); };
+        b.limit = (n) => {
+          q.ops.push(['limit', n]);
+          if (reply === 'fail') return Promise.resolve({ data: null, error: { message: 'boom' } });
+          return Promise.resolve({ data: table === 'client_messages' ? rows : table === 'sms_inbound' ? sms : [], error: null });
+        };
+        return b;
+      },
+      rpc() { calls.push({ table: 'rpc', ops: [['rpc']] }); throw new Error('rpc must never be called'); },
+      functions: { invoke() { calls.push({ table: 'invoke', ops: [['invoke']] }); throw new Error('nothing may be invoked'); } },
+    };
+    const realSync = win.Sync;
+    const realSb = win.supabaseClient;
+    const items = () => Array.from(doc.querySelectorAll('#client-messages li.client-message'));
+    const titles = () => items().map((li) => li.querySelector('.client-message-title').textContent);
+    const missing = () => doc.querySelector('#client-messages-section .client-messages-missing');
+    try {
+      win.Sync = { isAdmin: () => true, role: () => 'admin', currentUser: () => ({ id: 'owner-b214', email: 'owner@example.test' }) };
+      win.supabaseClient = fakeClient;
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => items().length === 8, `eight entries (${titles().join(' / ')})`);
+      assertEqual(titles().join(' / '), [
+        'Invoice INV-B214-M1 emailed', 'Service reminder sent by text', 'Call: Call back next week', 'Termite inspection report emailed',
+        'Call: No answer / left a message', 'Text from the client', 'Reminder the day before sent by text', 'Booking confirmation sent by email',
+      ].join(' / '), 'newest first: invoice, reminder, call, report, the client\'s own call, the text back, the day-before reminder, the booking');
+      assert(/Opened/.test(items()[0].textContent) && /Delivered/.test(items()[3].textContent), 'with how each email went');
+      assert(/See you then/.test(items()[5].textContent), 'the text the client sent');
+      assert(!/Elsewhere/.test(doc.getElementById('client-messages').textContent), 'nothing from another client\'s job');
+      assert(!missing(), 'nothing missing to say');
+      assertEqual(calls.map((c) => c.table).sort().join(','), 'client_messages,sms_inbound', 'two tables read, nothing else');
+      for (const c of calls) {
+        assert(c.ops.every(([op]) => ['select', 'in', 'order', 'limit'].includes(op)), `${c.table}: a plain select (${c.ops.map((o) => o[0]).join(',')})`);
+        const ids = c.ops.find(([op]) => op === 'in')[2];
+        assertEqual(ids.slice().sort().join(','), [jobA.id, jobB.id].sort().join(','), `${c.table}: only this client's jobs`);
+      }
+      assert(b214Shown(items()[0]), 'drawn on screen');
+
+      // The server refuses or is out of reach: the device's entries, and a plain note.
+      reply = 'fail';
+      calls.length = 0;
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => missing() && items().length === 5, 'the device\'s five, and a note');
+      assert(/could not be loaded just now \(no signal\?\)\. What this device has is shown\./.test(missing().textContent), `it says so: ${missing().textContent}`);
+      // Offline: not even asked.
+      reply = 'ok';
+      calls.length = 0;
+      Object.defineProperty(win.navigator, 'onLine', { configurable: true, get: () => false });
+      try {
+        await win.ClientsUI.openClient(client.id);
+        await waitFor(() => missing() && items().length === 5, 'offline: the device\'s five, and the note');
+        assert(/could not be loaded just now/.test(missing().textContent), 'offline says so');
+        assertEqual(calls.length, 0, 'and the server is not asked');
+      } finally {
+        delete win.navigator.onLine;
+      }
+      // Not signed in (or the demo with no server): says where they show.
+      win.supabaseClient = undefined;
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => missing() && /show here when you are signed in and online/.test(missing().textContent), 'not signed in: says where they show');
+    } finally {
+      win.Sync = realSync;
+      win.supabaseClient = realSb;
+      win.hideAllAppViews();
+      for (const j of [jobA, jobB, other]) await win.DB.deleteJob(j.id).catch(() => {});
+      await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('Clients (v214 B214): contact type (Owner, Agent / property manager, Builder, Strata, Business, Other) is set by hand on the record and shown on the list', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await win.DB.addClient({ name: 'B214 Type Client', phone: '0491 570 851' });
+    const select = () => doc.querySelector('#client-fields [data-field-row="contactType"] select');
+    try {
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => select(), 'a Contact type box');
+      assert(b214Shown(select()), 'on screen');
+      assertEqual(Array.from(select().options).map((o) => o.textContent).filter((t) => !/Select/.test(t)).join('|'), 'Owner|Agent / property manager|Builder|Strata|Business|Other', 'the six types, in Scope\'s words');
+      select().value = 'agent';
+      select().dispatchEvent(new win.Event('change', { bubbles: true }));
+      doc.getElementById('client-save-btn').click();
+      await waitFor(async () => (await win.DB.getClient(client.id)).contactType === 'agent', 'saved');
+      await waitFor(() => !doc.getElementById('view-clients').classList.contains('hidden'), 'back on the list');
+      setTextInput(win, doc.getElementById('clients-search'), 'B214 Type Client');
+      await waitFor(() => win.ClientsUI.shownCount() === 1 && doc.querySelector('#clients-list .client-row'), 'found');
+      assert(/^Agent \/ property manager · no jobs yet/.test(doc.querySelector('#clients-list .client-row .section-sub').textContent), `shown on the list: ${doc.querySelector('#clients-list .client-row .section-sub').textContent}`);
+      setTextInput(win, doc.getElementById('clients-search'), 'property manager');
+      await waitFor(() => Array.from(doc.querySelectorAll('#clients-list .client-row')).some((li) => /B214 Type Client/.test(li.textContent)), 'searching for the type finds them');
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => select() && select().value === 'agent', 'the record shows it');
+      assertEqual(win.Clients.contactTypeLabel('strata'), 'Strata');
+      assertEqual(win.Clients.contactTypeLabel(''), '', 'no type: nothing said');
+    } finally {
+      const search = doc.getElementById('clients-search');
+      if (search) setTextInput(win, search, '');
+      win.hideAllAppViews();
+      await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('Follow-ups (v214 B214): an imported client\'s next-due date shows in Follow-ups until Scope has a job for them; a call or a snooze is kept on the client; Book opens New Job for them; nothing is sent', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const F = win.FollowUps;
+    const DAY = 86400000;
+    const now = Date.now();
+    const base = { name: 'B214 Due Client', phone: '0491 570 861', address: '5 Kurrajong Lane, Testville NSW 2999', contactType: 'owner', nextDueAt: now - 10 * DAY, lastServiceAt: now - 375 * DAY };
+    const pure = (c, jobs) => F.clientDueItems(jobs || [], [{ id: 'cd1', ...base, ...c }], now);
+    assertEqual(pure({}).map((i) => `${i.kind} ${i.level} ${i.daysOverdue} ${i.job}`).join(), 'client overdue 10 null', 'ten days overdue, with no job');
+    assertEqual(pure({ nextDueAt: now + 20 * DAY })[0].level, 'soon', 'coming up within 30 days');
+    assertEqual(pure({ nextDueAt: now + 60 * DAY }).length, 0, 'later than that: not yet');
+    assertEqual(pure({ archivedAt: now }).length, 0, 'not for an offboarded client');
+    assertEqual(pure({}, [{ id: 'j1', clientId: 'cd1' }]).length, 0, 'not once Scope has a job for them: the job\'s own dates take over');
+    assertEqual(pure({ followUp: { stoppedAt: now } }).length, 0, 'not once stopped');
+    assertEqual(pure({ followUp: { snoozedUntil: now + 7 * DAY } })[0].level, 'snoozed', 'snoozed');
+    const client = await win.DB.addClient({ name: base.name, phone: base.phone, address: base.address });
+    await win.DB.saveClient({ ...(await win.DB.getClient(client.id)), contactType: 'owner', nextDueAt: base.nextDueAt, lastServiceAt: base.lastServiceAt });
+    const card = () => doc.querySelector(`.followup-client[data-client-id="${client.id}"]`);
+    let watch = null;
+    try {
+      watch = b214WatchSends(win);
+      // F214 (reviews U4, M5): a client due from the old system has its own
+      // tab, "Old system", and is not on Overdue with the customers Scope chases.
+      await win.FollowUpsUI.open('overdue');
+      await waitFor(() => doc.querySelector('#followups-tabs [data-tab="imported"]'), 'an Old system tab');
+      assert(!card(), 'not on the Overdue tab');
+      assert(/Old system \(\d+\)/.test(doc.querySelector('#followups-tabs [data-tab="imported"]').textContent), 'the tab counts them');
+      await win.FollowUpsUI.open('imported');
+      await waitFor(() => card(), 'the client is in Follow-ups, under Old system');
+      assert(b214Shown(card()), 'on screen');
+      assert(/10 days overdue/.test(card().textContent) && /Next service due .+ \(from your old system\)/.test(card().textContent) && /Not contacted yet/.test(card().textContent), `it says what is due and where it came from: ${card().textContent}`);
+      card().querySelector('[data-action="followup-log"]').click();
+      await waitFor(() => card().querySelector('[data-action="call_back"]'), 'how did it go?');
+      card().querySelector('[data-action="call_back"]').click();
+      await waitFor(async () => { const f = (await win.DB.getClient(client.id)).followUp; return f && f.log && f.log.length === 1; }, 'the call is kept on the client');
+      const f = (await win.DB.getClient(client.id)).followUp;
+      assert(f.log[0].outcome === 'call_back' && f.snoozedUntil > now, 'call back next week: put off a week');
+      await waitFor(() => card() && /snoozed until/.test(card().textContent), 'and shown as snoozed, after the overdue ones');
+      card().querySelector('[data-action="followup-unsnooze"]').click();
+      await waitFor(async () => !(await win.DB.getClient(client.id)).followUp.snoozedUntil, 'unsnoozed');
+      await waitFor(() => card() && /10 days overdue/.test(card().textContent), 'overdue again');
+      card().querySelector('[data-action="followup-book"]').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'Book opens New Job');
+      assertEqual(`${doc.getElementById('job-name').value}|${doc.getElementById('job-phone').value}|${doc.getElementById('job-address').value}`, `${base.name}|${base.phone}|${base.address}`, 'filled in for the client');
+      assertEqual(win.newJobClientId(), client.id, 'and saved against them');
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => win.newJobClientId() === null, 'Cancel lets go of the client');
+      assertEqual(watch.calls.join(' | '), '', 'nothing was sent from Follow-ups');
+      assertEqual((await win.DB.getJobs()).filter((j) => j.clientId === client.id).length, 0, 'and no job was made by itself');
+    } finally {
+      if (watch) watch.stop();
+      win.hideAllAppViews();
+      await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v214 B214): the demo\'s "Try a sample file" makes a small made-up CSV in the page and shows every case; the demo has a client with invoices and messages', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.ContactsImport;
+    const csv = CI.sampleCsv();
+    const t = CI.table(csv);
+    assertEqual(t.rows.length, 11, 'eleven rows under the headings, the empty one included, one with a line break inside');
+    const emails = t.rows.map((r) => r[3]).filter(Boolean);
+    assert(emails.length && emails.every((e) => /@([a-z]+\.)?example\.com$/i.test(e)), `only example.com emails: ${emails.join(' ')}`);
+    const phones = t.rows.flatMap((r) => [r[4], r[5]]).filter(Boolean);
+    assert(phones.length && phones.every((p) => CI.phoneKey(p).startsWith('0491570')), `only 0491 570 numbers: ${phones.join(' / ')}`);
+    const wasDemo = win.IS_DEMO;
+    try {
+      win.IS_DEMO = false;
+      await b214Open(win, doc);
+      assert(!doc.getElementById('contacts-import-sample'), 'no sample button outside the demo');
+      win.IS_DEMO = true;
+      await b214Open(win, doc);
+      const sample = doc.getElementById('contacts-import-sample');
+      assert(b214Shown(sample) && sample.textContent === 'Try a sample file', 'the demo offers a sample file');
+      const hint = Array.from(doc.querySelectorAll('#view-contacts-import .import-hint')).map((p) => p.textContent).join(' ');
+      assert(/The sample is made up: eleven rows/.test(hint), `what the sample holds is said with the right count (${hint.slice(0, 80)})`);
+      sample.click();
+      await waitFor(() => doc.getElementById('contacts-import-cols'), 'it is read like any file');
+      assert(/sample-contacts\.csv · 11 rows · read as UTF-8/.test(doc.querySelector('.import-file-line').textContent), 'named and read');
+      doc.getElementById('contacts-import-check').click();
+      await waitFor(() => doc.getElementById('contacts-import-counts'), 'its preview');
+      assertEqual(['repeat', 'noname', 'skipped'].map((k) => b214Count(doc, k)).join(' '), '1 1 1', 'a repeated row, a row with no name and an empty row');
+      assertEqual(b214Count(doc, 'new') + b214Count(doc, 'match'), 8, 'and eight clients');
+      assert(/Ben "Benno" Ruiz/.test(doc.getElementById('contacts-import-rows').textContent) && /Unit 3, 18 Ironbark Road/.test(doc.getElementById('contacts-import-rows').textContent), 'the quote and the comma inside quotes come through');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await b214Cleanup(win, () => false);
+    }
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(/CH\.setDemoRows\(rows, sms\);/.test(demo) && /kind: 'booking_confirmation'/.test(demo) && /kind: 'reply'/.test(demo), 'the demo hands Ada Okafor\'s notices and a text back to the client record');
+    assert(/emailedAt: doneAt, emailStatus: 'opened'/.test(demo) && /emailStatus: 'delivered'/.test(demo), 'her report and invoice were emailed');
+    assert(/'Ada Okafor': 'owner'/.test(demo) && /contactType: TYPES\[c\.name\]/.test(demo), 'and the sample clients have contact types');
+  });
+
+  test('Sync (v214 B214): before migration 061 clients still sync without the new columns, and a pull keeps the device\'s type and dates; after it they are sent; the import says plainly what waits for the update', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const src = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const from = src.indexOf('  function localClientToRemote(client)');
+    const to = src.indexOf('  // v214: "Undo this import"');
+    assert(from > 0 && to > from, 'the client sync code is found');
+    // Built on this page (the app's own page rightly forbids building code).
+    const make = new Function('supabaseClient', 'isReady', 'hostOnly', 'currentUserId', 'refusedByPolicy', 'reportPolicyRefusal', 'isMissingTableError', 'console',
+      `${src.slice(from, to)}\nreturn { localClientToRemote, remoteClientToLocal, pushClients, pushClient, checkClientExtras };`);
+    const fakeDb = (has061) => {
+      const sent = [];
+      const answer = (rows) => {
+        const list = Array.isArray(rows) ? rows : [rows];
+        sent.push(list);
+        const bad = !has061 && list.some((r) => 'contact_type' in r);
+        return { error: bad ? { code: 'PGRST204', message: "Could not find the 'contact_type' column of 'clients' in the schema cache" } : null, data: bad ? null : list.map((r) => ({ id: r.id })) };
+      };
+      return {
+        sent,
+        from: () => ({
+          upsert: (rows) => {
+            const result = answer(rows);
+            return { then: (res, rej) => Promise.resolve({ error: result.error }).then(res, rej), select: () => Promise.resolve(result) };
+          },
+          select: () => ({ limit: () => Promise.resolve(has061 ? { data: [], error: null } : { data: null, error: { code: '42703', message: 'column clients.contact_type does not exist' } }) }),
+        }),
+      };
+    };
+    const quiet = { warn: () => {}, log: () => {}, error: () => {} };
+    const make2 = (db) => make(db, () => true, () => false, () => 'u1', () => false, () => {}, () => false, quiet);
+    const c = (i) => ({ id: `sync-b214-${i}`, name: `B214 Sync ${i}`, phone: '0491 570 871', email: '', address: '', notes: '', contactType: 'agent', lastServiceAt: 1700000000000, nextDueAt: 1800000000000, importBatch: 'imp-20261101-0700-abcd', importRef: 'id:X-1', followUp: { log: [] }, createdAt: 1, updatedAt: 2 });
+
+    const old = fakeDb(false);
+    const s1 = make2(old);
+    const r1 = await s1.pushClients([c(1), c(2)]);
+    assertEqual(`${r1.ok} ${r1.sent} ${r1.failed}`, 'true 2 0', 'before 061 the import\'s clients still reach the server');
+    assertEqual(old.sent.length, 2, 'tried once with the new columns, then without');
+    assert(!('contact_type' in old.sent[1][0]) && old.sent[1][0].name === 'B214 Sync 1' && old.sent[1][0].phone === '0491 570 871', 'names and phones go; the new columns are left off');
+    assertEqual(await s1.pushClient(c(3)), true, 'one client after that');
+    assertEqual(old.sent.length, 3, 'goes in one request: the database is known to lack them');
+    assertEqual(await s1.checkClientExtras(), false, 'and it says the columns are missing');
+    const kept = s1.remoteClientToLocal({ id: 'x', name: 'N', phone: '', email: '', address: '', notes: '', created_at: 1, updated_at: 2 }, { contactType: 'owner', nextDueAt: 5, importBatch: 'imp-x', followUp: { log: [1] } });
+    assertEqual(`${kept.contactType} ${kept.nextDueAt} ${kept.importBatch} ${kept.followUp.log.length}`, 'owner 5 imp-x 1', 'a pull from a database without them keeps what the device has');
+    assertEqual(await make2(fakeDb(false)).checkClientExtras(), false, 'asked first, a select of one column says the same');
+
+    const fresh = fakeDb(true);
+    const s2 = make2(fresh);
+    await s2.pushClients([c(4)]);
+    const row = fresh.sent[0][0];
+    assertEqual(`${row.contact_type} ${row.last_service_at} ${row.next_due_at} ${row.import_batch} ${row.import_ref} ${JSON.stringify(row.follow_up)}`, 'agent 1700000000000 1800000000000 imp-20261101-0700-abcd id:X-1 {"log":[]}', 'after 061 everything is sent, in one request');
+    assertEqual(fresh.sent.length, 1);
+    assertEqual(await s2.checkClientExtras(), true);
+    const pulled = s2.remoteClientToLocal({ id: 'x', name: 'N', contact_type: '', last_service_at: null, next_due_at: null, import_batch: null, import_ref: null, follow_up: null, created_at: 1, updated_at: 2 }, { contactType: 'owner', nextDueAt: 5 });
+    assertEqual(`"${pulled.contactType}" ${pulled.nextDueAt}`, '"" null', 'with the columns, the server\'s values are the ones kept');
+    const many = Array.from({ length: 450 }, (_, i) => c(100 + i));
+    const s3db = fakeDb(true);
+    await make2(s3db).pushClients(many);
+    assertEqual(s3db.sent.map((l) => l.length).join(','), '200,200,50', '450 clients go 200 to a request, not one by one');
+
+    // On screen: the import says what waits for the server's update.
+    const realSync = win.Sync;
+    try {
+      win.Sync = { isAdmin: () => true, currentUser: () => ({ id: 'owner-b214', email: 'owner@example.test' }), checkClientExtras: async () => false };
+      await b214Open(win, doc);
+      await waitFor(() => doc.querySelector('#contacts-import-body .import-warn'), 'a plain note');
+      const note = doc.querySelector('#contacts-import-body .import-warn').textContent;
+      assert(/needs its next update/.test(note) && /Names, phones, emails and addresses are saved for everyone now/.test(note) && !/061/.test(note), `it says so in plain words: ${note}`);
+    } finally {
+      win.Sync = realSync;
+      // F214: the ids the slices above held stay out of this origin's storage.
+      try { localStorage.removeItem('scope.client-extras-held.v1'); } catch (e) { /* fine */ }
+      await b214Cleanup(win, () => false);
+    }
+  });
+
+  test('Migration 061 (v214 B214): the client columns are added only if missing, checked, granted explicitly, and nothing is dropped; nothing that sends reads them', async () => {
+    const sql = await (await fetch('../supabase-migration-061-office-records.sql', { cache: 'reload' })).text();
+    assert(/alter table public\.clients add column if not exists contact_type text not null default '';/.test(sql), 'contact type, empty by default');
+    for (const col of ['last_service_at bigint', 'next_due_at bigint', 'import_batch text', 'import_ref text', 'follow_up jsonb']) {
+      assert(sql.includes(`alter table public.clients add column if not exists ${col};`), `${col}, added only if missing`);
+    }
+    for (const name of ['clients_contact_type_known', 'clients_import_dates_sane', 'clients_import_label_sane', 'clients_follow_up_shape']) {
+      assert(sql.includes(`if not exists (select 1 from pg_constraint where conname = '${name}')`), `${name}: added once, safe to run twice`);
+    }
+    assert(/check \(contact_type in \('', 'owner', 'agent', 'builder', 'strata', 'business', 'other'\)\)/.test(sql), 'only the six types (or none)');
+    const cols = '(contact_type, last_service_at, next_due_at, import_batch, import_ref, follow_up)';
+    assert(sql.replace(/\s+/g, ' ').includes(`grant select ${cols}, insert ${cols}, update ${cols} on public.clients to authenticated;`), 'granted explicitly');
+    assert(!/\bdrop\s+(table|column|function|policy)\b/i.test(sql) && !/\bdelete\s+from\b/i.test(sql), 'nothing is dropped or deleted');
+    assert(/nothing that sends/i.test(sql) || /not read by anything that sends/i.test(sql), 'the header says nothing that sends reads them');
+  });
+
+  test('What ships (v214 B214): contacts-import.js, client-history.js and contacts-import-ui.js load in the right order and are in the offline copy', async () => {
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    const scripts = Array.from(idx.matchAll(/<script src="([^"]+)"><\/script>/g)).map((m) => m[1]);
+    const at = (name) => scripts.indexOf(name);
+    assert(at('contacts-import.js') > at('clients.js') && at('contacts-import.js') < at('app.js'), 'the import\'s rules after clients.js, before app.js');
+    assert(at('client-history.js') >= 0 && at('client-history.js') < at('clients-ui.js') && at('client-history.js') > at('invoicing.js'), 'the record\'s history before the client screens, after invoicing');
+    assert(at('contacts-import-ui.js') > at('contacts-import.js') && at('contacts-import-ui.js') < at('clients-ui.js') && at('contacts-import-ui.js') < at('app.js'), 'the import screens after its rules, before the client screens and app.js');
+    for (const f of ['contacts-import.js', 'client-history.js', 'contacts-import-ui.js']) assert(sw.includes(`'./${f}',`), `${f} is in the offline copy`);
+    const win = frame.contentWindow;
+    assert(win.ContactsImport && win.ClientHistory && win.ContactsImportUI, 'the app has all three');
+  });
+
+  // ---------- v214 F214: the fixes after the four v214 reviews (code,
+  // permissions, looks-and-works, button mash). Every file and record here
+  // is made up in the test: example.test emails, 0491 570 9xx phones,
+  // made-up streets. Nothing is sent: every send is stubbed or watched.
+  let f214Seq = 0;
+  const f214Id = (tag) => `f214-${tag}-${++f214Seq}-${Date.now().toString(36)}`;
+  const f214Line = (tag, cents, agreed, extra) => ({ id: f214Id(tag), group: 'work', description: `F214 option ${cents}`, priceCents: cents, recommended: true, agreed, ...(extra || {}) });
+  const f214Quiet = { warn: () => {}, log: () => {}, info: () => {}, error: () => {} };
+  // A stand-in for supabase-js: every query is recorded as it is awaited,
+  // and answered by `answer(q)` with { data, error }.
+  function f214Supa(answer) {
+    const calls = [];
+    return {
+      calls,
+      from(table) {
+        const q = { table, op: 'select', rows: null, filters: [], cols: null };
+        const api = {
+          upsert(rows) { q.op = 'upsert'; q.rows = rows; return api; },
+          update(row) { q.op = 'update'; q.rows = row; return api; },
+          insert(rows) { q.op = 'insert'; q.rows = rows; return api; },
+          delete() { q.op = 'delete'; return api; },
+          select(cols) { q.cols = cols || '*'; return api; },
+          eq(c, v) { q.filters.push(['eq', c, v]); return api; },
+          in(c, v) { q.filters.push(['in', c, Array.from(v)]); return api; },
+          limit() { return api; },
+          then(res, rej) { calls.push(q); return Promise.resolve().then(() => answer(q)).then(res, rej); },
+        };
+        return api;
+      },
+    };
+  }
+  // Part of sync.js built on this page with the names it uses handed in
+  // (the app's own page rightly forbids building code).
+  async function f214SyncSlice(ranges, names, ret, prelude) {
+    const src = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const parts = ranges.map(([a, b]) => {
+      const from = src.indexOf(a);
+      const to = src.indexOf(b, from + 1);
+      assert(from > 0 && to > from, `sync.js still has: ${a.trim()}`);
+      return src.slice(from, to);
+    });
+    return new Function(...names, `${prelude || ''}\n${parts.join('\n')}\nreturn ${ret};`);
+  }
+  const f214Store = () => {
+    const m = {};
+    return { getItem: (k) => (Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: (k) => { delete m[k]; }, _m: m };
+  };
+  const F214_HELD = 'scope.client-extras-held.v1';
+
+  test('Plan lines on the invoice (v214 F214): agreed $500 and $1,600 invoice at $2,100.00 to the cent, with a GST-free rounding line said in words and never remembered as a rate; GST off and on keeps the agreed price, and a price typed by hand', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const I = win.Invoicing;
+    // Review C1: GST is worked out per line, so about one price in 11 has no
+    // ex-GST amount whose GST lands on it exactly.
+    assertEqual(P.shortBy(50000), 1, '$500 has no exact ex-GST amount');
+    assertEqual(P.shortBy(160000), 1, 'nor $1,600');
+    assertEqual(P.shortBy(249000) + P.shortBy(22000), 0, '$2,490 and $220 do');
+    const lines = P.agreedInvoiceLines([f214Line('pure', 50000, 'yes'), f214Line('pure', 160000, 'yes')], { gstRegistered: true, planJobId: 'pj-f214' });
+    const all = P.reworkPlanLines(lines, true, true);
+    const round = all.filter((l) => l.planRounding);
+    assertEqual(round.length, 1, 'one rounding line for the plan');
+    assert(round[0].taxExempt === true && round[0].unitAmountCents === 2 && round[0].description === P.ROUNDING_WORDS && !round[0].planLineId, `GST-free, 2 cents, in words: ${JSON.stringify(round[0])}`);
+    assertEqual(P.ROUNDING_WORDS, 'Rounding to the agreed price (no GST)');
+    assertEqual(I.computeTotals({ gstRegistered: true, lineItems: all }).totalCents, 210000, 'the invoice comes to the agreed $2,100.00, not $2,099.98');
+    assertEqual(I.computeTotals({ gstRegistered: true, lineItems: P.reworkPlanLines(all.map((l) => ({ ...l })), true, true) }).totalCents, 210000, 'worked out again: still one rounding line, still $2,100.00');
+    const off = P.reworkPlanLines(all.map((l) => ({ ...l })), true, false);
+    assertEqual(off.filter((l) => l.planLineId).map((l) => l.unitAmountCents).join('|'), '50000|160000', 'GST off: each line is the agreed price');
+    assert(!off.some((l) => l.planRounding), 'and nothing to round');
+    const on = P.reworkPlanLines(off.map((l) => ({ ...l })), false, true);
+    assertEqual(I.computeTotals({ gstRegistered: true, lineItems: on }).totalCents, 210000, 'GST on again: the agreed price again');
+    // Review C7: a price the owner typed over by hand is kept.
+    const typed = all.map((l) => ({ ...l }));
+    typed[0].unitAmountCents = 40000;
+    assertEqual(P.reworkPlanLines(typed, true, false)[0].unitAmountCents, 40000, 'a price typed by hand is kept when GST is switched');
+    // Never remembered for the next invoice.
+    const KEY = 'field-inspect-last-rates';
+    const before = win.localStorage.getItem(KEY);
+    try {
+      I.rememberRates('f214_probe', all);
+      assertEqual(I.recallRates('f214_probe'), null, 'neither the plan lines nor the rounding line start the next invoice');
+    } finally {
+      if (before === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, before);
+    }
+    // On screen.
+    const job = await a214Plan(win, { options: [f214Line('ui', 50000, 'yes'), f214Line('ui', 160000, 'yes'), f214Line('ui', 30000, 'no')], signed: true });
+    const inv = async () => (await win.DB.getInvoicesForJob(job.id))[0];
+    const planOnly = (list) => (list || []).filter((l) => l.planLineId || l.planRounding);
+    try {
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'the agreed lines are offered');
+      doc.getElementById('invoice-plan-btn').click();
+      await waitFor(async () => planOnly((await inv() || {}).lineItems).length === 3, 'two agreed lines and the rounding line');
+      const saved = await inv();
+      assertEqual(I.computeTotals({ ...saved, lineItems: planOnly(saved.lineItems) }).totalCents, 210000, 'they come to $2,100.00 exactly');
+      await waitFor(() => doc.querySelectorAll('.invoice-plan-note').length === 3, 'each says what it is');
+      const notes = Array.from(doc.querySelectorAll('.invoice-plan-note')).map((p) => p.textContent);
+      assert(notes.includes('Agreed on the action plan at $500.00 including GST.') && notes.includes('Agreed on the action plan at $1,600.00 including GST.'), `the agreed price under each plan line (review U7): ${notes.join(' / ')}`);
+      assert(notes.includes('So the invoice comes to the agreed price to the cent.'), 'and the rounding line says why it is there');
+      const gst = doc.getElementById('invoice-gst-registered');
+      gst.checked = false;
+      gst.dispatchEvent(new win.Event('change', { bubbles: true }));
+      doc.getElementById('invoice-save-btn').click();
+      await waitFor(async () => (await inv()).gstRegistered === false, 'saved without GST');
+      const noGst = planOnly((await inv()).lineItems);
+      assertEqual(noGst.map((l) => `${l.planRounding ? 'r' : 'p'}${l.unitAmountCents}`).join('|'), 'p50000|p160000', 'without GST: the agreed prices and no rounding line');
+      gst.checked = true;
+      gst.dispatchEvent(new win.Event('change', { bubbles: true }));
+      doc.getElementById('invoice-save-btn').click();
+      await waitFor(async () => (await inv()).gstRegistered !== false, 'saved with GST again');
+      const back = await inv();
+      assertEqual(I.computeTotals({ ...back, lineItems: planOnly(back.lineItems) }).totalCents, 210000, 'with GST again: $2,100.00 to the cent');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Plan lines on the invoice (v214 F214): a technician whose phone cannot hold every invoice that could carry the lines is told to check with the office, with no button; only the newest plan for a property is offered', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const DAY = 86400000;
+    // Newest plan only (review C4): pure, from made-up records.
+    const T0 = Date.UTC(2026, 3, 1);
+    const who = { name: 'F214 Newest Client', address: '8 Newest Street, Testville NSW 2999', jobType: 'termite' };
+    const oldJob = { id: 'f214-old-plan', ...who, createdAt: T0 };
+    const newJob = { id: 'f214-new-plan', ...who, createdAt: T0 + 60 * DAY };
+    const laterJob = { id: 'f214-later', ...who, createdAt: T0 + 90 * DAY };
+    const planOf = (jobId, date, line) => ({ jobId, documentType: 'termite_action_plan', finalizedAt: T0, sections: { clientDetails: { inspectionDate: date }, actions: { priceOptions: [line] } } });
+    const oldLine = f214Line('old', 120000, 'yes');
+    const newLine = f214Line('new', 99000, 'yes');
+    const reports = [planOf(oldJob.id, '2026-04-01', oldLine), planOf(newJob.id, '2026-05-31', newLine)];
+    const billed = { id: 'f214-inv-new', jobId: newJob.id, number: 'INV-F214-1', lineItems: [{ id: 'x', planLineId: newLine.id, unitAmountCents: 90000, quantity: 1 }] };
+    const offer = P.planOfferFor({ invoice: { id: 'f214-probe', jobId: laterJob.id, lineItems: [] }, job: laterJob, jobs: [oldJob, newJob, laterJob], reports, invoices: [billed] });
+    assert(offer && offer.report.jobId === newJob.id, 'the newest plan for the property is the one looked at');
+    assertEqual(offer.fresh.length, 0, 'its lines are billed, so nothing is offered: the older plan it replaced is never offered again');
+    // A technician (review P3): the plan job is someone else's.
+    const tJobs = [{ ...oldJob, assignedTo: 'other@example.com' }, { ...laterJob, assignedTo: 'tech@example.com' }];
+    const tOffer = P.planOfferFor({ invoice: { id: 'f214-probe2', jobId: laterJob.id, lineItems: [] }, job: tJobs[1], jobs: tJobs, reports: [reports[0]], invoices: [], canSee: (j) => j.assignedTo === 'tech@example.com' });
+    assert(tOffer && tOffer.unsure && tOffer.fresh.length === 1, 'their phone may not hold the invoice that has them: unsure');
+    const oOffer = P.planOfferFor({ invoice: { id: 'f214-probe3', jobId: laterJob.id, lineItems: [] }, job: tJobs[1], jobs: tJobs, reports: [reports[0]], invoices: [], canSee: () => true });
+    assert(oOffer && !oOffer.unsure, 'the owner, who holds every invoice, is offered them');
+    // On screen, as the technician.
+    const name = 'F214 Gate Client';
+    const address = '4 Gate Street, Testville NSW 2999';
+    const plan = await a214Plan(win, { name, address, options: [f214Line('gate', 249000, 'yes')], signed: true });
+    await win.DB.updateJob(plan.id, { assignedTo: 'other@example.com' });
+    const later = await win.DB.addJob({ name, address, jobType: 'termite' });
+    await win.DB.updateJob(later.id, { createdAt: plan.createdAt + 30 * DAY, assignedTo: 'tech@example.com' });
+    try {
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.InvoiceUI.open(later.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'their invoice opens');
+        await waitFor(() => /Check with the office before adding them\./.test(doc.getElementById('invoice-plan-text').textContent) && !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'told to check with the office');
+        assert(doc.getElementById('invoice-plan-btn').classList.contains('hidden'), 'with no button to add them');
+        const said = await catchToasts(win, async () => { doc.getElementById('invoice-plan-btn').click(); await wait(400); });
+        assert(said.includes('Check with the office first: those lines may already be on another invoice.'), `a forced tap adds nothing and says why: ${said.join(' / ')}`);
+        const lines = ((await win.DB.getInvoicesForJob(later.id))[0] || { lineItems: [] }).lineItems.filter((l) => l.planLineId);
+        assertEqual(lines.length, 0, 'nothing was added');
+      });
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(plan.id).catch(() => {});
+      await win.DB.deleteJob(later.id).catch(() => {});
+    }
+  });
+
+  test('Plan lines on the invoice (v214 F214): lines from the plan also on another invoice (two tabs at once) are said on the invoice, and asked about before it is sent; a voided invoice does not count', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const a = { id: 'f214-a', lineItems: [{ planLineId: 'pl1' }, { description: 'Call out' }] };
+    const b = { id: 'f214-b', number: 'INV-2026-F214', lineItems: [{ planLineId: 'pl1' }] };
+    const v = { id: 'f214-v', number: 'INV-2026-VOID', status: 'voided', lineItems: [{ planLineId: 'pl1' }] };
+    const x = { id: 'f214-x', number: 'INV-2026-XERO', xeroStatus: 'VOIDED', lineItems: [{ planLineId: 'pl1' }] };
+    assertEqual(JSON.stringify(P.planLinesAlsoOn(a, [a, b, v, x])), JSON.stringify([{ id: 'f214-b', number: 'INV-2026-F214' }]), 'the other invoice is named; voided ones (here or in Xero) bill nothing');
+    assertEqual(P.planLinesAlsoOn({ id: 'f214-c', lineItems: [{ description: 'No plan line' }] }, [b]).length, 0, 'an invoice with no plan line has nothing doubled');
+    const name = 'F214 Double Client';
+    const address = '6 Double Street, Testville NSW 2999';
+    const plan = await a214Plan(win, { name, address, options: [f214Line('dbl', 249000, 'yes'), f214Line('dbl', 22000, 'yes')], signed: true });
+    const later = await win.DB.addJob({ name, address, jobType: 'termite' });
+    await win.DB.updateJob(later.id, { createdAt: plan.createdAt + 20 * 86400000 });
+    const realConfirm = win.confirm;
+    let watch = null;
+    try {
+      await win.InvoiceUI.open(later.id);
+      await waitFor(() => !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'offered on the later job');
+      doc.getElementById('invoice-plan-btn').click();
+      await waitFor(async () => ((await win.DB.getInvoicesForJob(later.id))[0].lineItems || []).filter((l) => l.planLineId).length === 2, 'added there');
+      const li = (await win.DB.getInvoicesForJob(later.id))[0];
+      li.number = 'INV-2026-F214';
+      await win.DB.saveInvoice(li);
+      win.hideAllAppViews();
+      // The plan's own job gets the same lines too, as a second tab did.
+      await win.InvoiceUI.open(plan.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the plan job\'s invoice opens');
+      doc.getElementById('invoice-save-btn').click();
+      await waitFor(async () => (await win.DB.getInvoicesForJob(plan.id)).length === 1, 'and is kept');
+      const pi = (await win.DB.getInvoicesForJob(plan.id))[0];
+      pi.lineItems = (pi.lineItems || []).concat(li.lineItems.filter((l) => l.planLineId).map((l) => ({ ...l, id: `${l.id}-twice` })));
+      await win.DB.saveInvoice(pi);
+      win.hideAllAppViews();
+      await win.InvoiceUI.open(plan.id);
+      const dbl = () => doc.getElementById('invoice-plan-double');
+      await waitFor(() => dbl() && !dbl().classList.contains('hidden'), 'the double is said on the invoice');
+      assertEqual(dbl().textContent, 'Some lines from the action plan are also on invoice INV-2026-F214. Check the client is not billed twice.');
+      assert(b214Shown(dbl()), 'on screen');
+      // Asked before it is sent; answering no sends nothing.
+      watch = b214WatchSends(win);
+      const asked = [];
+      win.confirm = (m) => { asked.push(String(m)); return false; };
+      doc.getElementById('invoice-email-btn').click();
+      await waitFor(() => asked.length === 1, 'asked before sending');
+      await wait(200);
+      assert(/Send anyway\?/.test(asked[0]) && /INV-2026-F214/.test(asked[0]) && /not billed twice/.test(asked[0]), `the question names the other invoice: ${asked[0]}`);
+      assertEqual(watch.calls.join(' | '), '', 'answered no: nothing sent');
+    } finally {
+      win.confirm = realConfirm;
+      if (watch) watch.stop();
+      win.hideAllAppViews();
+      await win.DB.deleteJob(plan.id).catch(() => {});
+      await win.DB.deleteJob(later.id).catch(() => {});
+    }
+  });
+
+  test('Report terms (v214 F214): Save or Cancel closing the terms screen drop the second tap of a double tap (it unticked "Send the office a copy" under it); a double tap on Preview leaves it open', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { ...real.get(), id: 'org-f214-terms', name: 'Terms Co Pty Ltd', termsSupported: true, reportTerms: null };
+    const openTerms = async () => {
+      doc.getElementById('business-terms-open').click();
+      await waitFor(() => doc.getElementById('terms-panel'), 'the terms screen opens');
+      // Long enough that the opening tap's own guard is over.
+      await wait(500);
+    };
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.save = async (c) => { Object.assign(profile, c); return { ...profile }; };
+      await win.openBusinessDetails();
+      await openTerms();
+      // Preview, double tapped: open, and the second tap does not shut it.
+      const pv = doc.getElementById('terms-preview-btn');
+      pv.click();
+      pv.click();
+      assert(!doc.getElementById('terms-preview').classList.contains('hidden'), 'a double tap on Preview leaves it open');
+      await wait(450);
+      pv.click();
+      assert(doc.getElementById('terms-preview').classList.contains('hidden'), 'a tap later shuts it');
+      // Cancel with nothing changed.
+      await wait(450);
+      const cancel = doc.getElementById('terms-cancel');
+      let at = centreOf(cancel);
+      cancel.click();
+      await waitFor(() => !doc.getElementById('terms-panel') && ghostDropped(win, doc, at), 'Cancel closes it, and a second tap on that spot is dropped');
+      // Save.
+      await openTerms();
+      setTextInput(win, doc.getElementById('terms-text'), 'F214 terms of our own.');
+      await wait(450);
+      const save = doc.getElementById('terms-save');
+      at = centreOf(save);
+      save.click();
+      await waitFor(() => !doc.getElementById('terms-panel') && ghostDropped(win, doc, at), 'Save closes it, and a second tap on that spot is dropped');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      for (const id of ['terms-panel', 'business-panel']) { const left = doc.getElementById(id); if (left) left.remove(); }
+    }
+  });
+
+  test('Report terms (v214 F214): with Scope\'s cloud reachable, the terms are read fresh just before signing (2.5 seconds at most), so a phone open since the morning signs under the terms saved since', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const profile = { termsSupported: true, reportTerms: { v: 1, texts: { action_plan: 'Morning terms, as this phone loaded them.' } } };
+    const restore = svcWithOrg(win, profile);
+    const had = Object.getOwnPropertyDescriptor(win, 'supabaseClient');
+    // Something that looks like Scope's cloud while the report is signed: it
+    // answers every query "not reachable", so nothing can leave the page.
+    const stand = f214Supa(() => ({ data: null, error: { message: 'F214 stand-in: not reachable' } }));
+    stand.rpc = async () => ({ data: null, error: { message: 'F214 stand-in' } });
+    stand.schema = () => stand;
+    stand.auth = { getSession: async () => ({ data: { session: null }, error: null }), getUser: async () => ({ data: { user: null }, error: null }) };
+    stand.functions = { invoke: async () => ({ data: null, error: { message: 'F214 stand-in' } }) };
+    let armed = false;
+    let asked = 0;
+    const made = [];
+    const sign = async (jobId) => {
+      await win.ReportUI.openReview(jobId);
+      await waitFor(() => !doc.getElementById('finalize-report-btn').disabled, 'the report can be signed');
+      const realConfirm = win.confirm;
+      win.confirm = () => true;
+      try {
+        armed = true;
+        doc.getElementById('finalize-report-btn').click();
+        await waitFor(async () => (await win.DB.getJob(jobId)).status === 'completed', 'signed', 12000);
+      } finally {
+        armed = false;
+        win.confirm = realConfirm;
+        win.hideAllAppViews();
+      }
+      return win.DB.getReport(jobId);
+    };
+    try {
+      assert(!had || had.configurable, 'the page can stand in for the cloud');
+      Object.defineProperty(win, 'supabaseClient', { configurable: true, get: () => (armed ? stand : undefined) });
+      win.Org.refresh = async () => {
+        asked++;
+        armed = false;
+        profile.reportTerms = { v: 1, texts: { action_plan: 'Terms the office saved at lunch.' } };
+        return profile;
+      };
+      const a = await a214Plan(win, {});
+      made.push(a.id);
+      const ra = await sign(a.id);
+      assertEqual(asked, 1, 'asked once, just before signing');
+      assertEqual(ra.sections.signedTerms.text, 'Terms the office saved at lunch.', 'signed under the terms as they are now');
+      // No answer: signed with what the phone holds, after 2.5 seconds at most.
+      win.Org.refresh = () => { asked++; armed = false; return new Promise(() => {}); };
+      profile.reportTerms = { v: 1, texts: { action_plan: 'What this phone holds.' } };
+      const b = await a214Plan(win, {});
+      made.push(b.id);
+      const t0 = Date.now();
+      const rb = await sign(b.id);
+      assertEqual(asked, 2, 'asked again for the next report');
+      assertEqual(rb.sections.signedTerms.text, 'What this phone holds.', 'no answer: the terms it has');
+      assert(Date.now() - t0 >= 2000, 'after waiting for the answer');
+      assert(Date.now() - t0 < 11000, 'but not for ever');
+      // No cloud (the demo, a phone with no Scope cloud): nothing is asked.
+      win.Org.refresh = async () => { asked++; return profile; };
+      const c = await a214Plan(win, {});
+      made.push(c.id);
+      Object.defineProperty(win, 'supabaseClient', { configurable: true, get: () => undefined });
+      await sign(c.id);
+      assertEqual(asked, 2, 'with no cloud, nothing is asked');
+    } finally {
+      delete win.supabaseClient;
+      if (had) Object.defineProperty(win, 'supabaseClient', had);
+      restore();
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v214 F214): the remove button is a 44 px target both ways; over $100,000 says so; 660.5 reads back as 660.50; "+ Add a line", "+ Add a price" and a service drop the second tap of a double tap', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    assertEqual(P.TOO_BIG, 'That\'s over $100,000 for one line');
+    const job = await a214Plan(win, { proposed: { managementMethod: ['Physical barrier'], drillingRequired: 'No' } });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelector('.plan-options .plan-add-line'), 'Options and Prices is on screen');
+      await wait(500);
+      // "+ Add a line" (review M3).
+      const addLine = doc.querySelector('.plan-add-line');
+      let at = centreOf(addLine);
+      addLine.click();
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 1 && ghostDropped(win, doc, at), '"+ Add a line": a line, and the second tap dropped');
+      const card = doc.querySelector('.plan-line');
+      const rm = card.querySelector('.plan-line-remove');
+      const r = rm.getBoundingClientRect();
+      assert(r.width >= 44 && r.height >= 44, `the remove button is 44 x 44 at least (review U9): ${Math.round(r.width)} x ${Math.round(r.height)}`);
+      const price = card.querySelector('.plan-line-price');
+      const bad = card.querySelector('.plan-line-bad');
+      setTextInput(win, price, '200000');
+      assert(!bad.classList.contains('hidden') && bad.textContent === P.TOO_BIG, `over the limit says so (review U8): ${bad.textContent}`);
+      setTextInput(win, price, '660.5');
+      assert(bad.classList.contains('hidden'), 'a good price clears it');
+      price.dispatchEvent(new win.Event('blur'));
+      assertEqual(price.value, '660.50', 'and reads back with two decimals once left (review U10)');
+      // "+ Add a price".
+      await wait(500);
+      const chip = Array.from(doc.querySelectorAll('#report-section-fields label.checkbox-chip')).find((l) => l.textContent.trim() === 'Install bait stations around the house');
+      chip.querySelector('input').click();
+      await waitFor(() => doc.querySelector('.plan-offer-add'), '"+ Add a price" is offered');
+      await wait(500);
+      const offer = doc.querySelector('.plan-offer-add');
+      at = centreOf(offer);
+      offer.click();
+      await waitFor(() => doc.querySelectorAll('.plan-line').length === 2 && ghostDropped(win, doc, at), '"+ Add a price": a line, and the second tap dropped (it unticked Recommended)');
+      assert(doc.querySelectorAll('.plan-line')[1].querySelector('.plan-line-recommended input').checked, 'the new line is recommended');
+      // A service.
+      const pick = doc.querySelector('.plan-add-service');
+      if (pick && pick.options.length > 1) {
+        await wait(500);
+        at = centreOf(pick);
+        pick.value = pick.options[1].value;
+        pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+        await waitFor(() => doc.querySelectorAll('.plan-line').length === 3 && ghostDropped(win, doc, at), 'a service: a line, and the second tap dropped');
+      }
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Action plan options (v214 F214): "What we will do" starts ticked from Proposed Management, said on the row, a proposal that can be changed; the guided walk offers "Work it out from Options and Prices"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PlanOptions;
+    const ticks = P.ticksFromProposal({ managementMethod: ['Termite baiting system', 'Chemical soil treated zone (AS 3660.2)'], drillingRequired: 'Yes', durableNoticeCommitted: 'Yes' });
+    assertEqual(ticks.slice().sort().join('|'), ['Install bait stations around the house', 'Treat a chemical zone in the soil around the outside walls', 'Drill through paving or the slab and treat underneath', 'Fit a durable notice in the meter box'].sort().join('|'), 'each method, the drilling and the notice');
+    assertEqual(P.ticksFromProposal({ managementMethod: ['Physical barrier'], durableNoticeCommitted: 'Yes' }).length, 0, 'a notice alone ticks nothing');
+    assertEqual(P.ticksFromProposal(null).length, 0, 'nothing proposed, nothing ticked');
+    const job = await a214Plan(win, { proposed: { managementMethod: ['Termite baiting system'], drillingRequired: 'Yes', durableNoticeCommitted: 'Yes' } });
+    const plain = await a214Plan(win, { quote: '' });
+    const realConfirm = win.confirm;
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      a214OpenSection(doc, 'Options and Prices');
+      await waitFor(() => doc.querySelector('.plan-options'), 'Options and Prices is on screen');
+      const ticked = Array.from(doc.querySelectorAll('[data-field-row="ourActions"] label.checkbox-chip')).filter((l) => l.querySelector('input').checked).map((l) => l.textContent.trim());
+      assertEqual(ticked.slice().sort().join('|'), ['Install bait stations around the house', 'Drill through paving or the slab and treat underneath', 'Fit a durable notice in the meter box'].sort().join('|'), 'ticked from Proposed Management');
+      assert(/Ticked from Proposed Management\. Check it and change it if needed\./.test(doc.querySelector('[data-field-row="ourActions"]').textContent), 'said on the row');
+      assert(doc.querySelectorAll('.plan-offer-add').length >= 3, 'each ticked item offers "+ Add a price"');
+      assert(!Array.from(doc.querySelectorAll('[data-field-row="ownerActions"] input[type="checkbox"]')).some((i) => i.checked), 'what the owner needs to do is not ticked for them');
+      let asked = 0;
+      win.confirm = () => { asked++; return true; };
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'Back to the plan');
+      assertEqual(asked, 0, 'Back with nothing touched asks nothing');
+      const r = await win.DB.getReport(job.id);
+      assert(!(r.sections.actions && (r.sections.actions.ourActions || []).length), 'and nothing was saved by itself');
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      // The walk (review U5): the quoted amount offers the options.
+      await win.ReportUI.openReview(plain.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the second plan is open');
+      await win.ReportUI.startFinish();
+      await waitFor(() => doc.getElementById('finish-options-btn'), 'the quoted amount question offers the options', 6000);
+      const btn = doc.getElementById('finish-options-btn');
+      assertEqual(btn.textContent, 'Work it out from Options and Prices');
+      assert(b214Shown(btn) && btn.getBoundingClientRect().height >= 44, 'a 44 px button on screen');
+      btn.click();
+      await waitFor(() => b214Shown(doc.querySelector('.plan-options')), 'one tap opens Options and Prices');
+      assert(!doc.getElementById('finish-options-btn'), 'out of the walk');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteJob(plain.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v214 F214): people sharing an office phone or email are each imported; a different name with an existing client\'s phone is a new client, shown, and nothing of the existing client\'s is changed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.ContactsImport;
+    const mine = (c) => /^F214 (Agency|Bob)/.test(c.name || '');
+    const existing = await win.DB.addClient({ name: 'F214 Existing Webb', phone: '0491 570 950' });
+    const lines = ['Contact ID,Name,Phone,Email,Address'];
+    ['Ann', 'Ben', 'Cass', 'Dan', 'Eve'].forEach((n, i) => lines.push(`AG-${i + 1},F214 Agency ${n},0491 570 900,${n.toLowerCase()}.f214@agency.example.test,${i + 1} Rental Road Testville NSW 2999`));
+    lines.push('AG-6,F214 Bob Newbie,0491 570 950,,22 Delta Lane Testville NSW 2999');
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'f214-agency.csv', b214Csv(lines)));
+      assertEqual(['new', 'match', 'repeat'].map((k) => b214Count(doc, k)).join(' '), '6 0 0', 'six new: own IDs are never repeats, and a different name is not a match (review C2/M1/U2/U3)');
+      assertEqual(b214Count(doc, 'shares'), 1, 'one shares a phone with a client already in Scope');
+      doc.querySelector('#contacts-import-counts [data-count="shares"]').click();
+      await waitFor(() => doc.querySelector('#contacts-import-list .import-row-shares'), 'the count lists its rows');
+      const said = doc.querySelector('#contacts-import-list .import-row-shares').textContent;
+      assert(/F214 Existing Webb/.test(said) && /added as a separate client/.test(said) && /Nothing of F214 Existing Webb's is changed/.test(said), `it says who and what happens: ${said}`);
+      doc.querySelector('#contacts-import-counts [data-count="repeat"]').click();
+      await waitFor(() => /Repeated in the file \(0\)/.test(doc.getElementById('contacts-import-list').textContent), 'every count opens its list, even an empty one');
+      await b214Import(win, doc);
+      const got = (await win.DB.getClients()).filter(mine);
+      assertEqual(got.length, 6, 'all six are clients');
+      const e = await win.DB.getClient(existing.id);
+      assertEqual(`${e.name}|${e.phone}|${e.address || ''}`, 'F214 Existing Webb|0491 570 950|', 'the existing client is untouched: no address filled from someone else');
+    } finally {
+      await b214Cleanup(win, mine);
+      await win.DB.deleteClient(existing.id).catch(() => {});
+    }
+    // A column of the same code for everyone is not each client's number.
+    const t = CI.table(b214Csv(['Code,Name,Email', 'GST,F214 Fay One,fay.f214@example.test', 'GST,F214 Gus Two,gus.f214@example.test']));
+    const p = CI.plan(t, ['ref', 'name', 'email'], [], {});
+    assertEqual(`${p.counts.new} ${p.counts.repeat} ${p.counts.refClash}`, '2 0 1', 'the same "number" with a different name: both imported, and warned about');
+    assertEqual(CI.guessColumns(['Name', 'Tax Code', 'Licence Number', 'Customer ID']).join(','), 'name,,,ref', '"Tax Code" and "Licence Number" are not guessed as the old system\'s number (review C6c)');
+  });
+
+  test('Contact import (v214 F214): a quote never closed is warned about; two Name columns are not joined; "5 Oak St" is not "5 Oak Ave"; suburb, state, postcode and Address 2 are added to the address, and a site address is preferred to billing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.ContactsImport;
+    assertEqual(CI.table('Name,Notes\nF214 Ada,"open\nF214 Bo,x\n').unclosedAt, 2, 'the row where the quote opens (review C6a)');
+    assertEqual(CI.table('Name,Notes\nF214 Ada,"closed"\nF214 Bo,x\n').unclosedAt, 0, 'a closed quote is fine');
+    assertEqual(CI.guessColumns(['Name', 'Name', 'Phone']).join(','), 'name,,phone', 'the second Name column is left for the owner to choose (review C6b)');
+    assert(CI.placeKey('5 Oak St, Testville NSW 2999') !== CI.placeKey('5 Oak Ave, Testville NSW 2999'), 'a street and an avenue are different places (review C6d)');
+    assertEqual(CI.placeKey('5 Oak St, Testville NSW 2999'), CI.placeKey('5 Oak Street, Testville NSW 2999'), 'St and Street are the same');
+    const row = (headers, cells) => CI.rowToClient(cells, CI.guessColumns(headers)).client;
+    assertEqual(CI.guessColumns(['Address', 'Suburb', 'State', 'Postcode', 'Name']).join(','), 'street,suburb,state,postcode,name', 'Address beside its parts is the street (review U1)');
+    assertEqual(row(['Address', 'Suburb', 'State', 'Postcode', 'Name'], ['1 Quandong Way', 'Testville', 'NSW', '2999', 'F214 Ann']).address, '1 Quandong Way, Testville NSW 2999', 'the suburb, state and postcode are kept');
+    assertEqual(row(['Name', 'Address', 'Address 2', 'City', 'State', 'Postcode'], ['F214 Bea', '18 Ironbark Road', 'Unit 3', 'Testville', 'NSW', '2999']).address, '18 Ironbark Road, Unit 3, Testville NSW 2999', 'and Address 2');
+    const both = row(['Name', 'Billing Address', 'Site Address'], ['F214 Cal', '1 Post Box Lane, Testville NSW 2999', '7 Site Street, Testville NSW 2999']);
+    assertEqual(`${both.address}|${both.notes}`, '7 Site Street, Testville NSW 2999|Other address: 1 Post Box Lane, Testville NSW 2999', 'the site is the address a job needs; billing is kept in the notes');
+    try {
+      await b214ToColumns(win, doc, b214File(win, 'f214-unclosed.csv', 'Name,Notes\r\nF214 Ada,"open\r\nF214 Bo,x\r\n'));
+      const w = doc.getElementById('contacts-import-unclosed');
+      assert(b214Shown(w) && /row 2 is never closed/.test(w.textContent), `the columns step says so: ${w && w.textContent}`);
+      await b214ToPreview(win, doc, b214File(win, 'f214-parts.csv', b214Csv(['Name,Address,Suburb,State,Postcode', 'F214 Parts Test,1 Quandong Way,Testville,NSW,2999'])));
+      const first = doc.querySelector('#contacts-import-rows .import-row-new').textContent;
+      assert(/1 Quandong Way, Testville NSW 2999/.test(first), `the preview shows the address as it will be saved: ${first}`);
+    } finally {
+      await b214Cleanup(win, () => false);
+    }
+  });
+
+  test('Contact import (v214 F214): next due dates already passed are chosen in the preview (the last 12 months by default); imported due clients wait in Follow-ups under "Old system", 50 at a time, and are not counted on Home or the banner', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.ContactsImport;
+    const F = win.FollowUps;
+    const DAY = 86400000;
+    const now = Date.now();
+    const fmt = (ms) => { const d = new Date(ms); return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`; };
+    const csv = b214Csv(['Name,Next Due', `F214 Due Hal,${fmt(now - 30 * DAY)}`, `F214 Due Ivy,${fmt(now - 500 * DAY)}`, `F214 Due Jo,${fmt(now + 40 * DAY)}`]);
+    const t = CI.table(csv);
+    const m = CI.guessColumns(t.headers);
+    const shape = (choice) => { const p = CI.plan(t, m, [], { dueChoice: choice }); return `${p.counts.pastDue} ${p.counts.oldDue} ${p.counts.dueDropped} ${p.items.map((i) => (i.client.nextDueAt ? 'd' : '-')).join('')}`; };
+    assertEqual(shape(undefined), '2 1 1 d-d', 'by default the last 12 months: the one 500 days ago is left off');
+    assertEqual(shape('all'), '2 1 0 ddd', 'all of them');
+    assertEqual(shape('none'), '2 1 3 ---', 'none');
+    const ids = [];
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'f214-due.csv', csv));
+      const sel = doc.getElementById('contacts-import-due-choice');
+      assert(b214Shown(sel) && sel.value === 'recent', 'the preview asks, the last 12 months chosen');
+      assertEqual(b214Count(doc, 'due'), 2, 'and counts the dates already passed');
+      assert(/1 due date will be left off\./.test(doc.getElementById('contacts-import-due').textContent), 'it says how many are left off');
+      sel.value = 'none';
+      sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => /3 due dates will be left off\./.test((doc.getElementById('contacts-import-due') || {}).textContent || ''), 'a change works it out again');
+      assertEqual(doc.getElementById('contacts-import-due-choice').value, 'none');
+      await b214Cleanup(win, () => false);
+      // Follow-ups, Home and the banner (reviews U4 and M5).
+      const recs = [];
+      for (let i = 0; i < 60; i++) recs.push({ id: win.DB.uid(), name: `F214 Old ${String(i).padStart(2, '0')}`, phone: '', email: '', address: '', notes: '', nextDueAt: now - (i + 2) * DAY, importBatch: 'imp-20261101-0700-f214', createdAt: now, updatedAt: now });
+      await win.DB.saveClientsBatch(recs, { push: false });
+      ids.push(...recs.map((r) => r.id));
+      const counts = F.counts([], recs, now);
+      assertEqual(`${counts.overdue} ${counts.imported}`, '0 60', 'not counted as customers overdue; counted on their own');
+      assertEqual(win.Home.build({ jobs: [], reports: [], invoices: [], clients: recs, leads: [] }, now, { followups: true }).counts.followupsDue, 0, 'Home does not count them as follow-ups due');
+      await win.FollowUpsUI.open('imported');
+      await waitFor(() => doc.querySelectorAll('#followups-list .followup-client').length === 50 && doc.getElementById('followups-more'), '50 cards and "Show more"');
+      assert(/Old system \(60\)/.test(doc.querySelector('#followups-tabs [data-tab="imported"]').textContent), 'the tab counts all 60');
+      const chip = doc.querySelector('#followups-tabs [data-tab="imported"]').getBoundingClientRect();
+      const row = doc.getElementById('followups-tabs').getBoundingClientRect();
+      assert(chip.left >= row.left - 1 && chip.right <= row.right + 1, 'the open tab is in view in its sideways-scrolling row');
+      doc.getElementById('followups-more').click();
+      await waitFor(() => doc.querySelectorAll('#followups-list .followup-client').length === 60 && !doc.getElementById('followups-more'), 'all 60 after "Show more"');
+      // A double tap on "Log a call" leaves its chooser open (review M11).
+      const card = doc.querySelector('#followups-list .followup-client');
+      const log = card.querySelector('[data-action="followup-log"]');
+      log.click();
+      log.click();
+      assert(card.querySelector('.followup-chooser'), 'a double tap leaves the chooser open');
+      await wait(450);
+      log.click();
+      assert(!card.querySelector('.followup-chooser'), 'a tap later shuts it');
+    } finally {
+      win.hideAllAppViews();
+      if (ids.length) await win.DB.deleteClientsBatch(ids);
+      await b214Cleanup(win, (c) => /^F214 Due /.test(c.name || ''));
+    }
+  });
+
+  test('Contact import (v214 F214): clients added meanwhile (another tab or device, before or during the import) are not added twice; a second tab cannot import at the same time', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^F214 (Meanwhile|Locked|Mid) /.test(c.name || '');
+    const real = win.DB.saveClientsBatch;
+    let release = null;
+    let unlock = null;
+    try {
+      // Between Check and Import.
+      await b214ToPreview(win, doc, b214File(win, 'f214-meanwhile.csv', b214Csv(['Name,Email', 'F214 Meanwhile One,one.f214@example.test', 'F214 Meanwhile Two,two.f214@example.test'])));
+      assertEqual(b214Count(doc, 'new'), 2);
+      await win.DB.addClient({ name: 'F214 Meanwhile One', email: 'one.f214@example.test' });
+      await b214Import(win, doc);
+      assertEqual((await win.DB.getClients()).filter((c) => c.email === 'one.f214@example.test').length, 1, 'added before Import: not added again');
+      // During the import (review M5, test gap C7).
+      const lines = ['Name,Email'];
+      for (let i = 0; i < 250; i++) lines.push(`F214 Mid ${String(i).padStart(3, '0')},mid${i}.f214@example.test`);
+      await b214ToPreview(win, doc, b214File(win, 'f214-mid.csv', b214Csv(lines)));
+      let held = 0;
+      win.DB.saveClientsBatch = async function (list, opts) {
+        held++;
+        if (held === 1) await new Promise((r) => { release = r; });
+        return real.call(this, list, opts);
+      };
+      doc.getElementById('contacts-import-go').click();
+      await waitFor(() => release, 'the first batch is being saved');
+      await real.call(win.DB, [{ id: win.DB.uid(), name: 'F214 Mid 150', email: 'mid150.f214@example.test', phone: '', address: '', notes: '' }], { push: false });
+      release();
+      await waitFor(() => doc.getElementById('contacts-import-done-title'), 'the import finishes', 20000);
+      win.DB.saveClientsBatch = real;
+      const words = doc.getElementById('contacts-import-done-words').textContent;
+      assert(/1 client was added meanwhile \(in another tab or on another device\), so it was not added again\./.test(words), `it says so: ${words}`);
+      assertEqual((await win.DB.getClients()).filter((c) => c.email === 'mid150.f214@example.test').length, 1, 'once');
+      assertEqual((await win.DB.getClients()).filter((c) => /^F214 Mid /.test(c.name || '')).length, 250, 'and everyone else is in');
+      // Another tab holds the import (review M4).
+      if (win.navigator.locks && win.navigator.locks.request) {
+        const holding = new Promise((r) => { unlock = r; });
+        await new Promise((taken) => { win.navigator.locks.request('scope-contact-import', () => { taken(); return holding; }); });
+        await b214ToPreview(win, doc, b214File(win, 'f214-locked.csv', b214Csv(['Name,Email', 'F214 Locked One,locked.f214@example.test'])));
+        const said = await catchToasts(win, async () => { doc.getElementById('contacts-import-go').click(); await wait(300); });
+        assert(said.some((s) => /already running in another Scope tab or window/.test(s)), `it says another tab is importing: ${said.join(' / ')}`);
+        assert(!(await win.DB.getClients()).some((c) => c.name === 'F214 Locked One'), 'and saves nothing');
+        assertEqual(win.ContactsImportUI.state().step, 'preview', 'the preview stays');
+        unlock();
+        unlock = null;
+        await wait(50);
+        await b214Import(win, doc);
+        assert((await win.DB.getClients()).some((c) => c.name === 'F214 Locked One'), 'once the other tab is done, it imports');
+      }
+    } finally {
+      win.DB.saveClientsBatch = real;
+      if (release) release();
+      if (unlock) unlock();
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Contact import (v214 F214): "Undo this import" needs signal, keeps a client with a job on the server, removes on the server first, keeps one the server would not remove, and sends the tombstones 200 to a request', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^F214 Undo /.test(c.name || '');
+    const realSync = win.Sync;
+    const realConfirm = win.confirm;
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'f214-undo.csv', b214Csv(['Name,Email', 'F214 Undo A,ua.f214@example.test', 'F214 Undo B,ub.f214@example.test', 'F214 Undo C,uc.f214@example.test', 'F214 Undo D,ud.f214@example.test'])));
+      await b214Import(win, doc);
+      const got = (await win.DB.getClients()).filter(mine);
+      const by = (n) => got.find((c) => c.name === `F214 Undo ${n}`);
+      const batch = by('A').importBatch;
+      const calls = [];
+      let reach = false;
+      let localAtDelete = -1;
+      win.Sync = {
+        isAdmin: () => true, role: () => 'admin', currentUser: () => ({ id: 'owner-f214', email: 'owner@example.test' }),
+        canReachServer: () => reach,
+        checkClientExtras: async () => true,
+        clientsWithJobsOnServer: async (ids) => { calls.push(`jobs:${ids.length}`); return { ok: true, ids: new Set([by('A').id]) }; },
+        deleteClientsRemote: async (ids) => {
+          localAtDelete = (await win.DB.getClients()).filter(mine).length;
+          calls.push(`delete:${ids.length}`);
+          return { ok: false, removed: ids.filter((id) => id !== by('D').id), kept: ids.filter((id) => id === by('D').id) };
+        },
+        pushTombstones: async (table, ids) => { calls.push(`tombs:${table}:${ids.slice().sort().join(',')}`); return { ok: true, sent: ids.length }; },
+        pushClient: () => true, pushClients: async () => ({ ok: true, sent: 0, failed: 0 }), pushJob: () => {}, pushReport: () => {}, pushInvoice: () => {}, pushCapture: () => {},
+      };
+      win.confirm = () => true;
+      // No signal (review P1/P2): says so, removes nothing.
+      let said = await catchToasts(win, async () => { assertEqual(await win.ContactsImportUI.undo(batch), false, 'not undone'); });
+      assert(said.some((s) => /^Undo needs signal/.test(s)), `it says Undo needs signal: ${said.join(' / ')}`);
+      assertEqual((await win.DB.getClients()).filter(mine).length, 4, 'nothing removed');
+      assertEqual(calls.length, 0, 'and nothing asked of the server');
+      // With signal.
+      reach = true;
+      const asked = [];
+      win.confirm = (m) => { asked.push(String(m)); return true; };
+      said = await catchToasts(win, async () => { assertEqual(await win.ContactsImportUI.undo(batch), true, 'undone'); });
+      assert(/1 client has a job since and is kept/.test(asked[0]), `the job made on another phone keeps that client: ${asked[0]}`);
+      assertEqual(calls[0], 'jobs:4', 'the server is asked which have jobs first');
+      assertEqual(calls[1], 'delete:3', 'then the server removes the three with no job');
+      assertEqual(localAtDelete, 4, 'before anything is removed from this device');
+      const left = (await win.DB.getClients()).filter(mine).map((c) => c.name).sort().join(',');
+      assertEqual(left, 'F214 Undo A,F214 Undo D', 'A (job on the server) and D (the server kept it) stay; B and C go');
+      assertEqual(calls[2], `tombs:clients:${[by('B').id, by('C').id].sort().join(',')}`, 'tombstones for the two removed, in one go');
+      assert(await win.DB.isDeleted('clients', by('B').id) && !(await win.DB.isDeleted('clients', by('D').id)), 'a tombstone for each removed client only');
+      assert(said.includes('2 clients removed. 1 client could not be removed from Scope\'s cloud just now and is kept. Try Undo again later.'), `it says what happened: ${said.join(' / ')}`);
+    } finally {
+      win.Sync = realSync;
+      win.confirm = realConfirm;
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Sync (v214 F214): a client removed on another device goes here too; rows a tombstone condemns are deleted again 200 at a time; tombstones go 200 to a request; a job whose client is gone is sent without the link', async () => {
+    // Tombstones up, 200 to a request (review C5).
+    const marked = [];
+    const db1 = f214Supa((q) => ({ error: q.rows && q.rows.length && db1.calls.length === 2 && db1.fail ? { message: 'refused' } : null }));
+    const DB1 = { markDeletionsSynced: async (keys) => { marked.push(keys.length); } };
+    const T = (await f214SyncSlice([['  async function pushTombstones(table, ids) {', '  // Applies tombstones from other devices']],
+      ['isReady', 'currentUserId', 'supabaseClient', 'DB', 'console'], '{ pushTombstones }', 'let deletionsTableMissing = false; const currentRole = \'admin\';'))(() => true, () => 'u-f214', db1, DB1, f214Quiet);
+    const ids = Array.from({ length: 450 }, (_, i) => `t${i}`);
+    const r1 = await T.pushTombstones('clients', ids.concat(['t1']));
+    assertEqual(`${r1.ok} ${r1.sent}`, 'true 450', 'all 450 (one listed twice counts once)');
+    assertEqual(db1.calls.map((q) => `${q.table}:${q.op}:${q.rows.length}`).join(' '), 'deletions:upsert:200 deletions:upsert:200 deletions:upsert:50', '200 to a request');
+    assert(db1.calls[0].rows.every((r) => r.table_name === 'clients' && r.deleted_by === 'u-f214' && typeof r.deleted_at === 'number'), 'each row says what, who and when');
+    assertEqual(marked.join(','), '200,200,50', 'and each batch is marked as told');
+    db1.calls.length = 0;
+    db1.fail = true;
+    const r2 = await T.pushTombstones('clients', ids);
+    assertEqual(`${r2.ok} ${r2.sent}`, 'false 200', 'a refused batch stops it, and the rest are tried at the next sync');
+
+    // A client removed elsewhere is removed here (review P2).
+    const removed = [];
+    const DB2 = {
+      isDeleted: async () => false, recordRemoteDeletion: async () => {},
+      deleteClientLocalOnly: async (id) => { removed.push(id); }, deleteJobLocalOnly: async () => {}, deleteReportLocalOnly: async () => {}, deleteCaptureLocalOnly: async () => {}, deleteInvoiceLocalOnly: async () => {},
+    };
+    const A = (await f214SyncSlice([['  const LOCAL_DELETERS = {', '  // A tombstone is only a defence'], ['  async function applyRemoteTombstones()', '  // ---------- Push (best effort']],
+      ['isReady', 'DB', 'fetchAllRows', 'supabaseClient', 'isKeptLocally', 'console'], '{ applyRemoteTombstones, LOCAL_DELETERS }', 'let deletionsTableMissing = false;'))(
+      () => true, DB2, async () => [{ table_name: 'clients', record_id: 'gone-f214', deleted_at: 5 }], {}, async () => false, f214Quiet);
+    assert(typeof A.LOCAL_DELETERS.clients === 'function', 'clients have a local delete');
+    assertEqual(await A.applyRemoteTombstones(), 1, 'one applied');
+    assertEqual(removed.join(','), 'gone-f214', 'the client is removed from this device');
+
+    // Put back by a stale device: deleted again, in one request, unless edited since.
+    const db3 = f214Supa(() => ({ error: null }));
+    const DB3 = { getDeletions: async () => [{ table: 'clients', recordId: 'x1', deletedAt: 100 }, { table: 'clients', recordId: 'x2', deletedAt: 100 }, { table: 'jobs', recordId: 'x3', deletedAt: 100 }] };
+    const E = (await f214SyncSlice([['  async function enforceTombstonesBatched(', '  async function isKeptLocally(']],
+      ['isReady', 'DB', 'supabaseClient', 'console'], '{ enforceTombstonesBatched }', 'let deletionsTableMissing = false;'))(() => true, DB3, db3, f214Quiet);
+    const dead = await E.enforceTombstonesBatched('clients', [{ id: 'x1', updated_at: 50 }, { id: 'x2', updated_at: 200 }, { id: 'x3', updated_at: 10 }, { id: 'x4', updated_at: 1 }]);
+    assertEqual(Array.from(dead).join(','), 'x1', 'only the one not edited since it was removed');
+    assertEqual(db3.calls.map((q) => `${q.table}:${q.op}:${JSON.stringify(q.filters)}`).join(' '), 'clients:delete:[["in","id",["x1"]]]', 'deleted again from the server in one request');
+
+    // A job whose client was removed on the server (review P1: 23503).
+    const db4 = f214Supa((q) => (q.rows.client_id
+      ? { data: null, error: { code: '23503', message: 'insert or update on table "jobs" violates foreign key constraint "jobs_client_id_fkey"', details: 'Key (client_id)=(gone) is not present in table "clients".' } }
+      : { data: [{ id: q.rows.id }], error: null }));
+    const rawPut = [];
+    const DB4 = { putJobRaw: async (j) => { rawPut.push(j); }, setSyncBase: async () => {} };
+    const J = (await f214SyncSlice([['  async function pushJob(job) {', '  // v212 review: before the jobs are matched up']],
+      ['isReady', 'supabaseClient', 'DB', 'jobRowForPush', 'extraListOf', 'noteExtraEmailsColumn', 'isMissingColumnError', 'isPolicyRefusal', 'jobRefusedByServer', 'refusedByPolicy', 'reportPolicyRefusal', 'pushJobAsSubcontractor', 'console'],
+      '{ pushJob }', 'let jobExtraEmailsMissing = true, jobServiceMissing = true, jobFollowUpMissing = true, jobExtraColumnsMissing = true; const currentRole = \'admin\'; const EXTRA_HELD_TABLE = \'x\';'))(
+      () => true, db4, DB4, (j) => ({ id: j.id, client_id: j.clientId || null }), () => [], () => {}, () => false, () => false, async () => {}, (d) => Array.isArray(d) && d.length === 0, () => {}, async () => {}, f214Quiet);
+    await J.pushJob({ id: 'job-f214', clientId: 'gone', name: 'F214 Job' });
+    assertEqual(db4.calls.map((q) => String(q.rows.client_id)).join(','), 'gone,null', 'refused for the missing client, then sent without the link');
+    assert(rawPut.length === 1 && rawPut[0].id === 'job-f214' && rawPut[0].clientId === null && rawPut[0].name === 'F214 Job', 'and the job on this device lets go of it too, keeping its own copy of who it is for');
+  });
+
+  test('Sync (v214 F214): before 061 the device keeps an import\'s contact type and dates and sends them once 061 is there, not wiped; fills go up as those fields alone; a refused server delete is said, not hidden; jobs are looked up by client id only', async () => {
+    const make = await f214SyncSlice([['  function localClientToRemote(client)', '  async function deleteClientRemote(id)']],
+      ['supabaseClient', 'isReady', 'hostOnly', 'currentUserId', 'refusedByPolicy', 'reportPolicyRefusal', 'isMissingTableError', 'console', 'DB', 'localStorage'],
+      '{ pushClients, pushClient, remoteClientToLocal, sendHeldClientExtras, pushClientFills, deleteClientsRemote, clientsWithJobsOnServer }');
+    let has061 = false;
+    let refuseUpdate = false;
+    const still = new Set();
+    const db = f214Supa((q) => {
+      const rows = Array.isArray(q.rows) ? q.rows : (q.rows ? [q.rows] : []);
+      if ((q.op === 'upsert' || q.op === 'update') && !has061 && rows.some((r) => 'contact_type' in r)) return { data: null, error: { code: 'PGRST204', message: "Could not find the 'contact_type' column of 'clients' in the schema cache" } };
+      if (q.op === 'update') return { data: refuseUpdate ? [] : [{ id: q.filters[0][2] }], error: null };
+      if (q.op === 'upsert') return { data: rows.map((r) => ({ id: r.id })), error: null };
+      if (q.op === 'delete') return q.table === 'clients' && q.filters[0][2].includes('err-f214') ? { error: { message: 'permission denied' } } : { error: null };
+      if (q.table === 'clients') return { data: q.filters[0][2].filter((id) => still.has(id)).map((id) => ({ id })), error: null };
+      if (q.table === 'jobs') return { data: q.filters[0][2].includes('cj-0') ? [{ client_id: 'cj-0' }] : [], error: null };
+      return { data: [], error: null };
+    });
+    const store = f214Store();
+    const local = { id: 'held-f214', name: 'F214 Held', phone: '0491 570 901', email: '', address: '', notes: '', contactType: 'agent', nextDueAt: 1800000000000, lastServiceAt: 1700000000000, importBatch: 'imp-20261101-0700-f214', importRef: 'id:H-1', followUp: null, createdAt: 1, updatedAt: 2 };
+    const DBf = { getClient: async (id) => (id === local.id ? local : null) };
+    const S = make(db, () => true, () => false, () => 'u-f214', (d) => Array.isArray(d) && d.length === 0, () => {}, () => false, f214Quiet, DBf, store);
+    // Before 061 (reviews C3, P4).
+    assertEqual((await S.pushClients([local])).sent, 1, 'before 061 the client goes, without the new columns');
+    assert(JSON.parse(store.getItem(F214_HELD) || '[]').includes(local.id), 'and the device remembers it holds that client\'s type and dates');
+    // 061 applied: the server row comes back with the new columns empty.
+    has061 = true;
+    const pulled = S.remoteClientToLocal({ id: local.id, name: 'F214 Held', phone: '0491 570 901', email: '', address: '', notes: '', contact_type: '', last_service_at: null, next_due_at: null, import_batch: null, import_ref: null, follow_up: null, created_at: 1, updated_at: 2 }, local);
+    assertEqual(`${pulled.contactType} ${pulled.nextDueAt} ${pulled.importBatch}`, 'agent 1800000000000 imp-20261101-0700-f214', 'the empty new columns do not wipe what the device kept');
+    db.calls.length = 0;
+    await S.sendHeldClientExtras();
+    const up = db.calls.find((q) => q.op === 'upsert');
+    assert(up && up.rows[0].contact_type === 'agent' && up.rows[0].import_batch === 'imp-20261101-0700-f214' && up.rows[0].next_due_at === 1800000000000, 'they are sent once the columns are there');
+    assertEqual(JSON.parse(store.getItem(F214_HELD) || '[]').length, 0, 'and no longer held');
+    const after = S.remoteClientToLocal({ id: local.id, name: 'F214 Held', contact_type: 'agent', last_service_at: 1700000000000, next_due_at: 1800000000000, import_batch: 'imp-20261101-0700-f214', import_ref: 'id:H-1', follow_up: null, created_at: 1, updated_at: 3 }, local);
+    assertEqual(after.contactType, 'agent', 'from then on the server\'s values are the ones kept');
+    // Fills: the filled fields alone (review P6).
+    db.calls.length = 0;
+    const fill = { client: { ...local, id: 'fill-f214', phone: '0491 570 902', notes: 'Old notes on this device', updatedAt: 9 }, fields: ['phone', 'contactType'] };
+    assertEqual((await S.pushClientFills([fill])).sent, 1, 'sent');
+    const u = db.calls[0];
+    assertEqual(`${u.op} ${JSON.stringify(u.filters)}`, 'update [["eq","id","fill-f214"]]', 'an update of that client, not an upsert of the whole copy');
+    assertEqual(Object.keys(u.rows).sort().join(','), 'contact_type,phone,updated_at', 'only the filled fields: never the notes, name or address this device holds');
+    refuseUpdate = true;
+    db.calls.length = 0;
+    assertEqual((await S.pushClientFills([fill])).sent, 1, 'not on the server yet: sent whole, as a new client');
+    assertEqual(db.calls.map((q) => q.op).join(','), 'update,upsert');
+    // Deletes read back (review C5, P2).
+    still.add('k2');
+    const d1 = await S.deleteClientsRemote(['k1', 'k2', 'k3']);
+    assertEqual(`${d1.ok} ${d1.removed.join(',')} ${d1.kept.join(',')}`, 'false k1,k3 k2', 'a client still on the server afterwards is kept and said');
+    const d2 = await S.deleteClientsRemote(['err-f214', 'k4']);
+    assertEqual(`${d2.ok} ${d2.removed.length} ${d2.kept.join(',')}`, 'false 0 err-f214,k4', 'an error handed back (not thrown) removes nothing here');
+    const big = Array.from({ length: 450 }, (_, i) => `b${i}`);
+    db.calls.length = 0;
+    await S.deleteClientsRemote(big);
+    assertEqual(db.calls.filter((q) => q.op === 'delete').map((q) => q.filters[0][2].length).join(','), '200,200,50', '200 to a request');
+    const off = make(db, () => false, () => false, () => 'u', () => false, () => {}, () => false, f214Quiet, DBf, f214Store());
+    assert((await off.deleteClientsRemote(['k1'])).offline, 'no signal: said as offline, nothing pretended');
+    // Jobs on the server, by client id only (review P1).
+    const cids = Array.from({ length: 120 }, (_, i) => `cj-${i}`);
+    db.calls.length = 0;
+    const j = await S.clientsWithJobsOnServer(cids);
+    assert(j.ok && j.ids.has('cj-0') && j.ids.size === 1, 'the client with a job is found');
+    assertEqual(db.calls.map((q) => `${q.table}:${q.cols}:${q.filters[0][1]}:${q.filters[0][2].length}`).join(' '), 'jobs:client_id:client_id:50 jobs:client_id:client_id:50 jobs:client_id:client_id:20', 'in chunks of 50, asking only for client ids: no names, phones or emails');
+    assert((await off.clientsWithJobsOnServer(['cj-1'])).offline, 'no signal: said as offline');
+  });
+
+  test('Contact import (v214 F214): details filled on a client already in Scope go up as those fields alone; clients the cloud did not take are said on the finished screen', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^F214 (Fill|Cloud) /.test(c.name || '');
+    const existing = await win.DB.addClient({ name: 'F214 Fill Existing', email: 'fill.existing.f214@example.test', notes: 'Notes this device holds' });
+    const realSync = win.Sync;
+    const fills = [];
+    const pushed = [];
+    let refuse = 0;
+    try {
+      win.Sync = {
+        isAdmin: () => true, role: () => 'admin', currentUser: () => ({ id: 'owner-f214', email: 'owner@example.test' }), checkClientExtras: async () => true,
+        pushClientFills: async (list) => { fills.push(...list.map((f) => `${f.client.id}:${f.fields.join('+')}`)); return { ok: true, sent: list.length, failed: 0 }; },
+        pushClients: async (list) => { pushed.push(...list.map((c) => c.id)); return refuse ? { ok: false, sent: list.length - refuse, failed: refuse } : { ok: true, sent: list.length, failed: 0 }; },
+        pushClient: (c) => { pushed.push(c.id); return true; }, pushJob: () => {}, pushReport: () => {}, pushInvoice: () => {}, pushCapture: () => {},
+      };
+      await b214ToPreview(win, doc, b214File(win, 'f214-fill.csv', b214Csv(['Name,Email,Phone', 'F214 Fill Existing,FILL.EXISTING.F214@example.test,0491 570 903', 'F214 Fill New,fill.new.f214@example.test,'])));
+      assertEqual(`${b214Count(doc, 'new')} ${b214Count(doc, 'match')}`, '1 1');
+      await b214Import(win, doc);
+      assertEqual(fills.join(' '), `${existing.id}:phone`, 'the existing client\'s filled phone goes up alone (review P6)');
+      assert(!pushed.includes(existing.id), 'its whole copy (with this device\'s notes) is never sent');
+      assertEqual(pushed.length, 1, 'the new client goes as a new client');
+      // Refused by the cloud (review P7).
+      refuse = 2;
+      await b214ToPreview(win, doc, b214File(win, 'f214-cloud.csv', b214Csv(['Name,Email', 'F214 Cloud One,c1.f214@example.test', 'F214 Cloud Two,c2.f214@example.test'])));
+      await b214Import(win, doc);
+      const words = doc.getElementById('contacts-import-done-words').textContent;
+      assert(/Scope's cloud did not take 2 clients just now\. They are saved on this device, and Scope tries again at the next sync\./.test(words), `said, not dropped: ${words}`);
+      assertEqual((await win.DB.getClients()).filter((c) => /^F214 Cloud /.test(c.name)).length, 2, 'and they are kept on this device');
+    } finally {
+      win.Sync = realSync;
+      await b214Cleanup(win, mine);
+      await win.DB.deleteClient(existing.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v214 F214): a second file picked while a big one is still being read wins; "Stop the import?" closes when the import finishes under it; leaving at the preview and coming back keeps the file and columns', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^F214 (Stopq|Small|Big) /.test(c.name || '');
+    const fakeDialog = win.Dialog;
+    const real = win.DB.saveClientsBatch;
+    let release = null;
+    try {
+      // Review M6: the slow read of the first file is dropped.
+      await b214Open(win, doc);
+      const big = b214File(win, 'f214-big.csv', b214Csv(['Big Name,Big Email', 'F214 Big One,big.f214@example.test']));
+      const buf = await big.arrayBuffer();
+      big.arrayBuffer = () => new Promise((r) => setTimeout(() => r(buf), 500));
+      b214Pick(win, doc, big);
+      await waitFor(() => doc.getElementById('contacts-import-reading'), 'it says it is reading');
+      b214Pick(win, doc, b214File(win, 'f214-small.csv', b214Csv(['Name,Email', 'F214 Small One,small.f214@example.test'])));
+      await waitFor(() => doc.getElementById('contacts-import-cols'), 'the columns');
+      await wait(700);
+      assert(/f214-small\.csv/.test(doc.querySelector('.import-file-line').textContent), 'the file picked last is the one read');
+      assertEqual(doc.querySelector('.import-col-name').textContent, 'Name', 'with its columns, not the big file\'s');
+      // Review M10: leave at the preview, come back.
+      doc.getElementById('contacts-import-check').click();
+      await waitFor(() => doc.getElementById('contacts-import-counts'), 'the preview');
+      win.hideAllAppViews();
+      await wait(50);
+      await win.ContactsImportUI.open();
+      await waitFor(() => doc.getElementById('contacts-import-counts'), 'back at the preview');
+      assertEqual(win.ContactsImportUI.state().fileName, 'f214-small.csv', 'the same file');
+      // Review M9: the question closes when the import finishes under it.
+      const lines = ['Name,Email'];
+      for (let i = 0; i < 150; i++) lines.push(`F214 Stopq ${i},stopq${i}.f214@example.test`);
+      await b214ToPreview(win, doc, b214File(win, 'f214-stopq.csv', b214Csv(lines)));
+      let held = 0;
+      win.DB.saveClientsBatch = async function (list, opts) {
+        held++;
+        if (held === 1) await new Promise((r) => { release = r; });
+        return real.call(this, list, opts);
+      };
+      const before = doc.querySelectorAll('.app-dialog').length;
+      doc.getElementById('contacts-import-go').click();
+      await waitFor(() => release && doc.getElementById('contacts-import-stop'), 'saving');
+      win.Dialog = win.__realDialog;
+      doc.getElementById('contacts-import-back-btn').click();
+      await waitFor(() => doc.querySelectorAll('.app-dialog').length === before + 1 && /Stop the import\?/.test(doc.querySelector('.app-dialog:last-of-type').textContent), '"Stop the import?" is asked');
+      release();
+      await waitFor(() => doc.getElementById('contacts-import-done-title'), 'the import finishes', 15000);
+      await waitFor(() => doc.querySelectorAll('.app-dialog').length === before, 'and the question is closed with it');
+      assertEqual(doc.getElementById('contacts-import-done-title').textContent, 'Import finished', 'it finished: the question did not stop it');
+    } finally {
+      win.Dialog = fakeDialog;
+      win.DB.saveClientsBatch = real;
+      if (release) release();
+      for (const d of Array.from(doc.querySelectorAll('.app-dialog'))) { if (typeof d.__dismiss === 'function') { try { d.__dismiss(); } catch (e) { /* gone */ } } }
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Clients (v214 F214): signed out is not the owner; a double tap on a client row does not land in the record; a double Back on a blank new client throws nothing and leaves no blank client; on a PC the rows are compact', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realSync = win.Sync;
+    try {
+      win.Sync = { isAdmin: () => false, currentUser: () => null };
+      assertEqual(win.ClientsUI.isOwner(), false, 'signed out with Scope\'s cloud set up is not the owner (review P9)');
+      assertEqual(win.ContactsImportUI.canImport(), false, 'so cannot import or undo');
+    } finally { win.Sync = realSync; }
+    const ghost = await win.DB.addClient({ name: 'F214 Ghost Row', phone: '0491 570 904' });
+    const errors = [];
+    const onErr = (e) => errors.push(String((e && e.message) || (e && e.reason && e.reason.message) || e));
+    try {
+      await win.ClientsUI.open();
+      setTextInput(win, doc.getElementById('clients-search'), 'F214 Ghost Row');
+      await waitFor(() => doc.querySelector(`li.client-row[data-client-id="${ghost.id}"]`), 'the row');
+      await wait(500);
+      const row = doc.querySelector(`li.client-row[data-client-id="${ghost.id}"]`);
+      const at = centreOf(row);
+      row.click();
+      await waitFor(() => !doc.getElementById('view-client').classList.contains('hidden') && ghostDropped(win, doc, at), 'the record opens, and the second tap on that spot is dropped (review M8)');
+      doc.getElementById('client-back-btn').click();
+      await waitFor(() => doc.getElementById('view-client').classList.contains('hidden'), 'back to the list');
+      // A double Back on a new blank client (review M13).
+      setTextInput(win, doc.getElementById('clients-search'), '');
+      const count = (await win.DB.getClients()).length;
+      win.addEventListener('error', onErr);
+      win.addEventListener('unhandledrejection', onErr);
+      doc.getElementById('client-new-btn').click();
+      await waitFor(() => !doc.getElementById('view-client').classList.contains('hidden'), 'a new client');
+      await waitFor(async () => (await win.DB.getClients()).length === count + 1, 'made at once');
+      doc.getElementById('client-back-btn').click();
+      doc.getElementById('client-back-btn').click();
+      await waitFor(async () => doc.getElementById('view-client').classList.contains('hidden') && (await win.DB.getClients()).length === count, 'back, and the blank client is gone');
+      await wait(300);
+      assertEqual(errors.join(' | '), '', 'nothing thrown');
+    } finally {
+      win.removeEventListener('error', onErr);
+      win.removeEventListener('unhandledrejection', onErr);
+      win.hideAllAppViews();
+      await win.DB.deleteClient(ghost.id).catch(() => {});
+    }
+    // On a PC (review U12).
+    const deskRow = await win.DB.addClient({ name: 'F214 Desk Row', phone: '0491 570 905', address: '12 A Long Street Name, Testville NSW 2999' });
+    try {
+      await deskOn(win, doc);
+      await win.ClientsUI.open();
+      await waitFor(() => doc.querySelector('#clients-list li.client-row'), 'the list');
+      const cs = win.getComputedStyle(doc.querySelector('#clients-list li.client-row'));
+      assertEqual(`${cs.paddingTop} ${cs.paddingBottom}`, '6px 6px', 'compact rows: about twice as many on a 1366 x 768 screen');
+      const addr = doc.querySelector('#clients-list li.client-row .client-col-address');
+      assert(addr && (addr.title === addr.textContent || !addr.textContent), 'an address cut short is there whole on a hover');
+    } finally {
+      win.hideAllAppViews();
+      await deskOff(win, doc);
+      await win.DB.deleteClient(deskRow.id).catch(() => {});
+    }
+  });
+
+  test('Client record (v214 F214): the server\'s message words are said plainly ("Delivered", "Not sent: they asked for no messages"); the terms preview paragraphs sit as they print', () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const H = win.ClientHistory;
+    assertEqual(H.statusWords('delivered'), 'Delivered', 'not "delivered" (reviews U15, M12)');
+    assertEqual(H.statusWords('opt_out'), 'Not sent: they asked for no messages');
+    assertEqual(H.statusWords('opt out'), 'Not sent: they asked for no messages');
+    assertEqual(H.statusWords('some_new_word'), 'Some new word', 'a word Scope does not know is still tidied');
+    assertEqual(H.statusWords(''), '');
+    const box = doc.createElement('div');
+    box.className = 'terms-text';
+    box.innerHTML = '<p>One.</p><p>Two.</p>';
+    doc.body.appendChild(box);
+    try {
+      const cs = win.getComputedStyle(box.querySelector('p'));
+      assertEqual(`${cs.marginTop} ${cs.marginBottom}`, '0px 0px', 'only the list\'s own gap between paragraphs (review U11)');
+    } finally { box.remove(); }
   });
 
   async function runAll() {

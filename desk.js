@@ -267,7 +267,7 @@
     'view-home': 'home',
     'view-scheduler': 'diary',
     'view-leads': 'leads', 'view-lead': 'leads',
-    'view-clients': 'clients', 'view-client': 'clients',
+    'view-clients': 'clients', 'view-client': 'clients', 'view-contacts-import': 'clients',
     'view-followups': 'followups',
     'view-business': 'money',
     'view-assets': 'stations', 'view-asset-property': 'stations', 'view-asset-stickers': 'stations',

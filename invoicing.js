@@ -114,8 +114,11 @@
   // a quantity above 0, and not a referral credit. A discount is a line below
   // $0, so it is never one. The words are not read (v211 review, R4): a
   // priced "Discounted re-treatment" line is a rate like any other.
+  // v214: nor a line from an action plan (planLineId): it is what one client
+  // agreed to, and remembered it started the next plan's invoice with the
+  // last client's lines. v214 review: nor the plan's rounding line.
   function isRememberable(l) {
-    return !!l && !l.referralId && Number(l.unitAmountCents) > 0 && Number(l.quantity) > 0;
+    return !!l && !l.referralId && !l.planLineId && !l.planRounding && Number(l.unitAmountCents) > 0 && Number(l.quantity) > 0;
   }
 
   function rememberRates(jobType, lineItems) {

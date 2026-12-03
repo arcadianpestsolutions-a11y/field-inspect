@@ -1110,6 +1110,104 @@ const DB = {
     if (window.Sync) window.Sync.deleteClientRemote(id);
   },
 
+  // v214: many clients at once (the contact import, contacts-import-ui.js).
+  // One transaction per call, so a batch is saved whole or not at all, then
+  // handed to sync as one request instead of one per client. Returns the
+  // saved records and `pushed`, the promise of the cloud copy (the import
+  // waits for it, so its progress is honest and it never floods the line).
+  // v214 review: { push: false } saves on this device only (the import's
+  // fills go up as those fields alone, Sync.pushClientFills).
+  async saveClientsBatch(clients, opts) {
+    const list = (clients || []).filter((c) => c && c.id);
+    if (!list.length) return { saved: [], pushed: Promise.resolve({ ok: true, none: true }) };
+    const store = await tx('clients', 'readwrite');
+    const now = Date.now();
+    const saved = list.map((c) => ({ ...c, updatedAt: Math.max(now, Number(c.updatedAt) || 0) }));
+    await new Promise((resolve, reject) => {
+      const t = store.transaction;
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error || new Error('The clients were not saved.'));
+      for (const c of saved) store.put(c);
+    });
+    let pushed = Promise.resolve({ ok: false, offline: true });
+    const S = window.Sync;
+    if (opts && opts.push === false) return { saved, pushed: Promise.resolve({ ok: true, none: true }) };
+    if (S && typeof S.pushClients === 'function') pushed = Promise.resolve(S.pushClients(saved)).catch((e) => ({ ok: false, error: e }));
+    else if (S && typeof S.pushClient === 'function') pushed = Promise.all(saved.map((c) => S.pushClient(c))).then(() => ({ ok: true }));
+    return { saved, pushed };
+  },
+
+  // v214: "Undo this import" removes that import's clients that have no
+  // jobs, in one go. Each leaves a tombstone, as deleteClient does, so no
+  // other device brings it back. v214 review: the server part is the
+  // caller's, done FIRST (contacts-import-ui.js undo): only clients already
+  // gone from the server are removed here, and the tombstones then go up
+  // in batches (Sync.pushTombstones). { remote: true } keeps the old
+  // behaviour of handing the ids to sync afterwards.
+  async deleteClientsBatch(ids, opts) {
+    const list = Array.from(new Set((ids || []).filter(Boolean)));
+    if (!list.length) return 0;
+    const store = await tx('clients', 'readwrite');
+    await new Promise((resolve, reject) => {
+      const t = store.transaction;
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error || new Error('The clients were not removed.'));
+      for (const id of list) store.delete(id);
+    });
+    const gone = new Set(list);
+    for (const job of await this.getJobs()) {
+      if (job.clientId && gone.has(job.clientId)) await this.updateJob(job.id, { clientId: null });
+    }
+    const dels = await tx('deletions', 'readwrite');
+    const at = Date.now();
+    await new Promise((resolve, reject) => {
+      const t = dels.transaction;
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      for (const id of list) dels.put({ key: `clients:${id}`, table: 'clients', recordId: id, deletedAt: at, syncedAt: null });
+    });
+    const S = window.Sync;
+    if (opts && opts.remote) {
+      if (S && typeof S.deleteClientsRemote === 'function') S.deleteClientsRemote(list);
+      else if (S && typeof S.deleteClientRemote === 'function') list.forEach((id) => S.deleteClientRemote(id));
+    }
+    return list.length;
+  },
+
+  // v214 review: a client removed on another device (its tombstone arrived
+  // in a sync). The client goes from this device, and its jobs stop
+  // pointing at it, as the server's ON DELETE SET NULL did there. Local
+  // only: nothing is sent back.
+  async deleteClientLocalOnly(id) {
+    if (!id) return;
+    const store = await tx('clients', 'readwrite');
+    await reqToPromise(store.delete(id));
+    for (const job of await this.getJobs()) {
+      if (job.clientId === id) await this.putJobRaw({ ...job, clientId: null });
+    }
+  },
+
+  // v214 review: many tombstones marked as told to the server, in one
+  // transaction (an undone import's thousands).
+  async markDeletionsSynced(keys) {
+    const list = (keys || []).filter(Boolean);
+    if (!list.length) return;
+    const store = await tx('deletions', 'readwrite');
+    const at = Date.now();
+    await new Promise((resolve, reject) => {
+      const t = store.transaction;
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error || new Error('not marked'));
+      for (const key of list) {
+        const req = store.get(key);
+        req.onsuccess = () => { const row = req.result; if (row) { row.syncedAt = at; store.put(row); } };
+      }
+    });
+  },
+
   async getJobsForClient(clientId) {
     if (!clientId) return [];
     const all = await this.getJobs();

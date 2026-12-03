@@ -263,8 +263,32 @@
         },
       ],
     },
+    // v214 (Formitize comparison, question set 13): who does what, and the
+    // price of each part, with the client's yes or no to each line
+    // (plan-options.js). Nothing here is required: a plan with no options
+    // keeps its typed quoted amount, as before. The tick lists are proposals
+    // in Scope's own words, never findings. `hiddenOnOlder`: a plan signed
+    // before set 13 never had this page, so it is not shown (or printed) on
+    // one, and that plan reads exactly as it was signed.
     {
-      id: 'warranty', number: 6, title: 'Warranty & Ongoing Requirements',
+      id: 'actions', since: 13, hiddenOnOlder: true, number: 6, title: 'Options and Prices',
+      subtitle: 'What the owner needs to do, what we will do, and the price of each part. The client says yes or no to each line.',
+      icon: '💲', color: '#1d4ed8',
+      fields: [
+        {
+          id: 'ownerActions', since: 13, label: 'What the owner needs to do', type: 'multiselect',
+          options: (window.PlanOptions && window.PlanOptions.OWNER_ACTIONS) || [], printAsList: true,
+        },
+        {
+          id: 'ourActions', since: 13, label: 'What we will do', type: 'multiselect',
+          options: (window.PlanOptions && window.PlanOptions.OUR_ACTIONS) || [], printAsList: true,
+          help: 'Tick what you will do. Each ticked item can be given a price below.',
+        },
+        { id: 'priceOptions', since: 13, label: 'Options and prices', type: 'priceOptions' },
+      ],
+    },
+    {
+      id: 'warranty', number: 7, title: 'Warranty & Ongoing Requirements',
       // "What we guarantee" is a commercial promise and is not the same as
       // how long the chemical is expected to last, which is recorded up in
       // Proposed Management. A client reading a 12-month warranty against an
@@ -293,17 +317,21 @@
           id: 'reinspectionInterval', label: 'Required inspection interval', type: 'select', required: true,
           options: ['3 months', '6 months', '12 months'], default: '12 months',
         },
-        { id: 'quotedAmount', label: 'Quoted amount (inc GST)', type: 'text', required: true },
+        // v214: `quoteFromOptions`: with lines under Options and Prices this
+        // is worked out from them and shown read-only (plan-options.js); with
+        // none it is typed, as before. Kept here either way, where the client
+        // page's online acceptance reads it (_shared/acceptance.js).
+        { id: 'quotedAmount', label: 'Quoted amount (inc GST)', type: 'text', required: true, quoteFromOptions: true },
         { id: 'quoteValidUntil', label: 'Quote valid until', type: 'date', future: true },
       ],
     },
     {
-      id: 'terms', number: 7, title: 'Terms & Conditions',
+      id: 'terms', number: 8, title: 'Terms & Conditions',
       subtitle: 'Terms applying to the proposed works.', icon: '📖', color: '#475569', fixed: true, fields: [],
     },
-    inspectorSection(8),
+    inspectorSection(9),
     {
-      id: 'acknowledgement', number: 9, title: 'Client Acceptance',
+      id: 'acknowledgement', number: 10, title: 'Client Acceptance',
       subtitle: 'The client accepts the proposed management plan and its cost.',
       icon: '✅', color: '#166534',
       fields: [

@@ -205,11 +205,20 @@
 
     // ---- clients ----
     const clientsById = new Map();
+    // v214: a contact import is one thing that happened, however long it took.
+    const imports = new Map();
     for (const c of clients) {
       if (!c || !c.id) continue;
       clientsById.set(c.id, c);
-      if (o.clients !== false && recent(c.createdAt)) events.push({ kind: 'client_new', at: c.createdAt, client: c });
+      if (o.clients === false || !recent(c.createdAt)) continue;
+      if (c.importBatch) {
+        const b = imports.get(c.importBatch) || { kind: 'client_import', at: c.createdAt, count: 0 };
+        b.count++;
+        b.at = Math.min(b.at, c.createdAt);
+        imports.set(c.importBatch, b);
+      } else events.push({ kind: 'client_new', at: c.createdAt, client: c });
     }
+    for (const b of imports.values()) events.push(b);
 
     // ---- enquiries ----
     let leadsToChase = 0;
@@ -260,6 +269,10 @@
     }
     unpaid.sort((a, b) => (b.overdue - a.overdue) || ((a.dueMs || 0) - (b.dueMs || 0)));
     const followups = o.followups ? followUpsDue(dueCandidates, open, clientsById, t) : [];
+    // v214 review: a client whose next due date came from a contact import
+    // is not counted here, as FollowUps.counts() does not count them in the
+    // overdue figure: an old system's thousands of lapsed dates said "2073
+    // follow-ups due". They wait in Follow-ups under "Old system".
     // v210: a service's client reminder that has fallen due is a follow-up
     // too (service-reminders.js), counted the way the Follow-ups screen does.
     const SR = window.ServiceReminders;
@@ -305,6 +318,9 @@
       } else if (e.kind === 'lead_new') {
         text = `New enquiry from ${String(e.lead.name || '').trim() || e.lead.phone || 'someone'}`;
         ref = { type: 'lead', id: e.lead.id };
+      } else if (e.kind === 'client_import') {
+        text = `${e.count.toLocaleString('en-AU')} ${e.count === 1 ? 'client' : 'clients'} imported`;
+        ref = { type: 'clients' };
       }
       lines.push({ kind: e.kind, at: e.at, text, ref });
     }

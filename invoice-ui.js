@@ -48,7 +48,9 @@
   // v211: where Back goes when the invoice was opened from Money (Business
   // figures): back to Money, on the list it came from, not to the job.
   let returnTo = null;
-  const returnFrom = (opts) => (opts && opts.from === 'business' ? { kind: 'business', list: String(opts.list || '') } : null);
+  // v214: opened from a client's record (its Invoices list): Back returns there.
+  const returnFrom = (opts) => (opts && opts.from === 'business' ? { kind: 'business', list: String(opts.list || '') }
+    : opts && opts.from === 'client' && opts.clientId ? { kind: 'client', clientId: String(opts.clientId) } : null);
   // The copy this screen last read from or wrote to the database (v211,
   // button-mash H5). A field of `current` that still matches it was not
   // changed on this screen, so a newer stored value (marked paid on Alex's
@@ -213,6 +215,20 @@
       exemptLabel.appendChild(exempt);
       exemptLabel.appendChild(document.createTextNode('GST-free line'));
       card.appendChild(exemptLabel);
+
+      // v214 review: a plan line shows the ex-GST amount, which is not the
+      // price agreed with the client, so the agreed price is said under it.
+      if (line.planLineId && Number.isInteger(line.planPriceCents) && current.gstRegistered !== false) {
+        card.appendChild(Object.assign(document.createElement('p'), {
+          className: 'invoice-plan-note',
+          textContent: `Agreed on the action plan at ${I.formatMoney(line.planPriceCents)} including GST.`,
+        }));
+      } else if (line.planRounding) {
+        card.appendChild(Object.assign(document.createElement('p'), {
+          className: 'invoice-plan-note',
+          textContent: 'So the invoice comes to the agreed price to the cent.',
+        }));
+      }
 
       const lineTotal = document.createElement('div');
       lineTotal.className = 'invoice-line-total';
@@ -486,6 +502,8 @@
 
   function renderPaid() {
     applyLock();
+    // v214: the plan's agreed lines are offered only while it is unpaid and unsent.
+    renderPlanOffer();
     if (!paidRow || !paidText || !paidBtn) return;
     const xeroPaid = String(current.xeroStatus || '').toUpperCase() === 'PAID';
     if (xeroPaid) {
@@ -682,6 +700,157 @@
     });
   }
 
+  // ---------- the action plan's agreed lines (v214, E5) ----------
+  // When the client agreed to lines on a Termite Management Action Plan, one
+  // tap puts them on the invoice: the plan's own job, or a later job for the
+  // same client at the same address within 12 months (plan-options.js
+  // planOfferFor). Never done by itself, and never twice: each line keeps
+  // the plan line it came from (planLineId), and a line already on any
+  // invoice is not offered again. Only on an invoice still being written,
+  // as with the referral credit. Built here, not in index.html, so a stale
+  // cached page simply goes without it.
+  const planRow = document.createElement('div');
+  planRow.id = 'invoice-plan-row';
+  planRow.className = 'invoice-referral-row invoice-plan-row hidden';
+  const planText = document.createElement('p');
+  planText.id = 'invoice-plan-text';
+  const planBtn = document.createElement('button');
+  planBtn.type = 'button';
+  planBtn.id = 'invoice-plan-btn';
+  planBtn.className = 'btn btn-outline full';
+  planRow.append(planText, planBtn);
+  if (addLineBtn && addLineBtn.parentNode) addLineBtn.parentNode.insertBefore(planRow, addLineBtn.nextSibling);
+  // v214 review: lines from the plan that are also on another invoice (two
+  // devices or two tabs adding them at once) are said, here and at Send.
+  const planDouble = document.createElement('p');
+  planDouble.id = 'invoice-plan-double';
+  planDouble.className = 'invoice-plan-double hidden';
+  planDouble.setAttribute('role', 'status');
+  if (planRow.parentNode) planRow.parentNode.insertBefore(planDouble, planRow);
+
+  const planDay = (ms) => (ms ? new Date(ms).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
+  async function planOffer() {
+    const P = window.PlanOptions;
+    if (!P || !current || !current.jobId || !stillDraft(current) || isLocked(current)) return null;
+    const job = await DB.getJob(current.jobId);
+    if (!job) return null;
+    const [jobs, reports, invoices] = await Promise.all([
+      DB.getJobs().catch(() => []), DB.getAllReports().catch(() => []), DB.getAllInvoices().catch(() => []),
+    ]);
+    // v214 review: a technician's phone holds only the invoices on their own
+    // jobs, so lines billed on someone else's job looked new there.
+    const who = I.access ? I.access() : null;
+    const canSee = who && I.mayInvoiceJob ? (j) => I.mayInvoiceJob(j, who) : null;
+    return P.planOfferFor({ invoice: current, job, jobs, reports, invoices, canSee });
+  }
+  // The other invoices that carry a plan line this one carries.
+  async function planDoubles() {
+    const P = window.PlanOptions;
+    if (!P || !P.planLinesAlsoOn || !current) return [];
+    if (!(current.lineItems || []).some((l) => l && l.planLineId)) return [];
+    const invoices = await DB.getAllInvoices().catch(() => []);
+    return P.planLinesAlsoOn(current, invoices);
+  }
+  const doubleWords = (list) => {
+    const numbered = list.filter((d) => d.number).map((d) => d.number);
+    const others = list.length - numbered.length;
+    const parts = [];
+    if (numbered.length) parts.push(`invoice${numbered.length === 1 ? '' : 's'} ${numbered.join(', ')}`);
+    if (others) parts.push(others === 1 ? 'another invoice not numbered yet' : `${others} other invoices not numbered yet`);
+    return `Some lines from the action plan are also on ${parts.join(' and ')}. Check the client is not billed twice.`;
+  };
+  // Asked before an invoice with doubled plan lines is sent anywhere.
+  async function okDespiteDoubles(what) {
+    let list = [];
+    try { list = await planDoubles(); } catch (e) { list = []; }
+    if (!list.length) return true;
+    return askConfirm(doubleWords(list), { title: `${what} anyway?`, okLabel: what });
+  }
+  async function renderPlanDouble(ticket) {
+    let list = [];
+    try { list = await planDoubles(); } catch (e) { list = []; }
+    if (ticket !== planDrawn) return;
+    planDouble.textContent = list.length ? doubleWords(list) : '';
+    planDouble.classList.toggle('hidden', !list.length);
+  }
+  let planDrawn = 0;
+  async function renderPlanOffer() {
+    const ticket = ++planDrawn;
+    renderPlanDouble(ticket);
+    let offer = null;
+    try { offer = await planOffer(); } catch (e) { offer = null; }
+    if (ticket !== planDrawn) return;
+    if (!offer || (!offer.fresh.length && !offer.onOther) || offer.allOnThis) { planRow.classList.add('hidden'); return; }
+    const when = planDay(offer.date);
+    planRow.classList.remove('hidden');
+    if (offer.unsure && offer.fresh.length) {
+      planText.textContent = `The client agreed to lines on the action plan (${when}), but they may already be on an invoice `
+        + 'on another job that this phone does not hold. Check with the office before adding them.';
+      planBtn.classList.add('hidden');
+      return;
+    }
+    if (!offer.fresh.length) {
+      planText.textContent = `The agreed lines from the action plan (${when}) are already on another invoice.`;
+      planBtn.classList.add('hidden');
+      return;
+    }
+    const total = offer.fresh.reduce((s, l) => s + l.priceCents, 0);
+    const n = offer.fresh.length;
+    planText.textContent = `The client agreed to ${n} line${n === 1 ? '' : 's'} on the action plan`
+      + `${offer.own ? '' : ' for this property'}, ${I.formatMoney(total)} including GST.`;
+    planBtn.textContent = `Add the agreed lines from the action plan (${when})`;
+    planBtn.classList.remove('hidden');
+  }
+
+  planBtn.addEventListener('click', async () => {
+    if (!current || planBtn.disabled) return;
+    if (!stillDraft(current) || isLocked(current)) { toast('This invoice is already sent or paid, so lines are not added to it.'); return; }
+    planBtn.disabled = true;
+    try {
+      // Asked again at the tap, so a second tap (or another screen) cannot add them twice.
+      const offer = await planOffer();
+      if (!offer || !offer.fresh.length) { toast('Those lines are already on an invoice.'); return; }
+      if (offer.unsure) { toast('Check with the office first: those lines may already be on another invoice.'); return; }
+      const freshIds = new Set(offer.fresh.map((l) => l.id));
+      const lines = window.PlanOptions.agreedInvoiceLines(
+        offer.report.sections.actions.priceOptions,
+        {
+          gstRegistered: current.gstRegistered !== false,
+          skipIds: offer.agreed.filter((l) => !freshIds.has(l.id)).map((l) => l.id),
+          planJobId: offer.planJob.id,
+        });
+      if (!lines.length) { toast('Those lines are already on an invoice.'); return; }
+      // An empty line (no words, no amount), or the $0 line a new invoice
+      // starts with for an unpriced service (invoicing.js buildDraftInvoice),
+      // is replaced rather than left above them.
+      const job = await DB.getJob(current.jobId);
+      const placeholder = String((job && job.serviceName) || '').trim().toLowerCase();
+      const others = current.lineItems.filter((l) => {
+        if (Number(l.unitAmountCents) || l.referralId || l.planLineId || l.planRounding) return true;
+        const words = String(l.description || '').trim().toLowerCase();
+        return !!words && words !== placeholder;
+      });
+      const hadPriced = others.some((l) => Number(l.unitAmountCents) && !l.referralId && !l.planLineId && !l.planRounding);
+      // One rounding line per plan, however many times its lines are added.
+      const gstOn = current.gstRegistered !== false;
+      current.lineItems = window.PlanOptions.reworkPlanLines
+        ? window.PlanOptions.reworkPlanLines(others.concat(lines), gstOn, gstOn)
+        : others.concat(lines);
+      await save();
+      renderLines();
+      renderTotals();
+      const added = lines.filter((l) => l.planLineId).length;
+      toast(`Added ${added} line${added === 1 ? '' : 's'} from the action plan.`
+        + (hadPriced ? ' Check the lines above them are still wanted.' : ''));
+    } catch (e) {
+      if (window.ErrorLog) window.ErrorLog.note(e, 'invoice: add plan lines');
+      toast('The lines could not be added. Try again.');
+    } finally {
+      planBtn.disabled = false;
+      renderPlanOffer();
+    }
+  });
+
   if (emailStatusCheckBtn) {
     emailStatusCheckBtn.addEventListener('click', async () => {
       if (!current || !current.emailProviderId) return;
@@ -724,6 +893,7 @@
   issueDateInput.addEventListener('input', () => { current.issueDate = issueDateInput.value; });
   dueDateInput.addEventListener('input', () => { current.dueDate = dueDateInput.value; });
   gstCheckbox.addEventListener('change', () => {
+    const gstBefore = current.gstRegistered !== false;
     current.gstRegistered = gstCheckbox.checked;
     // A referral credit is $50 off the bill either way, so its line is
     // re-worked for the new GST setting rather than left at the old one.
@@ -738,6 +908,15 @@
         line.unitAmountCents = window.Referrals.creditLine({ id: line.referralId, amountCents: cents },
           { gstRegistered: current.gstRegistered }).unitAmountCents;
       }
+      renderLines();
+    }
+    // v214: a line from the action plan is the agreed price including GST
+    // either way, so it is worked out again for the new setting too.
+    // v214 review: only a line still at the plan's price; one changed by
+    // hand stays as typed. The rounding line follows (plan-options.js).
+    if (window.PlanOptions && window.PlanOptions.reworkPlanLines
+      && current.lineItems.some((l) => l && (l.planLineId || l.planRounding))) {
+      current.lineItems = window.PlanOptions.reworkPlanLines(current.lineItems, gstBefore, current.gstRegistered !== false);
       renderLines();
     }
     renderTotals();
@@ -897,6 +1076,7 @@
     const back = returnTo;
     returnTo = null;
     if (back && back.kind === 'business' && window.BusinessUI) window.BusinessUI.open({ list: back.list });
+    else if (back && back.kind === 'client' && window.ClientsUI) window.ClientsUI.openClient(back.clientId);
     else if (returnToJobId && window.showJobViewById) window.showJobViewById(returnToJobId);
     else if (window.showJobListView) window.showJobListView();
   });
@@ -923,6 +1103,7 @@
     if (totals.totalCents <= 0) { toast('Add at least one line with an amount before sending to Xero.'); return; }
     if (!String(current.clientName || '').trim()) { toast('Enter who the invoice is billed to first.'); return; }
     if (!await ensureNumberNow()) return;
+    if (!await okDespiteDoubles('Send to Xero')) return;
 
     // Pushing into a real accounting system is not undoable from here, so it
     // is always an explicit confirmation naming the amount and the client.
@@ -1000,6 +1181,7 @@
     if (invoiceSending) return;
     // v198: the demo shows the email the client would get, and sends nothing.
     // v212: after the same send sheet, listing everyone it would have gone to.
+    if (!await okDespiteDoubles('Send')) return;
     if (window.IS_DEMO && window.DemoSend) {
       try {
         let who = null;

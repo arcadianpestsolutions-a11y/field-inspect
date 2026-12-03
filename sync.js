@@ -1221,19 +1221,56 @@
   async function flushPendingTombstones() {
     if (!isReady() || deletionsTableMissing) return;
     const pending = await DB.getUnsyncedDeletions().catch(() => []);
+    // v214 review: an undone contact import leaves thousands of client
+    // tombstones; they go 200 to a request, not one request each.
+    const clientIds = pending.filter((t) => t.table === 'clients').map((t) => t.recordId);
+    if (clientIds.length > 1) await pushTombstones('clients', clientIds);
     for (const t of pending) {
+      if (t.table === 'clients' && clientIds.length > 1) continue;
       await pushTombstone(t.table, t.recordId);
     }
+  }
+
+  // v214 review: many tombstones of one table in a few requests (an undone
+  // contact import). A refusal or a fault leaves the rest unsynced, and
+  // flushPendingTombstones tries again next sync. Returns { ok, sent }.
+  async function pushTombstones(table, ids) {
+    const list = Array.from(new Set((ids || []).filter(Boolean)));
+    if (!list.length) return { ok: true, sent: 0 };
+    if (!isReady() || deletionsTableMissing || currentRole === 'subcontractor') return { ok: false, sent: 0 };
+    let sent = 0;
+    for (let i = 0; i < list.length; i += 200) {
+      const chunk = list.slice(i, i + 200);
+      try {
+        const at = Date.now();
+        const by = currentUserId();
+        const { error } = await supabaseClient.from('deletions')
+          .upsert(chunk.map((id) => ({ table_name: table, record_id: id, deleted_at: at, deleted_by: by })));
+        if (error) {
+          if (/relation .* does not exist|could not find the table|schema cache/i.test(error.message || '')) { deletionsTableMissing = true; return { ok: false, sent }; }
+          throw error;
+        }
+        await DB.markDeletionsSynced(chunk.map((id) => `${table}:${id}`));
+        sent += chunk.length;
+      } catch (e) {
+        console.warn('[sync] could not record those deletions, will retry:', e.message || e);
+        return { ok: false, sent };
+      }
+    }
+    return { ok: true, sent };
   }
 
   // Applies tombstones from other devices: anything deleted elsewhere is
   // removed here too, and recorded locally so the push-back branch below
   // knows not to re-upload it.
+  // v214 review: clients too. An undone contact import was only stopped
+  // from coming back; every other device kept the clients it removed.
   const LOCAL_DELETERS = {
     jobs: (id) => DB.deleteJobLocalOnly(id),
     reports: (id) => DB.deleteReportLocalOnly(id),
     captures: (id) => DB.deleteCaptureLocalOnly(id),
     invoices: (id) => DB.deleteInvoiceLocalOnly(id),
+    clients: (id) => (DB.deleteClientLocalOnly ? DB.deleteClientLocalOnly(id) : Promise.resolve()),
   };
 
   // A tombstone is only a defence if every device honours it. An older
@@ -1267,6 +1304,35 @@
       }
     }
     return suppressed;
+  }
+
+  // v214 review: the same rule for a table that can hold thousands of
+  // tombstones (clients, after an undone import): the tombstones are read
+  // once, and the rows put back are deleted 200 to a request.
+  async function enforceTombstonesBatched(table, remoteRows) {
+    if (!isReady() || deletionsTableMissing) return new Set();
+    const all = await DB.getDeletions().catch(() => []);
+    const tombs = new Map();
+    for (const d of all) if (d && d.table === table) tombs.set(d.recordId, d);
+    if (!tombs.size) return new Set();
+    const dead = [];
+    for (const row of remoteRows || []) {
+      const tomb = tombs.get(row.id);
+      if (!tomb) continue;
+      if ((row.updated_at || 0) > (tomb.deletedAt || 0)) continue; // genuinely newer
+      dead.push(row.id);
+    }
+    for (let i = 0; i < dead.length; i += 200) {
+      const chunk = dead.slice(i, i + 200);
+      try {
+        const { error } = await supabaseClient.from(table).delete().in('id', chunk);
+        if (error) throw error;
+        console.info(`[sync] re-deleted ${chunk.length} ${table} a stale device had pushed back`);
+      } catch (e) {
+        console.warn('[sync] could not enforce deletion:', e.message || e);
+      }
+    }
+    return new Set(dead);
   }
 
   async function isKeptLocally(jobId) {
@@ -1454,6 +1520,17 @@
       if (error && !jobExtraColumnsMissing && isMissingColumnError(error)) {
         jobExtraColumnsMissing = true;
         console.warn('[sync] jobs.assigned_to / reinspection_interval_months / reminder_sent_for_due_at not in the database yet — run migrations 011-013. Job sync continues without them.');
+        ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
+      }
+      // v214 review: the job's client was removed on the server (an import
+      // undone, or a client deleted, while this phone was offline). The
+      // job keeps its own copy of who it is for (migration 029: ON DELETE
+      // SET NULL), so it goes without the link instead of failing every
+      // sync for ever, with its report held back behind it.
+      if (error && error.code === '23503' && /client/i.test(`${error.message || ''} ${error.details || ''}`) && job.clientId) {
+        console.warn('[sync] this job\'s client is no longer on the server; the job is sent without the link.');
+        job = { ...job, clientId: null };
+        await DB.putJobRaw(job).catch(() => {});
         ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
       }
       if (error && isPolicyRefusal(error)) { await jobRefusedByServer(job); return; }
@@ -1907,11 +1984,90 @@
       updated_at: client.updatedAt,
       // Migration 046: an offboarded customer.
       ...(clientArchiveMissing ? {} : { archived_at: client.archivedAt || null, archived_reason: client.archivedReason || null }),
+      // Migration 061 (v214): contact type, the dates a contact import
+      // brought (history only: nothing on the server reads them), which
+      // import made the client, and the calls logged for a client with no
+      // job yet. Left off until the database has them.
+      ...(clientExtrasMissing ? {} : clientExtrasOf(client)),
     };
   }
   let clientArchiveMissing = false;
+  // v214: whether the database has migration 061's client columns. null
+  // until something has told us; false is said plainly by the import.
+  let clientExtrasMissing = false;
+  let clientExtrasKnown = null;
+  const CLIENT_EXTRA_COLUMNS = ['contact_type', 'last_service_at', 'next_due_at', 'import_batch', 'import_ref', 'follow_up'];
+  const CLIENT_EXTRA_RE = /contact_type|last_service_at|next_due_at|import_batch|import_ref|follow_up/;
+  const numOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null);
+  function clientExtrasOf(client) {
+    const f = client.followUp && typeof client.followUp === 'object' ? client.followUp : null;
+    return {
+      contact_type: String(client.contactType || ''),
+      last_service_at: numOrNull(client.lastServiceAt),
+      next_due_at: numOrNull(client.nextDueAt),
+      import_batch: client.importBatch ? String(client.importBatch).slice(0, 60) : null,
+      import_ref: client.importRef ? String(client.importRef).slice(0, 140) : null,
+      follow_up: f,
+    };
+  }
+  // v214 review: contact types, dates, import labels and client calls this
+  // device kept while the server had no columns for them (before migration
+  // 061). Remembered by client id, so that once the columns exist the
+  // device's values are sent, instead of being wiped by the empty ones the
+  // server's new columns start with (a pull read those as "changed in the
+  // cloud", and "Undo this import" then could not find the import).
+  const HELD_EXTRAS_KEY = 'scope.client-extras-held.v1';
+  let heldExtras = null;
+  let heldToSend = [];
+  function heldSet() {
+    if (!heldExtras) {
+      try { const a = JSON.parse(localStorage.getItem(HELD_EXTRAS_KEY) || '[]'); heldExtras = new Set(Array.isArray(a) ? a : []); } catch (e) { heldExtras = new Set(); }
+    }
+    return heldExtras;
+  }
+  function saveHeld() { try { localStorage.setItem(HELD_EXTRAS_KEY, JSON.stringify(Array.from(heldSet()))); } catch (e) { /* asked again next pull */ } }
+  const followUpSet = (f) => !!(f && typeof f === 'object' && Object.keys(f).length);
+  const hasClientExtras = (c) => !!c && (!!c.contactType || numOrNull(c.lastServiceAt) !== null || numOrNull(c.nextDueAt) !== null
+    || !!c.importBatch || !!c.importRef || followUpSet(c.followUp));
+  const remoteExtrasEmpty = (rc) => !rc.contact_type && rc.last_service_at == null && rc.next_due_at == null
+    && !rc.import_batch && !rc.import_ref && !followUpSet(rc.follow_up);
+  function holdClientExtras(c) {
+    if (!c || !c.id || !hasClientExtras(c) || heldSet().has(c.id)) return;
+    heldSet().add(c.id);
+    saveHeld();
+  }
+  function unholdClientExtras(id) {
+    if (!id || !heldSet().has(id)) return;
+    heldSet().delete(id);
+    saveHeld();
+  }
+  function noteClientExtras(missing) {
+    clientExtrasKnown = !missing;
+    if (missing && !clientExtrasMissing) {
+      clientExtrasMissing = true;
+      console.warn('[sync] the clients table has no contact type, import or due-date columns yet: run supabase-migration-061-office-records.sql. '
+        + 'Until then those stay on the device that set them.');
+    }
+  }
 
-  function remoteClientToLocal(rc) {
+  // A row from the cloud, as this device keeps it. Before migration 061 the
+  // row has no contact type, dates or import label: whatever this device
+  // holds for those is kept, so a pull never wipes them and the next sync
+  // does not send them again and again.
+  function remoteClientToLocal(rc, local) {
+    let has = Object.prototype.hasOwnProperty.call(rc, 'contact_type');
+    // The row has the columns: migration 061 is on the server now, even if
+    // this session learned otherwise earlier (applied while Scope was open),
+    // so what was held goes up after this pull.
+    if (has) { clientExtrasKnown = true; clientExtrasMissing = false; }
+    const l = local || {};
+    if (!has && local) holdClientExtras(local);
+    // v214 review: the columns are there now, still empty, and this device
+    // holds values it kept before they were: the device's are kept and sent
+    // once (sendHeldClientExtras), not wiped by the empty new columns.
+    if (has && local && heldSet().has(rc.id)) {
+      if (hasClientExtras(local) && remoteExtrasEmpty(rc)) { has = false; heldToSend.push(rc.id); } else unholdClientExtras(rc.id);
+    }
     return {
       id: rc.id,
       name: rc.name || '',
@@ -1921,9 +2077,75 @@
       notes: rc.notes || '',
       archivedAt: rc.archived_at || null,
       archivedReason: rc.archived_reason || '',
+      contactType: has ? (rc.contact_type || '') : (l.contactType || ''),
+      lastServiceAt: has ? numOrNull(rc.last_service_at) : numOrNull(l.lastServiceAt),
+      nextDueAt: has ? numOrNull(rc.next_due_at) : numOrNull(l.nextDueAt),
+      importBatch: has ? (rc.import_batch || '') : (l.importBatch || ''),
+      importRef: has ? (rc.import_ref || '') : (l.importRef || ''),
+      followUp: has ? (rc.follow_up && typeof rc.follow_up === 'object' ? rc.follow_up : null) : (l.followUp || null),
       createdAt: rc.created_at,
       updatedAt: rc.updated_at,
     };
+  }
+
+  // v214: many clients in one request each 200 (the contact import). A
+  // refusal of one batch is retried client by client, so one bad row does
+  // not hold back the rest. Returns { ok, sent, failed }.
+  async function pushClients(list) {
+    const all = (list || []).filter(Boolean);
+    if (!all.length) return { ok: true, sent: 0, failed: 0 };
+    if (!isReady() || hostOnly()) return { ok: false, offline: true, sent: 0, failed: 0 };
+    let sent = 0;
+    let failed = 0;
+    for (let i = 0; i < all.length; i += 200) {
+      const chunk = all.slice(i, i + 200);
+      try {
+        let { error } = await supabaseClient.from('clients').upsert(chunk.map(localClientToRemote));
+        if (error && !clientExtrasMissing && CLIENT_EXTRA_RE.test(String(error.message || ''))) {
+          noteClientExtras(true);
+          ({ error } = await supabaseClient.from('clients').upsert(chunk.map(localClientToRemote)));
+        }
+        if (error && !clientArchiveMissing && /archived_/.test(String(error.message || ''))) {
+          clientArchiveMissing = true;
+          ({ error } = await supabaseClient.from('clients').upsert(chunk.map(localClientToRemote)));
+        }
+        if (error) throw error;
+        if (!clientExtrasMissing) clientExtrasKnown = true;
+        // What went up without its contact type and dates is remembered,
+        // so they are sent once the server has the columns (v214 review).
+        if (clientExtrasMissing) chunk.forEach(holdClientExtras); else chunk.forEach((c) => unholdClientExtras(c.id));
+        sent += chunk.length;
+      } catch (e) {
+        if (isMissingTableError(e)) return { ok: false, sent, failed: all.length - sent };
+        console.warn('[sync] a batch of clients was refused, sending them one at a time:', e.message || e);
+        for (const c of chunk) {
+          // eslint-disable-next-line no-await-in-loop
+          const ok = await pushClient(c);
+          if (ok === false) failed++; else sent++;
+        }
+      }
+    }
+    return { ok: failed === 0, sent, failed };
+  }
+
+  // v214: whether the database has migration 061's client columns. Asked
+  // once (a select of one column, no rows read); the import says plainly
+  // what is kept only on this device until it has.
+  async function checkClientExtras() {
+    if (clientExtrasKnown !== null) return clientExtrasKnown;
+    if (!isReady()) return null;
+    try {
+      const { error } = await supabaseClient.from('clients').select('contact_type').limit(1);
+      if (error && (error.code === '42703' || error.code === 'PGRST204' || CLIENT_EXTRA_RE.test(String(error.message || '')))) {
+        noteClientExtras(true);
+        return false;
+      }
+      if (error) return null;
+      clientExtrasKnown = true;
+      return true;
+    } catch (e) {
+      return null;
+    }
   }
 
   async function pushClient(client) {
@@ -1931,20 +2153,144 @@
     try {
       let { data, error } = await supabaseClient
         .from('clients').upsert(localClientToRemote(client)).select('id');
+      if (error && !clientExtrasMissing && CLIENT_EXTRA_RE.test(String(error.message || ''))) {
+        noteClientExtras(true);
+        ({ data, error } = await supabaseClient.from('clients').upsert(localClientToRemote(client)).select('id'));
+      }
       if (error && !clientArchiveMissing && /archived_/.test(String(error.message || ''))) {
         clientArchiveMissing = true;
         console.warn('[sync] clients.archived_at not in the database yet — run supabase-migration-046-follow-ups.sql.');
         ({ data, error } = await supabaseClient.from('clients').upsert(localClientToRemote(client)).select('id'));
       }
       if (error) throw error;
-      if (refusedByPolicy(data)) reportPolicyRefusal('client', client.id);
+      if (!clientExtrasMissing) clientExtrasKnown = true;
+      if (refusedByPolicy(data)) { reportPolicyRefusal('client', client.id); return false; }
+      if (clientExtrasMissing) holdClientExtras(client); else unholdClientExtras(client.id);
+      return true;
     } catch (e) {
       if (isMissingTableError(e)) {
         console.warn('[sync] the clients table is not in the database yet — run supabase-migration-029-clients.sql. Clients stay on this device until then.');
-        return;
+        return false;
       }
       console.warn('[sync] push client failed, will retry on next sync:', e.message || e);
+      return false;
     }
+  }
+
+  // v214: "Undo this import": its clients removed 200 to a request. The
+  // server lets an admin delete any client of the business (migration 050).
+  // v214 review: supabase-js hands an error back rather than throwing, and
+  // a delete the server refuses removes nothing without an error at all, so
+  // what is still on the server afterwards is read back: only the clients
+  // that are gone there (or were never there) are removed from this device,
+  // and the rest are kept and said. Returns { ok, offline, removed, kept }.
+  // The tombstones are written by the caller, for the removed ones only.
+  async function deleteClientsRemote(ids) {
+    const list = Array.from(new Set((ids || []).filter(Boolean)));
+    if (!list.length) return { ok: true, removed: [], kept: [] };
+    if (!isReady()) return { ok: false, offline: true, removed: [], kept: list };
+    const removed = [];
+    const kept = [];
+    for (let i = 0; i < list.length; i += 200) {
+      const chunk = list.slice(i, i + 200);
+      try {
+        const { error } = await supabaseClient.from('clients').delete().in('id', chunk);
+        if (error) throw error;
+        const { data: left, error: readError } = await supabaseClient.from('clients').select('id').in('id', chunk);
+        if (readError) throw readError;
+        const still = new Set((left || []).map((r) => r.id));
+        for (const id of chunk) (still.has(id) ? kept : removed).push(id);
+      } catch (e) {
+        console.warn('[sync] removing imported clients failed:', e.message || e);
+        kept.push(...chunk);
+      }
+    }
+    return { ok: kept.length === 0, removed, kept };
+  }
+
+  // v214 review: which of these clients have a job on the server (made on
+  // another phone and maybe not on this device yet). "Undo this import"
+  // keeps them: removing one strands that job's link. Read by client id in
+  // small chunks; no names, phones or emails go in the request.
+  // Returns { ok, offline, ids: Set }.
+  async function clientsWithJobsOnServer(ids) {
+    const list = Array.from(new Set((ids || []).filter(Boolean)));
+    const found = new Set();
+    if (!list.length) return { ok: true, ids: found };
+    if (!isReady()) return { ok: false, offline: true, ids: found };
+    try {
+      for (let i = 0; i < list.length; i += 50) {
+        const chunk = list.slice(i, i + 50);
+        const { data, error } = await supabaseClient.from('jobs').select('client_id').in('client_id', chunk);
+        if (error) throw error;
+        for (const r of data || []) if (r && r.client_id) found.add(r.client_id);
+      }
+      return { ok: true, ids: found };
+    } catch (e) {
+      console.warn('[sync] could not check which clients have jobs:', e.message || e);
+      return { ok: false, ids: found };
+    }
+  }
+
+  // v214 review: details a contact import filled on clients already in
+  // Scope go up as those fields only (an update, never the device's whole
+  // copy), so a change made to another field on another device and not
+  // pulled here yet is never overwritten. fills: [{ client, fields: [...] }].
+  // Returns { ok, offline, sent, failed }.
+  async function pushClientFills(fills) {
+    const list = (fills || []).filter((f) => f && f.client && f.client.id && Array.isArray(f.fields) && f.fields.length);
+    if (!list.length) return { ok: true, sent: 0, failed: 0 };
+    if (!isReady() || hostOnly()) return { ok: false, offline: true, sent: 0, failed: 0 };
+    const COLS = { name: 'name', phone: 'phone', email: 'email', address: 'address', notes: 'notes' };
+    let sent = 0;
+    let failed = 0;
+    for (const { client, fields } of list) {
+      const row = { updated_at: client.updatedAt };
+      const extras = clientExtrasOf(client);
+      for (const f of fields) {
+        if (COLS[f]) row[COLS[f]] = client[f] || '';
+        else if (!clientExtrasMissing && f === 'contactType') row.contact_type = extras.contact_type;
+        else if (!clientExtrasMissing && f === 'lastServiceAt') row.last_service_at = extras.last_service_at;
+        else if (!clientExtrasMissing && f === 'nextDueAt') row.next_due_at = extras.next_due_at;
+      }
+      try {
+        let { data, error } = await supabaseClient.from('clients').update(row).eq('id', client.id).select('id');
+        if (error && !clientExtrasMissing && CLIENT_EXTRA_RE.test(String(error.message || ''))) {
+          noteClientExtras(true);
+          delete row.contact_type; delete row.last_service_at; delete row.next_due_at;
+          ({ data, error } = await supabaseClient.from('clients').update(row).eq('id', client.id).select('id'));
+        }
+        if (error) throw error;
+        if (refusedByPolicy(data)) {
+          // Not on the server yet (made here while offline): the whole
+          // record goes, as any new client does.
+          const ok = await pushClient(client);
+          if (ok === false) failed++; else sent++;
+          continue;
+        }
+        if (clientExtrasMissing) holdClientExtras(client);
+        sent++;
+      } catch (e) {
+        console.warn('[sync] a filled client did not go up, will retry on next sync:', e.message || e);
+        failed++;
+      }
+    }
+    return { ok: failed === 0, sent, failed };
+  }
+
+  // v214 review: after a pull that found the columns, the clients whose
+  // contact type, dates and import label were kept on this device before
+  // migration 061 are sent once (remoteClientToLocal lists them).
+  async function sendHeldClientExtras() {
+    const ids = heldToSend;
+    heldToSend = [];
+    if (!ids.length || clientExtrasMissing || hostOnly()) return;
+    const list = [];
+    for (const id of ids) {
+      const c = await DB.getClient(id).catch(() => null);
+      if (c) list.push(c);
+    }
+    if (list.length) await pushClients(list);
   }
 
   async function deleteClientRemote(id) {
@@ -2129,14 +2475,22 @@
   // Generic last-write-wins reconcile for the id-keyed collections. Jobs and
   // reports predate this and keep their own bespoke passes; captures and
   // invoices share this one so they cannot drift apart.
-  async function syncCollection({ table, localAll, toLocal, putRaw, push, label, adopt }) {
+  async function syncCollection({ table, localAll, toLocal, putRaw, push, label, adopt, enforce, after }) {
     const remote = await fetchAllRows(supabaseClient, table);
     // Everything but photos is merged field by field; photos keep "later wins".
     if (table !== 'captures') {
-      return reconcileTable({
-        table, remoteRows: remote, localRows: localAll, remoteId: (r) => r.id, localId: (l) => l.id,
-        toLocal, putRaw, push, label, adopt,
+      // v214 review (clients): a row a tombstone condemns is removed from
+      // the server again and not brought back here. Without it an import
+      // undone where the server delete did not happen came straight back
+      // at the next sync, on the device that undid it.
+      const dead = enforce ? await enforceTombstonesBatched(table, remote) : null;
+      const rows = dead && dead.size ? remote.filter((r) => !dead.has(r.id)) : remote;
+      await reconcileTable({
+        table, remoteRows: rows, localRows: localAll, remoteId: (r) => r.id, localId: (l) => l.id,
+        toLocal, putRaw, push, label, adopt, dead,
       });
+      if (after) await after(rows);
+      return undefined;
     }
     const remoteById = new Map(remote.map((r) => [r.id, r]));
     const localById = new Map(localAll.map((l) => [l.id, l]));
@@ -2313,6 +2667,11 @@
           putRaw: (rec) => DB.putClientRaw(rec),
           push: pushClient,
           label: (c) => c.name || 'A client',
+          // v214 review: an undone import's clients stay gone everywhere.
+          enforce: true,
+          // v214 review: contact types, dates and import labels kept on this
+          // device before migration 061 are sent once the server has it.
+          after: sendHeldClientExtras,
         },
         {
           table: 'leads',
@@ -2450,6 +2809,16 @@
     pushSwms,
     pushLead,
     pushClient,
+    // v214: the contact import (contacts-import-ui.js).
+    pushClients,
+    // v214 review: fills sent as those fields only; undo checked against
+    // the server; tombstones in batches; whether the server can be reached.
+    pushClientFills,
+    clientsWithJobsOnServer,
+    pushTombstones,
+    canReachServer: () => isReady(),
+    checkClientExtras,
+    clientExtrasReady: () => clientExtrasKnown,
     pushReferral,
     pushSop,
     deleteJobRemote,
@@ -2458,6 +2827,7 @@
     deleteSwmsRemote,
     deleteLeadRemote,
     deleteClientRemote,
+    deleteClientsRemote,
     currentUserId,
     isOnline,
     getStatus: () => syncStatus,

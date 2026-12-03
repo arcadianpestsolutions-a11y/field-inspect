@@ -56,6 +56,10 @@
     // from the row itself; the app never sends it. officeCopySupported:
     // whether the server has the columns, as above.
     officeCopySupported: false, officeCopyOn: false, officeCopyEmail: '',
+    // The business's own terms on its reports (v214, migration 061,
+    // report-terms.js): { v, texts: { kind: text } }, null for Scope's
+    // wording everywhere. termsSupported: whether the server has the column.
+    termsSupported: false, reportTerms: null,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -96,6 +100,8 @@
     // v212: office copies on, to the sample business's email, so the demo's
     // send sheet shows the office tick.
     officeCopySupported: true, officeCopyOn: true,
+    // v214: the terms can be changed for the session too.
+    termsSupported: true,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -118,6 +124,12 @@
     try { const raw = JSON.parse(localStorage.getItem(SUBS_KEY) || '[]'); if (Array.isArray(raw)) subs = raw; } catch (e) { /* none cached */ }
   }
   const lower = (s) => String(s || '').toLowerCase();
+  // v214: the stored terms as report-terms.js keeps them, or null.
+  function termsValue(v) {
+    if (!v || typeof v !== 'object') return null;
+    if (window.ReportTerms && typeof window.ReportTerms.clean === 'function') return window.ReportTerms.clean(v);
+    return v.texts && typeof v.texts === 'object' ? v : null;
+  }
 
   // What a document should show as the provider. tradingName first: a company
   // registered as one thing and known to clients as another should print the
@@ -261,6 +273,8 @@
             officeCopySupported: Object.prototype.hasOwnProperty.call(orgRow, 'office_copy_email'),
             officeCopyOn: orgRow.office_copy_on === true,
             officeCopyEmail: typeof orgRow.office_copy_email === 'string' ? orgRow.office_copy_email : '',
+            termsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'report_terms'),
+            reportTerms: termsValue(orgRow.report_terms),
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -280,6 +294,8 @@
             address: b.address || '', website: b.website || '',
             logoDataUrl: b.logoDataUrl || '',
             brandColour: (window.Brand ? window.Brand.normalise(b.brandColour) : String(b.brandColour || '')),
+            // v214 (061): the host's terms go on the reports they sign.
+            reportTerms: termsValue(b.reportTerms),
           };
           write(ORG_KEY, org);
           me = {
@@ -394,6 +410,10 @@
       if (org.officeCopySupported && 'officeCopyOn' in changes) {
         row.office_copy_on = changes.officeCopyOn === true;
         row.office_copy_email = String(changes.officeCopyEmail || '').trim().slice(0, 254);
+      }
+      // v214 (migration 061): the terms, or null for Scope's wording.
+      if (org.termsSupported && 'reportTerms' in changes) {
+        row.report_terms = termsValue(changes.reportTerms);
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');

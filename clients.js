@@ -123,6 +123,30 @@
     };
   }
 
+  // v214: what sort of contact a client is (migration 061, contact_type).
+  // Set by hand on the client, or from a contact import. Blank is "not set".
+  const CONTACT_TYPES = [
+    { key: 'owner', label: 'Owner' },
+    { key: 'agent', label: 'Agent / property manager' },
+    { key: 'builder', label: 'Builder' },
+    { key: 'strata', label: 'Strata' },
+    { key: 'business', label: 'Business' },
+    { key: 'other', label: 'Other' },
+  ];
+  const contactTypeLabel = (key) => ((CONTACT_TYPES.find((t) => t.key === key) || {}).label || '');
+
+  // v214: jobs grouped by client once, for a list of thousands of clients:
+  // summarise() above looks through every job for each client.
+  function jobsByClient(jobs) {
+    const by = new Map();
+    for (const j of jobs || []) {
+      if (!j || !j.clientId) continue;
+      const list = by.get(j.clientId);
+      if (list) list.push(j); else by.set(j.clientId, [j]);
+    }
+    return by;
+  }
+
   window.Clients = {
     normalisePhone,
     normaliseEmail,
@@ -131,5 +155,8 @@
     matchClient,
     summarise,
     jobDefaultsFrom,
+    CONTACT_TYPES,
+    contactTypeLabel,
+    jobsByClient,
   };
 })();

@@ -1889,6 +1889,11 @@
   // column. Cleared every time New Job opens or closes, so nothing from one
   // slot is left on the next job.
   let newJobFrom = null;
+  // v214: New Job opened for one client (Follow-ups' Book on a client whose
+  // next due date came from a contact import): the job is linked to that
+  // client even when it has no phone or email to match by. Cleared every
+  // time New Job opens.
+  let newJobClientId = null;
   const pad2 = (n) => String(n).padStart(2, '0');
   function showNewJobFor() {
     let line = document.getElementById('job-form-for');
@@ -2074,6 +2079,7 @@
 
   function openNewJobForm(prefill) {
     newJobFrom = prefill && prefill.scheduledAt ? { ...prefill } : null;
+    newJobClientId = null;
     jobNameInput.value = '';
     jobAddressInput.value = '';
     jobPhoneInput.value = '';
@@ -2138,6 +2144,24 @@
       setTimeout(() => document.removeEventListener('mousedown', keepCursor, true), 1200);
     }
   };
+  // v214: New Job filled in for one client (Follow-ups' Book on a client
+  // with no job yet). The billing address is used as the property only for
+  // an owner or a client whose type is not set: an agent's or strata
+  // manager's address is not where the work is. The job is linked to the
+  // client as it is saved. Nothing is sent by opening it.
+  window.openNewJobForClient = function openNewJobForClient(client) {
+    if (!client || !client.id) return;
+    showJobListView();
+    openNewJobForm(null);
+    newJobClientId = client.id;
+    jobNameInput.value = client.name || '';
+    jobPhoneInput.value = client.phone || '';
+    jobEmailInput.value = client.email || '';
+    if (!client.contactType || client.contactType === 'owner') jobAddressInput.value = client.address || '';
+    if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+  };
+  window.newJobClientId = () => newJobClientId;
   // What New Job was opened from, for the suite and the team chips.
   window.newJobPrefill = () => (newJobFrom ? { ...newJobFrom } : null);
 
@@ -2146,6 +2170,7 @@
     hideAddressSuggestions();
     const from = newJobFrom;
     newJobFrom = null;
+    newJobClientId = null;
     showNewJobFor();
     showNewJobFrom();
     if (from && from.from === 'diary' && window.Scheduler && window.Scheduler.reopen) window.Scheduler.reopen();
@@ -2250,7 +2275,11 @@
     // not.
     let clientId = null;
     try {
-      if (!asSub && (phone || email)) {
+      // v214: opened for one client (window.openNewJobForClient).
+      const forClient = !asSub && newJobClientId ? await DB.getClient(newJobClientId) : null;
+      if (forClient) {
+        clientId = forClient.id;
+      } else if (!asSub && (phone || email)) {
         const existing = window.Clients
           ? window.Clients.matchClient(await DB.getClients(), { phone, email })
           : null;
@@ -2298,6 +2327,7 @@
     // blocked-out question was asked above with the clash check. Yourself
     // or nobody needs no "Assigned to" toast.
     newJobFrom = null;
+    newJobClientId = null;
     showNewJobFor();
     showNewJobFrom();
     keepNewJobWho(chosen);
@@ -3844,6 +3874,41 @@
       }
       about.__redraw = drawServicesCount;
       open.addEventListener('click', () => { window.Services.openEditor(); });
+      card.append(head, about, open);
+    }
+
+    // Settings > Terms on your reports (v214, report-terms.js): the owner's
+    // alone, like Services, with its own screen and its own Save. A
+    // technician sees nothing here: the terms are the business's.
+    if (window.ReportTerms && isAdminUser() && !isSubUser()) {
+      const head = document.createElement('h3');
+      head.className = 'business-subhead';
+      head.textContent = 'Terms on your reports';
+      const about = document.createElement('p');
+      about.className = 'business-hint';
+      about.id = 'business-terms-state';
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'btn btn-outline full';
+      open.id = 'business-terms-open';
+      const drawTerms = () => {
+        const own = window.ReportTerms.ownCount();
+        const kinds = window.ReportTerms.KINDS.length;
+        about.textContent = own
+          ? `${own} of ${kinds} kinds of report print your own terms. The rest print Scope’s wording.`
+          : 'Every report prints Scope’s wording. You can write your own for each kind of report.';
+        open.textContent = window.ReportTerms.supported() ? 'Change the terms' : 'See the terms';
+      };
+      drawTerms();
+      if (!window.__termsCountListener) {
+        window.__termsCountListener = true;
+        document.addEventListener('scope-terms', () => {
+          const host = document.getElementById('business-terms-state');
+          if (host && host.__redraw) host.__redraw();
+        });
+      }
+      about.__redraw = drawTerms;
+      open.addEventListener('click', () => { window.ReportTerms.openEditor(); });
       card.append(head, about, open);
     }
 

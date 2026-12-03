@@ -642,7 +642,8 @@
       ['Access limitations agreed beforehand', agr.agreedAccessLimitations],
     ]) + image('sig', agr.agreementSignature, "Client's signature on the agreement");
 
-    if (P && P.termsHtmlFor) html += `<h2>Terms and conditions</h2><div class="terms">${P.termsHtmlFor(report)}</div>`;
+    // v214: the business's own terms, or those frozen at signing (report-terms.js).
+    if (P && (P.termsFor || P.termsHtmlFor)) html += `<h2>Terms and conditions</h2><div class="terms">${P.termsFor ? P.termsFor(report, job) : P.termsHtmlFor(report)}</div>`;
 
     html += `<h2>Signed</h2>` + facts([
       ['Inspector', insp.inspectorName],

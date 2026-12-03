@@ -126,6 +126,38 @@
     <p class="empty-hint">This wording reflects common industry practice, but it is not legal advice — have a solicitor review the final terms before relying on them commercially.</p>
   `;
 
+  // v214 (E7-E9): Scope's built-in terms by kind, the keys report-terms.js
+  // uses. Each is put together exactly as termsHtmlFor (above) puts it
+  // together for that kind of report; a test checks they are the same.
+  function builtinTermsHtml(key) {
+    const withCommon = (docTerms) => {
+      const acl = FIXED_TERMS_HTML.slice(FIXED_TERMS_HTML.indexOf('<p><strong>4.'), FIXED_TERMS_HTML.indexOf('<p><strong>5.'));
+      const note = FIXED_TERMS_HTML.slice(FIXED_TERMS_HTML.indexOf('<p class="empty-hint">'));
+      return docTerms + '\n    ' + acl + note;
+    };
+    switch (key) {
+      case 'general_pest': return FIXED_TERMS_HTML_PEST;
+      case 'inspection_4349': return FIXED_TERMS_HTML;
+      case 'inspection_3660': return TERMS_3660_HEAD + '\n    ' + FIXED_TERMS_HTML.slice(FIXED_TERMS_HTML.indexOf('<p><strong>2a.'));
+      case 'action_plan': return withCommon(TERMS_ACTION_PLAN);
+      case 'action_plan_new': return withCommon(TERMS_ACTION_PLAN_NEW_BUILD);
+      case 'certificate': return withCommon(TERMS_CERTIFICATE);
+      case 'certificate_new': return withCommon(TERMS_CERTIFICATE_NEW_BUILD);
+      case 'monitoring': return withCommon(TERMS_MONITORING);
+      default: return '';
+    }
+  }
+
+  // What a report prints and shows as its terms (v214). Scope's built-in
+  // text is worked out here exactly as before; report-terms.js decides
+  // whether the business's own text, or the text frozen at signing, prints
+  // instead. A report signed before v214 always gets the built-in text.
+  function termsFor(report, job) {
+    const pest = job ? job.jobType === 'pest_treatment' : !!(report && report.documentType === 'general_pest');
+    const builtin = pest ? FIXED_TERMS_HTML_PEST : termsHtmlFor(report);
+    return window.ReportTerms ? window.ReportTerms.termsHtml(report, job, builtin) : builtin;
+  }
+
   // `since` (v177): the schema version a question, a section or a walk item
   // arrived in. A report signed before then never had it on screen, so it is
   // left out of that report's print instead of showing as a dash or as "Not
@@ -173,6 +205,8 @@
     .system-record-table th,.system-record-table td{border:1px solid #ccc;padding:5px 6px;text-align:left;vertical-align:top;}
     .system-record-table thead th{background:#f2f2f2;}
     .system-record-table tfoot th,.system-record-table tfoot td{background:#f7f7f7;font-weight:bold;}
+    .plan-options-table tr.plan-group th{background:#eef2f7;text-align:left;}
+    .print-list{margin:4px 0 2px 18px;padding:0;font-size:14px;}
     @media print { .no-print{display:none;} }
   `;
 
@@ -220,7 +254,7 @@
           : `<p>See Findings & Observations, Areas We Were Unable to Inspect and Conducive Conditions sections for full detail.</p>`;
         html += limitationsHtml(job, report);
       } else if (section.id === 'terms') {
-        html += isPestTreatment ? FIXED_TERMS_HTML_PEST : termsHtmlFor(report);
+        html += termsFor(report, job);
       } else if (section.fixed) {
         for (const field of section.fields) {
           let val = values[field.id] !== undefined ? values[field.id] : field.default;
@@ -309,6 +343,18 @@
                 + `</tr>`;
             }
             html += `</tbody></table></div>`;
+          } else if (field.type === 'priceOptions') {
+            // v214 (plan-options.js): the plan's options as a table, with
+            // the recommended and agreed totals. Nothing to print, nothing.
+            const table = window.PlanOptions ? window.PlanOptions.printHtml(field, val) : '';
+            if (!table) continue;
+            html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div>${table}</div>`;
+          } else if (field.type === 'multiselect' && field.printAsList) {
+            // v214: a tick list of sentences (what the owner needs to do,
+            // what we will do) reads as a list, not one line run together.
+            const items = Array.isArray(val) ? val.filter((x) => typeof x === 'string' && x.trim()) : [];
+            if (!items.length) continue;
+            html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div><ul class="print-list">${items.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul></div>`;
           } else if (field.type === 'fillPointList' || field.type === 'baitStationCounts') {
             // v212 (system-records.js): the fill point table and the bait
             // station counts, as tables with their totals. Nothing to print,
@@ -640,5 +686,7 @@
     limitationsHtml,
     FIXED_TERMS_HTML_PEST,
     termsHtmlFor,
+    builtinTermsHtml,
+    termsFor,
   };
 })();

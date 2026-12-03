@@ -107,6 +107,9 @@
         kind: 'due',
       });
     }
+    // v214: clients whose next service date came with them from a contact
+    // import, while Scope has no job for them yet (kind 'client').
+    for (const item of clientDueItems(all, clients, t)) out.push(item);
     // v210: the client reminders services ask for (service-reminders.js),
     // once they are within 30 days. Each says it is one (kind 'service').
     // One already sent waits under Reminders instead (v210 review).
@@ -116,6 +119,47 @@
     }
     // Most overdue first; then soonest due.
     return out.sort((a, b) => a.dueAt - b.dueAt);
+  }
+
+  // v214: a client's own next due date, brought by a contact import
+  // (contacts-import.js, migration 061 next_due_at). Listed like any due
+  // customer until Scope has a job for them: from then on the job is the
+  // record and its own dates take over. Calls and snoozes for these are kept
+  // on the client (client.followUp, the same shape as a job's). Nothing is
+  // ever sent from here, as for every follow-up.
+  const cfu = (client) => (client && client.followUp && typeof client.followUp === 'object' ? client.followUp : {});
+  function clientDueItems(jobs, clients, now) {
+    const t = typeof now === 'number' ? now : Date.now();
+    const withJobs = new Set((jobs || []).map((j) => j && j.clientId).filter(Boolean));
+    const out = [];
+    for (const client of clients || []) {
+      if (!client || typeof client.nextDueAt !== 'number' || !client.nextDueAt) continue;
+      if (archived(client) || withJobs.has(client.id)) continue;
+      const f = cfu(client);
+      if (f.stoppedAt) continue;
+      const days = calDays(client.nextDueAt, t);
+      const log = Array.isArray(f.log) ? f.log : [];
+      const last = log.length ? log[log.length - 1] : null;
+      const snoozed = typeof f.snoozedUntil === 'number' && f.snoozedUntil > t;
+      let level;
+      if (snoozed) level = 'snoozed';
+      else if (client.nextDueAt <= t) level = 'overdue';
+      else if (client.nextDueAt - t <= SOON_DAYS * DAY) level = 'soon';
+      else continue;
+      out.push({
+        job: null, client, level,
+        dueAt: client.nextDueAt,
+        daysOverdue: Math.max(0, days),
+        daysUntil: Math.max(0, -days),
+        what: 'Next service',
+        attempts: log.length,
+        last,
+        snoozedUntil: snoozed ? f.snoozedUntil : null,
+        reminderEmailed: false,
+        kind: 'client',
+      });
+    }
+    return out;
   }
 
   // v210: client reminders set for later than the next 30 days, soonest
@@ -161,14 +205,20 @@
   // to be sent is not a customer overdue for their service, so it is counted
   // apart (`reminders`), and one for a client who asked not to get messages
   // has nothing to send (it stays on the list, as a call).
+  // v214 review: clients due from a contact import (kind 'client') are
+  // counted apart (`imported`): an old system's thousands of lapsed dates
+  // made the Today banner, shown to everyone, say "1992 customers overdue".
+  // They have their own place in Follow-ups ("Old system").
   function counts(jobs, clients, now) {
-    const items = dueItems(jobs, clients, now);
+    const all = dueItems(jobs, clients, now);
+    const items = all.filter((i) => i.kind !== 'client');
     const visits = items.filter((i) => i.kind !== 'service');
     return {
       overdue: visits.filter((i) => i.level === 'overdue').length,
       soon: items.filter((i) => i.level === 'soon').length,
       snoozed: items.filter((i) => i.level === 'snoozed').length,
       reminders: items.filter((i) => i.kind === 'service' && i.level === 'overdue' && !i.optedOut).length,
+      imported: all.filter((i) => i.kind === 'client').length,
     };
   }
 
@@ -196,7 +246,7 @@
   }
 
   window.FollowUps = {
-    OUTCOMES, outcome, isBooked, dueItems, upcomingReminders, offboardSuggestions, counts,
+    OUTCOMES, outcome, isBooked, dueItems, clientDueItems, upcomingReminders, offboardSuggestions, counts,
     logged, snoozed, stopped, resumed, placeKey,
   };
 })();

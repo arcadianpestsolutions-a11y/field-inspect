@@ -899,6 +899,16 @@ function fieldValidationErrors(field, values) {
   // is there (the fill point table, on a certificate whose paragraph about
   // the fill points was written before the table existed).
   const excused = !!field.requiredUnless && !isBlankAnswer(values[field.requiredUnless]);
+  // v214: the action plan's options and prices check themselves
+  // (plan-options.js): a line that is there needs what it is and a price.
+  // Never required as a whole: a plan with no options keeps its typed quote.
+  if (field.type === 'priceOptions') {
+    const PO = typeof window !== 'undefined' ? window.PlanOptions : null;
+    if (PO && PO.fieldErrors) {
+      for (const e of PO.fieldErrors(field, value)) errors.push({ fieldId: field.id, label: field.label, ...e });
+    }
+    return errors;
+  }
   // v212: the fill point rows and the bait station counts check themselves
   // (system-records.js), required or not.
   if (field.type === 'fillPointList' || field.type === 'baitStationCounts') {
@@ -1133,7 +1143,16 @@ function defaultValuesForSection(section, org) {
 //       required when a physical system is ticked. Service record: fill point
 //       rows on The Refill (refillFillPoints); the total mix is checked as a
 //       number of litres. No other document changed (SCHEMA_CHANGED_DOCUMENTS).
-const SCHEMA_VERSION = 12;
+//  13 — termite action plan (v214, Formitize comparison): a new page,
+//       Options and Prices (`actions`): "What the owner needs to do" and
+//       "What we will do" tick lists, and priced option lines with the
+//       client's yes or no to each (priceOptions, plan-options.js). The
+//       quoted amount is worked out from the options when there are any
+//       (`quoteFromOptions`). All of it optional and added only: a plan
+//       signed before 13 never shows the page (`hiddenOnOlder`) and is not
+//       told its questions changed (SCHEMA_CHANGED_WHEN). No other document
+//       changed.
+const SCHEMA_VERSION = 13;
 
 // v212: which documents each question set changed, from 12 on. A signed
 // report is told its questions changed only when its own document's did, so
@@ -1142,6 +1161,7 @@ const SCHEMA_VERSION = 12;
 // document, which is what the warning always assumed.
 const SCHEMA_CHANGED_DOCUMENTS = {
   12: ['termite_certificate', 'termite_monitoring', 'termite_service_record'],
+  13: ['termite_action_plan'],
 };
 // v212 review: within a document, the records a set changed. Set 12 changed
 // the service record's Refill page only, so a station visit (bait stations,
@@ -1152,8 +1172,12 @@ function refillPageShows(record) {
   const page = schema.find((s) => s && s.id === 'reticRefill');
   return page ? isSectionVisible(page, record) : true;
 }
+// v214: set 13 only ADDED to the plan (a page a plan signed before 13 never
+// shows, `hiddenOnOlder`), so a signed plan's own questions did not change
+// and it is not told they did.
 const SCHEMA_CHANGED_WHEN = {
   12: { termite_monitoring: refillPageShows, termite_service_record: refillPageShows },
+  13: { termite_action_plan: () => false },
 };
 function questionSetChangedFor(documentType, stamped, current, record) {
   const from = Number(stamped);
@@ -1247,8 +1271,19 @@ function resolveSection(section, record) {
 // sections — the list, the finalize check, validation and the PDF — works
 // from this, so a hidden section cannot block finalizing or print blank.
 // v212: each section's questions fitted to this report (resolveSection).
+// v214: `hiddenOnOlder` on a section newer than the report's signature
+// (`since`) leaves it off that report while it holds nothing, on screen as
+// well as in print: a plan signed before Options and Prices existed reads
+// exactly as it was signed.
+function predatesBlank(section, record) {
+  if (!section || !section.hiddenOnOlder || !section.since || !record || !record.finalizedAt) return false;
+  const signedUnder = Number(record.schemaVersion) || 0;
+  if (signedUnder >= Number(section.since)) return false;
+  const values = (record.sections && record.sections[section.id]) || {};
+  return !Object.keys(values).some((k) => !isBlankAnswer(values[k]));
+}
 function visibleSchema(schema, record) {
-  return (schema || []).filter((s) => isSectionVisible(s, record)).map((s) => resolveSection(s, record));
+  return (schema || []).filter((s) => isSectionVisible(s, record) && !predatesBlank(s, record)).map((s) => resolveSection(s, record));
 }
 
 // Which sections an answer to THIS field decides. Derived from the schema's own

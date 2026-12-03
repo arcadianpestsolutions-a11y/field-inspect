@@ -21,10 +21,16 @@
 
   let tab = 'overdue';
   let view = null;
+  // v214 review: cards drawn a page at a time.
+  const PAGE = 50;
+  let pageShown = PAGE;
+  let drawnTab = '';
 
   const fmtDay = (ts) => new Date(ts).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
   const fmtShort = (ts) => new Date(ts).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' });
-  const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + 's')}`;
+  // v214 review: thousands written as 1,992, not 1992.
+  const n = (x) => Number(x || 0).toLocaleString('en-AU');
+  const plural = (k, one, many) => `${n(k)} ${k === 1 ? one : (many || one + 's')}`;
   // v210 review: 'stop_messages' is logged from a service reminder's card.
   const outcomeLabel = (key) => (F.outcome(key) || (key === 'stop_messages' ? { label: 'Asked us to stop messages' } : { label: key })).label;
 
@@ -81,12 +87,29 @@
     if (window.hideAllAppViews) window.hideAllAppViews();
     view.classList.remove('hidden');
     window.scrollTo(0, 0);
+    showActiveTab();
+  }
+
+  // F214: on a phone the tab row scrolls sideways; the open tab ("Old
+  // system", opened from the import) is brought into view, so the list
+  // never sits under a tab that cannot be seen. Nothing to do while hidden.
+  function showActiveTab() {
+    const tabsEl = document.getElementById('followups-tabs');
+    const active = tabsEl && tabsEl.querySelector('.status-filter-chip.active');
+    if (!active || tabsEl.scrollWidth <= tabsEl.clientWidth) return;
+    const a = active.getBoundingClientRect();
+    const box = tabsEl.getBoundingClientRect();
+    if (a.right > box.right || a.left < box.left) tabsEl.scrollLeft += a.left - box.left - 16;
   }
 
   async function render() {
     const { jobs, clients } = await load();
     const now = Date.now();
-    const items = F.dueItems(jobs, clients, now);
+    const all = F.dueItems(jobs, clients, now);
+    // v214 review: clients due from a contact import have their own tab
+    // ("Old system"), so an old system's thousands of lapsed dates do not
+    // bury the customers Scope itself is chasing.
+    const items = all.filter((i) => i.kind !== 'client');
     const suggest = F.offboardSuggestions(jobs, clients, now);
     const groups = {
       overdue: items.filter((i) => i.level === 'overdue'),
@@ -94,28 +117,33 @@
       // v210: client reminders set for later (service-reminders.js).
       later: F.upcomingReminders ? F.upcomingReminders(jobs, clients, now) : [],
       snoozed: items.filter((i) => i.level === 'snoozed'),
+      imported: all.filter((i) => i.kind === 'client'),
       cleanup: suggest,
     };
+    if (tab !== drawnTab) { drawnTab = tab; pageShown = PAGE; }
     // "Reminders" only when there is something in it (or it is the tab open),
     // so a business with no reminders set sees the four chips it always had.
+    // "Old system" the same way.
     const TABS = [
-      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['later', 'Reminders'], ['snoozed', 'Snoozed'], ['cleanup', 'Clean up'],
-    ].filter(([key]) => key !== 'later' || groups.later.length || tab === 'later');
+      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['later', 'Reminders'], ['snoozed', 'Snoozed'], ['imported', 'Old system'], ['cleanup', 'Clean up'],
+    ].filter(([key]) => (key !== 'later' || groups.later.length || tab === 'later') && (key !== 'imported' || groups.imported.length || tab === 'imported'));
     const sub = document.getElementById('followups-subtitle');
     // v210 review: a reminder waiting to be sent is not a customer overdue.
     const lateVisits = groups.overdue.filter((i) => i.kind !== 'service').length;
     const toSend = groups.overdue.filter((i) => i.kind === 'service' && !i.optedOut).length;
+    const oldLate = groups.imported.filter((i) => i.level === 'overdue').length;
     if (sub) {
       const bits = [];
       if (lateVisits) bits.push(`${plural(lateVisits, 'customer')} overdue`);
       if (toSend) bits.push(`${plural(toSend, 'reminder')} to send`);
+      if (oldLate) bits.push(`${n(oldLate)} due from your old system`);
       sub.textContent = bits.length ? bits.join(' · ') : 'Nobody overdue';
     }
 
     const tabsEl = document.getElementById('followups-tabs');
     tabsEl.textContent = '';
     for (const [key, label] of TABS) {
-      const b = el('button', `status-filter-chip${tab === key ? ' active' : ''}${key === 'overdue' && lateVisits ? ' followups-chip-bad' : ''}`, `${label} (${groups[key].length})`);
+      const b = el('button', `status-filter-chip${tab === key ? ' active' : ''}${key === 'overdue' && lateVisits ? ' followups-chip-bad' : ''}`, `${label} (${n(groups[key].length)})`);
       b.type = 'button';
       b.dataset.tab = key;
       b.setAttribute('role', 'tab');
@@ -123,6 +151,7 @@
       b.addEventListener('click', () => { tab = key; render(); });
       tabsEl.appendChild(b);
     }
+    showActiveTab();
 
     const list = document.getElementById('followups-list');
     list.textContent = '';
@@ -133,9 +162,13 @@
         soon: 'Nobody falls due in the next 30 days.',
         later: 'No client reminders are set beyond the next 30 days, and none were sent lately.',
         snoozed: 'Nobody is snoozed.',
+        imported: 'No clients from your old system are due.',
         cleanup: 'Nobody looks inactive. Customers show here after "not interested", "moved away", months of no reply, or two years with no work.',
       }[tab]));
       return;
+    }
+    if (tab === 'imported') {
+      list.appendChild(el('p', 'followups-hint', 'Clients whose next service date came from your old system, with no job in Scope yet: overdue first, then due in the next 30 days, then snoozed. Call or text them when you choose; nothing is sent from here. Once you book a job for one, the job takes over.'));
     }
     if (tab === 'cleanup') {
       list.appendChild(el('p', 'followups-hint', 'These customers look finished with. Offboarding hides them from your client list and follow-ups and stops their reminders. Their jobs and reports are kept, and you can bring them back any time.'));
@@ -145,13 +178,118 @@
     if (tab === 'later') {
       list.appendChild(el('p', 'followups-hint', 'Reminders your services set for clients, and the ones sent in the last 60 days. Each comes into "Due in 30 days" a month before its date. Nothing is sent until you send it.'));
     }
-    for (const item of shown) list.appendChild(item.kind === 'service' ? serviceCard(item) : card(item));
+    // v214 review: drawn 50 at a time ("Show more"), not thousands of cards
+    // with six buttons each at once (2 seconds on a phone, again on every
+    // Snooze).
+    const order = tab === 'imported'
+      ? ['overdue', 'soon', 'snoozed'].flatMap((lv) => shown.filter((i) => i.level === lv))
+      : shown;
+    for (const item of order.slice(0, pageShown)) list.appendChild(item.kind === 'service' ? serviceCard(item) : item.kind === 'client' ? clientCard(item) : card(item));
+    if (order.length > pageShown) {
+      const left = order.length - pageShown;
+      const more = btn(`Show ${n(Math.min(PAGE, left))} more (${n(left)} left)`, 'btn-secondary full', () => { pageShown += PAGE; render(); }, 'followups-more');
+      more.id = 'followups-more';
+      list.appendChild(more);
+    }
   }
 
   function nameOf(item) {
-    return (item.client && window.Clients ? window.Clients.labelFor(item.client) : '') || item.job.name || item.job.address || 'Customer';
+    const job = item.job || {};
+    return (item.client && window.Clients ? window.Clients.labelFor(item.client) : '') || job.name || job.address || 'Customer';
   }
-  const phoneOf = (item) => String((item.client && item.client.phone) || item.job.clientPhone || '').trim();
+  const phoneOf = (item) => String((item.client && item.client.phone) || (item.job && item.job.clientPhone) || '').trim();
+
+  // ---------- a client due from a contact import (v214) ----------
+  // No job in Scope yet: Call and Text open the phone's own apps, Book opens
+  // New Job filled in for them (the job then takes over), and a call or a
+  // snooze is kept on the client. Nothing is sent from here.
+  function clientCard(item) {
+    const { client } = item;
+    const c = el('div', `followup-card followup-${item.level} followup-client`);
+    c.dataset.clientId = client.id;
+    const head = el('div', 'followup-head');
+    head.append(el('span', 'followup-name', nameOf(item)));
+    const when = item.level === 'overdue'
+      ? (item.daysOverdue === 0 ? 'due today' : `${plural(item.daysOverdue, 'day')} overdue`)
+      : item.level === 'soon' ? (item.daysUntil === 0 ? 'due today' : `due in ${plural(item.daysUntil, 'day')}`)
+        : `snoozed until ${fmtShort(item.snoozedUntil)}`;
+    head.append(el('span', `followup-when followup-when-${item.level}`, when));
+    c.appendChild(head);
+    if (client.address) c.appendChild(el('div', 'followup-address', client.address));
+    c.appendChild(el('div', 'followup-what', `Next service due ${fmtDay(item.dueAt)} (from your old system)`
+      + (client.lastServiceAt ? ` · last service ${fmtDay(client.lastServiceAt)}` : '')));
+    c.appendChild(el('div', 'followup-chase', item.last
+      ? `${plural(item.attempts, 'try', 'tries')} · last ${fmtShort(item.last.at)}: ${outcomeLabel(item.last.outcome)}${item.last.note ? ' (' + item.last.note + ')' : ''}`
+      : 'Not contacted yet'));
+
+    const row1 = el('div', 'followup-actions');
+    const phone = phoneOf(item);
+    const tel = window.JobDetails && window.JobDetails.telHref ? window.JobDetails.telHref(phone) : (phone ? `tel:${phone.replace(/[^0-9+]/g, '')}` : '');
+    if (tel) {
+      const a = el('a', 'btn btn-primary', 'Call');
+      a.href = tel;
+      a.dataset.action = 'followup-call';
+      row1.appendChild(a);
+      const t = el('a', 'btn btn-secondary', 'Text');
+      t.href = `sms:${phone.replace(/[^0-9+]/g, '')}?&body=${encodeURIComponent(suggestedText(item))}`;
+      t.dataset.action = 'followup-text';
+      row1.appendChild(t);
+    } else {
+      row1.appendChild(el('span', 'followup-nophone', 'No phone number on file'));
+    }
+    row1.appendChild(btn('Book', 'btn-outline', () => bookClient(item), 'followup-book'));
+    c.appendChild(row1);
+
+    const row2 = el('div', 'followup-actions followup-actions-small');
+    row2.appendChild(btn('Log a call', 'btn-secondary', () => logClientCall(item, c), 'followup-log'));
+    if (item.level === 'snoozed') row2.appendChild(btn('Unsnooze', 'btn-secondary', () => saveClientFollowUp(item, (f) => { delete f.snoozedUntil; return f; }), 'followup-unsnooze'));
+    else row2.appendChild(btn('Snooze', 'btn-secondary', () => snoozeClient(item, c), 'followup-snooze'));
+    row2.appendChild(btn('Open client', 'btn-secondary', () => { if (window.ClientsUI) window.ClientsUI.openClient(client.id); }, 'followup-open-client'));
+    row2.appendChild(btn('Offboard', 'btn-secondary followup-offboard', () => offboardClient(client.id), 'followup-offboard'));
+    c.appendChild(row2);
+    return c;
+  }
+
+  // The client's follow-up record changed and saved; the list drawn again.
+  async function saveClientFollowUp(item, change, words) {
+    const fresh = await DB.getClient(item.client.id);
+    if (!fresh) return;
+    const f = change(Object.assign({}, fresh.followUp && typeof fresh.followUp === 'object' ? fresh.followUp : {}));
+    await DB.saveClient(Object.assign({}, fresh, { followUp: f }));
+    if (words) toast(words);
+    await render();
+    refreshBanner();
+  }
+
+  function logClientCall(item, cardEl) {
+    const opts = F.OUTCOMES.map((o, i) => Object.assign({}, o, { withNote: i === 0 }));
+    chooser(cardEl, 'How did it go?', opts, async (o, note) => {
+      if (o.key === 'booked') {
+        await saveClientFollowUp(item, (f) => F.logged({ followUp: f }, 'booked', note));
+        await bookClient(item);
+        return;
+      }
+      await saveClientFollowUp(item, (f) => F.logged({ followUp: f }, o.key, note),
+        o.offboard ? '' : (o.snoozeDays ? `Logged. It comes back in ${plural(o.snoozeDays, 'day')}.` : 'Logged.'));
+      if (o.offboard) await offboardClient(item.client.id, o.label);
+    });
+  }
+
+  function snoozeClient(item, cardEl) {
+    chooser(cardEl, 'Put it off for', [
+      { key: 'snooze-7', label: '1 week', days: 7 },
+      { key: 'snooze-14', label: '2 weeks', days: 14 },
+      { key: 'snooze-30', label: '1 month', days: 30 },
+      { key: 'snooze-90', label: '3 months', days: 90 },
+    ], (o) => saveClientFollowUp(item, (f) => F.snoozed({ followUp: f }, o.days), `Snoozed until ${fmtShort(Date.now() + o.days * DAY)}.`));
+  }
+
+  // New Job, filled in for this client. Booking it makes their first job in
+  // Scope, which takes over from the imported date.
+  async function bookClient(item) {
+    if (window.openNewJobForClient) window.openNewJobForClient(item.client);
+    else if (window.ClientsUI) window.ClientsUI.openClient(item.client.id);
+  }
 
   function card(item) {
     const { job } = item;
@@ -205,7 +343,9 @@
     const biz = (window.Org && window.Org.businessName()) || 'us';
     const first = String(nameOf(item)).split(/\s+/)[0];
     const what = item.what.toLowerCase();
-    return `Hi ${first}, it's ${biz}. Your ${what}${item.job.address ? ' at ' + item.job.address : ''} is ${item.level === 'overdue' ? 'now due' : 'coming up'}. `
+    // v214: a client from an import has no job yet: their own address.
+    const where = (item.job && item.job.address) || (item.kind === 'client' && item.client ? item.client.address : '') || '';
+    return `Hi ${first}, it's ${biz}. Your ${what}${where ? ' at ' + where : ''} is ${item.level === 'overdue' ? 'now due' : 'coming up'}. `
       + `Would you like us to book a time? Just reply here${org.phone ? ' or call ' + org.phone : ''}.`;
   }
 
@@ -325,10 +465,19 @@
     refreshBanner();
   }
 
+  // v214 review: the second tap of a double tap on "Log a call" or "Snooze"
+  // shut the chooser it had just opened. A tap within 400 ms of it opening
+  // leaves it open.
+  const TOGGLE_GRACE_MS = 400;
   function chooser(cardEl, title, options, onPick) {
     const old = cardEl.querySelector('.followup-chooser');
-    if (old) { old.remove(); return; }
+    if (old) {
+      if (Date.now() - (Number(old.dataset.openedAt) || 0) < TOGGLE_GRACE_MS) return;
+      old.remove();
+      return;
+    }
     const box = el('div', 'followup-chooser');
+    box.dataset.openedAt = String(Date.now());
     box.appendChild(el('p', 'followup-chooser-title', title));
     const note = el('input', 'followup-note');
     note.type = 'text';
@@ -556,12 +705,14 @@
     try {
       const host = document.querySelector('#view-joblist main.content');
       if (!host || !window.DB) return;
-      const n = await counts();
+      // v214 review: clients due from a contact import are not in these
+      // counts (FollowUps.counts: `imported`); they wait under "Old system".
+      const c = await counts();
       const badge = document.getElementById('followups-more-badge');
-      const waiting = n.overdue + (n.reminders || 0);
-      if (badge) { badge.textContent = String(waiting); badge.classList.toggle('hidden', !waiting); }
+      const waiting = c.overdue + (c.reminders || 0);
+      if (badge) { badge.textContent = n(waiting); badge.classList.toggle('hidden', !waiting); }
       let bar = document.getElementById('followups-banner');
-      if (!waiting && !n.soon) { if (bar) bar.remove(); return; }
+      if (!waiting && !c.soon) { if (bar) bar.remove(); return; }
       if (!bar) {
         bar = el('div', 'card followups-banner');
         bar.id = 'followups-banner';
@@ -575,11 +726,11 @@
       }
       bar.dataset.tab = waiting ? 'overdue' : 'soon';
       // Red only for customers overdue; a reminder to send is not one (v210 review).
-      bar.classList.toggle('followups-banner-bad', n.overdue > 0);
+      bar.classList.toggle('followups-banner-bad', c.overdue > 0);
       const parts = [];
-      if (n.overdue) parts.push(`${plural(n.overdue, 'customer')} overdue for their service`);
-      if (n.reminders) parts.push(`${plural(n.reminders, 'reminder')} to send`);
-      if (n.soon) parts.push(`${n.soon} due in the next 30 days`);
+      if (c.overdue) parts.push(`${plural(c.overdue, 'customer')} overdue for their service`);
+      if (c.reminders) parts.push(`${plural(c.reminders, 'reminder')} to send`);
+      if (c.soon) parts.push(`${n(c.soon)} due in the next 30 days`);
       document.getElementById('followups-banner-text').textContent = `📞 ${parts.join(' · ')}`;
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'follow-ups banner');

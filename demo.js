@@ -257,6 +257,16 @@
       dayOffset: -4, hour: 9, mins: 120, status: 'completed', report: 'termiteActive',
       invoice: 'paid', dueOffset: 88,
     },
+    // v214: Ada Okafor's action plan, written the day after her inspection
+    // found live termites. Four priced options: she said yes to two and no
+    // to one, and one is not asked yet. Its invoice is not made yet, so
+    // opening it offers "Add the agreed lines from the action plan".
+    {
+      key: 'okaforPlan', name: 'Ada Okafor', address: '7 Banksia Crescent, Leumeah NSW 2560',
+      lat: -34.0533, lng: 150.8402, jobType: 'termite', service: 'termite-proposal',
+      clientPhone: '0433 887 210', clientEmail: 'a.okafor@example.com',
+      unbooked: true, status: 'completed', report: 'okaforPlan', dayOffset: -3, hour: 14, mins: 60,
+    },
     {
       key: 'minto', name: 'Minto Trade Supplies', address: '2 Airds Road, Minto NSW 2566',
       lat: -34.0361, lng: 150.8447, jobType: 'pest_treatment', service: 'general-pest-spray', plan: 2,
@@ -839,9 +849,90 @@
       Object.assign(s.inspector, { signatureDate: day });
       return s;
     },
+
+    // v214: an action plan with Options and Prices (plan-options.js). The
+    // quoted amount is worked out from the options, as the app does it.
+    okaforPlan(spec, media) {
+      const s = baseSections(window.TERMITE_ACTION_PLAN_SCHEMA);
+      const day = localDate(spec.dayOffset || 0);
+      const PO = window.PlanOptions;
+      Object.assign(s.clientDetails, {
+        clientName: spec.name, clientPhone: spec.clientPhone, clientEmail: spec.clientEmail,
+        propertyAddress: spec.address, inspectionDate: day,
+      });
+      Object.assign(s.basis, {
+        inspectionReference: `Termite inspection, ${localDate((spec.dayOffset || 0) - 1)}`,
+        findingsSummary: 'Live termites in the skirting of the back bedroom and in a garden bed timber by the back door. Mud leads up the slab edge on the eastern side.',
+        termiteActivity: 'Yes',
+        termiteSpecies: 'Coptotermes (sample)',
+        colonyControl: ['Termiticidal dust into active workings'],
+        colonyControlNotes: 'Dust into the skirting workings and the garden bed timber. Leave them alone for two weeks, then we check them again.',
+        riskLevel: 'HIGH',
+        standardApplied: 'AS 3660.2 — in and around existing buildings',
+      });
+      Object.assign(s.riskAssessment, {
+        termiteCapability: 'This termite builds large colonies and can do serious damage to framing within a season.',
+        consequencesOfInaction: 'More damage to the skirting, wall frame and floor in the back bedroom, and likely spread to other rooms.',
+        treatmentRisks: 'Low. Bait stations hold the bait inside a locked station. Dust is put only into the workings.',
+        offTargetRisk: 'Low. The bait is only inside the stations and is not reachable by pets, birds or lizards.',
+      });
+      Object.assign(s.proposedWorks, {
+        managementMethod: ['Termite baiting system', 'Dusting / foaming of active workings'],
+        treatmentExtent: 'Complete perimeter',
+        areasToTreat: ['External perimeter', 'Bait station ring'],
+        drillingRequired: 'No',
+        untreatableAreas: 'None.',
+        productsProposed: [
+          { id: 'demo-pp-1', productName: 'Termite bait matrix (sample)', proposed: true, note: 'In the stations once termites are feeding' },
+          { id: 'demo-pp-2', productName: 'Termiticidal dust (sample)', proposed: true, note: '' },
+        ],
+        estimatedDuration: 'Half a day',
+        numberOfVisits: '3',
+        preWorksRequired: 'Clear the stored timber from along the eastern wall before the first visit.',
+        optionsConsidered: 'A chemical treated zone was offered as well. Baiting was recommended because the colony is active.',
+        systemLimitations: 'Stations only work while they are checked and topped up. They do not stop termites coming in from another direction.',
+        expectedServiceLife: 'Not applicable — no treated zone proposed',
+        occupantRequirements: 'Nothing on the day. Keep the stations clear and do not open them.',
+        durableNoticeCommitted: 'Yes',
+      });
+      Object.assign(s.outcome, {
+        expectedOutcome: 'The colony is controlled through the stations within a few months.',
+        programDuration: '3 to 6 months',
+        successCriteria: 'No live termites at the follow-up checks, and colony collapse seen in the stations.',
+        ongoingRiskManagement: 'Keep the stations checked every 3 months and book the yearly inspection.',
+      });
+      s.actions = {
+        ownerActions: [
+          'Move stored items, timber and rubbish away from the walls',
+          'Remove timber touching the soil (sleepers, stakes, old formwork)',
+          'Do not dig into, disturb or build over the treated zone or the stations',
+        ],
+        ourActions: [
+          'Dust or foam the active termite workings',
+          'Install bait stations around the house',
+          'Treat a chemical zone in the soil around the outside walls',
+        ],
+        priceOptions: [
+          { id: 'demo-po-1', group: 'work', fromAction: 'Dust or foam the active termite workings', description: 'Dust or foam the active termite workings', priceCents: 22000, recommended: true, agreed: 'yes' },
+          { id: 'demo-po-2', group: 'work', fromAction: 'Install bait stations around the house', description: 'Install bait stations around the house (12 stations)', priceCents: 249000, recommended: true, agreed: 'yes' },
+          { id: 'demo-po-3', group: 'work', fromAction: 'Treat a chemical zone in the soil around the outside walls', description: 'Treat a chemical zone in the soil around the outside walls', priceCents: 385000, recommended: false, agreed: 'no' },
+          { id: 'demo-po-4', group: 'future', description: 'Station checks every 3 months for the first year', priceCents: 66000, recommended: true, agreed: '' },
+        ],
+      };
+      Object.assign(s.warranty, {
+        warrantyOffered: 'Yes', warrantyPeriod: '12 months',
+        warrantyConditions: ['Annual inspection by us', 'Notify us immediately of any suspected activity'],
+        reinspectionInterval: '3 months',
+        quotedAmount: PO ? PO.quoteFor(s.actions.priceOptions) : '$2,710.00',
+        quoteValidUntil: localDate((spec.dayOffset || 0) + 30),
+      });
+      Object.assign(s.inspector, inspectorBlock(media.techSignature), { signatureDate: day });
+      Object.assign(s.acknowledgement, { clientAckName: spec.name, clientSignature: media.clientSignature, clientAckDate: day });
+      return s;
+    },
   };
   // v212: which document each sample report is (the others are the job's own).
-  const REPORT_DOCUMENT = { reticCertificate: 'termite_certificate', baitCertificate: 'termite_certificate', reticRefill: 'termite_monitoring' };
+  const REPORT_DOCUMENT = { reticCertificate: 'termite_certificate', baitCertificate: 'termite_certificate', reticRefill: 'termite_monitoring', okaforPlan: 'termite_action_plan' };
 
   // ---------- gallery captures ----------
   const CAPTURE_PLAN = {
@@ -1159,6 +1250,34 @@
         await DB.saveClient({ ...c, createdAt: Math.min(Date.now() - 60000, at) });
       }
     }
+    // v214: what sort of contact each sample client is (Clients, contact type).
+    if (DB.getClients && DB.saveClient) {
+      const TYPES = {
+        'Ada Okafor': 'owner', 'Jess Hartley': 'owner', 'Minto Trade Supplies': 'business',
+        'Campbelltown Early Learning': 'business', 'Raby Road Warehouse': 'business',
+        'Minto Marketplace Cafe': 'business', 'Narellan Town Dental': 'business',
+        'Rydal Street Units': 'strata', 'Pemberton Street Units': 'strata', "St George's Parish Hall": 'other',
+      };
+      for (const c of await DB.getClients()) {
+        if (TYPES[c.name] && !c.contactType) await DB.saveClient({ ...c, contactType: TYPES[c.name] });
+      }
+      // Ada Okafor's record has something under "Messages and calls": her
+      // report and invoice were emailed, and the office rang her about the
+      // action plan (the booking notices come from demoHistory below).
+      const ada = (await DB.getClients()).find((c) => c.name === 'Ada Okafor');
+      const spec = SEED_JOBS.find((s) => s.key === 'okafor');
+      const job = ada && spec && (await (DB.__allJobs ? DB.__allJobs() : DB.getJobs()))
+        .find((j) => j.clientId === ada.id && j.serviceId === spec.service);
+      if (job) {
+        const doneAt = atLocal(spec.dayOffset, spec.hour + 3);
+        const rep = await DB.getReport(job.id).catch(() => null);
+        if (rep) await DB.saveReport({ ...rep, emailedAt: doneAt, emailStatus: 'opened' });
+        for (const inv of await DB.getAllInvoices()) {
+          if (inv.jobId === job.id) await DB.saveInvoice({ ...inv, emailedAt: doneAt + 5 * 60000, emailStatus: 'delivered' });
+        }
+        await DB.saveClient({ ...ada, followUp: { log: [{ at: atLocal(-2, 11, 20), outcome: 'thinking', note: 'Went through the action plan options with her.' }] } });
+      }
+    }
     // v210: the starting services' prices, from the sample invoices just made.
     if (window.Services && window.Services.refreshPrices) await window.Services.refreshPrices();
     // v210: the client reminders the sample services ask for, set exactly the
@@ -1202,11 +1321,36 @@
     document.body.insertBefore(bar, document.body.firstChild);
   }
 
+  // v214: what the server would have sent Ada Okafor and the text she sent
+  // back, for her client record's "Messages and calls". The demo has no
+  // server, so these are handed to ClientHistory each time it opens; nothing
+  // is sent and nothing is saved.
+  async function demoHistory() {
+    const CH = window.ClientHistory;
+    if (!CH || !CH.setDemoRows || !DB.getClients) return;
+    const ada = (await DB.getClients()).find((c) => c.name === 'Ada Okafor');
+    const spec = SEED_JOBS.find((s) => s.key === 'okafor');
+    const job = ada && spec && (await (DB.__allJobs ? DB.__allJobs() : DB.getJobs()))
+      .find((j) => j.clientId === ada.id && j.serviceId === spec.service);
+    if (!job) return;
+    const day = spec.dayOffset;
+    const rows = [
+      { id: 'demo-cm-1', job_id: job.id, kind: 'booking_confirmation', channel: 'email', recipient: spec.clientEmail, sent_at: atLocal(day - 2, 10, 5), status: 'delivered' },
+      { id: 'demo-cm-2', job_id: job.id, kind: 'day_before', channel: 'sms', recipient: spec.clientPhone, sent_at: atLocal(day - 1, 16, 0), status: 'sent' },
+      { id: 'demo-cm-3', job_id: job.id, kind: 'report_ready', channel: 'email', recipient: spec.clientEmail, sent_at: atLocal(day, spec.hour + 3, 1), status: 'sent' },
+    ];
+    const sms = [
+      { id: 'demo-sms-1', job_id: job.id, kind: 'reply', body: 'Thanks, see you at 9. The side gate will be open.', received_at: atLocal(day - 1, 16, 12) },
+    ];
+    CH.setDemoRows(rows, sms);
+  }
+
   // Runs after the other modules have defined themselves.
   window.addEventListener('load', async () => {
     try {
       banner();
       await seedIfEmpty();
+      await demoHistory().catch((err) => console.warn('[demo] no sample messages:', err));
       // The home screen on a PC, the job list on a phone (v208).
       if (window.showStartView) window.showStartView();
       else if (window.showJobListView) window.showJobListView();

@@ -386,6 +386,8 @@
   // and can never be separated from the document they describe.
 
   const AUDIT_TEXT_LIMIT = 140;
+  // The longest signing waits for the business's latest terms (v214 review).
+  const TERMS_FRESH_MS = 2500;
 
   // Audit entries must stay small and readable. Values here can be a 200KB
   // sketch data URL or an array of photo blobs, so nothing is ever stored
@@ -396,6 +398,9 @@
     // v212: fill point rows and bait station counts (system-records.js).
     const sr = window.SystemRecords && window.SystemRecords.summarise(value);
     if (sr) return sr;
+    // v214: the action plan's options (plan-options.js).
+    const po = window.PlanOptions && window.PlanOptions.summarise(value);
+    if (po) return po;
     if (Array.isArray(value)) {
       if (!value.length) return '(none)';
       if (value.every((v) => typeof v === 'string')) {
@@ -3753,6 +3758,24 @@
     if (window.REPORT_SCHEMA_VERSION) currentReport.schemaVersion = window.REPORT_SCHEMA_VERSION;
     // v212: a bait install starts the property's station register (B2).
     const registerNote = await startStationRegister(currentJob, currentReport);
+    // v214 (E8): the terms are frozen into the report as it is signed, so a
+    // later change in Settings never changes what this client signed under.
+    // v214 review: read fresh from Scope's cloud first when there is signal
+    // (2.5 seconds at most), so a phone left open since the morning does not
+    // sign with the terms it loaded then. No signal: the ones it has.
+    if (window.ReportTerms && currentReport.sections && !window.IS_DEMO && window.supabaseClient
+      && window.Org && typeof window.Org.refresh === 'function'
+      && !(typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      finalizeBtn.disabled = true;
+      try {
+        await Promise.race([window.Org.refresh().catch(() => null), new Promise((r) => setTimeout(r, TERMS_FRESH_MS))]);
+      } finally { finalizeBtn.disabled = false; }
+    }
+    if (window.ReportTerms && currentReport.sections) {
+      try { currentReport.sections.signedTerms = window.ReportTerms.snapshot(currentReport, currentJob); } catch (e) {
+        console.warn('[report] could not keep the terms with the report:', e.message || e);
+      }
+    }
     currentReport.finalizedAt = Date.now();
     await DB.saveReport(currentReport);
     let { dueAt, intervalMonths } = computeNextDueAt(currentJob, currentReport);
@@ -4408,6 +4431,8 @@
   // Emptied when a section opens (openSectionEditor); a field leaves it the
   // moment the technician touches it.
   let productDerivedFieldIds = new Set();
+  // What the note on a derived row says, when it is not today's products.
+  let derivedWords = {};
   function applyProductDerivedAnswers(section, onlyIds) {
     if (!section || !currentJob || currentJob.jobType !== 'pest_treatment' || !currentReport) return;
     if (currentReport.finalizedAt || !window.PestProducts || !window.PestProducts.treatmentFromProducts) return;
@@ -4492,6 +4517,31 @@
       for (const field of section.fields) {
         if (only.has(field.id)) renderField(field);
       }
+      // v214 review: the walk asked for the plan's quoted amount as a typed
+      // box and never showed Options and Prices (nothing there is required).
+      // With no options yet, one tap goes there; what is typed here is kept.
+      const quoteField = section.fields.find((f) => only.has(f.id) && f.quoteFromOptions);
+      const P = window.PlanOptions;
+      if (quoteField && P && P.isPlan(currentReport) && !P.optionsOfReport(currentReport).length
+        && visibleSchema(currentSchema(), currentReport).some((s) => s.id === 'actions')) {
+        const fromOptions = document.createElement('button');
+        fromOptions.type = 'button';
+        fromOptions.id = 'finish-options-btn';
+        fromOptions.className = 'btn btn-outline full finish-options';
+        fromOptions.textContent = 'Work it out from Options and Prices';
+        fromOptions.addEventListener('click', async () => {
+          if (!finishRun || finishRun.busy) return;
+          finishRun.busy = true;
+          let saved = null;
+          try { saved = await commitSection(); } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); }
+          if (!saved) { if (finishRun) finishRun.busy = false; return; }
+          finishRun = null;
+          applyFinishChrome();
+          if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+          await openSectionEditor('actions');
+        });
+        sectionFieldsEl.appendChild(fromOptions);
+      }
       const whole = document.createElement('button');
       whole.type = 'button';
       whole.id = 'finish-whole-btn';
@@ -4523,6 +4573,10 @@
     sectionFieldsEl.classList.toggle('finish-fields', !!finishRun);
     // v212: the refill record's two totals follow its fill point rows.
     if (section.id === 'reticRefill' && window.SystemRecords) window.SystemRecords.syncWorkedOut(sectionFieldsEl, pendingSectionValues);
+    // v214: the plan's quoted amount follows its options, when it has any.
+    if (section.id === 'warranty' && window.PlanOptions && window.PlanOptions.isPlan(currentReport)) {
+      window.PlanOptions.syncQuoteBox(sectionFieldsEl, pendingSectionValues, currentReport);
+    }
   }
 
   // Called after a triggersAiFill photos field's background analysis
@@ -4713,9 +4767,23 @@
     aiPendingSuggestions = {};
     aiDeclinedFieldIds = new Set();
     productDerivedFieldIds = new Set();
+    derivedWords = {};
     // Today's product rows first (v207): they are the technician's own
     // record, so a photo guess never gets in ahead of them.
     applyProductDerivedAnswers(section, finishScreenIds(section));
+    // v214 review: "What we will do" starts ticked from Proposed Management
+    // (plan-options.js ticksFromProposal), the first time it is opened. Held
+    // like the ticks from today's products: said on the row, and Back with
+    // nothing touched does not ask about unsaved changes.
+    if (sectionId === 'actions' && !currentReport.finalizedAt && pendingSectionValues.ourActions === undefined
+      && window.PlanOptions && typeof window.PlanOptions.ticksFromProposal === 'function') {
+      const ticks = window.PlanOptions.ticksFromProposal(currentReport.sections.proposedWorks);
+      if (ticks.length) {
+        pendingSectionValues.ourActions = ticks;
+        productDerivedFieldIds.add('ourActions');
+        derivedWords.ourActions = 'Ticked from Proposed Management. Check it and change it if needed.';
+      }
+    }
     const aiFieldsForSection = (currentReport.aiDraft && currentReport.aiDraft.draftFields && currentReport.aiDraft.draftFields[sectionId]) || {};
     applyDraftFieldsToPending(section, aiFieldsForSection, finishScreenIds(section));
 
@@ -5199,6 +5267,10 @@
           register: currentReport && currentReport.sections ? currentReport.sections.stationRegister : null,
         })
         : systemRecordsMissing()),
+      // v214 (plan-options.js): the action plan's options and prices.
+      priceOptions: (field) => (window.PlanOptions
+        ? window.PlanOptions.renderOptions(field, pendingSectionValues, {})
+        : systemRecordsMissing()),
     },
 
     // Everything the AI draft puts on a row. A report gets this; a safety
@@ -5221,6 +5293,8 @@
       if (field.type === 'signature') stampOnSigning(field, value);
       // v207 (group C): a new interval moves a worked-out next visit date.
       followIntervalChange(field, value);
+      // v214: a "What we will do" tick offers "+ Add a price" under it.
+      if (field.id === 'ourActions' && window.PlanOptions) window.PlanOptions.refreshOffers(sectionFieldsEl);
       if (how === 'tap') finishTapped(field);
     },
 
@@ -5270,8 +5344,11 @@
       terms.className = 'terms-text agreement-terms hidden';
       show.addEventListener('click', () => {
         if (!terms.innerHTML) {
-          terms.innerHTML = (currentJob && currentJob.jobType === 'pest_treatment')
-            ? window.ReportPrint.FIXED_TERMS_HTML_PEST : window.ReportPrint.termsHtmlFor(currentReport);
+          // v214: the business's own terms when it has them (report-terms.js).
+          terms.innerHTML = window.ReportPrint.termsFor
+            ? window.ReportPrint.termsFor(currentReport, currentJob)
+            : ((currentJob && currentJob.jobType === 'pest_treatment')
+              ? window.ReportPrint.FIXED_TERMS_HTML_PEST : window.ReportPrint.termsHtmlFor(currentReport));
         }
         const opening = terms.classList.contains('hidden');
         terms.classList.toggle('hidden', !opening);
@@ -5325,7 +5402,7 @@
     // filled from the weather service at Start. Said on the row, so it is
     // checked rather than taken as the technician's own answer.
     const fromWhere = productDerivedFieldIds.has(field.id)
-      ? 'Ticked from today\'s products. Check it and change it if needed.'
+      ? (derivedWords[field.id] || 'Ticked from today\'s products. Check it and change it if needed.')
       : (weatherLookupNote(field) || nextDueNote(field) || serviceFillNote(field));
     if (fromWhere) {
       const note = document.createElement('span');
@@ -6337,7 +6414,11 @@
   function renderFixedTerms() {
     const wrap = document.createElement('div');
     wrap.className = 'terms-text';
-    wrap.innerHTML = (currentJob && currentJob.jobType === 'pest_treatment') ? window.ReportPrint.FIXED_TERMS_HTML_PEST : window.ReportPrint.termsHtmlFor(currentReport);
+    // v214: the business's own terms when it has them, or the terms frozen
+    // when the report was signed (report-terms.js).
+    wrap.innerHTML = window.ReportPrint.termsFor
+      ? window.ReportPrint.termsFor(currentReport, currentJob)
+      : ((currentJob && currentJob.jobType === 'pest_treatment') ? window.ReportPrint.FIXED_TERMS_HTML_PEST : window.ReportPrint.termsHtmlFor(currentReport));
     sectionFieldsEl.appendChild(wrap);
   }
 
@@ -6385,6 +6466,13 @@
     const section = findSection(currentSectionId);
     // v212: the refill record's totals, worked out from its fill point rows.
     if (currentSectionId === 'reticRefill' && window.SystemRecords) window.SystemRecords.applyWorkedOut(pendingSectionValues);
+    // v214: the plan's options as they were before this save, and its quoted
+    // amount worked out from them when the warranty page itself is saved.
+    const planOptionsBefore = currentReport.sections.actions ? currentReport.sections.actions.priceOptions : undefined;
+    if (currentSectionId === 'warranty' && window.PlanOptions && window.PlanOptions.isPlan(currentReport)) {
+      const worked = window.PlanOptions.quoteFor(window.PlanOptions.optionsOfReport(currentReport));
+      if (worked) pendingSectionValues.quotedAmount = worked;
+    }
     // v207: a name or date filled in for a signature nobody gave is not saved.
     const signedOnly = withoutUnsignedPrefill(pendingSectionValues);
     if (signedOnly !== pendingSectionValues) {
@@ -6453,6 +6541,20 @@
     // date with it (one somebody typed is left alone).
     followReportDateChange(currentReport.sections[currentSectionId], pendingSectionValues);
     currentReport.sections[currentSectionId] = pendingSectionValues;
+    // v214: options changed, so the quoted amount the client page shows
+    // follows (plan-options.js), audited with this save's reason.
+    if (currentSectionId !== 'warranty' && window.PlanOptions && window.PlanOptions.isPlan(currentReport)) {
+      const q = window.PlanOptions.applyQuote(currentReport, planOptionsBefore);
+      if (q.changed) {
+        const warrantySection = findSection('warranty');
+        appendAudit(currentReport, {
+          event: 'field-changed', sectionId: 'warranty',
+          sectionTitle: warrantySection ? warrantySection.title : 'Warranty',
+          fieldId: 'quotedAmount', label: warrantySection ? fieldLabel(warrantySection, 'quotedAmount') : 'Quoted amount (inc GST)',
+          from: summariseValue(q.from), to: summariseValue(q.to), reason,
+        });
+      }
+    }
     // Saving the section the carried answers are in counts as having looked.
     // v207 review (group C): every one of them, when they went into several.
     if (currentReport.sections.carried) noteCarriedSectionSaved(currentSectionId);
