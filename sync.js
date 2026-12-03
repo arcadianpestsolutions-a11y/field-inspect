@@ -1330,12 +1330,60 @@
     return Array.isArray(data) && data.length === 0;
   }
 
-  function reportPolicyRefusal(table, id) {
+  // v213 review: said once per record and version, not on every sync. The
+  // sync line keeps saying it until it is sorted out.
+  const refusalsSaid = new Set();
+  function reportPolicyRefusal(table, id, stamp) {
     const message = 'Not saved to the cloud — this job belongs to another technician. '
       + 'It is still on this device. Ask whoever it is assigned to, or have it reassigned to you.';
     console.warn(`[sync] ${table} ${id} refused by a row-level policy — not backed up.`);
     setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
+    const key = `${table}|${id}|${stamp || ''}`;
+    if (refusalsSaid.has(key)) return;
+    refusalsSaid.add(key);
     if (window.appToast) window.appToast(message);
+  }
+
+  // v213 review (team diary): an upsert the server's rules refuse is not
+  // zero rows, it is an ERROR: the row is there, and it is no longer this
+  // login's to change ("new row violates row-level security policy (USING
+  // expression)", 42501). Two technicians tapping "Take it" on the same job,
+  // or the office giving a job to someone else while a phone is offline,
+  // both end here. It used to be a console line and a retry every sync for
+  // ever, while the phone went on saying the job was theirs. A grant that
+  // is missing ("permission denied for table") is a setup fault, not this.
+  function isPolicyRefusal(error) {
+    if (!error) return false;
+    const msg = String(error.message || '');
+    return /row-level security/i.test(msg) || (error.code === '42501' && !/permission denied/i.test(msg));
+  }
+
+  // The server said no to this phone's copy of a job. Who has it there now
+  // is read and taken, so this phone stops saying the job is this person's,
+  // and it is said in plain words. Whatever else this phone changed on it
+  // stays here (the usual "Not saved to the cloud").
+  async function jobRefusedByServer(job) {
+    let row = null;
+    try {
+      const { data } = await supabaseClient.from('jobs').select('id, assigned_to').eq('id', job.id).maybeSingle();
+      row = data || null;
+    } catch (e) { row = null; }
+    const lowerOf = (s) => String(s == null ? '' : s).trim().toLowerCase();
+    const theirs = row ? lowerOf(row.assigned_to) : '';
+    const local = await DB.getJob(job.id).catch(() => null);
+    if (row && theirs && local && lowerOf(local.assignedTo) !== theirs) {
+      await DB.putJobRaw({ ...local, assignedTo: theirs });
+      const name = window.Team && window.Team.shortName ? window.Team.shortName(theirs)
+        : (window.Org && window.Org.nameFor ? window.Org.nameFor(theirs) : theirs);
+      const what = local.name || local.address || 'A job';
+      const message = `${what} is ${name}'s job now: it was changed on another phone first. Your change to it was not saved to the cloud.`;
+      console.warn(`[sync] job ${job.id} refused: it is ${theirs}'s on the server now.`);
+      setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
+      if (window.appToast) window.appToast(message);
+      try { document.dispatchEvent(new CustomEvent('scope-job-refused', { detail: { jobId: job.id, assignedTo: theirs } })); } catch (e) { /* nothing listening */ }
+      return;
+    }
+    reportPolicyRefusal('job', job.id, job.updatedAt);
   }
 
   // A subcontractor's job goes through sub_save_job (migration 048). It stores
@@ -1408,6 +1456,7 @@
         console.warn('[sync] jobs.assigned_to / reinspection_interval_months / reminder_sent_for_due_at not in the database yet — run migrations 011-013. Job sync continues without them.');
         ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
       }
+      if (error && isPolicyRefusal(error)) { await jobRefusedByServer(job); return; }
       if (error) throw error;
       if (refusedByPolicy(data)) { reportPolicyRefusal('job', job.id); return; }
       // v212 review: the server holds this job's list now, so a '{}' from it
@@ -1476,6 +1525,9 @@
         console.warn('[sync] reports.audit_log / schema_version not in the database yet — run supabase-migration-008-audit-trail.sql. Report sync continues without them.');
         ({ data, error } = await supabaseClient.from('reports').upsert(localReportToRemote(report, sections)).select('job_id'));
       }
+      // v213 review: refused by the server's rules is said, not retried in
+      // silence for ever (see jobRefusedByServer).
+      if (error && isPolicyRefusal(error)) { reportPolicyRefusal('report', report.jobId, report.updatedAt); return; }
       if (error) throw error;
       if (refusedByPolicy(data)) reportPolicyRefusal('report', report.jobId);
       // Record the storage paths locally so the next save doesn't re-upload
@@ -1529,6 +1581,7 @@
         updated_at: capture.updatedAt || capture.createdAt,
         created_by: currentUserId(),
       });
+      if (error && isPolicyRefusal(error)) { reportPolicyRefusal('photo', capture.jobId, capture.updatedAt || capture.createdAt); return; }
       if (error) throw error;
       // Remember the paths so the next edit doesn't re-upload the same bytes.
       if (photoPath !== (capture.photoPath || null) || audioPath !== (capture.audioPath || null)) {

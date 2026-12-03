@@ -76,6 +76,54 @@
   let view = null;
   let lastModel = null;
 
+  // ---------- v213 (D8): the office's view of a team's day ----------
+  // With two or more technicians (team.js), today's jobs list everyone's
+  // with their names, and a row of chips narrows it to one person or to the
+  // jobs nobody has yet. The choice is kept on this computer, and the count
+  // at the top says whose jobs it is counting. With one technician Home is
+  // exactly v208's.
+  const WHO_KEY = 'scope.home.who.v1' + (window.IS_TEST ? ':test' : (window.IS_DEMO ? ':demo' : ''));
+  const NOBODY = 'none'; // the stored word for "Unassigned"
+  function readWho() { try { return localStorage.getItem(WHO_KEY) || 'all'; } catch (e) { return 'all'; } }
+  function writeWho(v) { try { localStorage.setItem(WHO_KEY, v); } catch (e) { /* this visit only */ } }
+  const lowerEmail = (s) => String(s == null ? '' : s).trim().toLowerCase();
+  // { on, pick, people, todayFor }: pick is 'all', an email, or NOBODY.
+  function teamDay(data, w, now) {
+    const T = window.Team;
+    const jobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
+    if (!T || w.sub || !T.isTeamMode(jobs)) return { on: false, pick: 'all', people: [], todayFor: undefined };
+    const people = T.technicians(jobs);
+    const start = new Date(now); start.setHours(0, 0, 0, 0);
+    const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1).getTime();
+    const todays = jobs.filter((j) => j && typeof j.scheduledAt === 'number' && j.scheduledAt >= start.getTime() && j.scheduledAt < end);
+    // Someone with a job today who is not on the team list (a subcontractor,
+    // or someone the team list has not caught up with) still gets a chip.
+    for (const j of todays) {
+      const p = lowerEmail(j.assignedTo);
+      if (p && !people.some((x) => x.email === p)) people.push(T.find(p, jobs));
+    }
+    // You first, as on New Job; everyone else keeps the team's order.
+    const mine = T.me();
+    if (mine) people.sort((a, b) => Number(b.email === mine) - Number(a.email === mine));
+    const nobody = todays.some((j) => !lowerEmail(j.assignedTo));
+    let pick = readWho();
+    const valid = pick === 'all' || (pick === NOBODY && nobody) || people.some((p) => p.email === pick);
+    if (!valid) pick = 'all';
+    const count = (p) => todays.filter((j) => (p === NOBODY ? !lowerEmail(j.assignedTo) : lowerEmail(j.assignedTo) === p)).length;
+    return {
+      on: true, pick, people, nobody, count, total: todays.length,
+      todayFor: pick === 'all' ? undefined : (pick === NOBODY ? '' : pick),
+    };
+  }
+  // "for Alex", "for you", "not assigned yet", "across the team".
+  function whoseWords(team) {
+    const T = window.Team;
+    if (!team || !team.on) return '';
+    if (team.pick === 'all') return 'across the team';
+    if (team.pick === NOBODY) return 'not assigned yet';
+    return team.pick === T.me() ? 'for you' : `for ${T.shortName(team.pick)}`;
+  }
+
   // ---------- The screen, built once ----------
   function build() {
     if (view && view.isConnected) return view;
@@ -297,12 +345,15 @@
     return name ? `${part}, ${name}` : part;
   }
 
-  function summary(model, w, loading) {
+  function summary(model, w, loading, team) {
     if (loading) return 'Getting your jobs. The first time on a computer takes a moment.';
     const c = model.counts;
     const parts = [];
-    if (c.jobsToday) parts.push(`${c.jobsToday} ${plural(c.jobsToday, 'job')} today${c.doneToday ? ` (${c.doneToday} done)` : ''}`);
-    else parts.push('No jobs booked today');
+    // v213: with a team, whose jobs these are.
+    const whose = whoseWords(team);
+    if (c.jobsToday) parts.push(`${c.jobsToday} ${plural(c.jobsToday, 'job')} today${whose ? ` ${whose}` : ''}${c.doneToday ? ` (${c.doneToday} done)` : ''}`);
+    else if (team && team.on && team.pick === NOBODY) parts.push('Every job today has someone on it');
+    else parts.push(`No jobs booked today${whose && team.pick !== 'all' ? ` ${whose}` : ''}`);
     if (!w.sub && w.parts.followups && c.followupsDue) parts.push(`${c.followupsDue} ${plural(c.followupsDue, 'follow-up')} due`);
     if (!w.sub && w.parts.enquiries && c.leadsToChase) parts.push(`${c.leadsToChase} ${plural(c.leadsToChase, 'enquiry', 'enquiries')} to chase`);
     return parts.join(', ');
@@ -379,9 +430,53 @@
   const TODAY_SHOWN = 6;
   // The same words the Today screen uses for a job that has been started.
   const STATUS_FLAG = { in_progress: 'In progress', review: 'Report review', completed: 'Done' };
-  function todayBlock(model, w, loading) {
+  // v213: a person's initials on their colour, beside their name.
+  function personDot(person) {
+    const T = window.Team;
+    const dot = el('span', { class: `team-dot team-dot-small${person ? '' : ' team-dot-none'}`, 'aria-hidden': 'true', text: person && T ? T.initialsFor(person) : '' });
+    if (person && T) dot.style.setProperty('--person', T.colourFor(person));
+    return dot;
+  }
+  // v213: Everyone, each person, Unassigned (when a job today has nobody).
+  function whoChips(team) {
+    const T = window.Team;
+    const row = el('div', { class: 'team-chips home-who', id: 'home-today-who', role: 'group', 'aria-label': 'Whose jobs to show' });
+    const chips = [{ key: 'all', words: 'Everyone', name: 'Everyone', n: team.total }]
+      .concat(team.people.map((p) => ({ key: p.email, words: p.email === T.me() ? 'You' : p.short, name: p.name, n: team.count(p.email), person: p.email })))
+      .concat(team.nobody ? [{ key: NOBODY, words: 'Unassigned', name: 'Unassigned', n: team.count(NOBODY), person: '' }] : []);
+    for (const c of chips) {
+      const on = c.key === team.pick;
+      const b = el('button', { type: 'button', class: `team-chip${on ? ' active' : ''}`, 'data-person': c.key, 'data-key': `who:${c.key}`, 'aria-pressed': String(on), 'aria-label': `${c.name}, ${c.n} ${plural(c.n, 'job')} today` }, [
+        c.key === 'all' ? null : personDot(c.person),
+        el('span', { class: 'team-chip-name', text: c.words }),
+        c.n ? el('span', { class: 'team-chip-count', text: String(c.n) }) : null,
+      ]);
+      b.addEventListener('click', () => {
+        // v213 review (M5): the list keeps its height while chips are
+        // flipped, so what is below it does not jump up under the finger,
+        // and the second tap of a double tap is dropped (dialog.js).
+        const was = document.getElementById('home-today');
+        const h = was ? Math.round(was.getBoundingClientRect().height) : 0;
+        if (h > holdTodayHeight) holdTodayHeight = h;
+        writeWho(c.key);
+        redraw();
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+      });
+      row.appendChild(b);
+    }
+    return row;
+  }
+  // The height the list is held at while chips are flipped (M5); let go
+  // when Home is drawn from new data.
+  let holdTodayHeight = 0;
+
+  function todayBlock(model, w, loading, team) {
     const box = el('div', { class: 'card home-list', id: 'home-today' });
-    const showWho = w.admin && !w.sub;
+    if (holdTodayHeight && team && team.on) box.style.minHeight = `${holdTodayHeight}px`;
+    // v213: with a team everyone's names show (the office view), whoever
+    // is looking; with one technician, as v208.
+    const teamOn = !!(team && team.on);
+    const showWho = teamOn || (w.admin && !w.sub);
     const rows = model.today.slice(0, TODAY_SHOWN);
     // With a status label on any row, every row keeps a place for one, so the
     // job type and who is doing it line up down the list.
@@ -392,7 +487,11 @@
       const flag = STATUS_FLAG[job.status] || '';
       const side = el('span', { class: 'home-job-side' }, [
         el('span', { class: 'home-job-type', text: window.Home.jobTypeLabel(job) }),
-        showWho ? el('span', { class: 'home-job-who', text: job.assignedTo ? (window.Org ? window.Org.nameFor(job.assignedTo) : job.assignedTo) : 'Unassigned' }) : null,
+        showWho && !teamOn ? el('span', { class: 'home-job-who', text: job.assignedTo ? (window.Org ? window.Org.nameFor(job.assignedTo) : job.assignedTo) : 'Unassigned' }) : null,
+        teamOn ? el('span', { class: 'home-job-who home-job-who-team', 'data-person': lowerEmail(job.assignedTo) }, [
+          personDot(lowerEmail(job.assignedTo)),
+          el('span', { class: 'home-job-who-name', text: job.assignedTo ? window.Team.label(job.assignedTo) : 'Unassigned' }),
+        ]) : null,
       ]);
       const b = el('button', { type: 'button', class: `home-job${done ? ' home-job-done' : ''}`, 'data-job': job.id, 'data-key': `job:${job.id}` }, [
         el('span', { class: 'home-job-time', text: timeLabel(job.scheduledAt) }),
@@ -411,7 +510,10 @@
     if (!model.today.length) {
       if (loading) box.appendChild(placeholders(2));
       else {
-        const p = el('div', { class: 'home-empty' }, [el('span', { text: 'Nothing booked today.' })]);
+        const filtered = teamOn && team.pick !== 'all';
+        const words = !filtered ? 'Nothing booked today.'
+          : (team.pick === NOBODY ? 'Every job today has someone on it.' : `Nothing booked today ${whoseWords(team)}.`);
+        const p = el('div', { class: 'home-empty' }, [el('span', { text: words })]);
         if (!w.sub) {
           const diary = el('button', { type: 'button', class: 'link-btn home-empty-link', id: 'home-today-diary', text: 'Open the diary' });
           diary.addEventListener('click', () => press('open-scheduler-btn'));
@@ -426,7 +528,8 @@
     }
     const all = el('button', { type: 'button', class: 'link-btn home-head-link', id: 'home-open-today', text: 'Open Today' });
     all.addEventListener('click', () => goToday());
-    return section('home-today-section', "Today's jobs", box, model.today.length ? all : null);
+    const body = teamOn ? el('div', { class: 'home-today-team' }, [whoChips(team), box]) : box;
+    return section('home-today-section', "Today's jobs", body, model.today.length ? all : null);
   }
 
   function goToday() {
@@ -545,9 +648,11 @@
     build();
     const host = document.getElementById('home-content');
     if (!host || !window.Home) return 0;
+    if (!lastArgs || lastArgs[0] !== data) holdTodayHeight = 0;
     lastArgs = [data, now];
     const t = typeof now === 'number' ? now : Date.now();
     const w = who();
+    const team = teamDay(data, w, t);
     let remindersOn = !w.sub;
     try { if (remindersOn && window.ReminderNudge && window.ReminderNudge.dismissedFor && window.ReminderNudge.dismissedFor(new Date(t))) remindersOn = false; } catch (e) { /* shown */ }
     const model = window.Home.build(data, t, {
@@ -560,6 +665,8 @@
       reminders: remindersOn,
       // Square (v209 review): the owner only, and only while it is on.
       square: squareOn(w),
+      // v213: whose jobs today lists and counts, with a team.
+      todayFor: team.todayFor,
     });
     lastModel = model;
     const loading = firstSync() && !(data && data.jobs && data.jobs.length);
@@ -572,13 +679,13 @@
         el('p', { class: 'home-date' }, [
           el('span', { id: 'home-date', text: new Date(t).toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) }),
           el('span', { class: 'home-dot', 'aria-hidden': 'true', text: ' · ' }),
-          el('span', { id: 'home-summary', class: 'home-summary', text: summary(model, w, loading) }),
+          el('span', { id: 'home-summary', class: 'home-summary', text: summary(model, w, loading, team) }),
         ]),
       ]),
       syncBlock(),
     ]);
     const cols = el('div', { class: 'home-cols' }, [
-      el('div', { class: 'home-main' }, [tilesBlock(w), attentionBlock(model, w, loading), todayBlock(model, w, loading)]),
+      el('div', { class: 'home-main' }, [tilesBlock(w), attentionBlock(model, w, loading), todayBlock(model, w, loading, team)]),
       el('div', { class: 'home-side' }, [activityBlock(model, loading)]),
     ]);
     const frag = document.createDocumentFragment();

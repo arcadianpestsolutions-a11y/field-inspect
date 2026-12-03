@@ -193,6 +193,18 @@
 
   // The sample subcontractor (subcontractor.js demoState, org.js demo list).
   const DEMO_SUB_EMAIL = 'jordan@leepest.example';
+  // v213: the made-up team of two (org.js): Sam Rivera, the owner, and Alex
+  // Chen, a technician. Who does which sample job; a job not listed here is
+  // nobody's yet. Alex is on leave three and four days out
+  // (unavailability.js), so that day's run and the day after are Sam's.
+  const DEMO_TEAM = { sam: 'sam@samplepest.example', alex: 'alex@samplepest.example' };
+  const DEMO_WHO = {
+    routeRydal: 'sam', routeElderslie: 'sam', routeMinto: 'sam', routeNarellan: 'sam',
+    hartley: 'alex', okafor: 'sam', minto: 'alex', earlylearning: 'alex', raby: 'sam', whitmore: 'sam',
+    delaney: 'sam', harrington: 'sam', moffatInstall: 'sam', moffat: 'sam', bellamy: 'sam', bellamyVisit: 'alex',
+    todayFischer: 'alex', todayDental: 'alex', todayPrescott: 'sam',
+    stgeorges: 'alex', pemberton: 'sam',
+  };
 
   // ---------- seed jobs ----------
   // Fictional clients at real-looking Macarthur-region addresses. Coordinates
@@ -323,6 +335,41 @@
       lat: -34.0526, lng: 150.7618, jobType: 'termite', service: 'monitoring-inspection',
       clientPhone: '0427 318 554', clientEmail: 'g.bellamy@example.com',
       dayOffset: 5, hour: 10, mins: 60,
+    },
+    // v213: today for a team of two. Alex's two jobs, one more of Sam's, and
+    // one nobody has yet, so Today's "Mine / Everyone" and "Not assigned
+    // yet", the diary's columns and Home's names all have a day to show.
+    // Phone numbers from the range set aside for fiction (0491 570 xxx).
+    {
+      key: 'todayFischer', name: 'Lena Fischer', address: '15 Carlisle Street, Ingleburn NSW 2565',
+      lat: -33.9978, lng: 150.8655, jobType: 'pest_treatment', service: 'general-pest-spray',
+      clientPhone: '0491 570 156', clientEmail: 'l.fischer@example.com',
+      dayOffset: 0, hour: 9, mins: 60,
+    },
+    {
+      key: 'todayDental', name: 'Narellan Town Dental', address: '4 Elyard Street, Narellan NSW 2567',
+      lat: -34.0446, lng: 150.7356, jobType: 'pest_treatment', service: 'german-cockroach',
+      clientPhone: '0491 570 157', clientEmail: 'reception@narellandental.example.com',
+      dayOffset: 0, hour: 11, mins: 60,
+    },
+    {
+      key: 'todayPrescott', name: 'Owen Prescott', address: '27 Hindmarsh Avenue, Camden South NSW 2570',
+      lat: -34.0812, lng: 150.6930, jobType: 'termite', service: 'termite-inspection',
+      clientPhone: '0491 570 158', clientEmail: 'o.prescott@example.com',
+      dayOffset: 0, hour: 11, mins: 90,
+    },
+    {
+      key: 'todayKowalski', name: 'Brenda Kowalski', address: '5 Cobbitty Road, Cobbitty NSW 2570',
+      lat: -34.0165, lng: 150.6780, jobType: 'pest_treatment', service: 'flea-treatment',
+      clientPhone: '0491 570 159', clientEmail: 'b.kowalski@example.com',
+      dayOffset: 0, hour: 14, mins: 60,
+    },
+    // Not booked and nobody's yet: one for the diary's "book an existing job".
+    {
+      key: 'waitingWebb', name: 'Marcus Webb', address: '9 Jacaranda Drive, Gregory Hills NSW 2557',
+      lat: -34.0290, lng: 150.7710, jobType: 'termite', service: 'termite-inspection',
+      clientPhone: '0491 570 110', clientEmail: 'm.webb@example.com',
+      unbooked: true, mins: 90,
     },
     // The week ahead, so the scheduler and calendar aren't empty.
     {
@@ -1013,6 +1060,7 @@
       // demo shows both sides: the business sees them labelled as theirs,
       // and the subcontractor view (&as=sub) shows only these.
       if (spec.sub) changes.assignedTo = DEMO_SUB_EMAIL;
+      else if (DEMO_WHO[spec.key]) changes.assignedTo = DEMO_TEAM[DEMO_WHO[spec.key]];
       if (spec.status && spec.status !== 'new') changes.status = spec.status;
       if (typeof spec.dueOffset === 'number') changes.nextDueAt = atLocal(spec.dueOffset, 9);
       if (spec.status && (!spec.unbooked || typeof spec.dayOffset === 'number')) {

@@ -73,8 +73,14 @@
   }
 
   // jobs: every job. now: epoch ms. opts.config: travel configuration, if any.
+  // opts.personOf (v213, a team's day): job -> who is doing it ('' for
+  // nobody). The drive and the clash before a job are then from that same
+  // person's job before it: two people at 9am is a normal morning, not a
+  // clash, and nobody drives from someone else's job. A job nobody has yet
+  // has no drive or clash before it.
   function build(jobs, now, opts) {
     const config = opts && opts.config;
+    const personOf = opts && typeof opts.personOf === 'function' ? opts.personOf : null;
     const all = Array.isArray(jobs) ? jobs.filter(Boolean) : [];
     const dayStart = startOfDay(now);
     const tomorrowStart = addDays(dayStart, 1);
@@ -102,8 +108,14 @@
       let gapMins = null;
       let tight = false;
       let overlaps = false;
-      if (i > 0) {
-        const prev = todayJobs[i - 1];
+      let prev = null;
+      if (personOf) {
+        const who = personOf(job);
+        for (let k = i - 1; who && k >= 0 && !prev; k--) if (personOf(todayJobs[k]) === who) prev = todayJobs[k];
+      } else if (i > 0) {
+        prev = todayJobs[i - 1];
+      }
+      if (prev) {
         const prevEnd = prev.scheduledAt + durationOf(prev) * 60000;
         gapMins = Math.round((startAt - prevEnd) / 60000);
         travelMins = travelBetween(prev, job, config);

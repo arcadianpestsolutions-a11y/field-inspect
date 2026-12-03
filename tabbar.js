@@ -152,6 +152,11 @@
       const left = window.TodayUI && typeof window.TodayUI.remaining === 'number' ? window.TodayUI.remaining : 0;
       badge.textContent = left > 9 ? '9+' : String(left);
       badge.classList.toggle('hidden', left <= 0);
+      // v213: whose jobs the number counts, with a team (today-ui.js).
+      const whose = window.TodayUI ? window.TodayUI.remainingWho : '';
+      const words = `${left} ${whose === 'mine' ? `of your jobs ${left === 1 ? 'is' : 'are'}` : `job${left === 1 ? ' is' : 's are'}`} left today${whose === 'all' ? ', for everyone' : ''}`;
+      badge.title = words;
+      badge.setAttribute('aria-label', words);
     }
   }
 

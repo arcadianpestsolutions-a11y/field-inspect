@@ -4,11 +4,14 @@
 //
 // PURPOSE   Screen 1 for a technician in the field. The "All jobs" list answers
 //           "what jobs exist?"; this answers "where do I need to be, and when?"
-// EXPOSES   window.TodayUI = { render, setTab, getTab, tab names }
+// EXPOSES   window.TodayUI = { render, setTab, getTab, tab names, remaining,
+//           remainingWho, getWho, setWho, shownModel, WHO, WHO_KEY }
 // DEPENDS   Today (today.js), DB, JobDetails (Call / Directions links, optional),
 //           window.showJobViewById, window.Availability (travel, optional).
-// TOUCHES   Reads jobs through DB.getJobs. Writes nothing except one
-//           localStorage key remembering which tab was last open.
+// TOUCHES   Reads jobs through DB.getJobs. Writes nothing except two
+//           localStorage keys: which tab was last open, and (v213, with a
+//           team) Mine or Everyone. "Take it" on a job nobody has gives it
+//           to you through Team.assignJob, the one path for that.
 // TESTS     tests/run-tests.js - "Today" group.
 //
 // The panel and the Today / All jobs switch are built here rather than in
@@ -38,6 +41,47 @@
     try { localStorage.setItem(TAB_KEY, next); } catch (e) { /* not essential */ }
     apply();
     if (next === TABS.TODAY) render();
+  }
+
+  // ---------- v213 (D8): my day, or everyone's ----------
+  // With a team (two or more technicians, team.js) each person's Today is
+  // their own jobs, with a small "Mine / Everyone" switch kept on this
+  // device. Today's jobs that nobody has yet are listed under "Not assigned
+  // yet", to open and, where the server lets this person, to take. With one
+  // technician, or nobody signed in, Today is exactly v212's.
+  const WHO_KEY = 'scope.today.who.v1' + (window.IS_TEST ? ':test' : (window.IS_DEMO ? ':demo' : ''));
+  const WHO = { MINE: 'mine', ALL: 'all' };
+  const WAITING_SHOWN = 5;
+  function getWho() {
+    try { if (localStorage.getItem(WHO_KEY) === WHO.ALL) return WHO.ALL; } catch (e) { /* storage blocked: mine */ }
+    return WHO.MINE;
+  }
+  function setWho(who) {
+    try { localStorage.setItem(WHO_KEY, who === WHO.ALL ? WHO.ALL : WHO.MINE); } catch (e) { /* this visit only */ }
+    render();
+  }
+  const isSubUser = () => !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
+  // { on, me, who }. on: a team, and someone signed in for "mine" to mean.
+  function teamView(jobs) {
+    const T = window.Team;
+    const me = T ? T.me() : '';
+    const on = !!T && !!me && !isSubUser() && T.isTeamMode(jobs);
+    return { on, me, who: on ? getWho() : WHO.ALL };
+  }
+  // What Today shows, worked out once for the screen and the badge alike:
+  // { view, model, waiting } (waiting: today's jobs nobody has, for Mine).
+  function shownModel(jobs, now) {
+    const list = Array.isArray(jobs) ? jobs.filter(Boolean) : [];
+    const view = teamView(list);
+    const D = window.Today;
+    if (!view.on) return { view, model: D.build(list, now), waiting: [] };
+    const T = window.Team;
+    if (view.who === WHO.ALL) return { view, model: D.build(list, now, { personOf: T.personOf }), waiting: [] };
+    const start = D.startOfDay(now);
+    const end = D.addDays(start, 1);
+    const waiting = list.filter((j) => !T.personOf(j) && typeof j.scheduledAt === 'number' && j.scheduledAt >= start && j.scheduledAt < end && j.status !== 'completed')
+      .sort((a, b) => (a.scheduledAt - b.scheduledAt) || String(a.name || '').localeCompare(String(b.name || '')));
+    return { view, model: D.build(list.filter((j) => T.personOf(j) === view.me), now), waiting };
   }
 
   function el(tag, props, children) {
@@ -115,10 +159,21 @@
     return a;
   }
 
-  function jobCard(item, isNext) {
+  // v213: who is doing it, on Everyone's day: their initials on their
+  // colour and their name ("Not assigned yet" for nobody).
+  function whoTag(job) {
+    const T = window.Team;
+    const person = T.personOf(job);
+    const dot = el('span', { class: `team-dot team-dot-small${person ? '' : ' team-dot-none'}`, 'aria-hidden': 'true', text: person ? T.initialsFor(person) : '' });
+    if (person) dot.style.setProperty('--person', T.colourFor(person));
+    const mine = person && person === T.me();
+    return el('span', { class: 'today-who', 'data-person': person }, [dot, document.createTextNode(person ? (mine ? 'You' : T.label(person)) : 'Not assigned yet')]);
+  }
+
+  function jobCard(item, isNext, view) {
     const { job } = item;
     const T = window.Today;
-    const card = el('div', { class: `today-item${isNext ? ' today-next' : ''}${item.done ? ' today-done' : ''}` });
+    const card = el('div', { class: `today-item${isNext ? ' today-next' : ''}${item.done ? ' today-done' : ''}`, 'data-job': job.id || '' });
     card.setAttribute('role', 'button');
     card.setAttribute('tabindex', '0');
     card.addEventListener('click', () => openJob(job));
@@ -145,6 +200,7 @@
       body.appendChild(el('span', { class: 'today-service' }, [dot, document.createTextNode(what)]));
     }
     if (job.address) body.appendChild(el('span', { class: 'today-address', text: job.address }));
+    if (view && view.on && view.who === WHO.ALL) body.appendChild(whoTag(job));
 
     // What the day looks like around this job, in plain words.
     const notes = [];
@@ -186,10 +242,19 @@
     return new Date(ts).toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' });
   }
 
-  function summaryText(model) {
+  function summaryText(model, view) {
+    const s = model.summary;
+    // v213: whose day it is, with a team.
+    const mine = view && view.on && view.who === WHO.MINE;
+    const all = view && view.on && view.who === WHO.ALL;
+    if (!s.count) return mine ? 'Nothing booked for you today' : 'Nothing booked today';
+    const lead = mine ? 'Your day: ' : (all ? 'Everyone: ' : '');
+    return lead + summaryParts(model);
+  }
+
+  function summaryParts(model) {
     const T = window.Today;
     const s = model.summary;
-    if (!s.count) return 'Nothing booked today';
     const parts = [`${s.count} job${s.count === 1 ? '' : 's'}`];
     if (s.doneCount) parts.push(`${s.doneCount} done`);
     // A day that runs past midnight says so: "8am to 12:59am Fri", not a
@@ -225,23 +290,92 @@
     if (chip) chip.click();
   }
 
-  function buildPanel(model, now) {
+  // v213: "Mine / Everyone", beside the date.
+  function whoSwitch(view) {
+    const box = el('div', { class: 'today-who-switch', id: 'today-who', role: 'group', 'aria-label': 'Whose jobs to show' });
+    [[WHO.MINE, 'Mine'], [WHO.ALL, 'Everyone']].forEach(([who, label]) => {
+      const on = view.who === who;
+      const b = el('button', { type: 'button', class: `today-who-btn${on ? ' active' : ''}`, 'data-who': who, 'aria-pressed': String(on), text: label });
+      b.addEventListener('click', () => { if (getWho() !== who) setWho(who); });
+      box.appendChild(b);
+    });
+    return box;
+  }
+
+  // v213: today's jobs nobody has yet, under Mine. A row opens the job;
+  // "Take it" makes it this person's, through the one path for giving a
+  // job to someone (team.js), and only where the server lets them.
+  async function take(job, button) {
+    const T = window.Team;
+    if (!T || !T.assignJob) return;
+    button.disabled = true;
+    let ok = false;
+    try {
+      ok = await T.assignJob(job.id, T.me(), { quiet: true });
+    } finally {
+      button.disabled = false;
+    }
+    if (!ok) return;
+    if (window.Common && window.Common.toast) window.Common.toast(`${job.name || 'The job'} is yours now.`);
+    // The job moves up into your list, under the finger: the second tap of a
+    // double tap must not open it (dialog.js, v211). Armed now, and again
+    // each time the day is drawn again in the next moment (render, below).
+    guardDrawsUntil = Date.now() + 1500;
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+    if (window.renderJobListPublic) await window.renderJobListPublic();
+    else await render();
+  }
+  let guardDrawsUntil = 0;
+  function waitingRow(job) {
+    const T = window.Team;
+    const where = String(job.address || '').split(',').slice(-1)[0].replace(/\b(NSW|VIC|QLD|SA|WA|TAS|ACT|NT)\b\s*\d{4}\s*$/i, '').trim();
+    const row = el('div', { class: 'today-owed today-waiting', 'data-job': job.id }, [
+      el('span', { class: 'today-waiting-words' }, [
+        el('span', { class: 'today-owed-name', text: job.name || job.address || 'Unnamed job' }),
+        el('span', { class: 'today-owed-when', text: [window.Today.timeLabel(job.scheduledAt), where].filter(Boolean).join(' · ') }),
+      ]),
+    ]);
+    row.setAttribute('role', 'button');
+    row.setAttribute('tabindex', '0');
+    row.addEventListener('click', () => openJob(job));
+    row.addEventListener('keydown', (e) => { if (e.target === row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openJob(job); } });
+    if (T.canReassign(job, T.me())) {
+      const b = el('button', { type: 'button', class: 'today-btn today-take', 'data-take': job.id, text: 'Take it', 'aria-label': `Take ${job.name || 'this job'}: make it your job` });
+      b.addEventListener('click', (e) => { e.stopPropagation(); take(job, b); });
+      row.appendChild(b);
+    }
+    return row;
+  }
+
+  function buildPanel(shown, now) {
+    const { model, view, waiting } = shown;
     const T = window.Today;
     const frag = document.createDocumentFragment();
+    const mine = view.on && view.who === WHO.MINE;
 
+    const dateLine = el('h2', { class: 'today-date', text: dayLabel(now) });
     frag.appendChild(el('div', { class: 'today-header' }, [
-      el('h2', { class: 'today-date', text: dayLabel(now) }),
-      el('p', { class: 'today-summary', id: 'today-summary', text: summaryText(model) }),
+      view.on ? el('div', { class: 'today-header-top' }, [dateLine, whoSwitch(view)]) : dateLine,
+      el('p', { class: 'today-summary', id: 'today-summary', text: summaryText(model, view) }),
     ]));
 
     if (model.items.length) {
-      model.items.forEach((item) => frag.appendChild(jobCard(item, model.next === item)));
+      // v213 review (U10): under Everyone, "Next up" is yours, not whoever's
+      // job comes first: a flag on Sam's 8am read as "you are next at Sam's".
+      let next = model.next;
+      if (view.on && view.who === WHO.ALL && window.Team) {
+        const ownNow = (it) => window.Team.personOf(it.job) === view.me;
+        next = model.items.find((it) => it.active && ownNow(it))
+          || model.items.find((it) => !it.done && it.endAt > now && ownNow(it))
+          || null;
+      }
+      model.items.forEach((item) => frag.appendChild(jobCard(item, next === item, view)));
     } else if (window.SyncState && window.SyncState.isFirstSync() && !model.overdue.length) {
       // The first sync is still fetching: the day is on its way, not empty.
       frag.appendChild(window.SyncState.skeletonCards(2));
     } else {
       const empty = el('div', { class: 'today-empty card' }, [
-        el('p', { text: 'Nothing is booked for today.' }),
+        el('p', { text: mine ? 'Nothing is booked for you today.' : 'Nothing is booked for today.' }),
       ]);
       const row = el('div', { class: 'row gap' });
       const add = el('button', { type: 'button', id: 'today-new-job', class: 'btn btn-primary flex1', text: '+ New job' });
@@ -251,6 +385,14 @@
       row.appendChild(add); row.appendChild(sched);
       empty.appendChild(row);
       frag.appendChild(empty);
+    }
+
+    if (waiting.length) {
+      frag.appendChild(section('Not assigned yet'));
+      const box = el('div', { class: 'today-waiting-list', id: 'today-waiting' });
+      waiting.slice(0, WAITING_SHOWN).forEach((job) => box.appendChild(waitingRow(job)));
+      frag.appendChild(box);
+      if (waiting.length > WAITING_SHOWN) frag.appendChild(el('p', { class: 'today-more', text: `and ${waiting.length - WAITING_SHOWN} more under Everyone` }));
     }
 
     if (model.overdue.length) {
@@ -264,9 +406,9 @@
     const tomorrowLine = el('div', { class: 'today-tomorrow' });
     tomorrowLine.appendChild(el('span', {
       class: 'today-tomorrow-text',
-      text: tm.length
-        ? `Tomorrow: ${tm.length} job${tm.length === 1 ? '' : 's'}, first at ${T.timeLabel(tm[0].scheduledAt)}`
-        : 'Nothing booked for tomorrow',
+      text: mine
+        ? (tm.length ? `Tomorrow: you have ${tm.length} job${tm.length === 1 ? '' : 's'}, first at ${T.timeLabel(tm[0].scheduledAt)}` : 'Nothing booked for you tomorrow')
+        : (tm.length ? `Tomorrow: ${tm.length} job${tm.length === 1 ? '' : 's'}, first at ${T.timeLabel(tm[0].scheduledAt)}` : 'Nothing booked for tomorrow'),
     }));
     const diary = el('button', { type: 'button', id: 'today-tomorrow-diary', class: 'link-btn', text: 'Diary' });
     diary.addEventListener('click', () => { const b = document.getElementById('open-scheduler-btn'); if (b) b.click(); });
@@ -274,14 +416,34 @@
     frag.appendChild(tomorrowLine);
 
     if (model.unbooked) {
+      const n = model.unbooked;
       const u = el('button', {
         type: 'button', id: 'today-unbooked', class: 'link-btn today-unbooked',
-        text: `${model.unbooked} new job${model.unbooked === 1 ? ' has' : 's have'} no time booked yet`,
+        text: mine
+          ? `${n} of your new jobs ${n === 1 ? 'has' : 'have'} no time booked yet`
+          : `${n} new job${n === 1 ? ' has' : 's have'} no time booked yet`,
       });
-      u.addEventListener('click', () => goAll('new'));
+      u.addEventListener('click', () => {
+        // v213 review (M10): All jobs opens under the finger; the second tap
+        // of a double tap must not open the job card drawn there (dialog.js).
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+        goAll('new');
+        // Yours (D9's "Mine" on the job list), as counted here.
+        if (mine) { const chip = document.querySelector('#job-technician-filters .status-filter-chip[data-technician="mine"]'); if (chip) chip.click(); }
+      });
       frag.appendChild(u);
     }
     return frag;
+  }
+
+  // The badge's count, and whose it is (v213), for the tab bar.
+  function setRemaining(shown) {
+    const left = shown.model.items.filter((it) => !it.done).length;
+    const whose = shown.view.on ? shown.view.who : '';
+    const changed = left !== window.TodayUI.remaining || whose !== window.TodayUI.remainingWho;
+    window.TodayUI.remaining = left;
+    window.TodayUI.remainingWho = whose;
+    return changed;
   }
 
   let rendering = false;
@@ -293,11 +455,8 @@
   async function countRemaining(jobsOverride) {
     try {
       const jobs = Array.isArray(jobsOverride) ? jobsOverride : await window.DB.getJobs();
-      const left = window.Today.build(jobs, Date.now()).items.filter((it) => !it.done).length;
-      if (left !== window.TodayUI.remaining) {
-        window.TodayUI.remaining = left;
-        document.dispatchEvent(new Event('scope-today-updated'));
-      }
+      // v213: what Today would show (yours, with a team), not every job.
+      if (setRemaining(shownModel(jobs, Date.now()))) document.dispatchEvent(new Event('scope-today-updated'));
     } catch (e) { /* the badge keeps its last count */ }
   }
 
@@ -312,14 +471,18 @@
     try {
       const jobs = Array.isArray(jobsOverride) ? jobsOverride : await window.DB.getJobs();
       const now = Date.now();
-      const model = window.Today.build(jobs, now);
-      // Jobs left to do today, for the badge on the Today tab.
-      window.TodayUI.remaining = model.items.filter((it) => !it.done).length;
+      const shown = shownModel(jobs, now);
+      // Jobs left to do today, for the badge on the Today tab: the ones
+      // shown (v213: yours, with a team, unless Everyone is picked).
+      setRemaining(shown);
       document.dispatchEvent(new Event('scope-today-updated'));
       const panel = document.getElementById('today-panel');
       if (!panel) return;
       panel.textContent = '';
-      panel.appendChild(buildPanel(model, now));
+      panel.appendChild(buildPanel(shown, now));
+      if (Date.now() < guardDrawsUntil) {
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+      }
     } catch (err) {
       if (window.ErrorLog) window.ErrorLog.note(err, 'today: render');
       const panel = document.getElementById('today-panel');
@@ -349,5 +512,10 @@
     if (!document.hidden && panel && panel.offsetParent !== null) render();
   });
 
-  window.TodayUI = { render, setTab, getTab, install, TABS, remaining: 0 };
+  window.TodayUI = {
+    render, setTab, getTab, install, TABS, remaining: 0,
+    // v213 (D8): whose the count is ('mine', 'all', or '' with no team),
+    // and the Mine / Everyone choice.
+    remainingWho: '', getWho, setWho, shownModel, WHO, WHO_KEY,
+  };
 })();

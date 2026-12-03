@@ -127,11 +127,15 @@
   // opts: { followups, invoices, enquiries, clients, reminders (booleans:
   //         which parts this person sees), hours (working hours for enquiries),
   //         mine (a technician's email, v209: the invoice counts and lines
-  //         are only for their own jobs and those jobs' invoices) }
+  //         are only for their own jobs and those jobs' invoices),
+  //         todayFor (v213, a team: whose jobs "today" lists and counts: an
+  //         email, '' for the ones nobody has yet; left out for everyone's) }
   function build(data, now, opts) {
     const o = opts || {};
     const d = data || {};
     const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+    const todayFor = typeof o.todayFor === 'string' ? o.todayFor.trim().toLowerCase() : null;
+    const todayHas = (j) => todayFor === null || String(j.assignedTo || '').trim().toLowerCase() === todayFor;
     const reports = Array.isArray(d.reports) ? d.reports : [];
     // A technician's own jobs (v209), for everything to do with invoices.
     const ownIds = o.mine ? new Set(jobs.filter((j) => j && j.id && ownsJob(j, o.mine)).map((j) => j.id)) : null;
@@ -227,7 +231,7 @@
       if (!j || !j.id) continue;
       jobsById.set(j.id, j);
       const at = j.scheduledAt;
-      if (typeof at === 'number' && at >= dayStart && at < tomorrow) today.push(j);
+      if (typeof at === 'number' && at >= dayStart && at < tomorrow && todayHas(j)) today.push(j);
       const ended = num(j.inspectionEndedAt);
       if (recent(ended)) events.push({ kind: 'job_done', at: ended, job: j });
       if (o.invoices && (!ownIds || ownIds.has(j.id))) {

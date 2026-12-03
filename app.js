@@ -938,12 +938,33 @@
     const job = await DB.getJob(jobId);
     if (!job) return;
     const allJobs = await DB.getJobs();
-    const technicians = assignablePeople(allJobs);
+    let technicians = assignablePeople(allJobs);
+    // v213: only what the server will keep (team.js). A technician can take
+    // a job that is nobody's, or give their own back; someone else's job,
+    // or giving one to someone else, is the owner's to do. Offered before,
+    // it was saved on the phone and refused by the server without a word.
+    const T = window.Team;
+    const owner = !T || T.amAdmin();
+    if (!owner) {
+      if (!T.canChange(job)) { toast(T.refusal(job, '')); return; }
+      technicians = technicians.filter((e) => T.canReassign(job, e));
+      // Themselves, even before they have a job of their own to be listed by.
+      const mine = T.me();
+      if (mine && T.canReassign(job, mine) && !technicians.some((e) => String(e).toLowerCase() === mine)) technicians.unshift(mine);
+    }
     // v200: a list to tap instead of a number to type, saying who is blocked
     // out at the job's time. The person given the job is told by email (and
     // text) through TechAlert.
-    const email = await pickAssignee(job, technicians);
+    const email = await pickAssignee(job, technicians, { allowOther: owner });
     if (email === null) return;
+    // v213: the one path for giving a job to someone (team.js), shared with
+    // a drag between the diary's columns: the same question about blocked
+    // out time, the same save, the same alert queued.
+    if (T && T.assignJob) {
+      await T.assignJob(jobId, email);
+      if (currentJobId === jobId) await renderAssignedToButton(await DB.getJob(jobId));
+      return;
+    }
     const U = window.Unavailability;
     if (email && U && job.scheduledAt) {
       const hits = U.conflictsFor(email, job.scheduledAt, job.scheduledAt + (job.scheduledDurationMins || 60) * 60000);
@@ -959,7 +980,7 @@
   });
 
   // The picker: resolves the chosen email, '' for nobody, or null for no change.
-  function pickAssignee(job, people) {
+  function pickAssignee(job, people, opts) {
     return new Promise((resolve) => {
       const old = document.getElementById('assign-panel');
       if (old) old.remove();
@@ -978,9 +999,13 @@
       h.textContent = 'Who is doing this job?';
       const hint = document.createElement('p');
       hint.className = 'business-hint';
+      // v213 review (U16, P7): a technician can only take the job or give it
+      // back, and nobody is emailed about their own job, so the email line
+      // is for the owner only.
+      const tells = !(opts && opts.allowOther === false);
       hint.textContent = start
-        ? `${job.name}. Whoever you choose is sent an email (and a text, once texting is set up) about it.`
-        : `${job.name}. It is not booked yet. Whoever you choose is sent an email (and a text, once texting is set up).`;
+        ? `${job.name}.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up) about it.' : ''}`
+        : `${job.name}. It is not booked yet.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up).' : ''}`;
       card.append(h, hint);
       const list = document.createElement('div');
       list.className = 'assign-list';
@@ -1026,7 +1051,9 @@
       const row = document.createElement('div');
       row.className = 'calendar-feed-url-row';
       row.append(other, otherBtn);
-      card.appendChild(row);
+      // v213: someone new is the owner's to add (the server keeps nothing
+      // else from a technician).
+      if (!opts || opts.allowOther !== false) card.appendChild(row);
       const actions = document.createElement('div');
       actions.className = 'row gap';
       if (current) {
@@ -1106,18 +1133,23 @@
     try {
       if (DB.nextVisitPlan) mins = (await DB.nextVisitPlan(previous, asked ? asked.id : '')).lengthMins || 60;
     } catch (e) { /* keep the last visit's length */ }
+    // v213 review (C1): whose visit it will be (DB.raiseNextVisit gives it to
+    // whoever had the last one, else to whoever books it), so a team's clash
+    // check is about that person's day.
+    const nextPerson = window.Team ? (String(previous.assignedTo || '').trim().toLowerCase() || window.Team.me() || undefined) : undefined;
     if (window.BookingEdit && window.BookingEdit.pickTime) {
       const picked = await window.BookingEdit.pickTime({
         title: asked ? `Book the ${asked.name}` : 'Book the next visit',
         sub: previous.name || '',
         when: autoWhen || tomorrowNine,
         mins,
+        person: nextPerson,
       });
       if (!picked) { toast('Not booked.'); return null; }
       when = picked.when;
       mins = picked.mins;
     } else if (autoWhen && window.Scheduler && window.Scheduler.confirmNoOverlap) {
-      const clear = await window.Scheduler.confirmNoOverlap(null, autoWhen, 60);
+      const clear = await window.Scheduler.confirmNoOverlap(null, autoWhen, 60, nextPerson !== undefined ? { person: nextPerson } : undefined);
       if (!clear) { toast('Rebooking cancelled — pick a time in the scheduler instead.'); return null; }
     }
     const next = await DB.raiseNextVisit(previous.id, { scheduledAt: when, scheduledDurationMins: mins, serviceId: asked ? asked.id : '' });
@@ -1623,22 +1655,37 @@
   // until a second technician's email actually shows up in the data — a
   // solo business must see literally zero trace of a multi-technician
   // feature it has no use for yet.
+  // v213 (D9): with a team (team.js) and someone signed in, "Mine" comes
+  // straight after Everyone: your own jobs in one tap. Your own name's chip
+  // would say the same thing, so it gives way to Mine.
+  function mineChipFor() {
+    const T = window.Team;
+    if (!T || isSubUser()) return '';
+    const mine = T.me();
+    if (!mine) return '';
+    return T.isTeamMode(jobsCache.map(({ job }) => job)) ? mine : '';
+  }
   function renderTechnicianFilters(technicians) {
-    if (technicians.length < 2) {
+    const mine = mineChipFor();
+    if (technicians.length < 2 && !mine) {
       jobTechnicianFilters.classList.add('hidden');
       jobTechnicianFilters.innerHTML = '';
       if (jobTechnicianFilter !== 'all') jobTechnicianFilter = 'all';
       return;
     }
+    if (jobTechnicianFilter === 'mine' && !mine) jobTechnicianFilter = 'all';
+    const others = mine ? technicians.filter((email) => String(email).toLowerCase() !== mine) : technicians;
     jobTechnicianFilters.classList.remove('hidden');
     jobTechnicianFilters.innerHTML = `<button class="status-filter-chip${jobTechnicianFilter === 'all' ? ' active' : ''}" data-technician="all">Everyone</button>`
-      + technicians.map((email) => `<button class="status-filter-chip${jobTechnicianFilter === email ? ' active' : ''}" data-technician="${escapeHtml(email)}">${escapeHtml(window.technicianDisplayName ? window.technicianDisplayName(email) : email)}</button>`).join('');
+      + (mine ? `<button class="status-filter-chip${jobTechnicianFilter === 'mine' ? ' active' : ''}" data-technician="mine" aria-label="Mine: the jobs you are doing">Mine</button>` : '')
+      + others.map((email) => `<button class="status-filter-chip${jobTechnicianFilter === email ? ' active' : ''}" data-technician="${escapeHtml(email)}">${escapeHtml(window.technicianDisplayName ? window.technicianDisplayName(email) : email)}</button>`).join('');
   }
 
   function applyJobListFilters() {
     const knownTechnicians = Array.from(new Set(jobsCache.map(({ job }) => job.assignedTo).filter(Boolean))).sort();
     renderTechnicianFilters(knownTechnicians);
     const showTechnicianTags = knownTechnicians.length >= 2;
+    const mineEmail = jobTechnicianFilter === 'mine' ? mineChipFor() : '';
     const q = jobSearchQuery.trim().toLowerCase();
     let filtered = jobsCache.filter(({ job }) => {
       if (jobStatusFilter === 'due') {
@@ -1647,7 +1694,9 @@
       } else if (jobStatusFilter !== 'all' && (job.status || 'new') !== jobStatusFilter) {
         return false;
       }
-      if (jobTechnicianFilter !== 'all' && job.assignedTo !== jobTechnicianFilter) return false;
+      if (jobTechnicianFilter === 'mine') {
+        if (String(job.assignedTo || '').toLowerCase() !== mineEmail) return false;
+      } else if (jobTechnicianFilter !== 'all' && job.assignedTo !== jobTechnicianFilter) return false;
       if (!q) return true;
       // Name, address, or phone: "who was the one at 0412...?" is how jobs are
       // remembered. Digits are compared without spaces so 0412345678 matches 0412 345 678.
@@ -1790,6 +1839,15 @@
   document.addEventListener('scope-sync-state', () => {
     if (!viewJobList.classList.contains('hidden') && jobsCache.length === 0) renderJobList();
   });
+  // v213 review (C2): the server kept someone else's change to a job (sync.js
+  // put their name back on this phone): the list and an open job show it.
+  document.addEventListener('scope-job-refused', async (e) => {
+    const id = e && e.detail ? e.detail.jobId : null;
+    try {
+      if (!viewJobList.classList.contains('hidden')) await renderJobList();
+      if (id && currentJobId === id) await renderAssignedToButton(await DB.getJob(id));
+    } catch (err) { /* drawn next time */ }
+  });
 
   jobSearchInput.addEventListener('input', () => {
     jobSearchQuery = jobSearchInput.value;
@@ -1825,7 +1883,197 @@
     });
   }
 
-  newJobBtn.addEventListener('click', () => {
+  // v213 (D6): New Job opened from a free slot in the diary carries that
+  // slot: { scheduledAt, person, from: 'diary' }. person is undefined when
+  // the diary was not showing whose column it was, '' for the Unassigned
+  // column. Cleared every time New Job opens or closes, so nothing from one
+  // slot is left on the next job.
+  let newJobFrom = null;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  function showNewJobFor() {
+    let line = document.getElementById('job-form-for');
+    const person = newJobFrom ? newJobFrom.person : undefined;
+    const T = window.Team;
+    // v213 (D7): with "Who is doing it?" on the form, its chips say whose
+    // it is; this line would say it twice.
+    const say = person !== undefined && T && newJobFrom.team && !document.getElementById('job-form-who');
+    if (!say) { if (line) line.remove(); return; }
+    if (!line) {
+      line = document.createElement('p');
+      line.id = 'job-form-for';
+      line.className = 'job-form-for';
+      const anchor = document.getElementById('job-scheduled-date');
+      const row = anchor ? anchor.closest('.row') : null;
+      if (row && row.parentNode === jobForm) jobForm.insertBefore(line, row.nextSibling);
+      else jobForm.appendChild(line);
+    }
+    line.textContent = person ? `👤 For ${T.label(person)}` : '👤 Not assigned to anyone yet';
+  }
+
+  // v213 review (U13): made from a free slot in the diary, the form says so
+  // at its top, where it is seen first. On a PC the day, the time and the
+  // person it filled in were below the fold, under the services.
+  function showNewJobFrom() {
+    let line = document.getElementById('job-form-from');
+    if (!newJobFrom || newJobFrom.from !== 'diary' || !newJobFrom.scheduledAt) { if (line) line.remove(); return; }
+    if (!line) {
+      line = document.createElement('p');
+      line.id = 'job-form-from';
+      line.className = 'job-form-from';
+      jobForm.insertBefore(line, jobForm.firstChild);
+    }
+    const d = new Date(newJobFrom.scheduledAt);
+    const day = d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' });
+    const h = d.getHours() % 12 === 0 ? 12 : d.getHours() % 12;
+    const time = `${h}${d.getMinutes() ? `:${pad2(d.getMinutes())}` : ''}${d.getHours() < 12 ? 'am' : 'pm'}`;
+    const T = window.Team;
+    const p = lowerEmail(newJobFrom.person);
+    const who = newJobFrom.team && newJobFrom.person !== undefined && T
+      ? (p ? (p === T.me() ? 'You' : (T.chipName ? T.chipName(p) : T.shortName(p))) : 'Unassigned') : '';
+    line.textContent = `📅 From the diary: ${day}, ${time}${who ? ` · ${who}` : ''}`;
+  }
+
+  // v213 (D7): "Who is doing it?" on New Job, with a team (team.js): one row
+  // of chips, a technician each and Unassigned. A technician is offered
+  // themselves and Unassigned, the only two the server keeps from them
+  // (team.js canReassign), and starts on themselves: no extra tap. The owner
+  // starts on the person of the diary column they came from, else whoever
+  // they picked last on this device. Hidden for a subcontractor and for a
+  // business with one technician (v212's form).
+  // v213 review (P4, U17): with neither, the owner starts on "You", as v212
+  // made every new job its maker's (db.js addJob), not on Unassigned: a job
+  // nobody has can be changed, taken and invoiced by any technician, and
+  // the owner's own jobs dropped off "Mine". The last pick is kept only
+  // when a chip was tapped and the job made (a chip tapped and Cancelled is
+  // not a choice), and picking someone else says they will be emailed (P2).
+  const NEW_JOB_WHO_KEY = 'scope.newjob.who.v1' + (window.IS_TEST ? ':test' : (window.IS_DEMO ? ':demo' : ''));
+  const lowerEmail = (s) => String(s == null ? '' : s).trim().toLowerCase();
+  // The chips' choice: an email, '' for Unassigned, or undefined with no
+  // chips (the job is whoever made it, as before).
+  let newJobWho;
+  // A chip was tapped on this form (its pick is kept for next time on Create).
+  let newJobWhoTapped = false;
+  function newJobWhoOptions() {
+    const T = window.Team;
+    if (!T || isSubUser()) return null;
+    // The list not drawn yet (New Job straight from a PC's Home): the team
+    // team.js last saw.
+    const jobs = jobsCache.length ? jobsCache.map((x) => x.job) : undefined;
+    if (!T.isTeamMode(jobs)) return null;
+    const mine = T.me();
+    // You first, then the others by name, then Unassigned. v213 review (N5):
+    // the owner is offered the team, not everyone who ever had a job.
+    const people = T.amAdmin() ? T.technicians(jobs, { onTeamOnly: true }).map((t) => t.email) : (mine ? [mine] : []);
+    people.sort((a, b) => (b === mine) - (a === mine));
+    // v213 review (U2): from the column of someone who is not a technician
+    // (a subcontractor), that person too, so the job is theirs as the
+    // column said, not quietly nobody's.
+    const slot = newJobFrom && newJobFrom.team ? lowerEmail(newJobFrom.person) : '';
+    if (slot && T.amAdmin() && !people.includes(slot)) people.push(slot);
+    return people.concat(['']).filter((p) => T.canReassign({ assignedTo: '' }, p));
+  }
+  function newJobWhoDefault(options) {
+    const T = window.Team;
+    // A free slot in someone's column: theirs (or nobody's, from Unassigned).
+    if (newJobFrom && newJobFrom.team && newJobFrom.person !== undefined && options.includes(lowerEmail(newJobFrom.person))) return lowerEmail(newJobFrom.person);
+    if (!T.amAdmin()) return options.includes(T.me()) ? T.me() : '';
+    let last = null;
+    try { last = localStorage.getItem(NEW_JOB_WHO_KEY); } catch (e) { last = null; }
+    if (last !== null) {
+      const v = last === 'none' ? '' : last;
+      if (options.includes(v)) return v;
+    }
+    const mine = T.me();
+    return mine && options.includes(mine) ? mine : '';
+  }
+  // Under the chips: who will be told about the job (v213 review, P2).
+  function sayNewJobWhoTold(row) {
+    const T = window.Team;
+    let note = row.querySelector('#job-form-who-told');
+    const words = T && T.tellWords ? T.tellWords(newJobWho) : '';
+    if (!words) { if (note) note.remove(); return; }
+    if (!note) {
+      note = document.createElement('p');
+      note.id = 'job-form-who-told';
+      note.className = 'job-form-who-told';
+      note.setAttribute('role', 'status');
+      row.appendChild(note);
+    }
+    note.textContent = words.replace(/ about it\.$/, ' about this job.');
+  }
+  function renderNewJobWho() {
+    let row = document.getElementById('job-form-who');
+    const options = newJobWhoOptions();
+    if (!options || options.length < 2) {
+      newJobWho = undefined;
+      if (row) row.remove();
+      return;
+    }
+    const T = window.Team;
+    newJobWho = newJobWhoDefault(options);
+    newJobWhoTapped = false;
+    if (!row) {
+      row = document.createElement('div');
+      row.id = 'job-form-who';
+      row.className = 'job-form-who';
+      const anchor = document.getElementById('job-scheduled-date');
+      const dateRow = anchor ? anchor.closest('.row') : null;
+      if (dateRow && dateRow.parentNode === jobForm) jobForm.insertBefore(row, dateRow.nextSibling);
+      else jobForm.insertBefore(row, jobForm.querySelector('#job-notes') || null);
+    }
+    row.textContent = '';
+    const label = document.createElement('div');
+    label.className = 'field-label';
+    label.id = 'job-form-who-label';
+    label.textContent = 'Who is doing it?';
+    const chips = document.createElement('div');
+    chips.className = 'team-chips job-form-who-chips';
+    chips.setAttribute('role', 'radiogroup');
+    chips.setAttribute('aria-labelledby', 'job-form-who-label');
+    const mine = T.me();
+    for (const person of options) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'team-chip' + (person === newJobWho ? ' active' : '');
+      b.dataset.person = person;
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', String(person === newJobWho));
+      const dot = document.createElement('span');
+      dot.className = `team-dot${person ? '' : ' team-dot-none'}`;
+      dot.setAttribute('aria-hidden', 'true');
+      if (person) { dot.textContent = T.initialsFor(person); dot.style.setProperty('--person', T.colourFor(person)); }
+      const words = document.createElement('span');
+      words.className = 'team-chip-name';
+      words.textContent = !person ? 'Unassigned' : (person === mine ? 'You' : (T.chipName ? T.chipName(person) : T.shortName(person)));
+      b.setAttribute('aria-label', !person ? 'Unassigned: nobody yet' : (person === mine ? `You (${T.label(person)})` : T.label(person)));
+      b.append(dot, words);
+      b.addEventListener('click', () => {
+        newJobWho = person;
+        newJobWhoTapped = true;
+        chips.querySelectorAll('.team-chip').forEach((c) => {
+          const on = c.dataset.person === person;
+          c.classList.toggle('active', on);
+          c.setAttribute('aria-checked', String(on));
+        });
+        sayNewJobWhoTold(row);
+      });
+      chips.appendChild(b);
+    }
+    row.append(label, chips);
+    sayNewJobWhoTold(row);
+  }
+  // The owner's pick, kept for next time on this device: only a chip tapped
+  // on a job that was made (v213 review, U17).
+  function keepNewJobWho(chosen) {
+    const T = window.Team;
+    if (!newJobWhoTapped || chosen === undefined || !T || !T.amAdmin()) return;
+    try { localStorage.setItem(NEW_JOB_WHO_KEY, chosen || 'none'); } catch (e) { /* this visit only */ }
+  }
+  // For the suite: what the chips would give the job.
+  window.newJobWho = () => newJobWho;
+
+  function openNewJobForm(prefill) {
+    newJobFrom = prefill && prefill.scheduledAt ? { ...prefill } : null;
     jobNameInput.value = '';
     jobAddressInput.value = '';
     jobPhoneInput.value = '';
@@ -1836,6 +2084,14 @@
     const schedTime = document.getElementById('job-scheduled-time');
     if (schedDate) schedDate.value = '';
     if (schedTime) schedTime.value = '09:00';
+    if (newJobFrom) {
+      const d = new Date(newJobFrom.scheduledAt);
+      if (schedDate) schedDate.value = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      if (schedTime) schedTime.value = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+    renderNewJobWho();
+    showNewJobFor();
+    showNewJobFrom();
     selectedAddressCoords = null;
     selectedJobType = 'termite';
     selectedDocType = 'timber_pest_inspection';
@@ -1857,9 +2113,43 @@
     hideAddressSuggestions();
     show(jobForm);
     jobNameInput.focus();
-  });
+  }
+  newJobBtn.addEventListener('click', () => openNewJobForm(null));
 
-  jobFormCancel.addEventListener('click', () => { hide(jobForm); hideAddressSuggestions(); });
+  // v213 (D6): "+ New job here" from a free slot in the diary. The form is
+  // on the job list, so it opens there with the day, the time and (with a
+  // team) whose column it was filled in. Cancel, or the phone's Back,
+  // returns to the diary with nothing made.
+  window.openNewJobAt = function openNewJobAt(prefill) {
+    if (!prefill || !prefill.scheduledAt) return;
+    showJobListView();
+    openNewJobForm({ ...prefill, from: prefill.from || 'diary' });
+    // The form itself at the top of the screen, not the list's reminders.
+    if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
+    // The form opens where the finger was: the second tap of a double tap
+    // must not land on it (dialog.js, v211).
+    if (window.Dialog && window.Dialog.armTapGuard) {
+      window.Dialog.armTapGuard();
+      // v213 review (M6): nor take the cursor out of the client name. The
+      // guard drops the second tap's click, but its press had already moved
+      // the cursor to whatever was under it (a service, "More services").
+      const keepCursor = (e) => { if (window.Dialog.swallowsTap && window.Dialog.swallowsTap(e)) e.preventDefault(); };
+      document.addEventListener('mousedown', keepCursor, true);
+      setTimeout(() => document.removeEventListener('mousedown', keepCursor, true), 1200);
+    }
+  };
+  // What New Job was opened from, for the suite and the team chips.
+  window.newJobPrefill = () => (newJobFrom ? { ...newJobFrom } : null);
+
+  jobFormCancel.addEventListener('click', () => {
+    hide(jobForm);
+    hideAddressSuggestions();
+    const from = newJobFrom;
+    newJobFrom = null;
+    showNewJobFor();
+    showNewJobFrom();
+    if (from && from.from === 'diary' && window.Scheduler && window.Scheduler.reopen) window.Scheduler.reopen();
+  });
 
   // Recognising a returning customer without a client database: match the
   // phone/email being typed against every existing job's own contact
@@ -1928,8 +2218,18 @@
     const newLength = window.BookingEdit ? window.BookingEdit.readNewJobLength() : 60;
     // The day's sanity (v186) and the clash question, for every booking path
     // in one place (scheduler.js confirmNoOverlap).
+    // v213: the person of the diary column it came from, so the clash and
+    // blocked-out questions are about their day, not the whole team's.
+    const slotFrom = newJobFrom;
+    const slotPerson = slotFrom && slotFrom.team ? slotFrom.person : undefined;
+    // v213 (D7): "Who is doing it?" decides, when the form shows it (it
+    // starts on the slot's person). undefined: whoever makes it, as before.
+    const whoRow = document.getElementById('job-form-who');
+    const chosen = whoRow && jobForm.contains(whoRow) && newJobWho !== undefined ? newJobWho
+      : (slotPerson !== undefined ? lowerEmail(slotPerson) : undefined);
     if (newScheduledAt && window.Scheduler && window.Scheduler.confirmNoOverlap) {
-      const clear = await window.Scheduler.confirmNoOverlap(null, newScheduledAt, newLength);
+      const clear = await window.Scheduler.confirmNoOverlap(null, newScheduledAt, newLength,
+        chosen !== undefined ? { person: chosen } : undefined);
       if (!clear) return;
     }
     // A subcontractor starting a job for the business (v166): no client email
@@ -1992,6 +2292,19 @@
     // First next time on this device.
     if (pickedService) window.Services.rememberPick(pickedService.id);
     if (window.BookingEdit) window.BookingEdit.resetNewJobLength();
+    // v213 (D6, D7): the person chosen (or the diary column it came from)
+    // is given the job through the same path as the job's own "who" picker
+    // (team.js): the same save, the same alert queued for someone else. The
+    // blocked-out question was asked above with the clash check. Yourself
+    // or nobody needs no "Assigned to" toast.
+    newJobFrom = null;
+    showNewJobFor();
+    showNewJobFrom();
+    keepNewJobWho(chosen);
+    if (chosen !== undefined && window.Team && lowerEmail(job.assignedTo) !== chosen) {
+      // The clash question was asked above, about the chosen person's day.
+      await window.Team.assignJob(job.id, chosen, { skipBlockedCheck: true, skipClashCheck: true, quiet: !chosen || chosen === window.Team.me() });
+    }
     hide(jobForm);
     // v211 (button-mash run): the second tap of a double tap on Create Job
     // landed on the new job's Directions link and left the app. A tap on that

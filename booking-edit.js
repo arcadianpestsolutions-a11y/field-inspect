@@ -172,8 +172,8 @@
     document.body.appendChild(overlay);
   }
 
-  const noClash = async (jobId, when, mins) => !(window.Scheduler && window.Scheduler.confirmNoOverlap)
-    || window.Scheduler.confirmNoOverlap(jobId, when, mins);
+  const noClash = async (jobId, when, mins, opts) => !(window.Scheduler && window.Scheduler.confirmNoOverlap)
+    || window.Scheduler.confirmNoOverlap(jobId, when, mins, opts);
 
   function openSheet(job, hooks) {
     const base = job.scheduledAt ? new Date(job.scheduledAt) : (() => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); return d; })();
@@ -237,7 +237,10 @@
   // { when, mins } once it is clear of clashes, or null if they backed out.
   // v164: it used to book tomorrow 9am without asking, which clashed and lost
   // the "book me in next Tuesday" the caller had just asked for.
-  function pickTime({ title, sub, when, mins }) {
+  // person (v213 review, C1): whose visit it will be, so a team's clash
+  // check is about that person's day (the next visit goes to whoever did
+  // the last one), not the day of whoever is booking it.
+  function pickTime({ title, sub, when, mins, person }) {
     return new Promise((resolve) => {
       let picked = null;
       sheet({
@@ -247,7 +250,7 @@
         mins: mins || 60,
         saveLabel: 'Book it',
         onSave: async (w, m) => {
-          if (!(await noClash(null, w, m))) return false;
+          if (!(await noClash(null, w, m, person !== undefined ? { person } : undefined))) return false;
           picked = { when: w, mins: m };
           return true;
         },

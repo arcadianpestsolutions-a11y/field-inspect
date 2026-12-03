@@ -214,6 +214,34 @@
     };
   }
 
+  // A test of the diary's rules for a business with ONE technician (v212's,
+  // which v213 keeps for one technician). The suite's earlier tests leave
+  // jobs for several people (alice@, bob@, tech@ ...), which would make the
+  // suite's business a team (team.js) with its per-person rules, where a job
+  // nobody has clashes with nothing (v213 review, C5). These tests say which
+  // business they are, on whichever app the frame holds while they run (one
+  // reloads it). The team's rules have tests of their own ("(v213)").
+  function soloBusinessTest(name, fn) {
+    test(name, async () => {
+      const solo = () => {
+        const T = frame.contentWindow && frame.contentWindow.Team;
+        if (T && !T.__soloReal) { T.__soloReal = T.isTeamMode; T.isTeamMode = () => false; }
+      };
+      const unsolo = () => {
+        const T = frame.contentWindow && frame.contentWindow.Team;
+        if (T && T.__soloReal) { T.isTeamMode = T.__soloReal; delete T.__soloReal; }
+      };
+      solo();
+      frame.addEventListener('load', solo);
+      try {
+        await fn();
+      } finally {
+        frame.removeEventListener('load', solo);
+        unsolo();
+      }
+    });
+  }
+
   // =====================================================================
   // DB layer tests — exercise db.js directly, no UI involved
   // =====================================================================
@@ -3437,7 +3465,7 @@
     assertEqual(visible[0].id, 'view-login', 'the login view should be the one showing');
   });
 
-  test('Scheduler: a job is dragged longer, shorter, earlier or to another time in half-hour steps, and asks before landing on another job (v150)', async () => {
+  soloBusinessTest('Scheduler: a job is dragged longer, shorter, earlier or to another time in half-hour steps, and asks before landing on another job (v150)', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const d = dayThisMonth(9, 9);
@@ -7452,7 +7480,7 @@
     await win.DB.deleteJob(job.id);
   });
 
-  test('Usability round (v163): client not on site, safe default, booking by tapping, clashes shown', async () => {
+  soloBusinessTest('Usability round (v163): client not on site, safe default, booking by tapping, clashes shown', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const U = win.ReportSchemaUtils;
@@ -7490,8 +7518,14 @@
 
     // A clashing booking is drawn, not hidden behind the first.
     const clash = await win.DB.addJob({ name: 'Usability Clash', address: '2 Probe St', scheduledAt: (await win.DB.getJob(job.id)).scheduledAt });
-    const sched = await (await fetch('../scheduler.js', { cache: 'reload' })).text();
-    assert(/for \(const job of clashesAt\.get\(slot\) \|\| \[\]\) row\.appendChild\(clashBlock\(job\)\);/.test(sched), 'clashes are drawn beside the job they clash with');
+    // v213: read off the drawn day, not the source (the diary's columns
+    // rewrote the line this used to look for).
+    await win.Scheduler.open();
+    Array.from(doc.querySelectorAll('#view-scheduler .cal-cell:not(.cal-blank)'))
+      .find((c) => c.querySelector('.cal-daynum').textContent === String(new Date(clash.scheduledAt).getDate())).click();
+    await waitFor(() => doc.querySelector(`#scheduler-slots .slot-job[data-job="${job.id}"]`) && doc.querySelector(`#scheduler-slots .slot-job[data-job="${clash.id}"]`)
+      && doc.querySelector(`#scheduler-slots .slot-job-clash[data-job="${job.id}"], #scheduler-slots .slot-job-clash[data-job="${clash.id}"]`), 'clashes are drawn beside the job they clash with');
+    await win.showJobListView();
     await win.DB.deleteJob(clash.id);
     await win.DB.deleteJob(job.id);
 
@@ -8201,7 +8235,7 @@
     assertEqual(clashes.length, 1, 'the 5pm job is caught even though 3pm itself was empty');
   });
 
-  test('Overlap: the confirm prompt names the job it clashes with', async () => {
+  soloBusinessTest('Overlap: the confirm prompt names the job it clashes with', async () => {
     const win = frame.contentWindow;
     const base = Date.parse('2028-10-16T10:00:00');
     await win.DB.addJob({ name: 'Existing Slot Job', scheduledAt: base, scheduledDurationMins: 60 });
@@ -8220,7 +8254,7 @@
     }
   });
 
-  test('Scheduler: declining a clash leaves the picker open and books nothing; accepting books it', async () => {
+  soloBusinessTest('Scheduler: declining a clash leaves the picker open and books nothing; accepting books it', async () => {
     // The real bug, end to end: 3pm is genuinely free, so the grid offers it.
     // A 90-minute job booked there runs to 4:30pm, reaching into a job
     // already sitting at 4pm — a clash the grid itself has no way to show,
@@ -8454,7 +8488,7 @@
   // gets translated into one they can act on — the same discipline sync.js's
   // message tests hold it to.
 
-  test('Overlap: creating a job through the new-job form checks the diary too', async () => {
+  soloBusinessTest('Overlap: creating a job through the new-job form checks the diary too', async () => {
     // The fifth booking path, and the easiest to forget precisely because it
     // isn't in the scheduler at all — a technician adding a job straight
     // from the job list, giving it a time on the spot.
@@ -9094,7 +9128,7 @@
     assertEqual(win.Scheduler.travelMinutesBetween(null, withCoords), null);
   });
 
-  test('Travel: booking somewhere unreachable in the gap asks before accepting it', async () => {
+  soloBusinessTest('Travel: booking somewhere unreachable in the gap asks before accepting it', async () => {
     const win = frame.contentWindow;
     const day = dayThisMonth(11, 9);
     // Campbelltown at 9am for an hour, then Camden at 10:05 — five minutes
@@ -29506,7 +29540,7 @@
     }
   });
 
-  test('Diary (v211 F211): the three "Book anyway" questions start on Cancel, so one Enter cannot book over a clash', async () => {
+  soloBusinessTest('Diary (v211 F211): the three "Book anyway" questions start on Cancel, so one Enter cannot book over a clash', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const U = win.Unavailability;
@@ -31994,6 +32028,2019 @@
       stub.restore();
       unOrg();
       await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  // =====================================================================
+  // Team diary (v213, builder A): a column a person, Day / Week / Month and
+  // "+ New job here". The suite's app has no sign-in, so it is the owner; a
+  // technician is a stand-in Sync that says who is signed in and that they
+  // are not the owner. Alerts are counted by a stand-in TechAlert.queue:
+  // nothing is ever sent. Every test puts back the diary's view, the person
+  // it was showing, desk mode, and deletes its own jobs.
+  // =====================================================================
+  const V213_ANA = 'ana.v213@example.test';
+  const V213_BEN = 'ben.v213@example.test';
+  const V213_KEYS = ['scope.diary.view.v1:test', 'scope.diary.who.v1:test'];
+  const v213At = (y, mo, d, h, mi = 0) => new Date(y, mo, d, h, mi, 0, 0).getTime();
+  // The diary's remembered view and person, put back afterwards, and cleared
+  // for the test (the owner then starts on Everyone, the month first).
+  function v213Keep(win) {
+    const saved = V213_KEYS.map((k) => { try { return win.localStorage.getItem(k); } catch (e) { return null; } });
+    V213_KEYS.forEach((k) => { try { win.localStorage.removeItem(k); } catch (e) { /* nothing kept */ } });
+    return () => V213_KEYS.forEach((k, i) => {
+      try { if (saved[i] === null) win.localStorage.removeItem(k); else win.localStorage.setItem(k, saved[i]); } catch (e) { /* nothing kept */ }
+    });
+  }
+  async function v213Job(win, ids, name, at, mins, who, extra) {
+    const j = await win.DB.addJob({ name, address: '1 Test St, Camden NSW 2570', scheduledAt: at, scheduledDurationMins: mins, ...(extra || {}) });
+    ids.push(j.id);
+    if (who !== undefined) await win.DB.updateJob(j.id, { assignedTo: who });
+    return win.DB.getJob(j.id);
+  }
+  // Ana and Ben on the business's team (user_roles, as org.js keeps it), with
+  // their names: a column each whether or not they have a job that day.
+  function v213Names(win) {
+    const real = win.Org.nameFor;
+    const realTeam = win.Org.team;
+    const names = { [V213_ANA]: 'Ana Test', [V213_BEN]: 'Ben Test' };
+    win.Org.nameFor = (e) => names[String(e || '').toLowerCase()] || real(e);
+    win.Org.team = () => realTeam().concat([{ email: V213_ANA, name: 'Ana Test' }, { email: V213_BEN, name: 'Ben Test' }]);
+    return () => { win.Org.nameFor = real; win.Org.team = realTeam; };
+  }
+  // Signed in as a technician: not the owner (the server's is_admin()).
+  function v213AsTech(win, email) {
+    const had = Object.prototype.hasOwnProperty.call(win, 'Sync');
+    const real = win.Sync;
+    const none = () => {};
+    const later = async () => {};
+    win.Sync = {
+      currentUser: () => ({ id: 'u-v213', email }), currentUserId: () => 'u-v213', isAdmin: () => false, role: () => 'technician',
+      isSubcontractor: () => false, isActiveSubcontractor: () => false, subcontractor: () => null, takeBlockedNotice: () => null,
+      getStatus: () => ({ state: 'idle' }), onStatusChange: none, onAuthChange: none, getSession: later, pullAll: later,
+      pushJob: later, pushReport: later, pushCapture: later, pushInvoice: later, pushClient: later, pushReferral: later, pushSop: later, pushLead: later, pushSwms: later,
+      deleteJobRemote: later, deleteCaptureRemote: later, deleteInvoiceRemote: later, deleteClientRemote: later, deleteLeadRemote: later, deleteSwmsRemote: later,
+    };
+    return () => { if (had) win.Sync = real; else delete win.Sync; };
+  }
+  // Every alert the app would queue, counted here and never queued.
+  function v213Alerts(win) {
+    const real = win.TechAlert.queue;
+    const calls = [];
+    win.TechAlert.queue = (jobId, email) => { calls.push({ jobId, email }); };
+    return { calls, restore() { win.TechAlert.queue = real; } };
+  }
+  async function v213OpenDay(win, doc, y, mo, d) {
+    await win.Scheduler.open();
+    win.Scheduler.openDay(new Date(y, mo, d));
+    await waitFor(() => win.Scheduler.view() === 'day' && !doc.getElementById('view-scheduler').classList.contains('hidden'), 'the day is open');
+  }
+  const v213Cell = (doc, slot, person) => doc.querySelector(`#scheduler-slots .slot-row[data-slot="${slot}"] .slot-cell[data-person="${person}"]`);
+  async function v213Done(win, doc, ids, keep) {
+    const picker = doc.getElementById('slot-picker-modal');
+    if (picker && !picker.classList.contains('hidden')) doc.getElementById('slot-picker-cancel').click();
+    const panel = doc.getElementById('assign-panel');
+    if (panel) panel.remove();
+    const form = doc.getElementById('job-form');
+    if (form && !form.classList.contains('hidden')) doc.getElementById('job-form-cancel').click();
+    for (const id of ids) if (id) await win.DB.deleteJob(id).catch(() => {});
+    try { win.Scheduler.setView('month'); } catch (e) { /* a build without views */ }
+    if (keep) keep();
+    await win.Scheduler.open(); // forgets a person chip picked in the test
+    win.hideAllAppViews();
+    await win.showJobListView();
+  }
+
+  test('Team diary (v213): team.js is loaded before the diary and app.js, and kept for use with no signal', async () => {
+    const win = frame.contentWindow;
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    assert(scripts.includes('team.js'), 'the page loads team.js');
+    assert(scripts.indexOf('org.js') < scripts.indexOf('team.js') && scripts.indexOf('team.js') < scripts.indexOf('scheduler.js') && scripts.indexOf('team.js') < scripts.indexOf('app.js'),
+      'after org.js, before the diary and app.js that use it');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./team.js',"), 'cached for use with no signal');
+    assert(win.Team && typeof win.Team.assignJob === 'function' && typeof win.Team.technicians === 'function', 'and it runs');
+  });
+
+  test('Team diary (v213): one person doing the jobs is not a team, two are, and a subcontractor is never a column', async () => {
+    const win = frame.contentWindow;
+    const T = win.Team;
+    const realTeam = win.Org.team;
+    const realIsSub = win.Org.isSubcontractorEmail;
+    const SUB = 'sub.v213@example.test';
+    win.Org.team = () => [];
+    win.Org.isSubcontractorEmail = (e) => String(e || '').toLowerCase() === SUB;
+    try {
+      const open = (who) => ({ assignedTo: who, status: 'scheduled' });
+      assert(!T.isTeamMode([]), 'no jobs: just the owner');
+      assert(!T.isTeamMode([open(V213_ANA), open(V213_ANA.toUpperCase())]), 'one person, however the email is typed');
+      assert(!T.isTeamMode([open(V213_ANA), open(SUB)]), 'one technician and a subcontractor: still one technician');
+      assert(T.isTeamMode([open(V213_ANA), open(V213_BEN)]), 'two people with jobs: a team');
+      assert(!T.isTeamMode([open(V213_ANA), { assignedTo: V213_BEN, status: 'completed', scheduledAt: Date.now() - 400 * 86400000 }]),
+        'someone whose last job was finished more than a year ago is not a column');
+      win.Org.team = () => [{ email: V213_ANA, name: 'Ana Test' }, { email: V213_BEN, name: 'Ben Test' }, { email: SUB, name: 'Sub' }];
+      const people = T.technicians([]);
+      assertEqual(people.map((p) => p.email).join(','), `${V213_ANA},${V213_BEN}`, 'two on the team before either has a job: a team, the subcontractor left out');
+      assert(people[0].colour && people[0].colour !== people[1].colour, 'a colour each');
+    } finally {
+      win.Org.team = realTeam;
+      win.Org.isSubcontractorEmail = realIsSub;
+      T.technicians(await win.DB.getJobs());
+    }
+  });
+
+  test('Team diary (v213): a business with one technician sees the diary exactly as before: one list of half hours, no columns, chips or names', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const T = win.Team;
+    const realMode = T ? T.isTeamMode : null;
+    // One technician (the suite's earlier tests leave jobs for several).
+    if (T) T.isTeamMode = () => false;
+    const ids = [];
+    try {
+      if (win.Scheduler.setView) win.Scheduler.setView('month');
+      const d = dayThisMonth(27, 10);
+      const job = await win.DB.addJob({ name: 'V213 Solo Job', address: '2 Solo St, Camden NSW 2570', scheduledAt: d.getTime(), scheduledDurationMins: 90 });
+      ids.push(job.id);
+      await win.Scheduler.open();
+      assert(!doc.getElementById('scheduler-grid').classList.contains('hidden'), 'it opens on the month, as before');
+      Array.from(doc.querySelectorAll('.cal-cell:not(.cal-blank)')).find((c) => c.querySelector('.cal-daynum').textContent === '27').click();
+      await waitFor(() => doc.querySelector(`#scheduler-slots .slot-job[data-job="${job.id}"]`), 'the day shows the job');
+      const slots = doc.getElementById('scheduler-slots');
+      assert(!doc.getElementById('scheduler-grid').classList.contains('hidden'), 'the month stays above the day');
+      assertEqual(slots.querySelectorAll(':scope > .slot-row[data-slot]').length, 22, 'the half hours, 7am to 6pm, straight in the list');
+      assert(!slots.classList.contains('slot-list-team'), 'no columns');
+      assertEqual(slots.querySelectorAll('.team-chips, .team-chip, .slot-cell, .team-head, .team-dot').length, 0, 'no person chips, columns or initials');
+      const blk = slots.querySelector(`.slot-job[data-job="${job.id}"]`);
+      assertEqual(blk.closest('.slot-row').dataset.slot, '600', 'the job on its own half hour');
+      assert(slots.querySelector('.slot-row[data-slot="630"] .slot-continued'), 'and filling the next one');
+      assert(!blk.classList.contains('slot-job-fixed') && slots.querySelector(`[data-resize="${job.id}"][data-edge="end"]`), 'it can be dragged, as before');
+      const load = doc.getElementById('scheduler-day-load').textContent;
+      assert(/^\d+ jobs? · .+ of 8 hrs$/.test(load), `"N jobs · X of 8 hrs", as before (${load})`);
+      const free = slots.querySelector('button.slot-free');
+      assert(free && !slots.querySelector('.slot-free-other'), 'every free half hour can be booked');
+      free.click();
+      await waitFor(() => !doc.getElementById('slot-picker-modal').classList.contains('hidden'), 'the picker opens');
+      const title = doc.getElementById('slot-picker-title').textContent;
+      assert(!/ · /.test(title), `the picker says the time and the day, nobody's name (${title})`);
+      doc.getElementById('slot-picker-cancel').click();
+    } finally {
+      if (T) T.isTeamMode = realMode;
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): two people at 10am is a normal morning; the same person twice is a clash; blocked-out time is that person\'s', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.Unavailability;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const realConfirm = win.confirm;
+    const asked = [];
+    win.confirm = (m) => { asked.push(String(m)); return false; };
+    U._reset();
+    const ids = [];
+    try {
+      const at = (h, m = 0) => v213At(2026, 11, 18, h, m); // Fri 18 Dec 2026
+      const ana = await v213Job(win, ids, 'V213 Clash Ana', at(10), 60, V213_ANA);
+      const ben = await v213Job(win, ids, 'V213 Clash Ben', null, 60, V213_BEN);
+      const anaTwo = await v213Job(win, ids, 'V213 Clash Ana Two', null, 60, V213_ANA);
+      const nobody = await v213Job(win, ids, 'V213 Clash Nobody', null, 60, '');
+      const clear = async (id, when, opts, why) => {
+        asked.length = 0;
+        assertEqual(await win.Scheduler.confirmNoOverlap(id, when, 60, opts), true, why);
+        assertEqual(asked.length, 0, `${why}: nothing is asked (${asked.join(' | ').slice(0, 200)})`);
+      };
+      await clear(ben.id, at(10), undefined, 'Ben at 10am, while Ana is at 10am');
+      await clear(nobody.id, at(10, 30), undefined, 'a job nobody has yet, while Ana is busy');
+      asked.length = 0;
+      assertEqual(await win.Scheduler.confirmNoOverlap(anaTwo.id, at(10, 30), 60), false, 'Ana twice: asked, and No keeps it off');
+      assert(asked.length === 1 && /Already booked at that time/.test(asked[0]) && asked[0].includes('V213 Clash Ana at'), `the question names Ana's job (${asked[0]})`);
+      asked.length = 0;
+      assertEqual(await win.Scheduler.confirmNoOverlap(ben.id, at(10), 60, { person: V213_ANA }), false, 'Ben\'s job put in Ana\'s column is checked against Ana\'s day');
+      assert(/Already booked at that time/.test(asked[0] || ''), 'and asked about');
+      // Ben's afternoon off is Ben's, not Ana's.
+      await U.add({ personEmail: V213_BEN, startsAt: at(14), endsAt: at(16), allDay: false, reason: 'Dentist' });
+      await clear(anaTwo.id, at(14, 30), undefined, 'Ana at 2:30, while Ben is off');
+      asked.length = 0;
+      assertEqual(await win.Scheduler.confirmNoOverlap(ben.id, at(14, 30), 60), false, 'Ben at 2:30 is asked about');
+      assert(/Unavailable at that time/.test(asked[0] || ''), `his time off is the question (${asked[0]})`);
+
+      // On screen (a phone, everyone's jobs): Ben's 10am sits beside Ana's,
+      // not marked as a clash; one of Ana's two 10am jobs is.
+      await win.DB.updateJob(ben.id, { scheduledAt: at(10), scheduledDurationMins: 60 });
+      await win.DB.updateJob(anaTwo.id, { scheduledAt: at(10), scheduledDurationMins: 60 });
+      await v213OpenDay(win, doc, 2026, 11, 18);
+      // v213 review (U1): Ben's has a row of its own under 10am, so every
+      // row for 10am is looked in.
+      const rows10 = () => Array.from(doc.querySelectorAll('#scheduler-slots .slot-row[data-slot="600"]'));
+      const in10 = (sel) => rows10().map((r) => r.querySelector(sel)).find(Boolean) || null;
+      await waitFor(() => in10(`[data-job="${ben.id}"]`), 'all three 10am jobs are drawn');
+      assert(!in10(`.slot-job-clash[data-job="${ben.id}"]`), 'Ben\'s job is not a clash');
+      const clashes = rows10().flatMap((r) => Array.from(r.querySelectorAll('.slot-job-clash'))).map((b) => b.dataset.job);
+      assertEqual(clashes.length, 1, 'one clash at 10am, not two');
+      assert([ana.id, anaTwo.id].includes(clashes[0]), 'and it is one of Ana\'s');
+    } finally {
+      win.confirm = realConfirm;
+      U._reset();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): the drive is from the same person\'s last job, not from whoever was booked before', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const realConfirm = win.confirm;
+    const asked = [];
+    win.confirm = (m) => { asked.push(String(m)); return false; };
+    const ids = [];
+    try {
+      const at = (h, m = 0) => v213At(2026, 11, 17, h, m); // Thu 17 Dec 2026
+      const TOWN = { address: 'Queen St, Campbelltown NSW 2560', addressLat: -34.0650, addressLng: 150.8140 };
+      const CAMDEN = { address: 'Argyle St, Camden NSW 2570', addressLat: -34.0547, addressLng: 150.6967 };
+      const ana1 = await v213Job(win, ids, 'V213 Drive Ana Town', at(9), 60, V213_ANA, TOWN);
+      const ana2 = await v213Job(win, ids, 'V213 Drive Ana Camden', at(12), 60, V213_ANA, CAMDEN);
+      const ben1 = await v213Job(win, ids, 'V213 Drive Ben Camden', at(13), 60, V213_BEN, CAMDEN);
+      // Booking: five minutes after Ana leaves Campbelltown is fine for Ben,
+      // and not for Ana.
+      const benNext = await v213Job(win, ids, 'V213 Drive Ben Next', null, 60, V213_BEN, CAMDEN);
+      const anaNext = await v213Job(win, ids, 'V213 Drive Ana Next', null, 60, V213_ANA, CAMDEN);
+      asked.length = 0;
+      assertEqual(await win.Scheduler.confirmNoOverlap(benNext.id, at(10, 5), 60), true, 'Ben at 10:05 in Camden');
+      assertEqual(asked.length, 0, `nothing asked for Ben (${asked.join(' | ').slice(0, 200)})`);
+      assertEqual(await win.Scheduler.confirmNoOverlap(anaNext.id, at(10, 5), 60), false, 'Ana at 10:05 in Camden is asked about');
+      assert(/Not enough time to get there/.test(asked[0] || '') && asked[0].includes('V213 Drive Ana Town'), `from her own job (${asked[0]})`);
+      // On the day itself.
+      await v213OpenDay(win, doc, 2026, 11, 17);
+      const note = (id) => { const b = doc.querySelector(`#scheduler-slots .slot-job[data-job="${id}"]`); const n = b && b.querySelector('.slot-travel'); return n ? n.textContent : ''; };
+      await waitFor(() => doc.querySelector(`#scheduler-slots .slot-job[data-job="${ben1.id}"]`), 'the day is drawn');
+      assertEqual(note(ben1.id), '', 'Ben\'s first job has no drive: he is not coming from Ana\'s job before it');
+      assert(note(ana2.id).includes('V213 Drive Ana Town'), `Ana's drive is from her own 9am (${note(ana2.id)})`);
+      assert(!doc.querySelector(`.slot-job[data-job="${ana2.id}"] .slot-travel-tight`), 'and two hours is plenty for it');
+    } finally {
+      win.confirm = realConfirm;
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): on a PC each person has a column; a job dragged to another column is given to them through the same path as the who picker', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const T = win.Team;
+    const realAssign = T.assignJob;
+    const assigns = [];
+    T.assignJob = (...a) => { assigns.push(a); return realAssign(...a); };
+    const realConfirm = win.confirm;
+    const asked = [];
+    let answer = true;
+    win.confirm = (m) => { asked.push(String(m)); return answer; };
+    const ids = [];
+    try {
+      const at = (h, m = 0) => v213At(2026, 11, 15, h, m); // Tue 15 Dec 2026
+      const ana = await v213Job(win, ids, 'V213 Drag Ana', at(7), 60, V213_ANA);
+      const ben = await v213Job(win, ids, 'V213 Drag Ben', at(8), 60, V213_BEN);
+      await v213Job(win, ids, 'V213 Drag Ben Two', at(8), 30, V213_BEN);
+      win.Unavailability._reset();
+      await win.Unavailability.add({ personEmail: V213_BEN, startsAt: at(9), endsAt: at(10), allDay: false, reason: 'Ute service' });
+      await deskOn(win, doc);
+      await v213OpenDay(win, doc, 2026, 11, 15);
+      await waitFor(() => doc.querySelector(`.team-head[data-person="${V213_ANA}"]`) && v213Cell(doc, 420, V213_ANA), 'a column for Ana');
+      assert(v213Cell(doc, 420, V213_ANA).querySelector(`.slot-job[data-job="${ana.id}"]`), 'Ana\'s job in Ana\'s column at 7am');
+      assert(v213Cell(doc, 480, V213_BEN).querySelector(`[data-job="${ben.id}"]`), 'Ben\'s in Ben\'s at 8am');
+      assert(doc.querySelector('.team-head[data-person=""]'), 'and an Unassigned column to put a job back');
+      const head = doc.querySelector(`.team-head[data-person="${V213_BEN}"]`).textContent;
+      assert(/Ben Test/.test(head) && /2 jobs/.test(head), `the column says whose and how busy (${head})`);
+      assert(v213Cell(doc, 480, V213_BEN).querySelector('.slot-job-clash'), 'Ben\'s two 8am jobs clash, in his column');
+      assertEqual(doc.querySelectorAll(`.slot-cell[data-person="${V213_ANA}"] .slot-job-clash`).length, 0, 'nothing of Ana\'s does');
+      assert(/Ute service/.test((v213Cell(doc, 540, V213_BEN).querySelector('.slot-blocked') || {}).textContent || ''), 'Ben\'s time off shows in his column');
+      assert(!v213Cell(doc, 540, V213_ANA).querySelector('.slot-blocked'), 'and not in Ana\'s');
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scroll');
+
+      const drag = (blk, target) => {
+        blk.scrollIntoView({ block: 'center' });
+        const from = centreOf(blk);
+        const to = centreOf(target);
+        const hit = doc.elementFromPoint(to.x, to.y);
+        assert(hit && target.contains(hit), 'the column dropped on is under the pointer');
+        const P = (type, p) => new win.PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'mouse', isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: p.x, clientY: p.y });
+        blk.dispatchEvent(P('pointerdown', from));
+        blk.dispatchEvent(P('pointermove', { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }));
+        blk.dispatchEvent(P('pointermove', to));
+        blk.dispatchEvent(P('pointerup', to));
+      };
+      drag(doc.querySelector(`.slot-job[data-job="${ana.id}"]`), v213Cell(doc, 420, V213_BEN));
+      await waitFor(async () => (await win.DB.getJob(ana.id)).assignedTo === V213_BEN, 'dropped in Ben\'s column, it is Ben\'s');
+      assert(asked.some((q) => /Give it to Ben\?/.test(q) && q.includes('V213 Drag Ana')), `asked first, as it was Ana's (${asked.join(' | ').slice(0, 200)})`);
+      assertEqual(assigns.length, 1, 'through Team.assignJob, the who picker\'s path');
+      assertEqual(JSON.stringify(alerts.calls), JSON.stringify([{ jobId: ana.id, email: V213_BEN }]), 'Ben is queued to be told, once (stubbed: nothing sent)');
+      const moved = await win.DB.getJob(ana.id);
+      assertEqual(moved.scheduledAt, at(7), 'still at 7am');
+      await waitFor(() => v213Cell(doc, 420, V213_BEN) && v213Cell(doc, 420, V213_BEN).querySelector(`.slot-job[data-job="${ana.id}"]`), 'and it is drawn in Ben\'s column');
+      assert(doc.querySelector(`.team-head[data-person="${V213_ANA}"]`), 'Ana keeps her column with no job that day: she is on the team');
+
+      // Taken off him into Unassigned: asked, and No leaves it his.
+      answer = false;
+      asked.length = 0;
+      drag(v213Cell(doc, 420, V213_BEN).querySelector(`.slot-job[data-job="${ana.id}"]`), v213Cell(doc, 420, ''));
+      await waitFor(() => asked.some((q) => /Take it off them\?/.test(q)), 'asked before taking it off Ben');
+      // v213 review (N7): the drop's own save, waited for, not a fixed wait.
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled(); else await wait(150);
+      assertEqual((await win.DB.getJob(ana.id)).assignedTo, V213_BEN, 'No leaves it Ben\'s');
+      assertEqual(alerts.calls.length, 1, 'and nobody else is told anything');
+      await deskOff(win, doc);
+
+      // The job's own "who" picker: the same path, the same alert.
+      await win.showJobViewById(ana.id);
+      await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'the job shows who is doing it');
+      doc.getElementById('assigned-to-btn').click();
+      await waitFor(() => doc.querySelector(`#assign-panel [data-email="${V213_ANA}"]`), 'the picker lists Ana');
+      doc.querySelector(`#assign-panel [data-email="${V213_ANA}"]`).click();
+      await waitFor(async () => (await win.DB.getJob(ana.id)).assignedTo === V213_ANA, 'given back to Ana');
+      assertEqual(assigns.length, 2, 'the who picker goes through Team.assignJob too');
+      assert(alerts.calls.some((c) => c.jobId === ana.id && c.email === V213_ANA), 'and queues Ana\'s alert the same way');
+    } finally {
+      win.confirm = realConfirm;
+      T.assignJob = realAssign;
+      win.Unavailability._reset();
+      alerts.restore();
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): a technician can change only what the server lets them: their own jobs and nobody\'s, never someone else\'s', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let unTech = null;
+    try {
+      const at = (h, m = 0) => v213At(2026, 11, 16, h, m); // Wed 16 Dec 2026
+      const mine = await v213Job(win, ids, 'V213 Tech Mine', at(9), 60, V213_ANA);
+      const bens = await v213Job(win, ids, 'V213 Tech Bens', at(9), 60, V213_BEN);
+      const waiting = await v213Job(win, ids, 'V213 Tech Waiting', null, 60, '');
+      // The rule on the server (migration 016, kept by the live
+      // "org own or admin can update jobs"): before AND after, theirs or nobody's.
+      const sql = await (await fetch('../supabase-migration-016-roles-and-permissions.sql', { cache: 'reload' })).text();
+      assert(/using \(public\.is_admin\(\) or public\.owns_job\(assigned_to\)\)\s*with check \(public\.is_admin\(\) or public\.owns_job\(assigned_to\)\)/.test(sql), 'the server checks the job before and after a change');
+      unTech = v213AsTech(win, V213_ANA);
+      const T = win.Team;
+      assert(!T.amAdmin(), 'signed in as Ana, a technician');
+      assert(T.canChange(mine) && T.canChange(waiting) && !T.canChange(bens), 'she can change her own job and a job nobody has, not Ben\'s');
+      assert(T.canReassign(waiting, V213_ANA) && T.canReassign(mine, ''), 'she can take a job nobody has, and give her own back');
+      assert(!T.canReassign(waiting, V213_BEN) && !T.canReassign(mine, V213_BEN) && !T.canReassign(bens, V213_ANA), 'but not give a job to Ben, nor take Ben\'s');
+
+      // The job's "who" picker.
+      await win.showJobViewById(bens.id);
+      await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'Ben\'s job shows who is doing it');
+      doc.getElementById('assigned-to-btn').click();
+      await waitFor(() => /This is Ben's job\. Only the business owner can change it\./.test(doc.getElementById('toast').textContent), 'a tap says why, in plain words');
+      assert(!doc.getElementById('assign-panel'), 'and offers no list');
+      await win.showJobViewById(waiting.id);
+      await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'the waiting job shows who is doing it');
+      doc.getElementById('assigned-to-btn').click();
+      await waitFor(() => doc.getElementById('assign-panel'), 'the picker opens for a job nobody has');
+      const offered = Array.from(doc.querySelectorAll('#assign-panel [data-email]')).map((b) => b.dataset.email);
+      assertEqual(offered.join(','), V213_ANA, 'only herself is offered');
+      assert(!doc.getElementById('assign-other'), 'and no box to type someone new');
+      doc.getElementById('assign-cancel').click();
+
+      // The diary on her phone.
+      await v213OpenDay(win, doc, 2026, 11, 16);
+      await waitFor(() => doc.querySelector('#scheduler-who .team-chip.active'), 'person chips on a phone');
+      assertEqual(doc.querySelector('#scheduler-who .team-chip.active').dataset.person, V213_ANA, 'a technician starts on her own day');
+      assert(doc.querySelector(`.slot-job[data-job="${mine.id}"]`) && !doc.querySelector(`.slot-job[data-job="${bens.id}"]`), 'her jobs, not Ben\'s');
+      assert(doc.querySelector(`[data-resize="${mine.id}"]`), 'her own job can be dragged');
+      doc.querySelector('#scheduler-slots button.slot-free').click();
+      await waitFor(() => !doc.getElementById('slot-picker-modal').classList.contains('hidden'), 'a free slot of hers opens the picker');
+      assert(Array.from(doc.querySelectorAll('#slot-picker-list .picker-row')).some((r) => r.textContent.includes('V213 Tech Waiting')), 'with the job nobody has');
+      doc.getElementById('slot-picker-cancel').click();
+      doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_BEN}"]`).click();
+      await waitFor(() => doc.querySelector(`.slot-job[data-job="${bens.id}"]`), 'Ben\'s day, when she looks');
+      assert(doc.querySelector(`.slot-job[data-job="${bens.id}"]`).classList.contains('slot-job-fixed') && !doc.querySelector(`[data-resize="${bens.id}"]`), 'his job cannot be picked up or stretched');
+      assert(!doc.querySelector('#scheduler-slots button.slot-free') && doc.querySelector('#scheduler-slots .slot-free-other'), 'and nothing can be booked into his day');
+      assertEqual(await win.Scheduler.reschedule(await win.DB.getJob(bens.id), 600, 660), null, 'a drag of his job, if one got through, is refused');
+      assertEqual((await win.DB.getJob(bens.id)).scheduledAt, at(9), 'and nothing changed');
+      assertEqual(alerts.calls.length, 0, 'nobody was told anything');
+    } finally {
+      if (unTech) unTech();
+      alerts.restore();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): the week runs Monday to Sunday by the calendar, across a month end and the October clock change, and is remembered', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const ids = [];
+    try {
+      const W = win.Scheduler.weekDays;
+      const ymd = (d) => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()} ${d.getHours()}:${d.getMinutes()}`;
+      assertEqual(W(new Date(2026, 11, 2, 15)).map(ymd).join(','),
+        '2026-11-30 0:0,2026-12-1 0:0,2026-12-2 0:0,2026-12-3 0:0,2026-12-4 0:0,2026-12-5 0:0,2026-12-6 0:0', 'across the end of November');
+      assertEqual(W(new Date(2026, 9, 4, 12)).map(ymd).join(','),
+        '2026-9-28 0:0,2026-9-29 0:0,2026-9-30 0:0,2026-10-1 0:0,2026-10-2 0:0,2026-10-3 0:0,2026-10-4 0:0', 'the week the clocks go forward: seven days, each at midnight');
+      assertEqual(W(new Date(2027, 3, 4, 12)).map(ymd).join(','),
+        '2027-3-29 0:0,2027-3-30 0:0,2027-3-31 0:0,2027-4-1 0:0,2027-4-2 0:0,2027-4-3 0:0,2027-4-4 0:0', 'and the week they go back');
+      assertEqual(ymd(W(new Date(2026, 10, 1, 7))[0]), '2026-10-26 0:0', 'a Sunday is the last day of its week, not the first');
+      if (Intl.DateTimeFormat().resolvedOptions().timeZone === 'Australia/Sydney') {
+        assert(new Date(2026, 9, 4, 12).getTimezoneOffset() !== new Date(2026, 9, 3, 12).getTimezoneOffset(), 'in Sydney the clocks do change that weekend');
+      }
+      const wed = await v213Job(win, ids, 'V213 Week Wed', v213At(2026, 11, 2, 9), 60, V213_ANA);
+      const sun = await v213Job(win, ids, 'V213 Week DST Sunday', v213At(2026, 9, 4, 9), 60, V213_BEN);
+      const mon = await v213Job(win, ids, 'V213 Week DST Monday', v213At(2026, 8, 28, 9), 60, V213_ANA);
+
+      // A phone: the seven days as a list.
+      await v213OpenDay(win, doc, 2026, 11, 2);
+      win.Scheduler.setView('week');
+      await waitFor(() => doc.getElementById('scheduler-week-list'), 'the week, as a list on a phone');
+      const label = () => doc.getElementById('scheduler-month-label').textContent;
+      assertEqual(label(), '30 Nov – 6 Dec 2026', 'Monday to Sunday');
+      assertEqual(Array.from(doc.querySelectorAll('#scheduler-week-list .week-day')).map((b) => b.dataset.day).join(','),
+        '2026-11-30,2026-12-01,2026-12-02,2026-12-03,2026-12-04,2026-12-05,2026-12-06', 'seven days across the month end');
+      assert(doc.querySelector('.week-day[data-day="2026-12-02"]').textContent.includes('V213 Week Wed'), 'Wednesday\'s job under Wednesday');
+      assert(doc.getElementById('scheduler-grid').classList.contains('hidden') && doc.getElementById('scheduler-slots').classList.contains('hidden'), 'only the week shows');
+      assertEqual(win.localStorage.getItem(V213_KEYS[0]), 'week', 'kept on this device for next time');
+      doc.getElementById('scheduler-next').click();
+      assertEqual(label(), '7 – 13 Dec 2026', 'the next week');
+      doc.getElementById('scheduler-prev').click();
+      doc.getElementById('scheduler-prev').click();
+      assertEqual(label(), '23 – 29 Nov 2026', 'and back');
+      doc.getElementById('scheduler-today').click();
+      assertEqual(label(), '26 Oct – 1 Nov 2026', 'Today: this week');
+      win.Scheduler.openDay(new Date(2026, 11, 2));
+      win.Scheduler.setView('week');
+      doc.querySelector('.week-day[data-day="2026-12-02"]').click();
+      await waitFor(() => win.Scheduler.view() === 'day' && label() === 'Wednesday 2 December', 'a day tapped opens that day');
+      assert(doc.querySelector(`#scheduler-slots .slot-job[data-job="${wed.id}"]`), 'with its job');
+
+      // A PC: a column a day on the time grid, the week the clocks changed.
+      await deskOn(win, doc);
+      win.Scheduler.openDay(new Date(2026, 9, 4));
+      win.Scheduler.setView('week');
+      await waitFor(() => doc.getElementById('scheduler-week-grid'), 'a grid of the seven days on a PC');
+      assertEqual(label(), '28 Sep – 4 Oct 2026', 'the week of the clock change');
+      assertEqual(Array.from(doc.querySelectorAll('.week-head')).map((h) => h.dataset.day).join(','),
+        '2026-09-28,2026-09-29,2026-09-30,2026-10-01,2026-10-02,2026-10-03,2026-10-04', 'seven day columns');
+      assert(doc.querySelector(`.week-cell[data-day="2026-10-04"][data-slot="540"] .week-block[data-job="${sun.id}"]`), 'Sunday\'s 9am job in the 9am row, on the day the clocks went forward');
+      assert(doc.querySelector(`.week-cell[data-day="2026-09-28"][data-slot="540"] .week-block[data-job="${mon.id}"]`), 'and Monday\'s too');
+      assertEqual(doc.querySelector(`.week-block[data-job="${sun.id}"] .team-dot`).textContent, 'BT', 'Ben\'s initials on his');
+      doc.querySelector(`#scheduler-week-who .team-chip[data-person="${V213_BEN}"]`).click();
+      await waitFor(() => !doc.querySelector(`.week-block[data-job="${mon.id}"]`) && doc.querySelector(`.week-block[data-job="${sun.id}"]`), 'Ben only: Ana\'s job is not shown');
+      doc.querySelector('.week-head[data-day="2026-10-04"]').click();
+      await waitFor(() => win.Scheduler.view() === 'day' && label() === 'Sunday 4 October', 'a day\'s heading opens the day');
+    } finally {
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): + New job here fills in the day, the time and whose column; Cancel or Back leaves nothing behind; Create gives it to them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    try {
+      const at = (h, m = 0) => v213At(2026, 11, 14, h, m); // Mon 14 Dec 2026
+      const ana = await v213Job(win, ids, 'V213 Here Ana', at(9), 60, V213_ANA);
+      const ben = await v213Job(win, ids, 'V213 Here Ben', at(9), 60, V213_BEN);
+      await v213OpenDay(win, doc, 2026, 11, 14);
+      await waitFor(() => doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_BEN}"]`), 'a chip for Ben');
+      doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_BEN}"]`).click();
+      await waitFor(() => doc.querySelector(`.slot-job[data-job="${ben.id}"]`) && !doc.querySelector(`.slot-job[data-job="${ana.id}"]`), 'Ben\'s day');
+      // The owner comes back to whoever they looked at last.
+      await v213OpenDay(win, doc, 2026, 11, 14);
+      await waitFor(() => (doc.querySelector('#scheduler-who .team-chip.active') || { dataset: {} }).dataset.person === V213_BEN, 'the owner starts on Ben again');
+
+      const count = async () => (await win.DB.getJobs()).length;
+      const before = await count();
+      const openHere = async () => {
+        doc.querySelector('#scheduler-slots .slot-row[data-slot="600"] button.slot-free').click();
+        await waitFor(() => !doc.getElementById('slot-picker-modal').classList.contains('hidden') && doc.getElementById('slot-picker-new'), 'the picker, with + New job here');
+        const title = doc.getElementById('slot-picker-title').textContent;
+        assert(/ · Ben$/.test(title), `the picker says whose column (${title})`);
+        doc.getElementById('slot-picker-new').click();
+        await waitFor(() => navView(doc) === 'view-joblist' && !doc.getElementById('job-form').classList.contains('hidden'), 'New Job opens');
+      };
+      await openHere();
+      assertEqual(doc.getElementById('job-scheduled-date').value, '2026-12-14', 'the slot\'s day');
+      assertEqual(doc.getElementById('job-scheduled-time').value, '10:00', 'its time');
+      const pre = win.newJobPrefill();
+      assert(pre && pre.person === V213_BEN && pre.from === 'diary', 'whose column it was');
+      // v213 builder B (D7): "Who is doing it?" says whose it is, starting on
+      // the column's person (the one-line "For Ben Test" gave way to it).
+      assertEqual((doc.querySelector('#job-form-who .team-chip.active') || { dataset: {} }).dataset.person, V213_BEN, 'said on the form: Ben is picked under "Who is doing it?"');
+      assert(doc.getElementById('slot-picker-modal').classList.contains('hidden'), 'the picker is put away');
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'Cancel goes back to the diary');
+      assertEqual(await count(), before, 'nothing was made');
+      assertEqual(win.newJobPrefill(), null, 'nothing is remembered');
+      assert(!doc.getElementById('job-form-for'), 'nor said');
+
+      await openHere();
+      win.NavHistory.handleBack();
+      await waitFor(() => navView(doc) === 'view-scheduler' && doc.getElementById('job-form').classList.contains('hidden'), 'the phone\'s Back goes back to the diary too');
+      assertEqual(await count(), before, 'nothing was made');
+      assertEqual(win.newJobPrefill(), null, 'nothing is remembered');
+
+      await win.showJobListView();
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job from its own button');
+      assertEqual(doc.getElementById('job-scheduled-date').value, '', 'no day carried over from the slot');
+      assert(!doc.getElementById('job-form-for') && win.newJobPrefill() === null, 'nor whose it was');
+      doc.getElementById('job-form-cancel').click();
+
+      await v213OpenDay(win, doc, 2026, 11, 14);
+      await openHere();
+      setTextInput(win, doc.getElementById('job-name'), 'V213 Made Here');
+      doc.getElementById('job-form-save').click();
+      let made = null;
+      await waitFor(async () => { made = (await win.DB.getJobs()).find((j) => j.name === 'V213 Made Here'); return !!made; }, 'Create Job makes it', 6000);
+      ids.push(made.id);
+      await waitFor(async () => (await win.DB.getJob(made.id)).assignedTo === V213_BEN, 'it is Ben\'s');
+      const fresh = await win.DB.getJob(made.id);
+      assertEqual(fresh.scheduledAt, at(10), 'on the 14th at 10am');
+      const svc = fresh.serviceId && win.Services ? win.Services.get(fresh.serviceId) : null;
+      assertEqual(fresh.scheduledDurationMins, (svc && svc.lengthMins) || 60, 'as long as its service usually takes');
+      assert(alerts.calls.some((c) => c.jobId === made.id && c.email === V213_BEN), 'and Ben is queued to be told, as from the who picker (stubbed: nothing sent)');
+      assertEqual(win.newJobPrefill(), null, 'nothing is left for the next new job');
+    } finally {
+      alerts.restore();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): the second tap of a double tap on a free slot picks nothing in the picker, and nothing on New Job', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const ids = [];
+    try {
+      // Tue 22 Dec 2026, from the month as anyone would get there.
+      await win.Scheduler.open();
+      doc.getElementById('scheduler-next').click();
+      await waitFor(() => /December/.test(doc.getElementById('scheduler-month-label').textContent), 'December');
+      Array.from(doc.querySelectorAll('.cal-cell:not(.cal-blank)')).find((c) => c.querySelector('.cal-daynum').textContent === '22').click();
+      await waitFor(() => doc.querySelector('#scheduler-slots .slot-row[data-slot="600"] button.slot-free'), 'the 22nd, free at 10am');
+      const slot = doc.querySelector('#scheduler-slots .slot-row[data-slot="600"] button.slot-free');
+      slot.scrollIntoView({ block: 'center' });
+      const at = centreOf(slot);
+      // Any guard from opening the diary itself has passed: what drops the
+      // next tap below is the picker's own.
+      await waitFor(() => !ghostDropped(win, doc, at), 'a tap on the free slot is a real one', 3000);
+      slot.click();
+      const picker = doc.getElementById('slot-picker-modal');
+      await waitFor(() => !picker.classList.contains('hidden'), 'the picker opens');
+      const hit = doc.elementFromPoint(at.x, at.y);
+      assert(hit && picker.contains(hit), `the picker is now under the finger (${hit ? (hit.textContent || hit.className).trim().slice(0, 30) : 'nothing'})`);
+      assert(ghostDropped(win, doc, at), `so the second tap there is dropped ("${(hit.textContent || '').trim().slice(0, 30)}" is not picked)`);
+      const add = doc.getElementById('slot-picker-new');
+      assert(add, '+ New job here is in the picker');
+      const at2 = centreOf(add);
+      add.click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && ghostDropped(win, doc, at2), 'New Job opens, and a tap on that spot is dropped');
+      await waitFor(() => !ghostDropped(win, doc, at2), 'a moment later a tap there is a real one again', 3000);
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'Cancel goes back to the diary');
+    } finally {
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team diary (v213): on a 360 px phone the person chips, the day, the week list and the picker fit with no sideways scroll', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const ids = [];
+    try {
+      const at = (h, m = 0) => v213At(2026, 11, 21, h, m); // Mon 21 Dec 2026
+      await v213Job(win, ids, 'V213 Narrow Ana With A Long Business Name Pty Ltd', at(9), 120, V213_ANA, { address: '1234 The Northern Road, Narellan Vale NSW 2567' });
+      await v213Job(win, ids, 'V213 Narrow Ben', at(9), 60, V213_BEN);
+      await frameViewport(win, 360);
+      await v213OpenDay(win, doc, 2026, 11, 21);
+      await waitFor(() => doc.querySelector('#scheduler-who .team-chip'), 'person chips');
+      const main = doc.querySelector('#view-scheduler main.content');
+      const fits = (what) => {
+        assert(doc.documentElement.scrollWidth <= win.innerWidth, `${what}: the page is ${doc.documentElement.scrollWidth} px wide on a ${win.innerWidth} px phone`);
+        assert(main.scrollWidth <= main.clientWidth, `${what}: the diary is ${main.scrollWidth} px wide in ${main.clientWidth} px`);
+      };
+      fits('the day');
+      // v213 review (U6): the chips are one row that scrolls sideways inside
+      // itself, so a bigger team does not push the hours down the screen.
+      const chipRow = doc.getElementById('scheduler-who').getBoundingClientRect();
+      assert(chipRow.left >= 0 && chipRow.right <= win.innerWidth, `the row of chips is on screen (${chipRow.left}-${chipRow.right})`);
+      const activeChip = doc.querySelector('#scheduler-who .team-chip.active');
+      await waitFor(() => { const r = activeChip.getBoundingClientRect(); return r.left >= chipRow.left - 1 && r.right <= chipRow.right + 1; }, 'the picked chip is in sight');
+      assert(doc.querySelectorAll('#scheduler-who .team-chip').length <= 2
+        || new Set(Array.from(doc.querySelectorAll('#scheduler-who .team-chip')).map((c) => Math.round(c.getBoundingClientRect().top))).size === 1, 'on one line');
+      win.Scheduler.setView('week');
+      await waitFor(() => doc.getElementById('scheduler-week-list'), 'the week list');
+      fits('the week');
+      win.Scheduler.openDay(new Date(2026, 11, 21));
+      doc.querySelector('#scheduler-slots button.slot-free').click();
+      await waitFor(() => !doc.getElementById('slot-picker-modal').classList.contains('hidden'), 'the picker');
+      const card = doc.querySelector('#slot-picker-modal .slot-picker-card').getBoundingClientRect();
+      assert(card.left >= 0 && card.right <= win.innerWidth, 'the picker fits the screen');
+      doc.getElementById('slot-picker-cancel').click();
+    } finally {
+      unName();
+      frame.style.width = '';
+      await waitFor(() => win.innerWidth > 360, 'the frame is the usual phone again');
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  // =====================================================================
+  // Each person's day (v213, builder B): "Who is doing it?" on New Job,
+  // each person's own Today ("Mine / Everyone", and today's jobs nobody has
+  // yet), Home's names and filter on a PC, "Mine" on the job list, and the
+  // demo's team of two. Signed in is a stand-in Sync (v213AsTech above; the
+  // owner is the same with is_admin() true). Alerts are counted by a
+  // stand-in TechAlert.queue: nothing is ever sent. Every test puts back
+  // what it remembered on this device and deletes its own jobs.
+  // =====================================================================
+  const V213B_OWNER = 'olive.v213@example.test';
+  const V213B_KEYS = ['scope.today.who.v1:test', 'scope.newjob.who.v1:test', 'scope.home.who.v1:test'];
+  function v213bKeep(win) {
+    const saved = V213B_KEYS.map((k) => { try { return win.localStorage.getItem(k); } catch (e) { return null; } });
+    V213B_KEYS.forEach((k) => { try { win.localStorage.removeItem(k); } catch (e) { /* nothing kept */ } });
+    return () => V213B_KEYS.forEach((k, i) => {
+      try { if (saved[i] === null) win.localStorage.removeItem(k); else win.localStorage.setItem(k, saved[i]); } catch (e) { /* nothing kept */ }
+    });
+  }
+  // The owner, Ana and Ben on the business's team (user_roles, as org.js
+  // keeps it), with their names.
+  function v213bNames(win) {
+    const real = win.Org.nameFor;
+    const realTeam = win.Org.team;
+    const names = { [V213B_OWNER]: 'Olive Owner', [V213_ANA]: 'Ana Test', [V213_BEN]: 'Ben Test' };
+    win.Org.nameFor = (e) => names[String(e || '').toLowerCase()] || real(e);
+    win.Org.team = () => realTeam().concat(Object.entries(names).map(([email, name]) => ({ email, name })));
+    return () => { win.Org.nameFor = real; win.Org.team = realTeam; };
+  }
+  // Signed in as the owner (the server's is_admin()).
+  function v213bAsOwner(win) {
+    const un = v213AsTech(win, V213B_OWNER);
+    win.Sync.isAdmin = () => true;
+    win.Sync.role = () => 'admin';
+    return un;
+  }
+  // A time today (the suite's clock: 1 Nov 2026, a little after 7am).
+  const v213bToday = (h, m = 0) => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m, 0, 0).getTime(); };
+  async function v213bShowToday(win, doc) {
+    win.TodayUI.setTab('today');
+    win.hideAllAppViews();
+    await win.showJobListView();
+    await win.renderJobListPublic();
+    await waitFor(() => doc.getElementById('today-summary') && navView(doc) === 'view-joblist', 'Today is drawn');
+  }
+  const v213bCard = (doc, id) => doc.querySelector(`#today-panel .today-item[data-job="${id}"]`);
+  // By name: v212's cards carry no job id, so a check that has to mean the
+  // same on v212 finds the card this way.
+  const v213bNamed = (doc, job) => Array.from(doc.querySelectorAll('#today-panel .today-item')).find((c) => (c.querySelector('.today-name') || {}).textContent === job.name) || null;
+  async function v213bDone(win, doc, ids, keep) {
+    const form = doc.getElementById('job-form');
+    if (form && !form.classList.contains('hidden')) doc.getElementById('job-form-cancel').click();
+    const panel = doc.getElementById('assign-panel');
+    if (panel) panel.remove();
+    for (const id of ids) if (id) await win.DB.deleteJob(id).catch(() => {});
+    if (keep) keep();
+    win.TodayUI.setTab('all');
+    win.hideAllAppViews();
+    await win.showJobListView();
+    await win.renderJobListPublic();
+    const everyone = doc.querySelector('#job-technician-filters .status-filter-chip[data-technician="all"]');
+    if (everyone && !everyone.classList.contains('active')) everyone.click();
+  }
+
+  test('Team day (v213): Alex\'s Today is his own jobs, and his next job is still one tap away, as in v212', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const ids = [];
+    let unTech = null;
+    try {
+      const mine = await v213Job(win, ids, 'V213B Ana Nine', v213bToday(9), 60, V213_ANA);
+      const bens = await v213Job(win, ids, 'V213B Ben Nine', v213bToday(9), 60, V213_BEN);
+      const nobody = await v213Job(win, ids, 'V213B Nobody Early', v213bToday(7, 30), 60, '');
+      unTech = v213AsTech(win, V213_ANA);
+      await v213bShowToday(win, doc);
+      await waitFor(() => v213bNamed(doc, mine), 'her job is on Today');
+      assert(!v213bNamed(doc, bens), 'Ben\'s job is not on her Today');
+      assert(!v213bNamed(doc, nobody), 'nor a job nobody has: that waits under "Not assigned yet"');
+      assert(doc.querySelector(`#today-waiting .today-waiting[data-job="${nobody.id}"]`), 'where she can see it');
+      const summary = doc.getElementById('today-summary').textContent;
+      assert(/^Your day: 1 job · 9am to 10am/.test(summary), `the line at the top says whose day it is (${summary})`);
+      const active = doc.querySelector('#today-who .today-who-btn.active');
+      assertEqual(active && active.dataset.who, 'mine', 'Mine is picked, with nothing to tap first');
+
+      // The taps, counted: v212 opened the first job of the day with one tap
+      // (Start on its card), straight from Today.
+      let taps = 0;
+      const tap = (el) => { taps++; el.click(); };
+      tap(v213bNamed(doc, mine).querySelector('.today-btn-primary'));
+      await waitFor(() => navView(doc) === 'view-job' && doc.getElementById('job-title').textContent === 'V213B Ana Nine', 'her job opens');
+      assertEqual(taps, 1, 'one tap, the same as v212');
+    } finally {
+      if (unTech) unTech();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team day (v213): Alex\'s New Job starts on him under "Who is doing it?": the same two taps as v212, and only what the server keeps', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let unTech = null;
+    const madeNamed = async (name) => {
+      let made = null;
+      await waitFor(async () => { made = (await win.DB.getJobs()).find((j) => j.name === name); return !!made; }, `${name} is made`, 6000);
+      ids.push(made.id);
+      return made;
+    };
+    try {
+      await v213Job(win, ids, 'V213B Form Ben', v213bToday(10), 60, V213_BEN);
+      unTech = v213AsTech(win, V213_ANA);
+      win.TodayUI.setTab('all');
+      await win.showJobListView();
+      await win.renderJobListPublic();
+
+      let taps = 0;
+      const tap = (el) => { taps++; el.click(); };
+      tap(doc.getElementById('new-job-btn'));
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job opens');
+      const row = doc.getElementById('job-form-who');
+      assert(row && row.offsetParent !== null, '"Who is doing it?" is on the form');
+      assertEqual(doc.getElementById('job-form-who-label').textContent, 'Who is doing it?', 'in those words');
+      const offered = Array.from(row.querySelectorAll('.team-chip')).map((c) => c.dataset.person);
+      assertEqual(offered.join(','), `${V213_ANA},`, 'herself and Unassigned: what the server keeps from a technician (never Ben)');
+      assertEqual(row.querySelector('.team-chip.active').dataset.person, V213_ANA, 'she starts on herself');
+      assertEqual(row.querySelector('.team-chip.active').textContent.replace(/^[A-Z]{2}/, ''), 'You', 'said as "You"');
+      setTextInput(win, doc.getElementById('job-name'), 'V213B Ana Made');
+      tap(doc.getElementById('job-form-save'));
+      const made = await madeNamed('V213B Ana Made');
+      await waitFor(async () => (await win.DB.getJob(made.id)).assignedTo === V213_ANA, 'it is hers');
+      assertEqual(taps, 2, 'New Job, then Create Job: two taps, as in v212');
+      assertEqual(alerts.calls.length, 0, 'nobody is told anything: it is her own job');
+      await waitFor(() => navView(doc) === 'view-job' && /Ana Test/.test(doc.getElementById('assigned-to-btn').textContent)
+        && !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'the job says who is doing it, as before');
+      // F213: the first save finishes opening the job before the next one
+      // (a busy run was tapping Create Job while it was still greyed out).
+      await waitFor(() => !doc.getElementById('job-form-save').disabled, 'the first save has finished', 8000);
+
+      // Unassigned, by choice: one tap more.
+      await win.showJobListView();
+      taps = 0;
+      tap(doc.getElementById('new-job-btn'));
+      await waitFor(() => doc.querySelector('#job-form-who .team-chip[data-person=""]'), 'the chips again');
+      assertEqual(doc.querySelector('#job-form-who .team-chip.active').dataset.person, V213_ANA, 'a technician always starts on herself');
+      tap(doc.querySelector('#job-form-who .team-chip[data-person=""]'));
+      setTextInput(win, doc.getElementById('job-name'), 'V213B Ana Left Open');
+      tap(doc.getElementById('job-form-save'));
+      const open = await madeNamed('V213B Ana Left Open');
+      await waitFor(async () => (await win.DB.getJob(open.id)).assignedTo === '', 'nobody\'s, for the office to give out');
+      assertEqual(taps, 3, 'one tap more, only when she wants it');
+      assertEqual(alerts.calls.length, 0, 'and still nobody told');
+    } finally {
+      if (unTech) unTech();
+      alerts.restore();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team day (v213): the owner\'s New Job starts on the diary column\'s person, else the last pick made on this device, else the owner', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const alerts = v213Alerts(win);
+    const T = win.Team;
+    const realAssign = T.assignJob;
+    const assigns = [];
+    T.assignJob = (...a) => { assigns.push(a); return realAssign(...a); };
+    const ids = [];
+    let unOwner = null;
+    const picked = () => (doc.querySelector('#job-form-who .team-chip.active') || { dataset: {} }).dataset.person;
+    const openForm = async () => {
+      await win.showJobListView();
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-form-who'), 'New Job with "Who is doing it?"');
+    };
+    try {
+      await v213Job(win, ids, 'V213B Owner Seed Ana', v213bToday(9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213B Owner Seed Ben', v213bToday(10), 60, V213_BEN);
+      unOwner = v213bAsOwner(win);
+      win.TodayUI.setTab('all');
+      await win.renderJobListPublic();
+      await openForm();
+      const offered = Array.from(doc.querySelectorAll('#job-form-who .team-chip')).map((c) => c.dataset.person);
+      assertEqual(offered[0], V213B_OWNER, 'the owner first, as "You"');
+      assert(offered.includes(V213_ANA) && offered.includes(V213_BEN) && offered[offered.length - 1] === '', `everyone on the team, then Unassigned (${offered.join(', ')})`);
+      // v213 review (P4, U17): the owner's own job, as v212 made every new
+      // job its maker's; not a job nobody has, which any technician can take.
+      assertEqual(picked(), V213B_OWNER, 'nothing picked before on this device, and not from the diary: the owner');
+      assert(!doc.getElementById('job-form-who-told'), 'nobody is told about the owner\'s own job, so nothing says so');
+
+      doc.querySelector(`#job-form-who .team-chip[data-person="${V213_BEN}"]`).click();
+      assertEqual(picked(), V213_BEN, 'Ben, picked');
+      // v213 review (P2): picking someone else says they will be emailed.
+      assertEqual((doc.getElementById('job-form-who-told') || {}).textContent, 'Ben will be sent an email about this job.', 'the form says Ben will be emailed');
+      assertEqual(win.localStorage.getItem('scope.newjob.who.v1:test'), null, 'a tap alone is not kept: only a job made');
+      setTextInput(win, doc.getElementById('job-name'), 'V213B For Ben');
+      doc.getElementById('job-form-save').click();
+      let made = null;
+      await waitFor(async () => { made = (await win.DB.getJobs()).find((j) => j.name === 'V213B For Ben'); return !!made && made.assignedTo === V213_BEN; }, 'made, and Ben\'s', 6000);
+      ids.push(made.id);
+      assertEqual(assigns.length, 1, 'given through Team.assignJob, the who picker\'s path');
+      assertEqual(JSON.stringify(alerts.calls), JSON.stringify([{ jobId: made.id, email: V213_BEN }]), 'and Ben is queued to be told, once, as from the who picker (stubbed: nothing sent)');
+
+      await openForm();
+      assertEqual(picked(), V213_BEN, 'next time on this device: the last pick, Ben');
+      doc.querySelector('#job-form-who .team-chip[data-person=""]').click();
+      assert(!doc.getElementById('job-form-who-told'), 'nobody to tell for Unassigned');
+      doc.getElementById('job-form-cancel').click();
+      await openForm();
+      assertEqual(picked(), V213_BEN, 'Unassigned tapped and then Cancelled is not a pick: still Ben');
+      doc.getElementById('job-form-cancel').click();
+
+      // From a free slot in Ana's column (D6): Ana, whatever was picked last.
+      win.openNewJobAt({ scheduledAt: v213At(2026, 11, 22, 10), person: V213_ANA, team: true, from: 'diary' });
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-form-who'), 'New Job from the slot');
+      assertEqual(picked(), V213_ANA, 'the column\'s person comes first');
+      assert(!doc.getElementById('job-form-for'), 'said once, by the chips');
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'Cancel goes back to the diary');
+      assertEqual(alerts.calls.length, 1, 'nobody else was told anything');
+    } finally {
+      T.assignJob = realAssign;
+      if (unOwner) unOwner();
+      alerts.restore();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team day (v213): with one technician, and for a subcontractor, Today, New Job, the job list and Home are exactly v212\'s', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const T = win.Team;
+    const realMode = T ? T.isTeamMode : null;
+    const ids = [];
+    let unTech = null;
+    const noTeamTrace = async (who) => {
+      await v213bShowToday(win, doc);
+      assert(!doc.getElementById('today-who'), `${who}: no Mine / Everyone switch`);
+      assert(!doc.getElementById('today-waiting'), `${who}: no "Not assigned yet"`);
+      assert(!doc.querySelector('#today-panel .today-who'), `${who}: no names on the cards`);
+      assert(!/^(Your day|Everyone):/.test(doc.getElementById('today-summary').textContent), `${who}: the top line as before (${doc.getElementById('today-summary').textContent})`);
+      win.TodayUI.setTab('all');
+      await win.renderJobListPublic();
+      assert(!doc.querySelector('#job-technician-filters [data-technician="mine"]'), `${who}: no "Mine" on the job list`);
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), `${who}: New Job opens`);
+      assert(!doc.getElementById('job-form-who'), `${who}: no "Who is doing it?"`);
+      doc.getElementById('job-form-cancel').click();
+    };
+    try {
+      const mine = await v213Job(win, ids, 'V213B Solo Ana', v213bToday(9), 60, V213_ANA);
+      const other = await v213Job(win, ids, 'V213B Solo Other', v213bToday(11), 60, '');
+      // One technician (the suite's earlier tests leave jobs for several).
+      if (T) T.isTeamMode = () => false;
+      unTech = v213AsTech(win, V213_ANA);
+      await noTeamTrace('one technician');
+      await v213bShowToday(win, doc);
+      assert(v213bNamed(doc, mine) && v213bNamed(doc, other), 'every job today is on Today, as in v212');
+      // Home on a PC: the owner's v208 list, names as before, no chips.
+      unTech();
+      unTech = null;
+      await deskOn(win, doc);
+      const now = new Date(2026, 10, 18, 7, 0).getTime();
+      const data = { jobs: [{ id: 'v213b-h1', name: 'Solo Home Job', status: 'new', scheduledAt: new Date(2026, 10, 18, 9).getTime(), assignedTo: '' }], reports: [], invoices: [], clients: [], leads: [] };
+      win.hideAllAppViews(); win.HomeUI.build().classList.remove('hidden'); win.HomeUI.render(data, now);
+      assert(!doc.getElementById('home-today-who'), 'Home: no person chips');
+      assertEqual(doc.querySelector('#home-today .home-job .home-job-who').textContent, 'Unassigned', 'Home: the v208 words');
+      assert(/^1 job today/.test(doc.getElementById('home-summary').textContent) && !/across the team/.test(doc.getElementById('home-summary').textContent), 'Home: the v208 count');
+      await deskOff(win, doc);
+      if (T) T.isTeamMode = realMode;
+
+      // A subcontractor, in a business that has a team.
+      await asSubcontractor(win, {}, async () => { await noTeamTrace('a subcontractor'); });
+    } finally {
+      if (T) T.isTeamMode = realMode;
+      if (unTech) unTech();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team day (v213): Mine or Everyone is kept on this device; Everyone says whose each job is, with drives and clashes per person; the badge counts what is shown', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const ids = [];
+    let unTech = null;
+    try {
+      // Pure: the same person's job before is the one that counts.
+      const D = win.Today;
+      const at = (h, m = 0) => v213At(2026, 11, 3, h, m);
+      const TOWN = { addressLat: -34.0650, addressLng: 150.8140 };
+      const CAMDEN = { addressLat: -34.0547, addressLng: 150.6967 };
+      const sample = [
+        { id: 'p-a1', name: 'A1', scheduledAt: at(9), scheduledDurationMins: 60, assignedTo: V213_ANA, status: 'new', ...TOWN },
+        { id: 'p-b1', name: 'B1', scheduledAt: at(9), scheduledDurationMins: 60, assignedTo: V213_BEN, status: 'new', ...CAMDEN },
+        { id: 'p-n1', name: 'N1', scheduledAt: at(9, 15), scheduledDurationMins: 60, assignedTo: '', status: 'new', ...CAMDEN },
+        { id: 'p-a2', name: 'A2', scheduledAt: at(9, 30), scheduledDurationMins: 60, assignedTo: V213_ANA, status: 'new', ...CAMDEN },
+        { id: 'p-a3', name: 'A3', scheduledAt: at(13), scheduledDurationMins: 60, assignedTo: V213_ANA, status: 'new', ...TOWN },
+      ];
+      const item = (m, id) => m.items.find((x) => x.job.id === id);
+      const plain = D.build(sample, at(7));
+      assert(item(plain, 'p-b1').overlaps, 'v212 (one list): Ben at 9am "clashes" with Ana at 9am');
+      const team = D.build(sample, at(7), { personOf: win.Team.personOf });
+      assert(!item(team, 'p-b1').overlaps && item(team, 'p-b1').travelMins === null, 'per person: Ben\'s 9am is his first job, no clash and no drive');
+      assert(!item(team, 'p-n1').overlaps && item(team, 'p-n1').travelMins === null, 'a job nobody has yet: no clash, no drive');
+      assert(item(team, 'p-a2').overlaps, 'Ana at 9 and 9:30: her own clash');
+      assert(item(team, 'p-a3').travelMins !== null && item(team, 'p-a3').gapMins === Math.round((at(13) - at(10, 30)) / 60000), 'Ana\'s 1pm drive is from her own 9:30, not Ben\'s');
+
+      // On screen.
+      const anaTown = await v213Job(win, ids, 'V213B Ana Town', v213bToday(9), 60, V213_ANA, { address: 'Queen St, Campbelltown NSW 2560', ...TOWN });
+      const anaCamden = await v213Job(win, ids, 'V213B Ana Camden', v213bToday(11), 60, V213_ANA, { address: 'Argyle St, Camden NSW 2570', ...CAMDEN });
+      const ben = await v213Job(win, ids, 'V213B Ben Camden', v213bToday(9), 60, V213_BEN, { address: 'Argyle St, Camden NSW 2570', ...CAMDEN });
+      const nobody = await v213Job(win, ids, 'V213B Nobody Yet', v213bToday(7, 30), 60, '');
+      unTech = v213AsTech(win, V213_ANA);
+      await v213bShowToday(win, doc);
+      const badge = doc.getElementById('tab-today-badge');
+      await waitFor(() => badge.textContent === '2' && badge.title === '2 of your jobs are left today', `the badge counts her jobs and says so (${badge.textContent}, "${badge.title}")`);
+      assertEqual(win.localStorage.getItem('scope.today.who.v1:test'), null, 'Mine is the start, with nothing stored');
+
+      doc.querySelector('#today-who [data-who="all"]').click();
+      await waitFor(() => v213bCard(doc, ben.id), 'Everyone: Ben\'s job too');
+      assertEqual(win.localStorage.getItem('scope.today.who.v1:test'), 'all', 'kept on this device');
+      assert(/^Everyone: /.test(doc.getElementById('today-summary').textContent), `the top line says whose (${doc.getElementById('today-summary').textContent})`);
+      const who = (id) => ((v213bCard(doc, id) || doc).querySelector('.today-who') || {}).textContent || '';
+      assert(who(ben.id).endsWith('Ben Test'), `Ben's job says Ben (${who(ben.id)})`);
+      assert(who(anaTown.id).endsWith('You'), `hers say You (${who(anaTown.id)})`);
+      assert(who(nobody.id).endsWith('Not assigned yet'), `and a job nobody has says so (${who(nobody.id)})`);
+      const notes = (id) => Array.from(v213bCard(doc, id).querySelectorAll('.today-note')).map((n) => n.textContent).join(' | ');
+      assert(!/Clashes with the job before it|drive from the job before/.test(notes(ben.id)), `Ben's 9am beside Ana's 9am: no clash, no drive (${notes(ben.id)})`);
+      assert(/drive from the job before/.test(notes(anaCamden.id)), `Ana's 11am: the drive from her own 9am (${notes(anaCamden.id)})`);
+      const all = win.Today.build(await win.DB.getJobs(), Date.now(), { personOf: win.Team.personOf }).items.filter((x) => !x.done).length;
+      await waitFor(() => badge.textContent === (all > 9 ? '9+' : String(all)) && /for everyone$/.test(badge.title), `the badge follows: everyone's (${badge.textContent}, "${badge.title}")`);
+      assert(!doc.querySelector('#today-panel [data-take]'), 'Everyone lists jobs; taking one is under Mine');
+
+      // Opened again: still Everyone.
+      await v213bShowToday(win, doc);
+      assertEqual((doc.querySelector('#today-who .today-who-btn.active') || { dataset: {} }).dataset.who, 'all', 'opened again, Everyone is still picked');
+      doc.querySelector('#today-who [data-who="mine"]').click();
+      await waitFor(() => !v213bCard(doc, ben.id) && v213bCard(doc, anaTown.id), 'Mine again: hers only');
+      assertEqual(win.localStorage.getItem('scope.today.who.v1:test'), 'mine', 'and kept');
+    } finally {
+      if (unTech) unTech();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team day (v213): today\'s jobs nobody has are listed under "Not assigned yet", to open, and to take where the server allows', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const alerts = v213Alerts(win);
+    const T = win.Team;
+    const realAssign = T.assignJob;
+    const assigns = [];
+    T.assignJob = (...a) => { assigns.push(a); return realAssign(...a); };
+    const ids = [];
+    let unTech = null;
+    try {
+      await v213Job(win, ids, 'V213B Take Ana', v213bToday(9), 60, V213_ANA);
+      const bens = await v213Job(win, ids, 'V213B Take Ben', v213bToday(10), 60, V213_BEN);
+      const nobody = await v213Job(win, ids, 'V213B Take Waiting', v213bToday(7, 30), 60, '');
+      unTech = v213AsTech(win, V213_ANA);
+      // The server's rule (team.js, as the live "org own or admin can update
+      // jobs"): a job nobody has is hers to take; Ben's is not.
+      assert(T.canReassign(nobody, V213_ANA) && !T.canReassign(bens, V213_ANA), 'the server lets her take a job nobody has, and not Ben\'s');
+      await v213bShowToday(win, doc);
+      const row = () => doc.querySelector(`#today-waiting .today-waiting[data-job="${nobody.id}"]`);
+      await waitFor(row, 'the job nobody has is listed');
+      assert(Array.from(doc.querySelectorAll('#today-panel .today-section-title')).some((h) => h.textContent === 'Not assigned yet'), 'under "Not assigned yet"');
+      assert(/7:30am/.test(row().textContent), `with its time (${row().textContent})`);
+      assert(!doc.querySelector(`#today-panel [data-job="${bens.id}"]`), 'Ben\'s job is not up for grabs');
+
+      // Opened with a tap.
+      row().click();
+      await waitFor(() => navView(doc) === 'view-job' && doc.getElementById('job-title').textContent === 'V213B Take Waiting', 'a tap opens it');
+      await v213bShowToday(win, doc);
+      await waitFor(row, 'back on Today');
+
+      // Taken with "Take it".
+      const take = row().querySelector('[data-take]');
+      assert(take && take.textContent === 'Take it', 'offered as "Take it"');
+      take.scrollIntoView({ block: 'center' });
+      const spot = centreOf(take);
+      // v213 review (C4a): the guard is seen being armed by the take itself,
+      // not found armed by something else while the check below waits.
+      const realGuard = win.__realDialog.armTapGuard;
+      let guarded = 0;
+      win.__realDialog.armTapGuard = (o) => { guarded++; return realGuard(o); };
+      try {
+        take.click();
+        await waitFor(async () => (await win.DB.getJob(nobody.id)).assignedTo === V213_ANA && guarded > 0, 'it is hers, and the take armed the tap guard');
+      } finally {
+        win.__realDialog.armTapGuard = realGuard;
+      }
+      await waitFor(async () => (await win.DB.getJob(nobody.id)).assignedTo === V213_ANA, 'it is hers');
+      assertEqual(assigns.length, 1, 'through Team.assignJob, the one path for giving a job to someone');
+      assertEqual(JSON.stringify(alerts.calls), JSON.stringify([{ jobId: nobody.id, email: V213_ANA }]), 'the only alert is to herself, which TechAlert never sends (stubbed here: nothing sent)');
+      await waitFor(() => v213bCard(doc, nobody.id) && !row() && ghostDropped(win, doc, spot),
+        'it moves up into her day, and the second tap of a double tap on "Take it" does not open whatever moved under it');
+      await waitFor(() => /V213B Take Waiting is yours now\./.test(doc.getElementById('toast').textContent), 'and says so');
+
+      // Ben's, if a take got through some other way: refused in words, unchanged.
+      assertEqual(await T.assignJob(bens.id, V213_ANA), false, 'taking Ben\'s job is refused');
+      await waitFor(() => /This is Ben's job\. Only the business owner can change it\./.test(doc.getElementById('toast').textContent), 'in plain words');
+      assertEqual((await win.DB.getJob(bens.id)).assignedTo, V213_BEN, 'and it stays Ben\'s');
+      assertEqual(alerts.calls.length, 1, 'nobody else told anything');
+    } finally {
+      T.assignJob = realAssign;
+      if (unTech) unTech();
+      alerts.restore();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team day (v213): a PC\'s Home lists everyone\'s jobs today with their names, narrows to one person or Unassigned, and counts what it shows', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    let unWho = null;
+    const now = new Date(2026, 10, 18, 7, 0).getTime();
+    const at = (h) => new Date(2026, 10, 18, h).getTime();
+    const jobs = [
+      { id: 'v213b-o', name: 'Owner Eight', address: '1 A St, Camden NSW 2570', status: 'new', scheduledAt: at(8), assignedTo: V213B_OWNER },
+      { id: 'v213b-a1', name: 'Ana Nine', address: '2 B St, Camden NSW 2570', status: 'completed', scheduledAt: at(9), inspectionEndedAt: at(10), assignedTo: V213_ANA },
+      { id: 'v213b-a2', name: 'Ana One', address: '3 C St, Camden NSW 2570', status: 'new', scheduledAt: at(13), assignedTo: V213_ANA },
+      { id: 'v213b-b', name: 'Ben Ten', address: '4 D St, Camden NSW 2570', status: 'new', scheduledAt: at(10), assignedTo: V213_BEN },
+      { id: 'v213b-n', name: 'Nobody Eleven', address: '5 E St, Camden NSW 2570', status: 'new', scheduledAt: at(11), assignedTo: '' },
+    ];
+    const data = { jobs, reports: [], invoices: [], clients: [], leads: [] };
+    const show = () => { win.hideAllAppViews(); win.HomeUI.build().classList.remove('hidden'); win.HomeUI.render(data, now); };
+    const rows = () => Array.from(doc.querySelectorAll('#home-today .home-job')).map((b) => b.dataset.job);
+    const summary = () => doc.getElementById('home-summary').textContent;
+    const chip = (key) => doc.querySelector(`#home-today-who .team-chip[data-person="${key}"]`);
+    try {
+      unWho = v213bAsOwner(win);
+      await deskOn(win, doc);
+      show();
+      assert(doc.getElementById('home-today-who'), 'a row of chips over today\'s jobs');
+      assertEqual(rows().length, 5, 'everyone\'s jobs today');
+      const whoOf = (id) => doc.querySelector(`#home-today .home-job[data-job="${id}"] .home-job-who`).textContent.replace(/^[A-Z]{2}/, '');
+      assertEqual(whoOf('v213b-b'), 'Ben Test', 'each with whose it is');
+      assertEqual(whoOf('v213b-n'), 'Unassigned', 'nobody\'s says Unassigned');
+      assert(doc.querySelector('#home-today .home-job[data-job="v213b-b"] .team-dot').textContent === 'BT', 'and their initials on their colour');
+      assert(/^5 jobs today across the team \(1 done\)/.test(summary()), `the count says whose (${summary()})`);
+      assert(chip('all').classList.contains('active'), 'Everyone to start (the office view)');
+      assertEqual(chip(V213_ANA).querySelector('.team-chip-count').textContent, '2', 'a count on each chip');
+      assert(chip('none') && chip(V213B_OWNER).textContent.includes('You'), 'Unassigned, and the owner as You');
+
+      chip(V213_ANA).click();
+      assertEqual(rows().join(','), 'v213b-a1,v213b-a2', 'Ana only');
+      assert(/^2 jobs today for Ana \(1 done\)/.test(summary()), `counted for Ana (${summary()})`);
+      assertEqual(win.localStorage.getItem('scope.home.who.v1:test'), V213_ANA, 'kept on this computer');
+      show();
+      assert(chip(V213_ANA).classList.contains('active') && rows().length === 2, 'drawn again: still Ana');
+      chip('none').click();
+      assertEqual(rows().join(','), 'v213b-n', 'the job nobody has');
+      assert(/^1 job today not assigned yet/.test(summary()), `counted as not assigned (${summary()})`);
+      chip(V213B_OWNER).click();
+      assert(/^1 job today for you/.test(summary()), `the owner's own (${summary()})`);
+      chip('all').click();
+      assertEqual(rows().length, 5, 'and everyone again');
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scroll');
+
+      // A technician on a PC sees the names too (v208 showed them to the owner only).
+      unWho();
+      unWho = v213AsTech(win, V213_ANA);
+      show();
+      assertEqual(whoOf('v213b-b'), 'Ben Test', 'a technician sees whose each job is');
+    } finally {
+      if (unWho) unWho();
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213bDone(win, doc, [], keep);
+    }
+  });
+
+  test('Team day (v213): the job list keeps its technician filter and adds "Mine"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const ids = [];
+    let unTech = null;
+    try {
+      await v213Job(win, ids, 'V213B List Ana', null, 60, V213_ANA);
+      await v213Job(win, ids, 'V213B List Ben', null, 60, V213_BEN);
+      await v213Job(win, ids, 'V213B List Nobody', null, 60, '');
+      unTech = v213AsTech(win, V213_ANA);
+      win.TodayUI.setTab('all');
+      await win.showJobListView();
+      await win.renderJobListPublic();
+      const chips = () => Array.from(doc.querySelectorAll('#job-technician-filters .status-filter-chip')).map((c) => c.dataset.technician);
+      const shown = () => Array.from(doc.querySelectorAll('#job-list .job-item-name')).map((e) => e.textContent).filter((n) => n.startsWith('V213B List'));
+      await waitFor(() => chips().includes('mine'), '"Mine" on the job list');
+      assertEqual(chips().slice(0, 2).join(','), 'all,mine', 'straight after Everyone');
+      assertEqual(doc.querySelector('#job-technician-filters [data-technician="mine"]').textContent, 'Mine', 'in one word');
+      assert(!chips().includes(V213_ANA), 'her own name gives way to Mine');
+      assert(chips().includes(V213_BEN), 'the others keep their chips');
+      doc.querySelector('#job-technician-filters [data-technician="mine"]').click();
+      assertEqual(shown().join(','), 'V213B List Ana', 'Mine: hers only');
+      doc.querySelector(`#job-technician-filters [data-technician="${V213_BEN}"]`).click();
+      assertEqual(shown().join(','), 'V213B List Ben', 'a person\'s chip still works');
+      doc.querySelector('#job-technician-filters [data-technician="all"]').click();
+      assertEqual(shown().sort().join(','), 'V213B List Ana,V213B List Ben,V213B List Nobody', 'and Everyone');
+    } finally {
+      if (unTech) unTech();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team day (v213): the demo has a team of two with jobs for both today, one nobody has, an unbooked one, and Alex\'s leave', async () => {
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    const seeds = demo.slice(demo.indexOf('const SEED_JOBS = ['), demo.indexOf('// ---------- report builders ----------'));
+    const specs = Array.from(seeds.matchAll(/key: '([A-Za-z]+)'([\s\S]*?)\n {4}\}/g)).map((m) => {
+      const body = m[2];
+      const num = (k) => { const x = body.match(new RegExp(`${k}: (-?\\d+)`)); return x ? Number(x[1]) : null; };
+      return { key: m[1], body, day: num('dayOffset'), sub: /sub: true/.test(body), unbooked: /unbooked: true/.test(body), status: (body.match(/status: '(\w+)'/) || [])[1] || 'new' };
+    });
+    assert(specs.length >= 25, `the sample jobs are read (${specs.length})`);
+    const start = demo.indexOf('const DEMO_WHO = {');
+    assert(start > 0, 'who does which sample job is written down');
+    const whoBlock = demo.slice(start, demo.indexOf('};', start));
+    const who = Object.fromEntries(Array.from(whoBlock.matchAll(/(\w+): '(sam|alex)'/g)).map((m) => [m[1], m[2]]));
+    const keys = new Set(specs.map((s) => s.key));
+    assert(Object.keys(who).every((k) => keys.has(k)), 'only sample jobs that exist');
+    assert(/sam: 'sam@samplepest\.example', alex: 'alex@samplepest\.example'/.test(demo), 'Sam Rivera and Alex Chen, made up, on example addresses');
+    assert(demo.includes('else if (DEMO_WHO[spec.key]) changes.assignedTo = DEMO_TEAM[DEMO_WHO[spec.key]];'), 'and the seeding gives each job to them');
+    const today = specs.filter((s) => s.day === 0 && !s.unbooked);
+    assert(today.filter((s) => who[s.key] === 'alex').length >= 2, 'Alex has jobs today');
+    assert(today.filter((s) => who[s.key] === 'sam').length >= 2, 'so does Sam');
+    assert(today.some((s) => !who[s.key] && !s.sub), 'and one today nobody has yet');
+    assert(specs.some((s) => s.unbooked && s.status === 'new' && !who[s.key] && !s.sub), 'an unbooked job nobody has, to book from the diary');
+    assert(!specs.some((s) => who[s.key] === 'alex' && (s.day === 3 || s.day === 4)), 'nothing of Alex\'s on his two days of leave');
+    const unav = await (await fetch('../unavailability.js', { cache: 'reload' })).text();
+    assert(/personEmail: 'alex@samplepest\.example', startsAt: s, endsAt: s \+ 2 \* DAY,[\s\S]{0,80}reason: 'Leave'/.test(unav) && /t\.getDate\(\) \+ 3\)/.test(unav), 'Alex\'s leave: three and four days out');
+    const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+    assert(org.includes("'sam@samplepest.example': 'Sam Rivera', 'alex@samplepest.example': 'Alex Chen'"), 'the demo\'s team list has them both');
+    for (const s of today.filter((x) => /0491 570/.test(x.body))) assert(/clientEmail: '[^']+@[a-z.]*example\.com'/.test(s.body), `${s.key}: a made-up email`);
+    assert(today.filter((s) => /clientPhone: '0491 570 \d{3}'/.test(s.body)).length >= 4, 'the new sample phones are from the range set aside for fiction');
+  });
+
+  // =====================================================================
+  // Team diary fixes (v213 F213): the code, permissions, looks and button
+  // mash reviews, a test each. Signed in is a stand-in Sync (v213AsTech /
+  // v213bAsOwner: its pushes do nothing). Alerts are counted by stand-ins:
+  // nothing is ever sent, to anyone. Every test deletes its own jobs and
+  // puts back what it changed. Days are in January 2027, clear of the other
+  // v213 tests.
+  // =====================================================================
+  const V213F_SUB = 'jordan.v213@example.test';
+  const V213F_CAL = 'cal.v213@example.test';
+  const v213fAt = (d, h, m = 0) => v213At(2027, 0, d, h, m);
+  // A subcontractor among the names, as org.js keeps them.
+  function v213fSub(win) {
+    const realSub = win.Org.isSubcontractorEmail;
+    const realName = win.Org.nameFor;
+    win.Org.isSubcontractorEmail = (e) => String(e || '').toLowerCase() === V213F_SUB || realSub(e);
+    win.Org.nameFor = (e) => (String(e || '').toLowerCase() === V213F_SUB ? 'Jordan Lee' : realName(e));
+    return () => { win.Org.isSubcontractorEmail = realSub; win.Org.nameFor = realName; };
+  }
+  // Questions asked through the suite's Dialog double, with the answer given.
+  function v213fAsk(win, answer) {
+    const real = win.confirm;
+    const asked = [];
+    const box = { asked, answer, restore() { win.confirm = real; } };
+    win.confirm = (m) => { asked.push(String(m)); return box.answer; };
+    return box;
+  }
+
+  test('Team fix (v213 F213): a job the server refuses because someone else has it now is put back as theirs on this phone, said in words, and not retried in silence', async () => {
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const RLS = { code: '42501', message: 'new row violates row-level security policy (USING expression) for table "jobs"' };
+    const make = (error, serverRow, local) => {
+      const out = { sent: [], put: [], toasts: [], statuses: [], events: [] };
+      const client = {
+        from: () => ({
+          upsert: (row) => ({ select: async () => { out.sent.push(row); return { data: null, error }; } }),
+          select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: serverRow, error: null }) }) }),
+        }),
+      };
+      const body = `let jobExtraEmailsMissing = false, jobServiceMissing = false, jobFollowUpMissing = false, jobExtraColumnsMissing = false;
+        const EXTRA_HELD_TABLE = 'jobs-extra-held'; const currentRole = 'admin'; const syncStatus = { lastSyncedAt: 1 };
+        const extraListOf = (v) => (Array.isArray(v) ? v.filter((e) => typeof e === 'string' && e.trim()) : []);
+        const refusalsSaid = new Set();
+        ${svcFnSource(sync, 'jobRowForPush')}
+        ${svcFnSource(sync, 'reportPolicyRefusal')}
+        ${svcFnSource(sync, 'isPolicyRefusal')}
+        ${svcFnSource(sync, 'jobRefusedByServer')}
+        ${svcFnSource(sync, 'pushJob')}
+        return { pushJob };`;
+      const fakeWin = { appToast: (m) => out.toasts.push(m), Team: { shortName: (e) => (e === V213_BEN ? 'Ben' : e) } };
+      const fakeDoc = { dispatchEvent: (e) => { out.events.push(e); return true; } };
+      const db = { getJob: async () => local, putJobRaw: async (j) => { out.put.push(j); }, setSyncBase: async () => {}, getSyncBase: async () => null };
+      out.api = new Function('isReady', 'supabaseClient', 'localJobToRemote', 'noteExtraEmailsColumn', 'DB', 'isMissingColumnError', 'refusedByPolicy', 'pushJobAsSubcontractor', 'setStatus', 'window', 'document', 'console', body)(
+        () => true, client, (j) => ({ id: j.id, assigned_to: j.assignedTo }), () => {}, db, () => false, (d) => Array.isArray(d) && d.length === 0, () => {},
+        (s) => out.statuses.push(s), fakeWin, fakeDoc, { warn: () => {}, log: () => {} });
+      return out;
+    };
+    const local = { id: 'j-refused', name: 'V213F Kowalski', assignedTo: V213_ANA, notes: 'gate code 1234', updatedAt: 5 };
+    // Ana took it on her phone; the office had given it to Ben first.
+    const a = make(RLS, { id: 'j-refused', assigned_to: V213_BEN.toUpperCase() }, local);
+    await a.api.pushJob(local);
+    assertEqual(a.put.length, 1, 'this phone takes who has it on the server (v213 build: kept saying it was Ana\'s, refused on every sync)');
+    assertEqual(a.put[0].assignedTo, V213_BEN, 'Ben, in lower case');
+    assertEqual(a.put[0].notes, 'gate code 1234', 'and keeps everything else of its own');
+    assertEqual(a.toasts.join(' | '), 'V213F Kowalski is Ben\'s job now: it was changed on another phone first. Your change to it was not saved to the cloud.', 'said in plain words');
+    assertEqual((a.statuses[a.statuses.length - 1] || {}).state, 'partial', 'the sync line says not everything is saved');
+    assert(a.events.length === 1 && a.events[0].type === 'scope-job-refused' && a.events[0].detail.assignedTo === V213_BEN, 'the open screens are told, to draw it again');
+    assertEqual(a.sent.length, 1, 'sent once');
+    // Refused, and the server has the same person: the usual words, once.
+    const b = make(RLS, { id: 'j-refused', assigned_to: V213_ANA }, local);
+    await b.api.pushJob(local);
+    await b.api.pushJob(local);
+    assertEqual(b.put.length, 0, 'nothing to take from the server');
+    assertEqual(b.toasts.length, 1, '"Not saved to the cloud", said once, not on every sync');
+    assert(/^Not saved to the cloud/.test(b.toasts[0] || ''), `in the usual words (${b.toasts[0]})`);
+    assertEqual(b.statuses.filter((s) => s.state === 'partial').length, 2, 'while the sync line keeps saying it');
+    await b.api.pushJob({ ...local, updatedAt: 6 });
+    assertEqual(b.toasts.length, 2, 'a newer change, refused too, is said again');
+    // A grant missing on the server is a setup fault, not someone's job.
+    const c = make({ code: '42501', message: 'permission denied for table jobs' }, null, local);
+    await c.api.pushJob(local);
+    assert(c.put.length === 0 && c.toasts.length === 0, 'retried as before, with nothing taken or said');
+    assert(sync.includes("if (error && isPolicyRefusal(error)) { reportPolicyRefusal('report'") && sync.includes("if (error && isPolicyRefusal(error)) { reportPolicyRefusal('photo'"),
+      'a report or photo the server refuses is said too, not only logged');
+  });
+
+  test('Team fix (v213 F213): a job given to Ben and straight back tells nobody; given on to someone new, they are told', async () => {
+    const win = frame.contentWindow;
+    const TA = win.TechAlert;
+    const KEY = 'scope.techalert.v1:test';
+    const savedQueue = win.localStorage.getItem(KEY);
+    // Nothing can be sent: with no client the queue never asks the server.
+    const realClient = win.supabaseClient;
+    win.supabaseClient = null;
+    win.localStorage.removeItem(KEY);
+    const unName = v213Names(win);
+    const ids = [];
+    const realQueue = TA.queue;
+    try {
+      const J = 'v213f-alert-job';
+      const waiting = () => TA.pending().filter((x) => x.jobId === J).map((x) => x.email).join(',');
+      TA.queue(J, V213_BEN, { from: V213_ANA });
+      assertEqual(waiting(), V213_BEN, 'given to Ben: Ben waits to be told');
+      TA.queue(J, V213_ANA, { from: V213_BEN });
+      assertEqual(waiting(), '', 'straight back to Ana: nobody is told anything (v213 build: Ana was emailed about her own job)');
+      TA.queue(J, V213_BEN, { from: V213_ANA });
+      TA.queue(J, V213F_CAL, { from: V213_BEN });
+      assertEqual(waiting(), V213F_CAL, 'on to Cal: only Cal waits');
+      TA.queue(J, V213_ANA, { from: V213F_CAL });
+      assertEqual(waiting(), '', 'and back to Ana from there: still nothing new for Ana');
+      TA.queue(J, V213_BEN, { from: '' });
+      assertEqual(waiting(), V213_BEN, 'a job nobody had, given to Ben: Ben is told');
+      win.localStorage.removeItem(KEY);
+
+      // The one path for giving a job says who had it.
+      const calls = [];
+      TA.queue = (jobId, email, opts) => { calls.push({ jobId, email, from: opts && opts.from }); };
+      const job = await v213Job(win, ids, 'V213F Alert From', v213fAt(4, 9), 60, V213_ANA);
+      assert(await win.Team.assignJob(job.id, V213_BEN, { quiet: true }), 'given to Ben');
+      assertEqual(JSON.stringify(calls), JSON.stringify([{ jobId: job.id, email: V213_BEN, from: V213_ANA }]), 'the alert knows it was Ana\'s (stubbed: nothing sent)');
+    } finally {
+      TA.queue = realQueue;
+      unName();
+      for (const id of ids) await win.DB.deleteJob(id).catch(() => {});
+      if (savedQueue === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, savedQueue);
+      win.supabaseClient = realClient;
+    }
+  });
+
+  test('Team fix (v213 F213): "Take it" and the who picker ask before putting a second job on someone at the same time', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const ask = v213fAsk(win, false);
+    const ids = [];
+    let unTech = null;
+    try {
+      const T = win.Team;
+      // Today, so "Take it" is on Today's list.
+      const ana = await v213Job(win, ids, 'V213F Clash Ana Nine', v213bToday(9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Clash Ben Nine', v213bToday(9), 60, V213_BEN);
+      const waiting = await v213Job(win, ids, 'V213F Clash Waiting', v213bToday(9, 30), 60, '');
+      // The owner's who picker: Ana's 9am to Ben, who has a 9am already.
+      assertEqual(await T.assignJob(ana.id, V213_BEN), false, 'asked first, and No keeps it Ana\'s (v213 build: given at once)');
+      assert(ask.asked.length === 1 && /Already booked at that time/.test(ask.asked[0]) && /Ben Test already has V213F Clash Ben Nine at 9am/.test(ask.asked[0]), `the question names Ben's job (${ask.asked[0]})`);
+      assertEqual((await win.DB.getJob(ana.id)).assignedTo, V213_ANA, 'still Ana\'s');
+      assertEqual(alerts.calls.length, 0, 'nobody told');
+      ask.answer = true;
+      assertEqual(await T.assignJob(ana.id, V213_BEN, { quiet: true }), true, 'Give it anyway');
+      assertEqual((await win.DB.getJob(ana.id)).assignedTo, V213_BEN, 'Ben\'s now');
+      ask.asked.length = 0;
+      assertEqual(await T.assignJob(waiting.id, V213_BEN, { quiet: true, skipClashCheck: true }), true, 'a caller that already asked about his day');
+      assertEqual(ask.asked.length, 0, 'is not asked again');
+      await win.DB.updateJob(waiting.id, { assignedTo: '' });
+      // Ana's "Take it" on Today, with her own 9am job.
+      await win.DB.updateJob(ana.id, { assignedTo: V213_ANA });
+      unTech = v213AsTech(win, V213_ANA);
+      ask.answer = false;
+      ask.asked.length = 0;
+      await v213bShowToday(win, doc);
+      const take = () => doc.querySelector(`#today-waiting [data-take="${waiting.id}"]`);
+      await waitFor(take, '"Take it" on the job nobody has');
+      take().click();
+      await waitFor(() => ask.asked.length === 1, 'Take it asks first (v213 build: taken at once, on top of her 9am)');
+      assert(/You already have V213F Clash Ana Nine at 9am/.test(ask.asked[0]) && /Take this job as well\?/.test(ask.asked[0]), `in her words (${ask.asked[0]})`);
+      await waitFor(async () => (await win.DB.getJob(waiting.id)).assignedTo === '', 'No leaves it for someone else');
+    } finally {
+      if (unTech) unTech();
+      ask.restore();
+      alerts.restore();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  // A PC's team day on Wed 6 Jan 2027: Ana's finished 7am job, her 9am,
+  // and Ben's afternoon; pointer helpers to pick a job up and hold it.
+  async function v213fPcDay(win, doc, ids) {
+    const done = await v213Job(win, ids, 'V213F Done Ana', v213fAt(6, 7), 60, V213_ANA);
+    await win.DB.updateJob(done.id, { status: 'completed' });
+    const live = await v213Job(win, ids, 'V213F Live Ana', v213fAt(6, 9), 60, V213_ANA);
+    await v213Job(win, ids, 'V213F Ben Later', v213fAt(6, 14), 60, V213_BEN);
+    await deskOn(win, doc);
+    await v213OpenDay(win, doc, 2027, 0, 6);
+    await waitFor(() => v213Cell(doc, 420, V213_BEN) && doc.querySelector(`.slot-job[data-job="${done.id}"]`), 'the day in columns');
+    const slots = doc.getElementById('scheduler-slots');
+    const P = (type, p) => new win.PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 9, pointerType: 'mouse', isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: p.x, clientY: p.y });
+    const lift = (id, target) => {
+      const blk = doc.querySelector(`.slot-job[data-job="${id}"]`);
+      blk.scrollIntoView({ block: 'center' });
+      const from = centreOf(blk);
+      const to = centreOf(target);
+      blk.dispatchEvent(P('pointerdown', from));
+      blk.dispatchEvent(P('pointermove', { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }));
+      blk.dispatchEvent(P('pointermove', to));
+      return { blk, from, to };
+    };
+    return { done, live, slots, P, lift };
+  }
+
+  test('Team fix (v213 F213): on a PC a finished job is not handed on by a drag, and its preview stays where it may land', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const ask = v213fAsk(win, false);
+    const ids = [];
+    try {
+      const { done, P, lift } = await v213fPcDay(win, doc, ids);
+      // U3: dragged towards Ben's column, its preview stays in Ana's.
+      const d = lift(done.id, v213Cell(doc, 420, V213_BEN));
+      assert(!v213Cell(doc, 420, V213_BEN).classList.contains('slot-drag-preview'), 'no landing shown in Ben\'s column (v213 build: shown, then refused)');
+      assert(v213Cell(doc, 420, V213_ANA).classList.contains('slot-drag-preview'), 'it stays in Ana\'s');
+      d.blk.dispatchEvent(P('pointerup', d.to));
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      assertEqual((await win.DB.getJob(done.id)).assignedTo, V213_ANA, 'still Ana\'s');
+      // P3: a finished job, if a move to Ben got through.
+      assertEqual(await win.Scheduler.reschedule(await win.DB.getJob(done.id), 420, 480, V213_BEN), null, 'a finished job is not given to Ben');
+      await waitFor(() => /V213F Done Ana is finished, so the diary will not hand it to someone else\. To change who did it, open the job\./.test(doc.getElementById('toast').textContent), 'it says why, and where to change it');
+      assertEqual(ask.asked.length, 0, 'nothing is asked (v213 build: "Give it to Ben?", then Ben was emailed about done work)');
+      assertEqual((await win.DB.getJob(done.id)).assignedTo, V213_ANA, 'still Ana\'s');
+      assertEqual(alerts.calls.length, 0, 'nobody told anything');
+    } finally {
+      ask.restore();
+      alerts.restore();
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): on a PC, Esc or letting go outside the day puts a dragged job back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const ask = v213fAsk(win, false);
+    const ids = [];
+    try {
+      const { live, slots, P, lift } = await v213fPcDay(win, doc, ids);
+      const l = lift(live.id, v213Cell(doc, 540, V213_BEN));
+      assert(slots.classList.contains('slot-dragging') && v213Cell(doc, 540, V213_BEN).classList.contains('slot-drag-preview'), 'held over Ben\'s 9am');
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      // The button let go afterwards (the job may be drawn again by now).
+      (l.blk.isConnected ? l.blk : win).dispatchEvent(P('pointerup', l.to));
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      await waitFor(() => !slots.classList.contains('slot-dragging'), 'Esc ends the drag');
+      assertEqual(ask.asked.length, 0, 'Esc: nothing asked (v213 build: Esc did nothing, and letting go asked "Give it to Ben?")');
+      let now = await win.DB.getJob(live.id);
+      assert(now.assignedTo === V213_ANA && now.scheduledAt === v213fAt(6, 9), 'and nothing moved');
+      await waitFor(() => doc.querySelector(`.slot-job[data-job="${live.id}"]`), 'drawn again');
+      const o = lift(live.id, v213Cell(doc, 540, V213_BEN));
+      const bar = centreOf(doc.querySelector('#view-scheduler .topbar'));
+      o.blk.dispatchEvent(P('pointerup', bar));
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      assertEqual(ask.asked.length, 0, 'let go on the bar at the top: nothing asked (v213 build: dropped on the last half hour it passed)');
+      now = await win.DB.getJob(live.id);
+      assert(now.assignedTo === V213_ANA && now.scheduledAt === v213fAt(6, 9), 'and nothing moved');
+      assert(!slots.classList.contains('slot-dragging'), 'the day is not left "dragging"');
+      assertEqual(alerts.calls.length, 0, 'nobody told anything');
+    } finally {
+      ask.restore();
+      alerts.restore();
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): on a PC the diary drawn again part way through a drag waits for it, and is drawn once the job is let go', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const ask = v213fAsk(win, false);
+    const ids = [];
+    try {
+      const { live, slots, P, lift } = await v213fPcDay(win, doc, ids);
+      const l = lift(live.id, v213Cell(doc, 540, V213_BEN));
+      assert(slots.classList.contains('slot-dragging'), 'held');
+      // A sync or a block-out arriving redraws the diary.
+      await win.Scheduler.refresh();
+      assert(l.blk.isConnected && slots.classList.contains('slot-dragging') && v213Cell(doc, 540, V213_BEN).classList.contains('slot-drag-preview'),
+        'the job in the hand is not thrown away (v213 build: redrawn under it: the move lost and the day stuck in "dragging")');
+      // Let go where it started: nothing to save.
+      l.blk.dispatchEvent(P('pointermove', l.from));
+      l.blk.dispatchEvent(P('pointerup', l.from));
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      await waitFor(() => !l.blk.isConnected && !slots.classList.contains('slot-dragging'), 'the redraw it held is done once it is let go');
+      assertEqual(ask.asked.length, 0, 'nothing asked');
+      const now = await win.DB.getJob(live.id);
+      assert(now.assignedTo === V213_ANA && now.scheduledAt === v213fAt(6, 9), 'nothing moved');
+    } finally {
+      ask.restore();
+      alerts.restore();
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): a diary left open while the job changed elsewhere asks nothing and moves nothing, and draws the change', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const alerts = v213Alerts(win);
+    const ask = v213fAsk(win, true);
+    const ids = [];
+    try {
+      const job = await v213Job(win, ids, 'V213F Stale Ana', v213fAt(7, 9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Stale Ben', v213fAt(7, 13), 60, V213_BEN);
+      await v213OpenDay(win, doc, 2027, 0, 7);
+      await waitFor(() => doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_ANA}"]`), 'chips');
+      doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_ANA}"]`).click();
+      await waitFor(() => doc.querySelector(`#scheduler-slots .slot-job[data-job="${job.id}"]`), 'Ana\'s day shows her job');
+      const asDrawn = await win.DB.getJob(job.id);
+      // Another phone gave it to Ben; this diary has not heard.
+      await win.DB.putJobRaw({ ...asDrawn, assignedTo: V213_BEN });
+      assertEqual(await win.Scheduler.reschedule(asDrawn, 600, 660), null, 'the drag of the job as drawn is not saved');
+      await waitFor(() => /V213F Stale Ana was just changed somewhere else\. Have another look\./.test(doc.getElementById('toast').textContent), 'it says so');
+      const now = await win.DB.getJob(job.id);
+      assert(now.scheduledAt === v213fAt(7, 9) && now.assignedTo === V213_BEN, 'still 9am, still Ben\'s (v213 build: moved to 10am)');
+      assertEqual(ask.asked.length + alerts.calls.length, 0, 'nothing asked, nobody told');
+      await waitFor(() => !doc.querySelector(`#scheduler-slots .slot-job[data-job="${job.id}"]`), 'and the day is drawn again: not Ana\'s any more');
+      // A sync bringing in a change while the diary is open draws it.
+      await win.DB.putJobRaw({ ...(await win.DB.getJob(job.id)), assignedTo: V213_ANA, updatedAt: Date.now() });
+      doc.dispatchEvent(new win.CustomEvent('scope-job-refused', { detail: { jobId: job.id, assignedTo: V213_ANA } }));
+      await waitFor(() => doc.querySelector(`#scheduler-slots .slot-job[data-job="${job.id}"]`), 'back in Ana\'s day as soon as it is heard of (v213 build: not until the diary was opened again)');
+    } finally {
+      ask.restore();
+      alerts.restore();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): the next visit is checked against the day of whoever it will be for, and a new job for nobody named against everyone\'s', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const ask = v213fAsk(win, false);
+    const ids = [];
+    let unOwner = null;
+    const realPick = win.BookingEdit.pickTime;
+    try {
+      const prev = await v213Job(win, ids, 'V213F Rebook Ana', v213fAt(8, 9), 60, V213_ANA, { status: 'completed', nextDueAt: v213fAt(19, 9) });
+      await v213Job(win, ids, 'V213F Rebook Ben', v213fAt(19, 10), 60, V213_BEN);
+      unOwner = v213bAsOwner(win);
+      let asked = null;
+      win.BookingEdit.pickTime = async (o) => { asked = o; return null; };
+      await win.rebookJob(prev.id);
+      assertEqual(asked && asked.person, V213_ANA, 'the time picker checks Ana\'s day: the next visit is hers (v213 build: the owner\'s day)');
+      assertEqual(await win.Scheduler.confirmNoOverlap(null, v213fAt(19, 10), 60), false, 'a job that does not exist yet, for nobody named, clashes with Ben\'s 10am');
+      assert(/Already booked at that time/.test(ask.asked[0] || ''), `asked (${ask.asked[0]}) (v213 build: only the owner's own day was looked at)`);
+      ask.asked.length = 0;
+      assertEqual(await win.Scheduler.confirmNoOverlap(null, v213fAt(19, 10), 60, { person: V213_ANA }), true, 'for Ana, 10am is free');
+      assertEqual(ask.asked.length, 0, 'and nothing is asked');
+    } finally {
+      win.BookingEdit.pickTime = realPick;
+      if (unOwner) unOwner();
+      ask.restore();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): jobs nobody has yet are nobody\'s time: no clash, no drive, nothing red in the Unassigned column', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const ask = v213fAsk(win, false);
+    const ids = [];
+    try {
+      const TOWN = { address: 'Queen St, Campbelltown NSW 2560', addressLat: -34.0650, addressLng: 150.8140 };
+      const CAMDEN = { address: 'Argyle St, Camden NSW 2570', addressLat: -34.0547, addressLng: 150.6967 };
+      await v213Job(win, ids, 'V213F Nobody Town', v213fAt(11, 9), 60, '', TOWN);
+      const twin = await v213Job(win, ids, 'V213F Nobody Twin', v213fAt(11, 9), 60, '', CAMDEN);
+      const after = await v213Job(win, ids, 'V213F Nobody After', v213fAt(11, 10, 5), 60, '', CAMDEN);
+      await v213Job(win, ids, 'V213F Ana Busy', v213fAt(11, 9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Ben Busy', v213fAt(11, 9), 60, V213_BEN);
+      assertEqual(await win.Scheduler.confirmNoOverlap(twin.id, v213fAt(11, 9), 60), true, 'two jobs nobody has at 9am');
+      assertEqual(await win.Scheduler.confirmNoOverlap(after.id, v213fAt(11, 10, 5), 60), true, 'and one five minutes after the other ends, across town');
+      assertEqual(ask.asked.length, 0, `nothing asked (${ask.asked.join(' | ').slice(0, 160)}) (v213 build: "Already booked" and "Not enough time")`);
+      await deskOn(win, doc);
+      await v213OpenDay(win, doc, 2027, 0, 11);
+      await waitFor(() => v213Cell(doc, 540, '') && v213Cell(doc, 540, '').querySelector(`[data-job="${twin.id}"]`), 'the Unassigned column');
+      assertEqual(doc.querySelectorAll('.slot-cell[data-person=""] .slot-job-clash').length, 0, 'nothing in it is a clash');
+      assert(!doc.querySelector(`.slot-job[data-job="${after.id}"] .slot-travel`), 'and no drive between jobs nobody has');
+    } finally {
+      ask.restore();
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): the week counts a job carried past midnight, says "You", and drops names when one person is picked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213bNames(win);
+    const ids = [];
+    let unOwner = null;
+    try {
+      const late = await v213Job(win, ids, 'V213F Late Ana', v213fAt(11, 23), 180, V213_ANA);
+      await v213Job(win, ids, 'V213F Week Olive', v213fAt(12, 9), 60, V213B_OWNER);
+      await v213Job(win, ids, 'V213F Week Ben', v213fAt(12, 11), 60, V213_BEN);
+      unOwner = v213bAsOwner(win);
+      await v213OpenDay(win, doc, 2027, 0, 12);
+      win.Scheduler.setView('week');
+      await waitFor(() => doc.querySelector('#scheduler-week-list .week-day[data-day="2027-01-12"]'), 'the week, on a phone');
+      const tue = () => doc.querySelector('.week-day[data-day="2027-01-12"]');
+      const carried = tue().querySelector('.week-job-carried');
+      assert(carried && carried.textContent.includes('V213F Late Ana') && carried.textContent.includes('cont.'), `Tuesday shows Monday night's job running on (${tue().textContent.slice(0, 160)}) (v213 build: left out)`);
+      assert(/^3 jobs/.test(tue().querySelector('.week-day-load').textContent), `and counts it (${tue().querySelector('.week-day-load').textContent})`);
+      const whoOn = (name) => { const line = Array.from(tue().querySelectorAll('.week-job')).find((x) => x.textContent.includes(name)); const w = line && line.querySelector('.week-job-who'); return w && w.lastChild ? w.lastChild.textContent : ''; };
+      assertEqual(whoOn('V213F Week Olive'), 'You', 'the owner\'s own job says "You", as the chips do (v213 build: her name)');
+      assertEqual(whoOn('V213F Week Ben'), 'Ben', 'Ben\'s says Ben');
+      doc.querySelector(`#scheduler-week-who .team-chip[data-person="${V213_BEN}"]`).click();
+      await waitFor(() => !tue().textContent.includes('V213F Week Olive') && tue().textContent.includes('V213F Week Ben'), 'Ben only');
+      assertEqual(doc.querySelectorAll('#scheduler-week-list .week-job-who').length, 0, 'with one person picked, no row repeats his name');
+      assert(late.id, 'the late job was made');
+    } finally {
+      if (unOwner) unOwner();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): a day tapped twice in the week opens only the day, on a phone and on a PC', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const ids = [];
+    try {
+      await v213Job(win, ids, 'V213F Ghost Ana', v213fAt(12, 9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Ghost Ben', v213fAt(12, 11), 60, V213_BEN);
+      const twice = async (sel, where) => {
+        await v213OpenDay(win, doc, 2027, 0, 12);
+        win.Scheduler.setView('week');
+        await waitFor(() => doc.querySelector(sel), `the week, ${where}`);
+        const day = doc.querySelector(sel);
+        day.scrollIntoView({ block: 'center' });
+        const at = centreOf(day);
+        await waitFor(() => !ghostDropped(win, doc, at), 'a tap on the day is a real one', 3000);
+        day.click();
+        await waitFor(() => win.Scheduler.view() === 'day', 'the day opens');
+        assert(ghostDropped(win, doc, at), `${where}: the second tap of a double tap, now over the day, picks nothing (v213 build: it opened the booking picker or a job)`);
+      };
+      await twice('#scheduler-week-list .week-day[data-day="2027-01-12"]', 'on a phone');
+      await deskOn(win, doc);
+      await twice('#scheduler-week-grid .week-head[data-day="2027-01-12"]', 'on a PC');
+    } finally {
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): the owner\'s phone day: You first, a full row for each person at the same time, whose hours, a sub said as one, and Block out time for the person picked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213bNames(win);
+    const unSub = v213fSub(win);
+    const U = win.Unavailability;
+    const realOpen = U.open;
+    const ids = [];
+    let unOwner = null;
+    try {
+      const olive = await v213Job(win, ids, 'V213F Row Olive', v213fAt(13, 10), 60, V213B_OWNER, { address: '12 Long Street, Narellan Vale NSW 2567' });
+      const ana = await v213Job(win, ids, 'V213F Row Ana With A Long Business Name', v213fAt(13, 10), 60, V213_ANA, { address: '34 Other Road, Camden NSW 2570' });
+      await v213Job(win, ids, 'V213F Row Ben', v213fAt(13, 14), 60, V213_BEN);
+      await v213Job(win, ids, 'V213F Row Jordan', v213fAt(13, 15), 60, V213F_SUB);
+      unOwner = v213bAsOwner(win);
+      await v213OpenDay(win, doc, 2027, 0, 13);
+      await waitFor(() => doc.querySelector('#scheduler-who .team-chip.active'), 'person chips');
+      const order = Array.from(doc.querySelectorAll('#scheduler-who .team-chip')).map((c) => c.dataset.person);
+      assertEqual(order.slice(0, 2).join(','), `all,${V213B_OWNER}`, `Everyone, then You, as on New Job and Home (${order.join(', ')})`);
+      const sub = doc.querySelector(`#scheduler-who .team-chip[data-person="${V213F_SUB}"]`);
+      assert(sub && /Jordan \(sub\)/.test(sub.textContent), `the subcontractor's chip says so (${sub && sub.textContent})`);
+      const blk = (id) => doc.querySelector(`#scheduler-slots .slot-job[data-job="${id}"]`);
+      await waitFor(() => blk(olive.id) && blk(ana.id), 'both 10am jobs drawn');
+      const load = doc.getElementById('scheduler-day-load').textContent;
+      assert(/ of \d+ hrs \(\d+ people\)$/.test(load), `the hours say whose they are (${load})`);
+      // Block out time with Ana's chip picked is for Ana.
+      let opened = null;
+      U.open = (o) => { opened = o; };
+      doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_ANA}"]`).click();
+      await waitFor(() => (doc.querySelector('#scheduler-who .team-chip.active') || { dataset: {} }).dataset.person === V213_ANA, 'Ana\'s day');
+      doc.getElementById('scheduler-block-out').click();
+      assertEqual(opened && opened.personEmail, V213_ANA, 'Block out time opens for Ana (v213 build: for the owner)');
+    } finally {
+      U.open = realOpen;
+      if (unOwner) unOwner();
+      unSub();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): on the owner\'s phone, Everyone draws each person\'s job at the same time on a full row of its own, with all its details', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213bNames(win);
+    const ids = [];
+    let unOwner = null;
+    try {
+      const olive = await v213Job(win, ids, 'V213F Full Olive', v213fAt(20, 10), 60, V213B_OWNER, { address: '12 Long Street, Narellan Vale NSW 2567' });
+      const ana = await v213Job(win, ids, 'V213F Full Ana With A Long Business Name', v213fAt(20, 10), 60, V213_ANA, { address: '34 Other Road, Camden NSW 2570' });
+      unOwner = v213bAsOwner(win);
+      await v213OpenDay(win, doc, 2027, 0, 20);
+      const blk = (id) => doc.querySelector(`#scheduler-slots .slot-job[data-job="${id}"]`);
+      await waitFor(() => blk(olive.id) && blk(ana.id), 'both 10am jobs drawn');
+      assertEqual((doc.querySelector('#scheduler-who .team-chip.active') || { dataset: {} }).dataset.person, 'all', 'Everyone');
+      const wa = blk(olive.id).getBoundingClientRect().width;
+      const wb = blk(ana.id).getBoundingClientRect().width;
+      assert(wa > 200 && wb > 200 && Math.abs(wa - wb) < 6, `each the width of the day (${Math.round(wa)}, ${Math.round(wb)} px) (v213 build: squeezed side by side, "Lena Fi...")`);
+      const beside = blk(olive.id).closest('.slot-row-beside') || blk(ana.id).closest('.slot-row-beside');
+      assert(beside && beside.dataset.slot === '600', 'the second on a row of its own under 10am');
+      assert(/Other Road|Long Street/.test(beside.textContent), `with its address (${beside.textContent.slice(0, 120)})`);
+      assert(!doc.querySelector('#scheduler-slots .slot-job-clash'), 'two people at 10am is not a clash');
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scroll');
+    } finally {
+      if (unOwner) unOwner();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): a technician on someone else\'s day is told why it cannot be booked, in a line and on a tap', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213Names(win);
+    const ids = [];
+    let unTech = null;
+    try {
+      await v213Job(win, ids, 'V213F Mine Ana', v213fAt(14, 9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Theirs Ben', v213fAt(14, 11), 60, V213_BEN);
+      unTech = v213AsTech(win, V213_ANA);
+      await v213OpenDay(win, doc, 2027, 0, 14);
+      await waitFor(() => doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_BEN}"]`), 'chips');
+      doc.querySelector(`#scheduler-who .team-chip[data-person="${V213_BEN}"]`).click();
+      await waitFor(() => doc.querySelector('#scheduler-slots .slot-free-other'), 'Ben\'s day');
+      assertEqual((doc.getElementById('scheduler-who-note') || {}).textContent, 'Ben\'s day. Only the business owner can book jobs for Ben.', 'a line at the top says why (v213 build: empty boxes that did nothing)');
+      const gap = doc.querySelector('#scheduler-slots .slot-free-other');
+      assertEqual(gap.tagName, 'BUTTON', 'his free time can be tapped');
+      gap.click();
+      await waitFor(() => /This is Ben's day\. Only the business owner can book jobs for Ben\./.test(doc.getElementById('toast').textContent), 'and a tap says so too');
+      assert(doc.getElementById('slot-picker-modal').classList.contains('hidden'), 'with no picker');
+    } finally {
+      if (unTech) unTech();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): moving a job between people asks one question the right way round, with time off in it, and says who will be emailed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = v213bNames(win);
+    const alerts = v213Alerts(win);
+    const ask = v213fAsk(win, false);
+    const U = win.Unavailability;
+    const ids = [];
+    let unOwner = null;
+    try {
+      U._reset();
+      const olive = await v213Job(win, ids, 'V213F Words Olive', v213fAt(15, 9), 60, V213B_OWNER);
+      const ben = await v213Job(win, ids, 'V213F Words Ben', v213fAt(15, 11), 60, V213_BEN);
+      const ana = await v213Job(win, ids, 'V213F Words Ana', v213fAt(15, 13), 60, V213_ANA);
+      unOwner = v213bAsOwner(win);
+      await v213OpenDay(win, doc, 2027, 0, 15);
+      const S = win.Scheduler;
+      assertEqual(await S.reschedule(await win.DB.getJob(ben.id), 660, 720, V213B_OWNER), null, 'No keeps it');
+      assert(/Take it yourself\?/.test(ask.asked[0] || '') && !/Give it to Olive/.test(ask.asked[0] || ''), `taking Ben's job: "Take it yourself?" (${ask.asked[0]}) (v213 build: "Give it to Olive?")`);
+      ask.asked.length = 0;
+      assertEqual(await S.reschedule(await win.DB.getJob(olive.id), 540, 600, ''), null, 'No keeps it');
+      assert(/Give this job back\?/.test(ask.asked[0] || '') && !/Take it off them/.test(ask.asked[0] || ''), `her own job to Unassigned: "Give this job back?" (${ask.asked[0]})`);
+      // Ben on leave at 1pm: one question, with the leave and the email in it.
+      await U.add({ personEmail: V213_BEN, startsAt: v213fAt(15, 12), endsAt: v213fAt(15, 15), allDay: false, reason: 'Leave' });
+      ask.asked.length = 0;
+      assertEqual(await S.reschedule(await win.DB.getJob(ana.id), 780, 840, V213_BEN), null, 'No keeps it Ana\'s');
+      assertEqual(ask.asked.length, 1, 'one question');
+      const q = ask.asked[0] || '';
+      assert(/Give it to Ben\?/.test(q) && /blocked out then/.test(q) && /Ben will be sent an email about it\./.test(q), `with his time off and the email in it (${q}) (v213 build: the leave came second, after a yes)`);
+      ask.answer = true;
+      ask.asked.length = 0;
+      const saved = await S.reschedule(await win.DB.getJob(ana.id), 780, 840, V213_BEN);
+      assert(saved, 'Yes gives it to Ben');
+      assertEqual(ask.asked.length, 1, 'still one question, not two');
+      await waitFor(() => /V213F Words Ana: Ben Test, 1pm to 2pm\. Ben will be sent an email about it\./.test(doc.getElementById('toast').textContent), 'and the toast says he will be emailed');
+      assertEqual(JSON.stringify(alerts.calls.map((c) => c.email)), JSON.stringify([V213_BEN]), 'the alert is queued for Ben (stubbed: nothing sent)');
+    } finally {
+      U._reset();
+      if (unOwner) unOwner();
+      ask.restore();
+      alerts.restore();
+      unName();
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): New Job from a subcontractor\'s column is theirs, the form says at its top what the diary filled in, and a technician\'s who picker promises no email', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const unSub = v213fSub(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let unWho = null;
+    try {
+      await v213Job(win, ids, 'V213F Form Ana', v213fAt(18, 9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Form Ben', v213fAt(18, 11), 60, V213_BEN);
+      const waiting = await v213Job(win, ids, 'V213F Form Waiting', v213fAt(18, 13), 60, '');
+      unWho = v213bAsOwner(win);
+      win.TodayUI.setTab('all');
+      await win.showJobListView();
+      await win.renderJobListPublic();
+      win.openNewJobAt({ scheduledAt: v213fAt(15, 14), person: V213F_SUB, team: true, from: 'diary' });
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-form-who'), 'New Job from Jordan\'s column');
+      const active = doc.querySelector('#job-form-who .team-chip.active');
+      assertEqual(active && active.dataset.person, V213F_SUB, 'Jordan is picked (v213 build: quietly Unassigned)');
+      assert(/Jordan \(sub\)/.test(active.textContent), `said as a subcontractor (${active.textContent})`);
+      const top = doc.getElementById('job-form-from');
+      const dayWords = new win.Date(2027, 0, 15).toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' });
+      assertEqual(top && top.textContent, `📅 From the diary: ${dayWords}, 2pm · Jordan (sub)`, 'the form says what it filled in');
+      assertEqual(doc.getElementById('job-form').firstElementChild, top, 'at its very top, not below the fold');
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'Cancel');
+      assert(!doc.getElementById('job-form-from'), 'gone with the form');
+      await win.showJobListView();
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job from its button');
+      assert(!doc.getElementById('job-form-from'), 'which says nothing about the diary');
+      doc.getElementById('job-form-cancel').click();
+      // The who picker: the owner is told about the email; a technician is not.
+      await win.showJobViewById(waiting.id);
+      await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'the job');
+      doc.getElementById('assigned-to-btn').click();
+      await waitFor(() => doc.querySelector('#assign-panel .business-hint'), 'the owner\'s picker');
+      assert(/Anyone else you choose is sent an email/.test(doc.querySelector('#assign-panel .business-hint').textContent), 'the owner is told who gets an email');
+      doc.getElementById('assign-cancel').click();
+      unWho();
+      unWho = v213AsTech(win, V213_ANA);
+      await win.showJobViewById(waiting.id);
+      await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'the job, for Ana');
+      doc.getElementById('assigned-to-btn').click();
+      await waitFor(() => doc.querySelector('#assign-panel .business-hint'), 'Ana\'s picker');
+      const hint = doc.querySelector('#assign-panel .business-hint').textContent;
+      assert(!/email/.test(hint), `no email promised: she can only take it or leave it (${hint})`);
+      doc.getElementById('assign-cancel').click();
+      assertEqual(alerts.calls.length, 0, 'nobody told anything');
+    } finally {
+      if (unWho) unWho();
+      alerts.restore();
+      unSub();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): Today\'s Everyone flags your next job, not someone else\'s', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let unTech = null;
+    try {
+      const bens = await v213Job(win, ids, 'V213F Next Ben Early', v213bToday(7, 30), 60, V213_BEN);
+      const mine = await v213Job(win, ids, 'V213F Next Ana Nine', v213bToday(9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Next Ana Unbooked', null, 60, V213_ANA);
+      unTech = v213AsTech(win, V213_ANA);
+      win.localStorage.setItem('scope.today.who.v1:test', 'all');
+      await v213bShowToday(win, doc);
+      await waitFor(() => v213bCard(doc, bens.id) && v213bCard(doc, mine.id), 'Everyone');
+      assert(!v213bCard(doc, bens.id).querySelector('.today-flag'), 'Ben\'s 7:30 is not flagged for her (v213 build: "Next up" on Ben\'s job)');
+      assertEqual((v213bCard(doc, mine.id).querySelector('.today-flag') || {}).textContent, 'Next up', 'her 9am is her next');
+    } finally {
+      if (unTech) unTech();
+      alerts.restore();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): Today\'s "no time booked yet" line drops the second tap of a double tap', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    const ids = [];
+    let unTech = null;
+    try {
+      await v213Job(win, ids, 'V213F Line Ana Nine', v213bToday(9), 60, V213_ANA);
+      await v213Job(win, ids, 'V213F Line Ben Ten', v213bToday(10), 60, V213_BEN);
+      await v213Job(win, ids, 'V213F Line Ana Unbooked', null, 60, V213_ANA);
+      unTech = v213AsTech(win, V213_ANA);
+      await v213bShowToday(win, doc);
+      const link = () => doc.getElementById('today-unbooked');
+      await waitFor(link, 'the unbooked line');
+      link().scrollIntoView({ block: 'center' });
+      const at = centreOf(link());
+      await waitFor(() => !ghostDropped(win, doc, at), 'a tap there is a real one', 3000);
+      link().click();
+      assert(ghostDropped(win, doc, at), 'the second tap of a double tap, now over the job list, opens nothing (v213 build: it opened a job)');
+    } finally {
+      if (unTech) unTech();
+      unName();
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Team fix (v213 F213): a PC\'s Home keeps the list\'s height while chips are flipped, so nothing jumps under the pointer', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = v213bNames(win);
+    let unWho = null;
+    const now = new Date(2026, 10, 18, 7, 0).getTime();
+    const at = (h) => new Date(2026, 10, 18, h).getTime();
+    const jobs = [
+      { id: 'v213f-h1', name: 'Ana Eight', address: '1 A St, Camden NSW 2570', status: 'new', scheduledAt: at(8), assignedTo: V213_ANA },
+      { id: 'v213f-h2', name: 'Ana Nine', address: '2 B St, Camden NSW 2570', status: 'new', scheduledAt: at(9), assignedTo: V213_ANA },
+      { id: 'v213f-h3', name: 'Ana Ten', address: '3 C St, Camden NSW 2570', status: 'new', scheduledAt: at(10), assignedTo: V213_ANA },
+      { id: 'v213f-h4', name: 'Ben Eleven', address: '4 D St, Camden NSW 2570', status: 'new', scheduledAt: at(11), assignedTo: V213_BEN },
+    ];
+    const data = { jobs, reports: [], invoices: [], clients: [], leads: [] };
+    const realGuard = win.__realDialog.armTapGuard;
+    let guards = 0;
+    try {
+      unWho = v213bAsOwner(win);
+      await deskOn(win, doc);
+      win.hideAllAppViews(); win.HomeUI.build().classList.remove('hidden'); win.HomeUI.render(data, now);
+      const box = () => doc.getElementById('home-today');
+      const tall = box().getBoundingClientRect().height;
+      const chip = doc.querySelector(`#home-today-who .team-chip[data-person="${V213_BEN}"]`);
+      win.__realDialog.armTapGuard = (o) => { guards++; return realGuard(o); };
+      chip.click();
+      assertEqual(doc.querySelectorAll('#home-today .home-job').length, 1, 'Ben only');
+      assert(box().getBoundingClientRect().height >= tall - 1, `the list keeps its height (${Math.round(box().getBoundingClientRect().height)} of ${Math.round(tall)} px) (v213 build: it shrank, and what was below jumped up)`);
+      assert(guards >= 1, 'and the second click of a double click is dropped');
+      win.HomeUI.render({ ...data, jobs: jobs.slice(3) }, now);
+      assertEqual(box().style.minHeight, '', 'drawn from new data, the list is its own height again');
+    } finally {
+      win.__realDialog.armTapGuard = realGuard;
+      if (unWho) unWho();
+      unName();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213bDone(win, doc, [], keep);
+    }
+  });
+
+  test('Team fix (v213 F213): colours stay put when someone joins, you are first everywhere, old jobs of people who left do not make columns, and a finished job stays with who did it', async () => {
+    const win = frame.contentWindow;
+    const T = win.Team;
+    const KEY = 'scope.team.colours.v1:test';
+    const savedColours = win.localStorage.getItem(KEY);
+    const realTeam = win.Org.team;
+    let unOwner = null;
+    try {
+      win.localStorage.removeItem(KEY);
+      const hash = (s) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h; };
+      const list = (emails) => emails.map((email) => ({ email, name: email }));
+      win.Org.team = () => list([V213_ANA, V213_BEN]);
+      const before = Object.fromEntries(T.technicians([]).map((p) => [p.email, p.colour]));
+      // Someone joining whose email sorts first and lands on Ana's colour.
+      const idx = T.PALETTE.indexOf(before[V213_ANA]);
+      let joiner = '';
+      for (let i = 0; i < 500 && !joiner; i++) { const e = `aa${i}.v213@example.test`; if (hash(e) % T.PALETTE.length === idx) joiner = e; }
+      assert(joiner, 'a newcomer who would take Ana\'s colour');
+      win.Org.team = () => list([joiner, V213_ANA, V213_BEN]);
+      const after = Object.fromEntries(T.technicians([]).map((p) => [p.email, p.colour]));
+      assert(after[V213_ANA] === before[V213_ANA] && after[V213_BEN] === before[V213_BEN], 'Ana and Ben keep their colours (v213 build: they moved)');
+      assert(after[joiner] && after[joiner] !== after[V213_ANA] && after[joiner] !== after[V213_BEN], 'and the newcomer has one of their own');
+      // You first.
+      unOwner = v213bAsOwner(win);
+      win.Org.team = () => list([V213_ANA, V213_BEN, V213B_OWNER]);
+      assertEqual(T.technicians([])[0].email, V213B_OWNER, 'the person signed in is first (v213 build: by name)');
+      // Someone not on the team with an old unfinished job.
+      win.Org.team = () => list([V213_ANA, V213_BEN]);
+      const old = { id: 'v213f-old', assignedTo: V213F_CAL, status: 'new', scheduledAt: Date.now() - 200 * 86400000 };
+      assert(!T.technicians([old]).some((p) => p.email === V213F_CAL), 'an old job of someone who left is not a column (v213 build: for ever)');
+      const soon = { id: 'v213f-soon', assignedTo: V213F_CAL, status: 'new', scheduledAt: Date.now() + 86400000 };
+      assert(T.technicians([soon]).some((p) => p.email === V213F_CAL), 'with a job coming up, they are (their jobs are never hidden)');
+      assert(!T.technicians([soon], { onTeamOnly: true }).some((p) => p.email === V213F_CAL), 'but New Job does not offer them');
+      // A finished job stays with who did it.
+      const done = { assignedTo: V213_ANA, status: 'completed' };
+      assert(T.isFinished(done) && !T.mayMoveTo(done, V213_BEN) && T.mayMoveTo(done, V213_ANA), 'a finished job can be moved in time, not to someone else');
+      assert(T.mayMoveTo({ assignedTo: V213_ANA, status: 'in_progress' }, V213_BEN), 'a started one can (asked first)');
+    } finally {
+      if (unOwner) unOwner();
+      win.Org.team = realTeam;
+      if (savedColours === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, savedColours);
+      T.technicians(await win.DB.getJobs());
     }
   });
 

@@ -52,16 +52,32 @@
   }
 
   // Assigned to `email`: tell them, unless it is you.
-  function queue(jobId, email) {
+  // opts.from (v213 review): who had the job just before. A job given to
+  // Ben and straight back to Ana (a drag there and back in the diary) is
+  // not news for Ana: Ben's alert, if it has not gone yet, is dropped and
+  // nobody is told anything.
+  const demoFrom = new Map();
+  function queue(jobId, email, opts) {
     const who = lower(email);
     if (!jobId || !who) return;
+    const from = lower(opts && opts.from);
     if (window.IS_DEMO) {
+      const back = demoFrom.get(jobId);
+      if (back !== undefined && back === who) { demoFrom.delete(jobId); return; }
+      demoFrom.set(jobId, from);
       if (who !== 'sam@samplepest.example') toast(`Demo: ${nameOf(who)} would now get an email (and a text, once texting is set up) about this job.`);
+      return;
+    }
+    const waiting = load().find((x) => x.jobId === jobId);
+    if (waiting && waiting.from !== undefined && waiting.from === who) {
+      save(load().filter((x) => x.jobId !== jobId));
       return;
     }
     if (who === me()) return;
     const list = load().filter((x) => x.jobId !== jobId);
-    list.push({ jobId, email: who, at: Date.now(), tries: 0 });
+    // Who had it before this queue's chain began: Ana -> Ben -> Cal and back
+    // to Ana is still nothing new for Ana.
+    list.push({ jobId, email: who, from: waiting && waiting.from !== undefined ? waiting.from : from, at: Date.now(), tries: 0 });
     save(list);
     flush({ soon: true });
   }
