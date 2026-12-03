@@ -192,7 +192,11 @@
     if (!s.count) return 'Nothing booked today';
     const parts = [`${s.count} job${s.count === 1 ? '' : 's'}`];
     if (s.doneCount) parts.push(`${s.doneCount} done`);
-    parts.push(`${T.timeLabel(s.firstAt)} to ${T.timeLabel(s.lastEndAt)}`);
+    // A day that runs past midnight says so: "8am to 12:59am Fri", not a
+    // finish that reads as before the start.
+    const endsOtherDay = new Date(s.lastEndAt).toDateString() !== new Date(s.firstAt).toDateString();
+    const endDay = endsOtherDay ? ` ${new Date(s.lastEndAt).toLocaleDateString('en-AU', { weekday: 'short' })}` : '';
+    parts.push(`${T.timeLabel(s.firstAt)} to ${T.timeLabel(s.lastEndAt)}${endDay}`);
     if (s.travelMins) parts.push(`about ${T.durationLabel(s.travelMins)} driving`);
     return parts.join(' · ');
   }
@@ -283,10 +287,24 @@
   let rendering = false;
   let again = false;
   let pendingJobs;
+  // v211: the badge on the Today tab counts what is left today whichever list
+  // is showing. It was only worked out while Today was the list on screen, so
+  // a phone left on All jobs showed no badge (0) with a job booked today.
+  async function countRemaining(jobsOverride) {
+    try {
+      const jobs = Array.isArray(jobsOverride) ? jobsOverride : await window.DB.getJobs();
+      const left = window.Today.build(jobs, Date.now()).items.filter((it) => !it.done).length;
+      if (left !== window.TodayUI.remaining) {
+        window.TodayUI.remaining = left;
+        document.dispatchEvent(new Event('scope-today-updated'));
+      }
+    } catch (e) { /* the badge keeps its last count */ }
+  }
+
   async function render(jobsOverride) {
     if (!install()) return;
     apply();
-    if (getTab() !== TABS.TODAY) return;
+    if (getTab() !== TABS.TODAY) { await countRemaining(jobsOverride); return; }
     // A call that arrives mid-render is not dropped: the latest one wins and runs
     // as soon as the current one finishes.
     if (rendering) { again = true; pendingJobs = jobsOverride; return; }

@@ -177,8 +177,10 @@
   // The topmost open dialog or modal, if any. While one is up a person can only
   // touch what is inside it, so that is all the monkey may pick from — picking
   // from behind it would test handlers nobody can reach.
+  // v211: the More sheet and the hand-built panels (Team, Help) count too:
+  // with the More sheet up, v210 picked from the screen behind it.
   function topModal() {
-    const open = Array.from(document.querySelectorAll('.modal, .app-dialog, [role="dialog"]')).filter(visible);
+    const open = Array.from(document.querySelectorAll('.modal, .app-dialog, [role="dialog"], #more-sheet, .tester-feedback')).filter(visible);
     return open.length ? open[open.length - 1] : null;
   }
 
@@ -204,6 +206,12 @@
     const x = Math.min(innerWidth - 1, Math.max(0, r.left + r.width / 2));
     const y = Math.min(innerHeight - 1, Math.max(0, r.top + r.height / 2));
     const hit = document.elementFromPoint(x, y) || el;
+    // A finger on a control that is switched off does nothing. A made-up
+    // click is still handed to it in Edge, so a disabled arrow on Settings >
+    // Services ran its handler and threw (v211 review): not something a person
+    // can do, so not a finding.
+    const control = hit.closest ? hit.closest('button, input, select, textarea, fieldset') : null;
+    if ((control && (control.disabled || control.closest('fieldset[disabled]'))) || (hit.closest && hit.closest('[inert]'))) return hit;
     const init = { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window };
     hit.dispatchEvent(new MouseEvent('mousedown', init));
     hit.dispatchEvent(new MouseEvent('mouseup', init));
@@ -423,13 +431,20 @@
     // The phone's own Back button, for real. Only when the app has armed its
     // history entry: without one this would take the page, and the harness,
     // out of the app, which is exactly what it is meant to be able to avoid.
-    if (roll < 0.10 && window.NavHistory && window.NavHistory.hasSentinel()) {
+    // v211: Back has its own slice of the roll. It used to share all of it
+    // with imports, and the walk (which always arms Back) never got one.
+    if (roll < 0.09 && window.NavHistory && window.NavHistory.hasSentinel()) {
       history.back();
       await sleep(120);
       return record('system-back', 'to ' + currentViewId());
     }
-    if (roll < 0.10) {
-      const inputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((i) => i.closest('section.view:not(.hidden)'));
+    if (roll < 0.105) {
+      // The photo inputs of whatever is on top: an open modal's own (the
+      // walk's camera and gallery live in #inspection-modal, which is not a
+      // section.view, so v209-v210 never fed them a file), else the screen's.
+      const top = topModal();
+      const inputs = Array.from(document.querySelectorAll('input[type="file"]'))
+        .filter((i) => (top ? top.contains(i) : !!i.closest('section.view:not(.hidden)')));
       if (inputs.length) { const inp = choose(inputs); return record('import', inp.id || 'file input', await importInto(inp)); }
     }
 

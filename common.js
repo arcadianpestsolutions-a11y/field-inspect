@@ -18,7 +18,7 @@
 //
 // EXPOSES: window.Common = { toast, askConfirm, askPrompt, el, escapeHtml,
 //   fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled,
-//   loadScript, ensureHtml2pdf }
+//   loadScript, ensureHtml2pdf, calendarDays, daysSince, daysAgoLabel (v211) }
 // Also listens for input across the page and says when a box is full.
 
 (() => {
@@ -147,5 +147,25 @@
     return window.html2pdf;
   }
 
-  window.Common = { toast, askConfirm, askPrompt, el, escapeHtml, fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled, loadScript, ensureHtml2pdf };
+  // v211: whole calendar days from `from` to `to`, counted between local
+  // midnights (Sydney on Tal's phones), so a job finished at 6pm yesterday
+  // is 1 day ago at 7am today, and a daylight-saving day of 23 or 25 hours
+  // still counts as one. Negative when `from` is the later of the two.
+  // Money, Home, Follow-ups and the diary all count days with this.
+  function calendarDays(from, to) {
+    const a = new Date(from);
+    const b = new Date(to);
+    const ma = new Date(a.getFullYear(), a.getMonth(), a.getDate()).getTime();
+    const mb = new Date(b.getFullYear(), b.getMonth(), b.getDate()).getTime();
+    return Math.round((mb - ma) / 86400000);
+  }
+  // Days since `ts`, never below 0 (a time later today is still "today").
+  const daysSince = (ts, now) => Math.max(0, calendarDays(ts, now == null ? Date.now() : now));
+  // ...in words: "today", "yesterday", "9 days ago".
+  function daysAgoLabel(ts, now) {
+    const n = daysSince(ts, now);
+    return n === 0 ? 'today' : n === 1 ? 'yesterday' : `${n} days ago`;
+  }
+
+  window.Common = { toast, askConfirm, askPrompt, el, escapeHtml, fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled, loadScript, ensureHtml2pdf, calendarDays, daysSince, daysAgoLabel };
 })();

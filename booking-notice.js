@@ -86,11 +86,18 @@
       card.appendChild(list);
 
       const row = el('div', 'booking-notice-actions');
+      let answered = false;
       const done = (choice) => {
+        if (answered) return;
+        answered = true;
         document.removeEventListener('keydown', onKey, true);
         overlay.remove();
+        // The job screen is under the finger now (dialog.js).
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
         resolve(choice);
       };
+      // Back (nav-history.js) and Esc: "not yet", the safe answer.
+      overlay.__dismiss = () => done('later');
       function onKey(e) { if (e.key === 'Escape') { e.stopPropagation(); done('later'); } }
       const add = (label, cls, choice) => {
         const b = el('button', cls, label);
@@ -118,6 +125,10 @@
       overlay.addEventListener('click', (e) => { if (e.target === overlay) done('later'); });
       document.addEventListener('keydown', onKey, true);
       document.body.appendChild(overlay);
+      // v211 (button-mash run): the second tap of a double tap on Create Job
+      // landed on "Yes, send it to the client", the bottom button, where
+      // Create Job had been. A tap there straight after it opens is dropped.
+      if (window.Dialog && window.Dialog.armOpenGuard) window.Dialog.armOpenGuard(overlay);
       try { first.focus(); } catch (e) { /* focus is a nicety */ }
     });
   }

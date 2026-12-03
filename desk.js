@@ -223,6 +223,11 @@
     parent.insertBefore(sheet, next && next.parentNode === parent ? next : null);
   }
   function openMore() {
+    // Not over an open panel or photo (v211, button-mash run: Enter on More
+    // opened the More sheet over a photo that was open).
+    const over = Array.from(document.querySelectorAll('body > .modal, body > .tester-feedback'))
+      .some((m) => !m.classList.contains('hidden') && m.getClientRects().length > 0);
+    if (over) return;
     const sheet = liftSheet();
     if (!sheet) return;
     // Its own button, so the sheet does exactly what it does on a phone.

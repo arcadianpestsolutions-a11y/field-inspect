@@ -102,6 +102,9 @@
       if (typeof f.snoozedUntil === 'number' && f.snoozedUntil > now) continue;
       const client = job.clientId ? clientsById.get(job.clientId) : null;
       if (client && client.archivedAt) continue;
+      // v211: a retic refill's stale station date: its refill reminder is
+      // counted instead (service-reminders.js staleDue).
+      if (window.ServiceReminders && typeof window.ServiceReminders.staleDue === 'function' && window.ServiceReminders.staleDue(job)) continue;
       // Already in hand: newer work for this place or customer, still open.
       const doneAt = job.inspectionEndedAt || job.scheduledAt || job.createdAt || 0;
       const newer = (list) => !!list && list.some((j) => j.id !== job.id && (j.createdAt || 0) > doneAt);

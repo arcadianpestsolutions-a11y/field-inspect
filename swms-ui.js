@@ -111,18 +111,56 @@
     }
   }
 
+  // Something written in a section: a tick, a word, a date (v211, button-mash
+  // L17). A section with nothing required used to count as done with
+  // nothing in it, so a statement just started read "1 of 5 sections done".
+  const isAnswer = (v) => !(v === undefined || v === null || v === '' || v === false || (Array.isArray(v) && !v.length));
+  const hasAnswer = (values) => !!values && Object.values(values).some(isAnswer);
+
+  // One rule for "done", used by the count, the tick against each section
+  // and signing (v211 review, E3: an empty Emergency page had a tick while
+  // the count said it was not done).
+  function sectionDone(section, values) {
+    return hasAnswer(values) && utils().computeSectionStatus(section, values) === 'green';
+  }
+
   function completedCount(statement) {
     const visible = utils().visibleSchema(schema(), statement);
     let green = 0;
+    const missing = [];
     for (const section of visible) {
       const values = (statement.sections && statement.sections[section.id]) || {};
-      if (utils().computeSectionStatus(section, values) === 'green') green++;
+      if (sectionDone(section, values)) green++;
+      else missing.push(section);
     }
-    return { green, total: visible.length };
+    return { green, total: visible.length, missing };
+  }
+
+  // "+ New statement" then straight back out (v211, L17): a statement made
+  // in this visit, unsigned, with nothing written in any section, is not
+  // kept. Nothing else is ever removed this way. Only where deleting is
+  // allowed (an admin, the demo, or not signed in): the server keeps the
+  // rest, so a technician's one would only come back.
+  let madeThisVisit = null;
+  async function dropIfLeftEmpty() {
+    const id = madeThisVisit;
+    madeThisVisit = null;
+    if (!id || !current || current.id !== id) return false;
+    const S = window.Sync;
+    const mayDelete = window.IS_DEMO || !S || typeof S.isAdmin !== 'function'
+      || (typeof S.currentUser === 'function' && !S.currentUser()) || S.isAdmin();
+    if (!mayDelete) return false;
+    const stored = await DB.getSwms(id).catch(() => null);
+    if (!stored || stored.signedAt || Object.values(stored.sections || {}).some(hasAnswer)) return false;
+    await DB.deleteSwms(id);
+    current = null;
+    toast('Nothing was written in it, so the new statement was not kept.');
+    return true;
   }
 
   // ---------- one statement ----------
   async function openStatement(id) {
+    if (madeThisVisit && madeThisVisit !== id) madeThisVisit = null;
     current = await DB.getSwms(id);
     if (!current) { toast('That statement is no longer here.'); return openList(); }
     renderSectionList();
@@ -150,7 +188,7 @@
     for (const section of visible) {
       displayNumber++;
       const values = (current.sections && current.sections[section.id]) || {};
-      const status = utils().computeSectionStatus(section, values);
+      const status = sectionDone(section, values) ? 'green' : 'yellow';
       const li = document.createElement('li');
       li.className = 'report-section-item';
       li.dataset.sectionId = section.id;
@@ -201,13 +239,21 @@
 
   async function saveSection() {
     if (!current || !currentSectionId) return;
+    renderer.commitPending(); // text left in an "Add other…" box (v211)
     current.sections = current.sections || {};
     current.sections[currentSectionId] = pendingValues;
 
     // The signature is what turns a form into a statement, so the record
     // carries the date rather than making the register go digging for it.
+    // But only a finished one (v211 review, E2): a signature drawn with
+    // sections still to do, or the sign-off's own date blank, showed "Signed"
+    // on the register. The drawing is kept either way; it counts once every
+    // section is done.
     const signoff = (current.sections.swmsSignoff) || {};
-    current.signedAt = signoff.technicianSignature ? (current.signedAt || Date.now()) : null;
+    const done = completedCount(current);
+    const finished = done.green === done.total;
+    current.signedAt = signoff.technicianSignature && finished ? (current.signedAt || Date.now()) : null;
+    const notYet = signoff.technicianSignature && !finished ? stillToDo(current, done.missing) : '';
     if (signoff.reviewDate) {
       const parsed = Date.parse(signoff.reviewDate);
       current.reviewDueAt = Number.isNaN(parsed) ? null : parsed;
@@ -219,6 +265,21 @@
     currentSectionId = null;
     renderSectionList();
     show(docView);
+    if (notYet) toast(`Signature kept, but it is not signed off until every section is done. Still to do: ${notYet}.`);
+  }
+
+  // The sections still to do, by name, and for one that was started, the
+  // answers it still needs: "Before Starting; Review and Sign-off (Date)".
+  function stillToDo(statement, missing) {
+    return (missing || []).map((section) => {
+      const values = (statement.sections && statement.sections[section.id]) || {};
+      const errors = hasAnswer(values) ? (utils().sectionValidationErrors(section, values) || []) : [];
+      const labels = [...new Set(errors.map((er) => {
+        const f = (section.fields || []).find((x) => x.id === er.fieldId);
+        return String((f && f.label) || '').replace(/\s*\*\s*$/, '').trim();
+      }).filter(Boolean))];
+      return labels.length ? `${section.title} (${labels.slice(0, 3).join(', ')}${labels.length > 3 ? ' and more' : ''})` : section.title;
+    }).join('; ');
   }
 
   // ---------- create and delete ----------
@@ -243,6 +304,7 @@
       jobId: job ? job.id : null,
       siteAddress: job ? (job.address || '') : '',
     });
+    madeThisVisit = created.id;
     await openStatement(created.id);
     toast('Statement started — answer “What This Job Involves” first');
   }
@@ -281,6 +343,7 @@
     // Back discards, like the report's section editor, and like it (v157)
     // asks first when something was changed. It used to throw away a
     // half-written hazard list without a word.
+    renderer.commitPending(); // text left in an "Add other…" box counts (v211)
     if (JSON.stringify(pendingValues) !== openedAs && !await window.Common.askConfirm(
       'What you changed in this section has not been saved. Tap Cancel to go back and use Save instead.',
       { title: 'Discard unsaved work?', okLabel: 'Discard', danger: true }
@@ -289,7 +352,10 @@
     renderSectionList();
     show(docView);
   });
-  backBtn.addEventListener('click', openList);
+  backBtn.addEventListener('click', async () => {
+    try { await dropIfLeftEmpty(); } catch (e) { if (window.ErrorLog) window.ErrorLog.note(e, 'safety statement: drop an empty one'); }
+    await openList();
+  });
   listBackBtn.addEventListener('click', () => {
     if (window.showJobListView) window.showJobListView();
   });

@@ -43,6 +43,7 @@
     let values = o.values || {};
     let container = o.container || null;
     let section = null;
+    const pendingAdds = new Set(); // "Add other…" boxes on screen (commitPending)
 
     const customFields = o.customFields || {};
     // Called after the label is built and before the control is added, so a
@@ -507,6 +508,22 @@
         }
         input.addEventListener('input', () => { markPicks(); setValue(field, input.value); });
         row.appendChild(input);
+        // v211: `checkEmail` says, under the box, when what is typed is not an
+        // email address. It is still kept as typed (it is the report's text),
+        // but nothing uses it as an address.
+        if (field.checkEmail) {
+          const note = document.createElement('p');
+          note.className = 'field-note field-note-warn hidden';
+          note.textContent = 'That does not look like an email address, so the invoice will use the job\'s email instead.';
+          const check = () => {
+            const v = String(input.value || '').trim();
+            note.classList.toggle('hidden', !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v));
+          };
+          input.addEventListener('blur', check);
+          input.addEventListener('input', () => { if (!note.classList.contains('hidden')) check(); });
+          row.appendChild(note);
+          check();
+        }
       } else if (field.type === 'textarea') {
         const ta = document.createElement('textarea');
         ta.rows = field.rows || 3;
@@ -668,14 +685,26 @@
         addBtn.type = 'button';
         addBtn.className = 'btn btn-secondary';
         addBtn.textContent = '+ Add';
-        addBtn.addEventListener('click', () => {
+        // Typed but never added with the small "+ Add" (v211, button-mash
+        // M3): "Redback spiders" was thrown away by Next, Skip, Back and even
+        // Save. Enter and leaving the box add it too, and the host adds what
+        // is still in the box before it saves (commitPending below).
+        const addTyped = () => {
           const val = addInput.value.trim();
-          if (!val || current.has(val)) return;
+          if (!val) return false;
+          addInput.value = '';
+          if (current.has(val)) return false;
           current.add(val);
           setValue(field, Array.from(current));
-          addInput.value = '';
           addChip(val, true);
+          return true;
+        };
+        addBtn.addEventListener('click', addTyped);
+        addInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addTyped(); }
         });
+        addInput.addEventListener('change', addTyped);
+        pendingAdds.add({ input: addInput, add: addTyped });
         addRow.appendChild(addInput);
         addRow.appendChild(addBtn);
         wrap.appendChild(addRow);
@@ -701,13 +730,29 @@
     function renderSection(sec) {
       section = sec;
       if (container) container.innerHTML = '';
+      pendingAdds.clear();
       for (const field of (sec && sec.fields) || []) renderField(field);
+    }
+
+    // "Add other…" boxes with text still in them (v211, M3). The host calls
+    // commitPending before it saves or works out what changed: each one is
+    // added as if "+ Add" had been tapped. Returns how many were added.
+    function commitPending() {
+      let added = 0;
+      for (const p of Array.from(pendingAdds)) {
+        // Only boxes still drawn in this form: one left from a section drawn
+        // before would write into the wrong section's answers.
+        if (!p.input.isConnected || (container && !container.contains(p.input))) { pendingAdds.delete(p); continue; }
+        if (p.add()) added += 1;
+      }
+      return added;
     }
 
     return {
       renderField,
       renderSection,
       refreshVisibility,
+      commitPending,
       escapeHtml,
       // The values object and the container are both swapped rather than
       // rebuilt, because a host edits one section after another through the

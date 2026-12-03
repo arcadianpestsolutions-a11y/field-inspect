@@ -55,7 +55,7 @@
 //           changedDate, removed, sent, addMonthsKeepingDay, visitDateOf,
 //           nextVisitDates, renderJobRow, sendFromItem, changeDate, remove,
 //           openLink, opened, linkFor, optedOut, catchUp, copyWords,
-//           closeFor, SENT_SHOWN_DAYS, CATCH_UP_FROM }
+//           closeFor, SENT_SHOWN_DAYS, CATCH_UP_FROM, staleDue (v211) }
 // DEPENDS   Services (services.js), FollowUps.placeKey (followups.js, read at
 //           call time), DB, Org, Clients, Common.
 // TESTS     tests/run-tests.js - "Service reminders (v210)" group.
@@ -88,6 +88,9 @@
     return r;
   }
   const isActive = (r) => !!r && !r.removedAt;
+  const calDays = (a, b) => (window.Common && window.Common.calendarDays
+    ? window.Common.calendarDays(a, b)
+    : Math.floor((b - a) / DAY));
 
   // 9am on the same day of the month N months on, or that month's last day
   // when it is shorter (31 August + 6 months is 28 February), as the
@@ -378,8 +381,9 @@
         job, client, level,
         reminder: rec,
         dueAt: rec.dueAt,
-        daysOverdue: Math.max(0, Math.floor((t - rec.dueAt) / DAY)),
-        daysUntil: Math.max(0, Math.ceil((rec.dueAt - t) / DAY)),
+        // v211: calendar days, as the due cards beside it count them.
+        daysOverdue: Math.max(0, calDays(rec.dueAt, t)),
+        daysUntil: Math.max(0, calDays(t, rec.dueAt)),
         what: `${words.serviceName} reminder`,
         serviceName: words.serviceName,
         attempts: log.length,
@@ -559,12 +563,30 @@
     return row;
   }
 
+  // v211: a retic refill signed the old way, on the station pages, took the
+  // 3-monthly station check as its next due date. Its service also reminds
+  // the client about the next refill (32 months), so Follow-ups showed two
+  // cards for one property: a stale "due" card and the refill reminder.
+  // The reminder is the one shown. Nothing is deleted: the due date stays on
+  // the job, and comes back as a card if the reminder is removed. Only for a
+  // service-record service that reminds (the refill), and only for a due
+  // date well before the reminder's: a re-inspection in 3 months on a
+  // yearly inspection is a real visit and still shows.
+  function staleDue(job) {
+    if (!job || num(job.nextDueAt) == null || !job.serviceId || !window.Services || !window.Services.get) return false;
+    const rec = recordOf(job);
+    if (!isActive(rec)) return false;
+    const s = window.Services.get(job.serviceId);
+    if (!s || !s.remindMonths || s.documentType !== 'termite_monitoring') return false;
+    return job.nextDueAt < rec.dueAt - SAME_VISIT_DAYS * DAY;
+  }
+
   window.ServiceReminders = {
     SAME_VISIT_DAYS, SOON_DAYS, SENT_SHOWN_DAYS, CATCH_UP_FROM, STOP_LINE,
     recordOf, isActive, plan, onFinished, items, message, contact, isMobile,
     changedDate, removed, sent, addMonthsKeepingDay, visitDateOf, nextVisitDates,
     renderJobRow, sendFromItem, changeDate, remove, openLink, opened, linkFor,
-    optedOut, catchUp, copyWords, closeFor,
+    optedOut, catchUp, copyWords, closeFor, staleDue,
   };
 
   // A finished job that reached this device from elsewhere (a subcontractor's

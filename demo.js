@@ -854,8 +854,10 @@
         const startedAt = atLocal(spec.dayOffset, spec.hour);
         // A past visit was also added in the past, not "Added today".
         if (spec.dayOffset < 0) changes.createdAt = startedAt - 3 * 24 * 60 * 60 * 1000;
-        changes.inspectionStartedAt = startedAt;
-        changes.inspectionEndedAt = startedAt + (spec.mins || 60) * 60 * 1000;
+        // v211: never later than now. A job "finished" at 10:30 this morning
+        // seeded at 7am read "-1 days ago" on Money.
+        changes.inspectionStartedAt = Math.min(startedAt, Date.now());
+        changes.inspectionEndedAt = Math.min(startedAt + (spec.mins || 60) * 60 * 1000, Date.now());
         changes.inspectionDate = localDate(spec.dayOffset);
         changes.inspectionTime = String(spec.hour).padStart(2, '0') + ':00';
       }

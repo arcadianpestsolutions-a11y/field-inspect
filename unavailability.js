@@ -10,7 +10,9 @@
 //           into one asks first (Scheduler.confirmNoOverlap).
 // EXPOSES   window.Unavailability = { refresh, all, add, remove, occurrences,
 //           conflictsFor, forDay, describe, whoLabel, currentEmail, canEdit,
-//           personFor, blockedIntervals, open, REASONS, PRESETS }
+//           personFor, blockedIntervals, open, jobsInTheWay, REASONS, PRESETS }
+//           Blocking out someone over a job already booked for them asks
+//           first (v211), and the diary marks that job.
 // DEPENDS   supabaseClient (public.unavailability), Org (names, admin), Sync
 //           (who is signed in), Common. Works offline: a block is kept on the
 //           phone first and sent when there is signal.
@@ -241,6 +243,34 @@
     } catch (e) { /* the demo just has no sample */ }
   }
 
+  // The jobs a new block would land on: booked, not yet done, and needing
+  // this person (or any job at all, when the whole business is closed).
+  // Booking a job into a block already asks first (Scheduler.confirmNoOverlap);
+  // this is the same question the other way round.
+  async function jobsInTheWay(newBlocks, personEmail) {
+    if (!window.DB || !window.DB.getJobs) return [];
+    const who = lower(personEmail);
+    const all = await window.DB.getJobs().catch(() => []);
+    return all.filter((j) => {
+      if (!j || !j.scheduledAt || j.status === 'completed') return false;
+      if (who && personFor(j) !== who) return false;
+      const end = j.scheduledAt + (Number(j.scheduledDurationMins) || 60) * 60000;
+      return occurrences(newBlocks, j.scheduledAt, end).length > 0;
+    }).sort((a, b) => a.scheduledAt - b.scheduledAt);
+  }
+
+  // "Alex has 1 job then: St George's Parish Hall, Sat 5 Dec 8am."
+  function inTheWayText(jobs, personEmail) {
+    const name = whoLabel(personEmail);
+    const n = jobs.length;
+    const count = `${n} job${n === 1 ? '' : 's'}`;
+    const lead = name === 'Everyone' ? `There ${n === 1 ? 'is' : 'are'} ${count} booked then`
+      : (name === 'You' ? `You have ${count} then` : `${name} has ${count} then`);
+    const listed = jobs.slice(0, 3).map((j) => `${j.name || 'A job'}, ${fmtDay(j.scheduledAt)} ${fmtTime(j.scheduledAt)}`);
+    const more = n > 3 ? `; and ${n - 3} more` : '';
+    return `${lead}: ${listed.join('; ')}${more}. The ${n === 1 ? 'job stays' : 'jobs stay'} booked, so move ${n === 1 ? 'it' : 'them'} or give ${n === 1 ? 'it' : 'them'} to someone else. Block out anyway?`;
+  }
+
   // ---------- the sheet: "Block out time" ----------
   function el(tag, props, children) {
     const node = document.createElement(tag);
@@ -378,6 +408,16 @@
       saveBtn.disabled = true;
       try {
         const base = { personEmail: who.value, repeatWeekly: repeat.checked, reason: reason.value };
+        // A job already booked for them then: ask first, Cancel to the fore.
+        const planned = (times.many || [times]).map((t2) => ({ ...base, ...t2, id: 'planned' }));
+        const inTheWay = await jobsInTheWay(planned, who.value);
+        if (inTheWay.length) {
+          const ask = window.Common && window.Common.askConfirm
+            ? window.Common.askConfirm : (m) => Promise.resolve(window.confirm(m));
+          const yes = await ask(inTheWayText(inTheWay, who.value),
+            { title: inTheWay.length === 1 ? 'A job is booked then' : 'Jobs are booked then', okLabel: 'Block out anyway', danger: true });
+          if (!yes) { saveBtn.disabled = false; return; }
+        }
         for (const t2 of times.many || [times]) await add({ ...base, ...t2 });
         const name = whoLabel(who.value);
         toast(name === 'You' ? 'Your time is blocked out.' : (name === 'Everyone' ? 'Blocked out for the whole business.' : `${name}’s time is blocked out.`));
@@ -429,7 +469,7 @@
 
   window.Unavailability = {
     refresh, all: () => blocks().filter((b) => !b.deletedAt), add, remove, occurrences, conflictsFor, forDay, describe, whoLabel,
-    currentEmail, canEdit, personFor, blockedIntervals, open, timesFrom, peopleOptions, REASONS, PRESETS,
+    currentEmail, canEdit, personFor, blockedIntervals, open, timesFrom, peopleOptions, jobsInTheWay, REASONS, PRESETS,
     _reset: () => save([]),
   };
 })();

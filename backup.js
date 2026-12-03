@@ -84,6 +84,10 @@
 
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
+  // v211: "this phone" read oddly on Tal's PC. "This computer" there (desk
+  // mode, desk.js), "this device" anywhere else.
+  const thisDevice = () => (typeof document !== 'undefined' && document.body && document.body.classList.contains('desk') ? 'this computer' : 'this device');
+
   // What to say, and how loudly. Pure: takes the last backup, the time, and a
   // plain object of the records, so it can be tested without a database.
   function describe(lastBackup, now, data) {
@@ -93,8 +97,8 @@
       return {
         tone: 'never',
         text: total
-          ? `No backup has been made from this phone. ${plural(total, 'record', 'records')} exist only in this app${window.IS_DEMO ? '' : ' and the cloud'}.`
-          : 'No backup has been made from this phone.',
+          ? `No backup has been made from ${thisDevice()}. ${plural(total, 'record', 'records')} exist only in this app${window.IS_DEMO ? '' : ' and the cloud'}.`
+          : `No backup has been made from ${thisDevice()}.`,
       };
     }
     const when = new Date(lastBackup.at);

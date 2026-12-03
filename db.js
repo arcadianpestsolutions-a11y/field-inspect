@@ -507,6 +507,26 @@ const DB = {
     return { serviceId: previous.serviceId, serviceName: (svc && svc.name) || previous.serviceName || '' };
   },
 
+  // v211: what the visit after `previous` is booked as, and for how long.
+  // The same service keeps the last visit's length (v207). A different
+  // service takes its own usual length: a retic refill (90 min) is followed
+  // by a Monitoring Station Inspection, which is 60, not the refill's 90.
+  // serviceId: a service asked for (Follow-ups, from a service reminder).
+  async nextVisitPlan(previous, serviceId) {
+    const S = window.Services;
+    const asked = serviceId && S && S.get ? S.get(serviceId) : null;
+    const nextDoc = asked ? asked.documentType : await this.nextVisitDocumentType(previous);
+    const service = asked
+      ? { serviceId: asked.id, serviceName: asked.name }
+      : this.nextVisitService(previous, nextDoc, this.visitCycleMonths(previous));
+    const nextSvc = service.serviceId && S && S.get ? S.get(service.serviceId) : null;
+    const changed = !!(nextSvc && nextSvc.id !== previous.serviceId);
+    const lengthMins = (asked && asked.lengthMins)
+      || (changed && nextSvc.lengthMins)
+      || previous.scheduledDurationMins || 0;
+    return { asked, nextDoc, service, nextSvc, lengthMins };
+  },
+
   // How many months apart this property's visits are: its plan, else its
   // report's interval, else the gap between the visit and its next due date.
   visitCycleMonths(job) {
@@ -537,8 +557,9 @@ const DB = {
     // next visit (and its booking email) would still have used the old one.
     let client = null;
     try { client = previous.clientId ? await this.getClient(previous.clientId) : null; } catch (e) { client = null; }
-    const asked = serviceId && window.Services && window.Services.get ? window.Services.get(serviceId) : null;
-    const nextDoc = asked ? asked.documentType : await this.nextVisitDocumentType(previous);
+    const plan = await this.nextVisitPlan(previous, serviceId);
+    const asked = plan.asked;
+    const nextDoc = plan.nextDoc;
     const next = await this.addJob({
       name: previous.name,
       address: previous.address,
@@ -555,10 +576,10 @@ const DB = {
       recurringFromId: previous.id,
       scheduledAt: scheduledAt || null,
       commsOptOut: this.carriesOptOut(previous),
-      ...(asked ? { serviceId: asked.id, serviceName: asked.name } : this.nextVisitService(previous, nextDoc, this.visitCycleMonths(previous))),
+      ...plan.service,
     });
     const extra = {};
-    const mins = scheduledDurationMins || (asked && asked.lengthMins) || previous.scheduledDurationMins;
+    const mins = scheduledDurationMins || plan.lengthMins;
     if (mins) extra.scheduledDurationMins = mins;
     if (previous.recurrenceMonths) extra.recurrenceMonths = previous.recurrenceMonths;
     if (previous.assignedTo) extra.assignedTo = previous.assignedTo;
@@ -596,6 +617,10 @@ const DB = {
     due.setDate(Math.min(base.getDate(), lastDay));
 
     const nextDoc = await this.nextVisitDocumentType(job);
+    const svcNext = this.nextVisitService(job, nextDoc, job.recurrenceMonths);
+    // v211: a different service is booked for its own usual length.
+    const S = window.Services;
+    const nextSvc = svcNext.serviceId && svcNext.serviceId !== job.serviceId && S && S.get ? S.get(svcNext.serviceId) : null;
     const next = await this.addJob({
       name: job.name,
       address: job.address,
@@ -607,13 +632,14 @@ const DB = {
       jobType: job.jobType,
       // v207 (Formitize comparison): the same kind of visit, for as long.
       preferredDocumentType: nextDoc,
-      scheduledDurationMins: typeof job.scheduledDurationMins === 'number' ? job.scheduledDurationMins : undefined,
+      scheduledDurationMins: nextSvc && nextSvc.lengthMins ? nextSvc.lengthMins
+        : (typeof job.scheduledDurationMins === 'number' ? job.scheduledDurationMins : undefined),
       recurringFromId: job.id,
       // The plan travels with the series, or it would last exactly one hop.
       recurrenceMonths: job.recurrenceMonths,
       commsOptOut: this.carriesOptOut(job),
       // v210: and so does the service, for the same kind of visit.
-      ...this.nextVisitService(job, nextDoc, job.recurrenceMonths),
+      ...svcNext,
     });
 
     // Due, not booked. The visit is committed; which morning it happens on
@@ -946,6 +972,17 @@ const DB = {
       for (const key of fields) if (Object.prototype.hasOwnProperty.call(before, key)) toSave[key] = before[key];
       if (String(before.squareStatus || '').toUpperCase() === 'PAID' && before.paidAt && !toSave.paidAt) {
         toSave.paidAt = before.paidAt;
+        toSave.paidMethod = before.paidMethod || '';
+      }
+      // Paid or not is changed on purpose, never by an old copy (v211,
+      // button-mash H5): a copy older than the stored one (a screen left
+      // open, a list read before a wait) keeps the stored paid, unless the
+      // caller says paid was changed (the invoice screen's paid / not paid
+      // buttons pass opts.paidChanged).
+      const older = (Number(invoice.updatedAt) || 0) < (Number(before.updatedAt) || 0);
+      if (older && !(opts && opts.paidChanged)
+        && ((before.paidAt || null) !== (toSave.paidAt || null) || (before.paidMethod || '') !== (toSave.paidMethod || ''))) {
+        toSave.paidAt = before.paidAt || null;
         toSave.paidMethod = before.paidMethod || '';
       }
     }

@@ -10,7 +10,7 @@
 //           except deleting the job.
 // EXPOSES   window.JobDetails = { LIMITS, clean, validate, validateField,
 //           changesFor, clientUpdateFor, offerClientUpdate, telHref,
-//           directionsUrl, render }
+//           directionsUrl, render, leave }
 // DEPENDS   DB (updateJob), HtmlSafe (not needed: all text uses textContent).
 // TOUCHES   IndexedDB jobs store through DB.updateJob only.
 // TESTS     tests/run-tests.js - "Job details" group.
@@ -59,20 +59,21 @@
     return problem ? problem.message : null;
   }
 
-  // What to write to the job. A changed address clears the saved map position:
-  // keeping coordinates that belong to the OLD address would route and schedule
-  // the technician to the wrong place while the screen shows the new one.
+  // What to write to the job: only the boxes changed since the form opened
+  // with `job` (v211, button-mash M16). Sending all five wrote the form's old
+  // copy over anything saved meanwhile (another tab, a sync pull): saving a
+  // new phone number blanked notes saved elsewhere. A changed address clears
+  // the saved map position: keeping coordinates that belong to the OLD
+  // address would route and schedule the technician to the wrong place while
+  // the screen shows the new one.
+  const FIELD_KEYS = { name: 'name', address: 'address', phone: 'clientPhone', email: 'clientEmail', notes: 'notes' };
   function changesFor(job, values) {
     const v = clean(values);
     const j = job || {};
-    const out = {
-      name: v.name,
-      address: v.address,
-      clientPhone: v.phone,
-      clientEmail: v.email,
-      notes: v.notes,
-    };
-    if (v.address !== str(j.address)) {
+    const was = clean({ name: j.name, address: j.address, phone: j.clientPhone, email: j.clientEmail, notes: j.notes });
+    const out = {};
+    for (const [box, key] of Object.entries(FIELD_KEYS)) if (v[box] !== was[box]) out[key] = v[box];
+    if ('address' in out) {
       out.addressLat = null;
       out.addressLng = null;
     }
@@ -155,11 +156,15 @@
     return [el('label', { class: 'field-label', for: id, text: label }), input];
   }
 
+  // The Edit details form while it is open (see leave below).
+  let openForm = null;
+
   function render(job, hooks) {
     const host = document.querySelector('#view-job .content');
     if (!host || !job) return;
     const old = document.getElementById('job-details-card');
     if (old) old.remove();
+    openForm = null;
 
     const canEdit = !hooks || hooks.canEdit !== false;
     const card = el('div', { id: 'job-details-card', class: 'card job-details-card' });
@@ -191,6 +196,7 @@
     }
 
     function showView(current) {
+      openForm = null;
       view.textContent = '';
       view.appendChild(line('Phone', current.clientPhone, telHref(current.clientPhone), 'Call'));
       // A subcontractor is not given the client's email (v166): no row at all,
@@ -227,18 +233,20 @@
       form.appendChild(el('div', { class: 'row gap' }, [cancel, save]));
 
       cancel.addEventListener('click', () => showView(current));
+      const typed = () => ({
+        name: form.querySelector('#jd-name').value,
+        address: form.querySelector('#jd-address').value,
+        phone: form.querySelector('#jd-phone').value,
+        email: form.querySelector('#jd-email').value,
+        notes: form.querySelector('#jd-notes').value,
+      });
       let saving = false;
-      save.addEventListener('click', async () => {
-        if (saving) return; // a double tap must not write twice
-        const values = {
-          name: form.querySelector('#jd-name').value,
-          address: form.querySelector('#jd-address').value,
-          phone: form.querySelector('#jd-phone').value,
-          email: form.querySelector('#jd-email').value,
-          notes: form.querySelector('#jd-notes').value,
-        };
+      // Returns true once saved (or there was nothing to save).
+      async function saveTyped() {
+        if (saving) return false; // a double tap must not write twice
+        const values = typed();
         const problem = validate(values);
-        if (problem) { note.textContent = problem; return; }
+        if (problem) { note.textContent = problem; return false; }
         saving = true; save.disabled = true;
         try {
           const next = await window.DB.updateJob(current.id, changesFor(current, values));
@@ -253,15 +261,53 @@
           offerClientUpdate(before, next).catch((e) => {
             if (window.ErrorLog) window.ErrorLog.note(e, 'job details: update the client too');
           });
+          return true;
         } catch (err) {
           if (window.ErrorLog) window.ErrorLog.note(err, 'job details: save');
           note.textContent = window.DB.describeSaveFailure
             ? window.DB.describeSaveFailure(err, 'Those changes')
             : 'Could not save. Please try again.';
+          return false;
         } finally {
           saving = false; save.disabled = false;
         }
-      });
+      }
+      save.addEventListener('click', () => { saveTyped(); });
+      // Back with the form open (v211, button-mash M6): what was typed is
+      // kept, as on the client screen, rather than dropped without a word.
+      // Something that cannot be saved asks first, starting on Keep editing.
+      openForm = {
+        // Plain true when nothing was changed, so leaving stays as quick as
+        // before; a promise only when there is something to save or ask.
+        leave() {
+          if (saving) return false;
+          if (!Object.keys(changesFor(current, typed())).length) return true;
+          return this.keepOrAsk();
+        },
+        async keepOrAsk() {
+          const problem = validateField(typed());
+          const ask = window.Common && window.Common.askConfirm;
+          if (!problem) {
+            const ok = await saveTyped();
+            if (ok && window.Common && window.Common.toast) window.Common.toast('Job details saved');
+            if (ok) return true;
+            // The save itself failed (the job was deleted on another screen,
+            // the phone is out of room): asked, the same as a box that cannot
+            // be saved, rather than Back doing nothing (v211 review, R2).
+            const why = String(note.textContent || '').trim() || 'Those changes could not be saved.';
+            const leaveAnyway = ask ? await ask(`${why} Leave without saving your changes to the job details?`,
+              { title: 'Not saved', okLabel: 'Leave without saving', cancelLabel: 'Keep editing', danger: true }) : false;
+            return !!leaveAnyway;
+          }
+          note.textContent = problem.message;
+          const go = ask ? await ask(`${problem.message} Leave without saving your changes to the job details?`,
+            { title: 'Not saved yet', okLabel: 'Leave without saving', cancelLabel: 'Keep editing', danger: true }) : false;
+          if (go) return true;
+          const box = form.querySelector(`#jd-${problem.field}`);
+          if (box) box.focus();
+          return false;
+        },
+      };
       view.classList.add('hidden');
       form.classList.remove('hidden');
       const first = form.querySelector('#jd-name');
@@ -273,5 +319,14 @@
     if (anchor) host.insertBefore(card, anchor); else host.insertBefore(card, host.firstChild);
   }
 
-  window.JobDetails = { LIMITS, clean, validate, validateField, changesFor, clientUpdateFor, offerClientUpdate, telHref, directionsUrl, render };
+  // Leaving the job screen (app.js leaveJob): true when it may go. An open
+  // form with changes is saved first, or asks when it cannot be; then the
+  // answer is a promise of true or false.
+  function leave() {
+    const f = openForm;
+    if (!f || !document.getElementById('job-details-card')) return true;
+    return f.leave();
+  }
+
+  window.JobDetails = { LIMITS, clean, validate, validateField, changesFor, clientUpdateFor, offerClientUpdate, telHref, directionsUrl, render, leave };
 })();

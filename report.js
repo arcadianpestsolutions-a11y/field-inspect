@@ -1513,6 +1513,9 @@
 
   // ---------- Public entry point ----------
   window.ReportUI = {
+    // The open section's draft, kept now (v211, button-mash L6): "Update now"
+    // waits for it before the page reloads. Nothing when no section is open.
+    saveDraftNow: () => (viewReportSection && !viewReportSection.classList.contains('hidden') ? autosaveDraftNow() : Promise.resolve()),
     async openReview(jobId, documentType) {
       // No job, no report. A report built without an id could be opened and typed
       // into, and then fail at Save with an error about a key path.
@@ -3300,6 +3303,10 @@
     if (!asSub && !forHost) return;
     const rs = window.Subcontractor.reviewState(currentReport);
     if (rs.state === 'none') return;
+    // Signed by the business itself: nothing is waiting for review, and
+    // there is nothing to send back to the subcontractor.
+    if (forHost && window.Subcontractor.signedByHost
+      && window.Subcontractor.signedByHost(currentReport, currentJob.assignedTo)) return;
 
     const strip = document.createElement('div');
     strip.id = 'review-strip';
@@ -4242,6 +4249,22 @@
 
   function stopAutosave() {
     if (autosaveTimer) { clearInterval(autosaveTimer); autosaveTimer = null; }
+    clearTimeout(typedDraftTimer);
+    typedDraftTimer = null;
+  }
+
+  // Also a second after typing stops (v211, button-mash L6): a reload or
+  // "Update now" within the 20 seconds lost what was just typed. Only this
+  // phone's draft store, never the report itself.
+  let typedDraftTimer = null;
+  if (viewReportSection) {
+    const typedSoon = () => {
+      if (!autosaveTimer) return; // no section open for editing
+      clearTimeout(typedDraftTimer);
+      typedDraftTimer = setTimeout(() => { typedDraftTimer = null; if (autosaveTimer) autosaveDraftNow(); }, 1000);
+    };
+    viewReportSection.addEventListener('input', typedSoon);
+    viewReportSection.addEventListener('change', typedSoon);
   }
 
   // Covers the case a timer never gets a chance to: the tab is backgrounded
@@ -4383,13 +4406,13 @@
       skip.id = 'finish-skip-btn';
       skip.className = 'btn btn-secondary';
       skip.textContent = 'Skip';
-      skip.addEventListener('click', () => finishNext({ skip: true }));
+      skip.addEventListener('click', () => { noteFinishTap(); finishNext({ skip: true }); });
       const next = document.createElement('button');
       next.type = 'button';
       next.id = 'finish-next-btn';
       next.className = 'btn btn-primary';
       next.textContent = 'Next';
-      next.addEventListener('click', () => finishNext());
+      next.addEventListener('click', () => { noteFinishTap(); finishNext(); });
       bar.append(skip, next);
       sectionSaveBtn.parentNode.appendChild(bar);
     }
@@ -4446,12 +4469,25 @@
     viewReportSection.addEventListener('change', onAnswer);
   }
 
+  // When the tap that moves the step on was made (an answer, Next, Skip or
+  // the arrow back), for the guard below.
+  function noteFinishTap() { if (finishRun) finishRun.tapAt = Date.now(); }
+
   async function finishShow(sectionId, fieldId) {
     if (!finishRun) return;
     clearFinishWarning();
+    const tapAt = finishRun.tapAt || 0;
+    finishRun.tapAt = 0;
     finishRun.fieldId = fieldId;
     finishRun.busy = false;
     await openSectionEditor(sectionId, { finish: true });
+    // v211 (button-mash run): the next Yes / No is drawn where the last one
+    // was, so the second tap of a slow double tap on "No" answered the next
+    // question "No" unseen ("Was a termite nest found?"). Armed as it is drawn,
+    // and counted from the tap (v211 review, F1): drawing takes about 300 ms,
+    // and counted from then a deliberate answer 600 ms after the last was
+    // dropped too.
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard(tapAt ? { since: tapAt } : undefined);
     const main = viewReportSection.querySelector('main');
     if (main) main.scrollTop = 0;
     window.scrollTo(0, 0);
@@ -4549,6 +4585,7 @@
     if (showing.length !== 1 || showing[0].id !== field.id) return;
     if (window.FinishStep.screenErrors(section, pendingSectionValues, finishRun.fieldId).length) return;
     finishRun.busy = true;
+    noteFinishTap();
     // Long enough to see the answer light up, short enough not to wait for.
     setTimeout(() => { if (finishRun && finishRun.busy) finishNext(); }, 220);
   }
@@ -4695,6 +4732,7 @@
             const section = findSection(currentSectionId);
             if (!section || window.FinishStep.screenErrors(section, pendingSectionValues, finishRun.fieldId).length) return;
             finishRun.busy = true;
+            noteFinishTap();
             setTimeout(() => { if (finishRun && finishRun.busy) finishNext(); }, 220);
           }, 60);
         });
@@ -5906,7 +5944,42 @@
   // or to null when nothing was saved (an amendment with no reason given, or
   // a subcontractor's report that has already been submitted). Shared by
   // "Save & Back to Report" and the Finish step (v169).
+  // Audit lines written on this screen since the last save and not stored yet
+  // go onto the stored copy that is about to be saved (v211 review, R1): "Start
+  // from last visit's sketch" writes its carried-forward line here, and the
+  // re-read below threw it away whenever the report was already stored. The
+  // trail stays in time order.
+  function keepAuditLinesHeldHere(held, stored) {
+    const mine = held && Array.isArray(held.auditLog) ? held.auditLog : [];
+    if (!mine.length) return;
+    const key = (a) => (a ? [a.at, a.event, a.sectionId || '', a.fieldId || '', a.userEmail || ''].join('|') : '');
+    const theirs = Array.isArray(stored.auditLog) ? stored.auditLog : [];
+    const have = new Set(theirs.map(key));
+    const extra = mine.filter((a) => a && !have.has(key(a)));
+    if (!extra.length) return;
+    stored.auditLog = theirs.concat(extra).map((a, i) => ({ a, i }))
+      .sort((x, y) => ((Number(x.a && x.a.at) || 0) - (Number(y.a && y.a.at) || 0)) || (x.i - y.i))
+      .map((x) => x.a);
+  }
+
   async function commitSection() {
+    // Text left in an "Add other…" box is added, as if "+ Add" were tapped
+    // (v211, button-mash M3): Save, Next, Skip and Back all come through here.
+    formRenderer.commitPending();
+    // Two copies of one report (v211, button-mash M17): the stored report is
+    // read again first, and only what this screen changes goes onto it (this
+    // section, its audit lines, the carried note). Before, the copy read when
+    // the report was opened was saved whole, so Client Details saved in one
+    // tab was wiped when another tab saved Inspector Details. A report not
+    // stored yet (just started) is kept as it is.
+    if (currentReport && currentReport.jobId) {
+      const latest = await DB.getReport(currentReport.jobId).catch(() => null);
+      if (latest && currentReport && latest.jobId === currentReport.jobId) {
+        if (!latest.sections || typeof latest.sections !== 'object') latest.sections = {};
+        keepAuditLinesHeldHere(currentReport, latest);
+        currentReport = latest;
+      }
+    }
     const section = findSection(currentSectionId);
     // v207: a name or date filled in for a signature nobody gave is not saved.
     const signedOnly = withoutUnsignedPrefill(pendingSectionValues);
@@ -6078,7 +6151,9 @@
   sectionBackBtn.addEventListener('click', async () => {
     // In the Finish step the arrow is "the question before", and nothing
     // typed is thrown away by it.
-    if (finishRun) { await finishBack(); return; }
+    if (finishRun) { noteFinishTap(); await finishBack(); return; }
+    // Text left in an "Add other…" box counts as a change (v211, M3).
+    formRenderer.commitPending();
     const section = findSection(currentSectionId);
     // v207 review: ticks from today's products nobody touched are not
     // changes to discard (withoutUntouchedTicks).

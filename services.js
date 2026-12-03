@@ -494,6 +494,10 @@
       more.setAttribute('aria-expanded', 'false');
       more.textContent = `More services (${extra})`;
       more.addEventListener('click', () => {
+        // The extra services are drawn where this button was, so the second
+        // tap of a double tap picked one ("Rodent Treatment") and changed the
+        // job's form and length without a word (v211 review, E1).
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
         const open = more.getAttribute('aria-expanded') !== 'true';
         container.querySelectorAll('.svc-extra').forEach((n) => n.classList.toggle('hidden', !open));
         more.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -584,12 +588,14 @@
           up.type = 'button';
           up.setAttribute('aria-label', `Move ${s.name} up`);
           up.disabled = i === 0;
-          up.addEventListener('click', () => { [working[i - 1], working[i]] = [working[i], working[i - 1]]; dirty = true; draw(); refocus(i - 1, 'up'); });
+          // Nothing past the ends, even if a click reaches an arrow that is
+          // off (a script's click does; v211 review).
+          up.addEventListener('click', () => { if (i <= 0 || i >= working.length) return; [working[i - 1], working[i]] = [working[i], working[i - 1]]; dirty = true; draw(); refocus(i - 1, 'up'); });
           const down = el('button', 'icon-btn services-down', '↓');
           down.type = 'button';
           down.setAttribute('aria-label', `Move ${s.name} down`);
           down.disabled = i === working.length - 1;
-          down.addEventListener('click', () => { [working[i + 1], working[i]] = [working[i], working[i + 1]]; dirty = true; draw(); refocus(i + 1, 'down'); });
+          down.addEventListener('click', () => { if (i < 0 || i >= working.length - 1) return; [working[i + 1], working[i]] = [working[i], working[i + 1]]; dirty = true; draw(); refocus(i + 1, 'down'); });
           move.append(up, down);
           li.appendChild(move);
         }
@@ -777,10 +783,28 @@
     hideRow.append(hide, document.createTextNode(' Hide from New Job (old jobs keep it)'));
     card.appendChild(hideRow);
 
+    // What the sheet held when it opened, to tell whether Cancel, Esc or Back
+    // would throw anything away (v211 review, E7: they did, without a word).
+    const picked = () => Array.from(ppeBox.querySelectorAll('input[type=checkbox]')).filter((c) => c.checked).map((c) => c.value);
+    const formNow = () => JSON.stringify([name.value, form.value, length.value, price.value.trim(), s.colour, remind.value, picked(), hide.checked]);
     const actions = el('div', 'row gap');
     const cancel = el('button', 'btn btn-secondary flex1', 'Cancel');
     cancel.type = 'button';
-    cancel.addEventListener('click', () => panel.remove());
+    cancel.id = 'service-edit-cancel';
+    let asking = false;
+    cancel.addEventListener('click', async () => {
+      if (asking) return;
+      if (formNow() !== openedAs && window.Common && window.Common.askConfirm) {
+        asking = true;
+        let go = false;
+        try {
+          go = await window.Common.askConfirm(`Your changes to ${s.name ? `"${s.name}"` : 'this service'} will be lost.`,
+            { title: 'Leave without saving?', okLabel: 'Leave without saving', cancelLabel: 'Keep editing', danger: true });
+        } finally { asking = false; }
+        if (!go) return;
+      }
+      panel.remove();
+    });
     const ok = el('button', 'btn btn-primary flex1', 'Done');
     ok.type = 'button';
     ok.id = 'service-edit-done';
@@ -790,12 +814,15 @@
       let cents = null;
       const rawPrice = price.value.trim();
       if (rawPrice) {
-        const plain = rawPrice.replace(/[\s,$]/g, '');
+        // A comma only between thousands, "1,250.00" (v211 review, E6): "1,5"
+        // was kept as $15.00 and "12,50" as $1,250.00 without a word.
+        const bare = rawPrice.replace(/[\s$]/g, '');
+        if (bare.includes(',') && !/^\d{1,3}(,\d{3})+(\.\d*)?$/.test(bare)) { toast('Use a full stop for cents, like 12.50. A comma only goes between thousands, like 1,250.'); price.focus(); return; }
+        const plain = bare.replace(/,/g, '');
         if (!/^(\d+\.?\d{0,2}|\.\d{1,2})$/.test(plain)) { toast('Type the price in dollars, like 165 or 165.00, or leave it blank.'); price.focus(); return; }
         cents = Math.round(Number(plain) * 100);
         if (cents > MAX_PRICE_CENTS) { toast('That price is more than one invoice line can be.'); price.focus(); return; }
       }
-      const picked = Array.from(ppeBox.querySelectorAll('input[type=checkbox]')).filter((c) => c.checked).map((c) => c.value);
       const changed = normaliseOne({
         ...s,
         name: typedName,
@@ -803,7 +830,7 @@
         lengthMins: Number(length.value),
         priceCents: cents,
         remindMonths: remind.value ? Number(remind.value) : null,
-        ppe: form.value === 'general_pest' ? picked : [],
+        ppe: form.value === 'general_pest' ? picked() : [],
         hidden: hide.checked,
       }, 0);
       panel.remove();
@@ -813,6 +840,7 @@
     card.appendChild(actions);
     panel.appendChild(card);
     document.body.appendChild(panel);
+    const openedAs = formNow();
     name.focus();
   }
 

@@ -180,9 +180,41 @@
       .sort((a, b) => a.scheduledAt - b.scheduledAt);
   }
 
+  // Jobs that began on an earlier day and run on into this one (v211): an
+  // 11pm job for two hours is still going at 1am. Each with the minutes it
+  // spends on this day.
+  // Local midnights, so a day the clocks change is 23 or 25 hours long.
+  const dayEndOf = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+  function carriedInto(date) {
+    const dayStart = startOfDay(date).getTime();
+    const dayEnd = dayEndOf(date);
+    return jobs
+      .filter((j) => j.scheduledAt && j.scheduledAt < dayStart
+        && j.scheduledAt + durationOf(j) * 60000 > dayStart)
+      .map((j) => ({ job: j, minutes: Math.round((Math.min(dayEnd, j.scheduledAt + durationOf(j) * 60000) - dayStart) / 60000) }))
+      .sort((a, b) => a.job.scheduledAt - b.job.scheduledAt);
+  }
+
+  // A day's own jobs, plus the time on it of any job carried in from the day
+  // before. A job past midnight counts on both days, each for its own hours.
   function loadFor(date) {
     const list = jobsOn(date);
-    return { count: list.length, minutes: list.reduce((sum, j) => sum + durationOf(j), 0) };
+    const dayEnd = dayEndOf(date);
+    const carried = carriedInto(date);
+    const own = list.reduce((sum, j) => sum + Math.round(Math.min(durationOf(j) * 60000, dayEnd - j.scheduledAt) / 60000), 0);
+    return { count: list.length + carried.length, minutes: own + carried.reduce((s, c) => s + c.minutes, 0) };
+  }
+
+  // The person a job needs is blocked out over it (v211). '' when not.
+  function blockedNote(job) {
+    const U = window.Unavailability;
+    if (!U || !job || !job.scheduledAt || job.status === 'completed') return '';
+    const person = U.personFor(job);
+    const hit = U.conflictsFor(person, job.scheduledAt, job.scheduledAt + durationOf(job) * 60000, U.all());
+    if (!hit.length) return '';
+    if (hit.some((o) => !o.block.personEmail)) return '🚫 The business is closed then';
+    const who = U.whoLabel(person);
+    return who === 'You' ? '🚫 You are blocked out' : `🚫 ${who} is blocked out`;
   }
 
   // ---------- month grid ----------
@@ -349,6 +381,35 @@
       }
       slotsEl.appendChild(box);
     }
+    // Jobs still going from the day before, at the top where the night is.
+    for (const { job, minutes } of carriedInto(selected)) {
+      const row = document.createElement('div');
+      row.className = 'slot-row slot-row-carried';
+      const label = document.createElement('span');
+      label.className = 'slot-hour slot-hour-odd';
+      label.textContent = fmtHour(0);
+      row.appendChild(label);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'slot-job slot-job-carried';
+      btn.dataset.job = job.id;
+      const name = document.createElement('span');
+      name.className = 'slot-job-name';
+      name.textContent = `${typeIcon(job)} ${job.name}`;
+      const meta = document.createElement('span');
+      meta.className = 'slot-job-meta';
+      const began = new Date(job.scheduledAt);
+      const until = job.scheduledAt + durationOf(job) * 60000;
+      meta.textContent = [`Continues from ${DOW[(began.getDay() + 6) % 7]} ${fmtTime(job.scheduledAt)}`,
+        until < dayEndOf(selected) ? `until ${fmtTime(until)}` : 'all day', `${minutes} min today`, blockedNote(job)]
+        .filter(Boolean).join(' · ');
+      paintService(btn, job);
+      btn.append(name, meta);
+      btn.addEventListener('click', () => openJob(job.id));
+      row.appendChild(btn);
+      slotsEl.appendChild(row);
+    }
+
     const me = U ? U.currentEmail() : '';
     const blockedFor = (slot) => {
       if (!U) return null;
@@ -393,7 +454,8 @@
       n.textContent = `${typeIcon(job)} ${job.name}`;
       const m = document.createElement('span');
       m.className = 'slot-job-meta';
-      m.textContent = `⚠ Clash · ${fmtTime(job.scheduledAt)} · ${durationOf(job)} min`;
+      m.textContent = [`⚠ Clash · ${fmtTime(job.scheduledAt)} · ${durationOf(job)} min`, blockedNote(job)].filter(Boolean).join(' · ');
+      if (blockedNote(job)) b.classList.add('slot-job-blocked');
       b.append(n, m);
       b.addEventListener('click', () => {
         if (suppressClickUntil > Date.now()) return;
@@ -445,9 +507,18 @@
         // (booking-notice.js). Read here so a day shows who still needs it.
         const unsent = window.BookingNotice && window.BookingNotice.needsSending(entry.job) ? '✉ client not told yet' : null;
         paintService(btn, entry.job);
+        const off = blockedNote(entry.job);
         meta.textContent = [fmtTime(entry.job.scheduledAt), `${durationOf(entry.job)} min`, serviceName(entry.job), unsent, entry.job.address, who]
           .filter(Boolean).join(' · ');
         btn.appendChild(meta);
+        if (off) {
+          // On its own line, so it is not lost at the end of the address.
+          btn.classList.add('slot-job-blocked');
+          const warn = document.createElement('span');
+          warn.className = 'slot-job-meta slot-job-off';
+          warn.textContent = off;
+          btn.appendChild(warn);
+        }
         btn.addEventListener('click', () => {
           // The click that ends a drag is not a tap on the job.
           if (suppressClickUntil > Date.now()) return;
@@ -528,7 +599,8 @@
       btn.appendChild(name);
       const meta = document.createElement('span');
       meta.className = 'slot-job-meta';
-      meta.textContent = [`Outside working hours · ${durationOf(job)} min`, serviceName(job)].filter(Boolean).join(' · ');
+      meta.textContent = [`Outside working hours · ${durationOf(job)} min`, serviceName(job), blockedNote(job)].filter(Boolean).join(' · ');
+      if (blockedNote(job)) btn.classList.add('slot-job-blocked');
       paintService(btn, job);
       btn.appendChild(meta);
       btn.addEventListener('click', () => openJob(job.id));
@@ -789,7 +861,13 @@
     when.setHours(0, slot, 0, 0);
     // v210: a job booked as a service takes that service's usual length,
     // unless a length was picked here first.
-    const service = job.serviceId && window.Services ? window.Services.get(job.serviceId) : null;
+    // v211: a finished job in the backlog books its NEXT visit, which may be
+    // a different service (a retic refill is followed by a station check):
+    // that visit's own usual length, not the finished one's.
+    let service = job.serviceId && window.Services ? window.Services.get(job.serviceId) : null;
+    if (job.status === 'completed' && DB.nextVisitPlan) {
+      try { service = (await DB.nextVisitPlan(job)).nextSvc; } catch (e) { /* keep this job's service */ }
+    }
     const mins = pickerDuration.value === 'usual'
       ? ((service && service.lengthMins) || 60)
       : (parseInt(pickerDuration.value, 10) || 60);
@@ -838,7 +916,10 @@
       const meta = document.createElement('span');
       meta.className = 'agenda-meta';
       if (job.nextDueAt) {
-        const days = Math.round((job.nextDueAt - now) / 86400000);
+        // v211: calendar days (Common.calendarDays), as Follow-ups counts them.
+        const days = window.Common && window.Common.calendarDays
+          ? window.Common.calendarDays(now, job.nextDueAt)
+          : Math.round((job.nextDueAt - now) / 86400000);
         // A 12-month termite job that already got its 9-month reminder
         // email and is now past its due date anyway has had the automatic
         // path exhausted — this is what send-client-message's due_reminder
@@ -851,8 +932,9 @@
           meta.textContent = `📞 Overdue by ${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'} — call to rebook`;
           meta.classList.add('backlog-overdue', 'backlog-needs-call');
         } else {
-          meta.textContent = days < 0 ? `Overdue by ${Math.abs(days)} days`
-            : days === 0 ? 'Due today' : `Due in ${days} days`;
+          const dayWord = (n) => `${n} day${n === 1 ? '' : 's'}`;
+          meta.textContent = days < 0 ? `Overdue by ${dayWord(Math.abs(days))}`
+            : days === 0 ? 'Due today' : `Due in ${dayWord(days)}`;
           if (days <= 0) meta.classList.add('backlog-overdue');
         }
       } else {
@@ -948,10 +1030,12 @@
     const clashes = await DB.getOverlappingJobs(scheduledAt, durationMins, jobId);
     if (clashes.length) {
       const names = clashes.map((j) => `${j.name} at ${fmtTime(j.scheduledAt)}`).join(', ');
+      // The three "Book anyway" questions start on Cancel (v211 review, E10):
+      // one Enter, or the second of a double Enter, booked over the clash.
       return askConfirm(
         `This clashes with ${clashes.length === 1 ? 'a job already booked' : `${clashes.length} jobs already booked`}: `
         + `${names}.\n\nBook it anyway?`,
-        { title: 'Already booked at that time', okLabel: 'Book anyway' }
+        { title: 'Already booked at that time', okLabel: 'Book anyway', startOnCancel: true }
       );
     }
     // Nothing overlaps, but the day still has to be physically possible.
@@ -980,7 +1064,7 @@
     const who = U.whoLabel(person);
     return askConfirm(
       `${hits.some((h) => !h.block.personEmail) ? 'The business is' : `${who === 'You' ? 'You are' : `${who} is`}`} blocked out then.\n• ${lines.join('\n• ')}\n\nBook it anyway?`,
-      { title: 'Unavailable at that time', okLabel: 'Book anyway' }
+      { title: 'Unavailable at that time', okLabel: 'Book anyway', startOnCancel: true }
     );
   }
 
@@ -1022,7 +1106,7 @@
 
     return askConfirm(
       `${problems.join('\n')}\n\nThese are estimates from the addresses, not live traffic.`,
-      { title: 'Not enough time to get there', okLabel: 'Book anyway' }
+      { title: 'Not enough time to get there', okLabel: 'Book anyway', startOnCancel: true }
     );
   }
 

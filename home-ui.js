@@ -166,10 +166,23 @@
     return panel;
   }
 
+  // v211: the one calendar-day count (Common.daysAgoLabel), shared with
+  // Money, so the two screens never disagree about "yesterday".
   const daysAgo = (ts) => {
-    const n = Math.max(0, Math.floor(((lastModel ? lastModel.dayStart + 86400000 : Date.now()) - ts) / 86400000));
+    const at = lastModel ? lastModel.dayStart : Date.now();
+    if (window.Common && window.Common.daysAgoLabel) return window.Common.daysAgoLabel(ts, at);
+    const n = Math.max(0, Math.floor((at + 86400000 - ts) / 86400000));
     return n === 0 ? 'today' : n === 1 ? 'yesterday' : `${n} days ago`;
   };
+  // v211: "Due 15 Dec" (the year only when it is not this one), as dates
+  // read elsewhere on Home, not "Due 15/12/2026".
+  const shortDue = (iso) => {
+    const d = new Date(`${iso}T00:00:00`);
+    if (Number.isNaN(d.getTime())) return iso;
+    const sameYear = d.getFullYear() === new Date(lastModel ? lastModel.dayStart : Date.now()).getFullYear();
+    return d.toLocaleDateString('en-AU', sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' });
+  };
+  const clickWord = () => (document.body && document.body.classList.contains('desk') ? 'click' : 'tap');
   const money = (inv) => {
     try { return window.Common.money(window.Invoicing.computeTotals(inv).totalCents); } catch (e) { return ''; }
   };
@@ -205,13 +218,13 @@
     pick('Invoices not paid', 'Sent and not paid yet, overdue first.',
       list.map(({ invoice, overdue }) => ({
         name: `${invoice.number || 'Invoice'} · ${invoice.clientName || invoice.propertyAddress || 'no name'}`,
-        meta: [money(invoice), overdue ? 'Overdue' : (invoice.dueDate ? 'Due ' + invoice.dueDate.split('-').reverse().join('/') : ''), squareMeta(invoice)].filter(Boolean).join(' · '),
+        meta: [money(invoice), overdue ? 'Overdue' : (invoice.dueDate ? 'Due ' + shortDue(invoice.dueDate) : ''), squareMeta(invoice)].filter(Boolean).join(' · '),
         go: () => openInvoice(invoice),
       })));
   }
   function pickNotInSquare() {
     const list = lastModel ? lastModel.lists.notInSquare || [] : [];
-    pick('Invoices not in Square', 'Sent and owed, but the client cannot pay them through Square yet. Open one to see why, or tap "Add to Square".',
+    pick('Invoices not in Square', `Sent and owed, but the client cannot pay them through Square yet. Open one to see why, or ${clickWord()} "Add to Square".`,
       list.map((inv) => ({
         name: `${inv.number || 'Invoice'} · ${inv.clientName || inv.propertyAddress || 'no name'}`,
         meta: [money(inv), inv.squareError ? String(inv.squareError) : ''].filter(Boolean).join(' · '),

@@ -36,6 +36,11 @@
     { key: 'moved', label: 'Sold or moved away', offboard: true },
   ];
   const outcome = (key) => OUTCOMES.find((o) => o.key === key) || null;
+  // v211: whole calendar days from `a` to `b` (common.js), or the hours
+  // divided by 24 where Common is not loaded.
+  const calDays = (a, b) => (window.Common && window.Common.calendarDays
+    ? window.Common.calendarDays(a, b)
+    : Math.floor((b - a) / DAY));
 
   const isBooked = (job) => typeof job.scheduledAt === 'number' && job.scheduledAt > 0 && job.status !== 'completed';
   const archived = (client) => !!(client && client.archivedAt);
@@ -75,7 +80,12 @@
       const f = fu(job);
       if (f.stoppedAt || archived(client)) continue;
       if (alreadyInHand(job, all)) continue;
-      const days = Math.floor((t - job.nextDueAt) / DAY);
+      // v211: a retic refill's stale station date, beside its refill
+      // reminder: the reminder is the one card (service-reminders.js).
+      if (window.ServiceReminders && typeof window.ServiceReminders.staleDue === 'function' && window.ServiceReminders.staleDue(job)) continue;
+      // v211: calendar days (Common.calendarDays), as the diary counts them:
+      // floor here and round there called one customer 8 and 9 days overdue.
+      const days = calDays(job.nextDueAt, t);
       const log = Array.isArray(f.log) ? f.log : [];
       const last = log.length ? log[log.length - 1] : null;
       const snoozed = typeof f.snoozedUntil === 'number' && f.snoozedUntil > t;
@@ -88,7 +98,7 @@
         job, client, level,
         dueAt: job.nextDueAt,
         daysOverdue: Math.max(0, days),
-        daysUntil: Math.max(0, Math.ceil((job.nextDueAt - t) / DAY)),
+        daysUntil: Math.max(0, -days),
         what: job.jobType === 'pest_treatment' ? 'Pest treatment' : 'Termite inspection',
         attempts: log.length,
         last,

@@ -10,7 +10,7 @@
 //           dates, and the words that say where a report is up to.
 // EXPOSES   window.Subcontractor = { isSub, isActive, state, hostName, apply,
 //           openMyDetails, blockReason, paperwork, expiryState, paperworkState,
-//           reviewState, reviewLine, gateText }
+//           reviewState, reviewLine, signedByHost, gateText }
 // DEPENDS   Sync (role, subcontractor, refreshRole, pullAll, signOut), Common
 //           (toast), Org (refresh). Works with none of them present: test and
 //           demo mode have no Sync, and then nobody is a subcontractor.
@@ -159,6 +159,15 @@
       return { state: 'returned', at: last.at, by: last.userEmail || '', note: last.note || '' };
     }
     return { state: 'none' };
+  }
+
+  // The business can sign a subcontractor's job itself. Then nothing is
+  // waiting for review: the signature is the business's own. A signing entry
+  // with no email (older logs) is taken as the subcontractor's, as before.
+  function signedByHost(report, assignee) {
+    const rs = reviewState(report);
+    if (rs.state !== 'waiting' || !rs.by) return false;
+    return String(rs.by).trim().toLowerCase() !== String(assignee || '').trim().toLowerCase();
   }
 
   // The line a subcontractor reads on their own job. '' when there is nothing
@@ -354,9 +363,10 @@
   // ---------- Where a report is up to, on the job list and the job ----------
   // The business's view of the same thing: whose report it is and what it is
   // waiting on. '' when there is nothing to say.
-  function hostReviewLine(report, name) {
+  function hostReviewLine(report, name, assignee) {
     const rs = reviewState(report);
     const who = name || 'the subcontractor';
+    if (rs.state === 'waiting' && assignee && signedByHost(report, assignee)) return '';
     if (rs.state === 'waiting') return `Report from ${who} is waiting for you to review and send.`;
     if (rs.state === 'returned') return `Sent back to ${who}. Waiting for them to sign it again.`;
     return '';
@@ -373,7 +383,7 @@
     if (!report) return null;
     const rs = reviewState(report);
     const name = mine ? '' : (window.Org.nameFor ? window.Org.nameFor(job.assignedTo) : job.assignedTo);
-    const text = mine ? reviewLine(report) : hostReviewLine(report, name);
+    const text = mine ? reviewLine(report) : hostReviewLine(report, name, job.assignedTo);
     return text ? { text, state: rs.state } : null;
   }
 
@@ -446,7 +456,7 @@
     apply, openMyDetails,
     blockReason, paperwork,
     cleanDate, todayIso, expiryState, paperworkState,
-    reviewState, reviewLine, hostReviewLine, gateText,
+    reviewState, reviewLine, hostReviewLine, signedByHost, gateText,
     decorateJobItem, renderJobNote,
     _checkAgain: checkAgain, // for the suite
   };

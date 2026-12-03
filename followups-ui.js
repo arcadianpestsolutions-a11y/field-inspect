@@ -160,7 +160,7 @@
     head.append(el('span', 'followup-name', nameOf(item)));
     const when = item.level === 'overdue'
       ? (item.daysOverdue === 0 ? 'due today' : `${plural(item.daysOverdue, 'day')} overdue`)
-      : item.level === 'soon' ? `due in ${plural(item.daysUntil, 'day')}`
+      : item.level === 'soon' ? (item.daysUntil === 0 ? 'due today' : `due in ${plural(item.daysUntil, 'day')}`)
         : `snoozed until ${fmtShort(item.snoozedUntil)}`;
     head.append(el('span', `followup-when followup-when-${item.level}`, when));
     c.appendChild(head);
@@ -232,7 +232,7 @@
     const when = item.level === 'sent' ? `sent ${fmtShort(item.sentAt)} · waiting to hear`
       : item.level === 'overdue'
         ? (item.daysOverdue === 0 ? `${due} today` : `${due} (due ${fmtShort(item.dueAt)})`)
-        : item.level === 'soon' ? `reminder due in ${plural(item.daysUntil, 'day')}`
+        : item.level === 'soon' ? (item.daysUntil === 0 ? 'reminder due today' : `reminder due in ${plural(item.daysUntil, 'day')}`)
           : item.level === 'snoozed' ? `snoozed until ${fmtShort(item.snoozedUntil)}`
             : `reminder ${fmtDay(item.dueAt)}`;
     head.append(el('span', `followup-when followup-when-${shade}`, when));

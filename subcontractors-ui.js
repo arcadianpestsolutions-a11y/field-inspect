@@ -140,7 +140,8 @@
     const R = window.Subcontractor;
     if (!R) return [];
     return (pairs || []).filter(({ job, report }) => job && report && job.assignedTo
-      && isSubEmail(job.assignedTo) && R.reviewState(report).state === 'waiting').map(({ job }) => job);
+      && isSubEmail(job.assignedTo) && R.reviewState(report).state === 'waiting'
+      && !(R.signedByHost && R.signedByHost(report, job.assignedTo))).map(({ job }) => job);
   }
 
   // The sentences for the notice. rows: subcontractor rows from the server.

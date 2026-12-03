@@ -433,9 +433,44 @@
     return out;
   }
 
+  // An invoice row from the cloud, as this device keeps it.
+  // Paid (v211, button-mash H6): a null paid_at or paid_method in the row
+  // means not paid. Only a database without the column at all (before
+  // migrations 035 / 047) keeps what this device had. Before, "Undo: not
+  // paid" on the PC never reached the phone, and the phone's next save sent
+  // paid back up.
+  function remoteInvoiceToLocal(ri, existingLocal) {
+    const has = (col) => Object.prototype.hasOwnProperty.call(ri, col);
+    return {
+      id: ri.id,
+      jobId: ri.job_id,
+      number: ri.number,
+      issueDate: ri.issue_date,
+      dueDate: ri.due_date,
+      clientName: ri.client_name || '',
+      clientEmail: ri.client_email || '',
+      propertyAddress: ri.property_address || '',
+      reference: ri.reference || '',
+      lineItems: ri.line_items || [],
+      gstRegistered: ri.gst_registered !== false,
+      status: ri.status || 'draft',
+      xeroInvoiceId: ri.xero_invoice_id || null,
+      xeroStatus: ri.xero_status || null,
+      emailProviderId: ri.email_provider_id || (existingLocal ? existingLocal.emailProviderId : null),
+      emailedAt: ri.emailed_at || (existingLocal ? existingLocal.emailedAt : null),
+      emailStatus: ri.email_status || (existingLocal ? existingLocal.emailStatus : null),
+      paidAt: has('paid_at') ? (ri.paid_at || null) : (existingLocal ? existingLocal.paidAt || null : null),
+      paidMethod: has('paid_method') ? (ri.paid_method || '') : (existingLocal ? existingLocal.paidMethod || '' : ''),
+      // The Square copy (v209, migration 058): read only, never pushed.
+      ...squareFieldsFromRow(ri),
+      createdAt: ri.created_at,
+      updatedAt: ri.updated_at,
+    };
+  }
+
   window.SyncInvoices = {
     pushInvoiceWith, invoiceColumns, refusedBefore, forgetRefused, renumberedWords, REFUSED_KEY: INVOICE_REFUSED_KEY, JOB_WAIT_KEY, JOB_WAIT_MS,
-    SQUARE_COLUMNS, SQUARE_FIELDS, squareFieldsFromRow, adoptServerInvoiceFields,
+    SQUARE_COLUMNS, SQUARE_FIELDS, squareFieldsFromRow, adoptServerInvoiceFields, remoteInvoiceToLocal,
   };
 
 
@@ -1504,33 +1539,8 @@
     } catch (e) { /* no signal: keep what was known */ }
   }
 
-  function remoteInvoiceToLocal(ri, existingLocal) {
-    return {
-      id: ri.id,
-      jobId: ri.job_id,
-      number: ri.number,
-      issueDate: ri.issue_date,
-      dueDate: ri.due_date,
-      clientName: ri.client_name || '',
-      clientEmail: ri.client_email || '',
-      propertyAddress: ri.property_address || '',
-      reference: ri.reference || '',
-      lineItems: ri.line_items || [],
-      gstRegistered: ri.gst_registered !== false,
-      status: ri.status || 'draft',
-      xeroInvoiceId: ri.xero_invoice_id || null,
-      xeroStatus: ri.xero_status || null,
-      emailProviderId: ri.email_provider_id || (existingLocal ? existingLocal.emailProviderId : null),
-      emailedAt: ri.emailed_at || (existingLocal ? existingLocal.emailedAt : null),
-      emailStatus: ri.email_status || (existingLocal ? existingLocal.emailStatus : null),
-      paidAt: ri.paid_at || (existingLocal ? existingLocal.paidAt || null : null),
-      paidMethod: ri.paid_method || (existingLocal ? existingLocal.paidMethod || '' : ''),
-      // The Square copy (v209, migration 058): read only, never pushed.
-      ...squareFieldsFromRow(ri),
-      createdAt: ri.created_at,
-      updatedAt: ri.updated_at,
-    };
-  }
+  // remoteInvoiceToLocal lives above, beside window.SyncInvoices (v211), so
+  // the tests can reach it.
 
   // ---------- Referrals (migration 035) ----------
   function localReferralToRemote(r) {

@@ -653,6 +653,11 @@
     jobReturn = JOB_RETURNS[from] || null;
   }
   async function leaveJob() {
+    // Edit details open with changes (v211, button-mash M6): kept, or asked.
+    // Nothing to keep gives a plain true, and Back goes at once as before (an
+    // await here put Back a step behind the Back button's history entry).
+    const may = window.JobDetails && typeof window.JobDetails.leave === 'function' ? window.JobDetails.leave() : true;
+    if (may !== true && !(await may)) return;
     const go = jobReturn;
     jobReturn = null;
     if (go) {
@@ -1095,7 +1100,12 @@
     // to book it straight in, so "book me in next Tuesday" meant booking
     // tomorrow 9am, hitting a clash, and starting again in the diary.
     let when = autoWhen;
+    // v211: the length of the service the next visit really is (a retic
+    // refill is followed by a 60-minute station check, not another 90).
     let mins = (asked && asked.lengthMins) || previous.scheduledDurationMins || 60;
+    try {
+      if (DB.nextVisitPlan) mins = (await DB.nextVisitPlan(previous, asked ? asked.id : '')).lengthMins || 60;
+    } catch (e) { /* keep the last visit's length */ }
     if (window.BookingEdit && window.BookingEdit.pickTime) {
       const picked = await window.BookingEdit.pickTime({
         title: asked ? `Book the ${asked.name}` : 'Book the next visit',
@@ -1143,7 +1153,7 @@
   function choosePlanInterval() {
     return new Promise((resolve) => {
       const old = document.getElementById('plan-interval-sheet');
-      if (old) old.remove();
+      if (old) { if (old.__dismiss) old.__dismiss(); else old.remove(); }
       const overlay = document.createElement('div');
       overlay.className = 'modal app-dialog';
       overlay.id = 'plan-interval-sheet';
@@ -1166,8 +1176,10 @@
         done = true;
         document.removeEventListener('keydown', onKey, true);
         overlay.remove();
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
         resolve(value);
       };
+      overlay.__dismiss = () => finish(null); // Back (nav-history.js), as Cancel
       const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); finish(null); } };
       for (const m of PLAN_INTERVALS) {
         const b = document.createElement('button');
@@ -1191,6 +1203,8 @@
       overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(null); });
       document.addEventListener('keydown', onKey, true);
       document.body.appendChild(overlay);
+      // v211: a double tap on "Set up a plan" picked an interval unseen.
+      if (window.Dialog && window.Dialog.armOpenGuard) window.Dialog.armOpenGuard(overlay);
       const first = grid.querySelector('button');
       if (first) first.focus();
     });
@@ -1215,35 +1229,43 @@
     }
   }
 
+  // One plan question at a time (v211): a second tap while the first was
+  // still reading the job opened a second sheet over the first.
+  let planBusy = false;
   if (planBtn) {
     planBtn.addEventListener('click', async () => {
-      // The job this tap was for. The questions below can sit open for a while, and
-      // the person may leave the job meanwhile; every write uses this id, and the
-      // screen is only redrawn if they are still on that job.
-      const jobId = currentJobId;
-      if (!jobId) return;
-      const job = await DB.getJob(jobId);
-      if (!job) return;
-
-      if (job.recurrenceMonths) {
-        if (!await askConfirm(
-          'This property will stop coming back on its own. Visits already raised stay where they are.',
-          { title: 'Stop the recurring plan?', okLabel: 'Stop plan', danger: true })) return;
-        await DB.updateJob(jobId, { recurrenceMonths: null });
-        toast('Plan stopped');
-      } else {
-        const months = await choosePlanInterval();
-        if (!months || !PLAN_INTERVALS.includes(months)) return;
-        await DB.updateJob(jobId, { recurrenceMonths: months });
-        const words = planWords(months);
-        toast(`${words.charAt(0).toUpperCase()}${words.slice(1)} from now on`);
-        // A job already finished gets its next visit straight away; one still
-        // in progress raises it when it completes.
-        const updated = await DB.getJob(jobId);
-        if (updated && updated.status === 'completed') await DB.ensureNextOccurrence(updated);
-      }
-      if (currentJobId === jobId) await showJobView(jobId);
+      if (planBusy) return;
+      planBusy = true;
+      try { await changePlan(); } finally { planBusy = false; }
     });
+  }
+  async function changePlan() {
+    // The job this tap was for. The questions below can sit open for a while, and
+    // the person may leave the job meanwhile; every write uses this id, and the
+    // screen is only redrawn if they are still on that job.
+    const jobId = currentJobId;
+    if (!jobId) return;
+    const job = await DB.getJob(jobId);
+    if (!job) return;
+
+    if (job.recurrenceMonths) {
+      if (!await askConfirm(
+        'This property will stop coming back on its own. Visits already raised stay where they are.',
+        { title: 'Stop the recurring plan?', okLabel: 'Stop plan', danger: true })) return;
+      await DB.updateJob(jobId, { recurrenceMonths: null });
+      toast('Plan stopped');
+    } else {
+      const months = await choosePlanInterval();
+      if (!months || !PLAN_INTERVALS.includes(months)) return;
+      await DB.updateJob(jobId, { recurrenceMonths: months });
+      const words = planWords(months);
+      toast(`${words.charAt(0).toUpperCase()}${words.slice(1)} from now on`);
+      // A job already finished gets its next visit straight away; one still
+      // in progress raises it when it completes.
+      const updated = await DB.getJob(jobId);
+      if (updated && updated.status === 'completed') await DB.ensureNextOccurrence(updated);
+    }
+    if (currentJobId === jobId) await showJobView(jobId);
   }
 
   // v178: the way back into an inspection whose report is already open.
@@ -1257,6 +1279,23 @@
   // Made here rather than in index.html, so it cannot be missing from a page
   // cached before the script that needs it.
   let resumeInspectionBtn = null;
+  // v211: jobs whose walk was left with "Leave for now" on this device, so
+  // the job screen can tell that apart from an inspection cut off by a crash
+  // or a reload (which still offers "Recover"). Kept on this device only.
+  const LEFT_KEY = `scope.walk.left.v1${window.IS_DEMO ? '.demo' : ''}`;
+  function leftMap() {
+    try { const m = JSON.parse(localStorage.getItem(LEFT_KEY) || '{}'); return m && typeof m === 'object' ? m : {}; } catch (e) { return {}; }
+  }
+  function leftOnPurpose(jobId) { return !!jobId && !!leftMap()[jobId]; }
+  function markLeftOnPurpose(jobId, on) {
+    if (!jobId) return;
+    try {
+      const m = leftMap();
+      if (on) m[jobId] = Date.now(); else delete m[jobId];
+      localStorage.setItem(LEFT_KEY, JSON.stringify(m));
+    } catch (e) { /* storage blocked: the job says Recover, as before */ }
+  }
+
   function resumeInspectionButton() {
     if (resumeInspectionBtn) return resumeInspectionBtn;
     const anchor = docTypeRow || viewReportBtn;
@@ -1320,11 +1359,16 @@
   async function writeActionPlan(inspectionId) {
     if (writingPlan) return null;
     writingPlan = true;
+    // The plan's review screen is drawn under the finger: the second tap of
+    // a double tap opened or closed its "Show the whole document" (v211
+    // review, E5). Guarded from the tap, and again once it is drawn.
+    const guard = () => { if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard(); };
+    guard();
     try {
       const inspection = await DB.getJob(inspectionId);
       if (!inspection) return null;
       const existing = await planForInspection(inspection);
-      if (existing) { await ReportUI.openReview(existing.id, 'termite_action_plan'); return existing; }
+      if (existing) { await ReportUI.openReview(existing.id, 'termite_action_plan'); guard(); return existing; }
       const S = window.Services;
       const service = S ? (S.list().find((s) => s.documentType === 'termite_action_plan')
         || S.all().find((s) => s.documentType === 'termite_action_plan') || null) : null;
@@ -1354,6 +1398,7 @@
       if (writePlanBtn) writePlanBtn.textContent = '📝 Open the action plan';
       toast(`Action plan started for ${inspection.name || 'this client'}`);
       await ReportUI.openReview(job.id, 'termite_action_plan');
+      guard();
       return job;
     } finally {
       writingPlan = false;
@@ -1407,6 +1452,9 @@
 
     const isRecording = !!inspectionActiveJobId && inspectionActiveJobId === job.id;
 
+    const leftHere = job.status === 'in_progress' && !isRecording && leftOnPurpose(job.id);
+    finishInspectionBtn.classList.toggle('btn-primary', !leftHere);
+    finishInspectionBtn.classList.toggle('btn-outline', leftHere);
     if (isRecording) {
       hide(startInspectionBtn);
       show(finishInspectionBtn);
@@ -1426,7 +1474,9 @@
       hide(startInspectionBtn);
       show(finishInspectionBtn);
       hide(inspectionTimerEl);
-      finishInspectionBtn.textContent = '⚠ Recover: finish and open report';
+      // v211: "Leave for now" on this phone is not a crash. Then Continue
+      // inspection is the main button and this one is a quiet way to finish.
+      finishInspectionBtn.textContent = leftHere ? 'Finish and open report' : '⚠ Recover: finish and open report';
     } else {
       hide(startInspectionBtn);
       hide(finishInspectionBtn);
@@ -1442,6 +1492,8 @@
       // offered here too, beside Recover.
       const canResume = !isRecording && (job.status === 'review' || job.status === 'in_progress');
       resume.classList.toggle('hidden', !canResume);
+      resume.classList.toggle('btn-primary', canResume && leftHere);
+      resume.classList.toggle('btn-outline', !(canResume && leftHere));
       if (canResume) resume.textContent = job.jobType === 'pest_treatment' ? '📷 Add more photos' : '▶ Continue inspection';
     }
 
@@ -1941,8 +1993,13 @@
     if (pickedService) window.Services.rememberPick(pickedService.id);
     if (window.BookingEdit) window.BookingEdit.resetNewJobLength();
     hide(jobForm);
+    // v211 (button-mash run): the second tap of a double tap on Create Job
+    // landed on the new job's Directions link and left the app. A tap on that
+    // spot as the screens change under it is dropped (dialog.js).
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     await renderJobList();
     await showJobView(job.id);
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     // Asked, never sent on its own (v149): part of the job may be wrong.
     if (!asSub && job.scheduledAt && window.BookingNotice) {
       window.BookingNotice.offer(job, { agreement: wantsAgreement })
@@ -2670,9 +2727,11 @@
     if (await agreementStillToSign(startJobId) && window.ReportUI && window.ReportUI.openSectionThen) {
       const signNow = await askConfirm(
         'The client has not signed the inspection agreement yet. Scope and access limits are agreed before the inspection starts. Have them sign it now, while they are here?',
-        { title: 'Before you start', okLabel: 'Sign it now', cancelLabel: 'Start anyway' }
+        // Back, Esc or a tap outside is neither answer (v211): it used to count
+        // as "Start anyway", and the job went in progress with no agreement.
+        { title: 'Before you start', okLabel: 'Sign it now', cancelLabel: 'Start anyway', dismissValue: null }
       );
-      if (currentJobId !== startJobId) { resetButton(); return; }
+      if (signNow === null || currentJobId !== startJobId) { resetButton(); return; }
       if (!signNow) agreementWaived.add(startJobId);
       if (signNow) {
         resetButton();
@@ -2698,6 +2757,7 @@
       inspectionZonePill.textContent = NO_AREA;
       show(inspectionModal);
       inspectionActiveJobId = startJobId;
+      markLeftOnPurpose(startJobId, false);
       endPhotoWalk();
       // Open on the one instruction that matters, not on an idle camera.
       // Skipped if this job already has its front shot — a second visit
@@ -2953,13 +3013,28 @@
     const shot = pendingShot || shotForNow();
     pendingShot = null;
     if (!files.length || !shot.jobId) return; // the camera was closed without a shot
+    let refused = 0;
+    let frontDone = false;
     for (let i = 0; i < files.length; i++) {
       // Made a sensible size (photo-prep.js); the original is kept if that fails.
-      const blob = window.PhotoPrep ? await window.PhotoPrep.prepare(files[i]) : files[i];
+      // A file that is not a photo Scope can read (an empty file, a PDF, a
+      // picture this phone cannot open) is not kept at all (v211, button-mash
+      // M15): it was saved as the front photo and broke the report's cover.
+      const checked = window.PhotoPrep && window.PhotoPrep.prepareChecked
+        ? await window.PhotoPrep.prepareChecked(files[i])
+        : { blob: window.PhotoPrep ? await window.PhotoPrep.prepare(files[i]) : files[i], readable: true };
+      if (!checked.readable) { refused += 1; continue; }
       // From the gallery, several at once: only the first can be the cover.
-      const isFront = shot.isFront && i === 0 && (frontPhotoPending || frontRetake);
+      const isFront = shot.isFront && !frontDone && (frontPhotoPending || frontRetake);
+      if (shot.isFront) frontDone = true;
       const zone = isFront ? 'Front Elevation' : (shot.isFront ? inspectionZoneInput.value.trim() : shot.zone);
-      await saveInspectionPhoto(blob, { jobId: shot.jobId, isFront, zone });
+      await saveInspectionPhoto(checked.blob, { jobId: shot.jobId, isFront, zone });
+    }
+    if (refused) {
+      toast(refused === files.length
+        ? (files.length === 1 ? 'That file is not a photo Scope can read, so it was not kept. Take the photo again.'
+          : 'Those files are not photos Scope can read, so none was kept. Take the photo again.')
+        : `${refused} of those files ${refused === 1 ? 'is not a photo' : 'are not photos'} Scope can read, so ${refused === 1 ? 'it was' : 'they were'} not kept.`);
     }
   }
 
@@ -3059,6 +3134,10 @@
 
     try {
       closeInspectionModal();
+      // v211 (button-mash run): "Finish and open report" and the report's
+      // "Sign and finish" sit on the same spot, and a double tap fired both.
+      // Armed as the walk closes and again as the report is drawn.
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
 
       setStage('updating the job');
       let endedJob = null;
@@ -3144,6 +3223,7 @@
 
       try {
         await ReportUI.openReview(jobIdAtStart);
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
       } catch (err) {
         console.error('[inspection] openReview failed:', err);
         if (!watchdogFired) toast('Photos saved, but the report view failed to open — open it from the job screen instead.');
@@ -3202,6 +3282,8 @@
       if (!ok || inspectionModal.classList.contains('hidden')) return false;
       const jobId = inspectionActiveJobId || currentJobId;
       closeInspectionModal();
+      // v211: left on purpose, so the job offers Continue, not "Recover".
+      if (jobId) markLeftOnPurpose(jobId, true);
       if (jobId) await showJobView(jobId);
       toast('Inspection left for now. Your photos are kept.');
       return true;
@@ -3583,7 +3665,23 @@
     cancel.type = 'button';
     cancel.className = 'btn btn-secondary flex1';
     cancel.textContent = 'Cancel';
-    cancel.addEventListener('click', () => panel.remove());
+    // v211 (button-mash run): Esc on a PC (nav-history.js presses Cancel),
+    // Back and Cancel threw away whatever had been typed here, without a word.
+    // With changes they ask first, starting on "Keep editing".
+    let asking = false;
+    cancel.addEventListener('click', async () => {
+      if (asking) return;
+      if (settingsNow() !== settingsAtOpen) {
+        asking = true;
+        let discard = false;
+        try {
+          discard = await askConfirm('What you changed in Settings has not been saved.',
+            { title: 'Discard your changes?', okLabel: 'Discard', cancelLabel: 'Keep editing', danger: true });
+        } finally { asking = false; }
+        if (!discard) return;
+      }
+      panel.remove();
+    });
 
     const save = document.createElement('button');
     save.type = 'button';
@@ -3621,6 +3719,16 @@
     actions.append(cancel, save);
     card.appendChild(actions);
     panel.appendChild(card);
+    // What the form holds, to tell whether anything was changed: every box
+    // that can be typed in or ticked (not the read-only ones Square fills in
+    // later), and the logo and colour, which are not boxes.
+    function settingsNow() {
+      const boxes = Array.from(card.querySelectorAll('input, textarea, select'))
+        .filter((i) => i.type !== 'file' && !i.readOnly)
+        .map((i) => (i.type === 'checkbox' || i.type === 'radio' ? i.checked : i.value));
+      return JSON.stringify([boxes, logoValue, colourValue]);
+    }
+    const settingsAtOpen = settingsNow();
     document.body.appendChild(panel);
     inputs.name.focus();
   }
@@ -3925,6 +4033,62 @@
     });
   });
 
+  // ---------- Signed in, or the session refreshed ----------
+  // Sync tells this about every session it hears of. supabase-js says
+  // SIGNED_IN each time the tab comes back into view (after a call, the
+  // camera, messages), and TOKEN_REFRESHED about hourly, as well as on a real
+  // sign-in. Only a real sign-in goes to the start screen (v211, button-mash
+  // M1): arriving from the sign-in screen, the first screen of all, or a
+  // different person's session. Before, a phone went to the job list every
+  // time, closing the open invoice, report or inspection walk.
+  let authUserId = '';
+  function authSessionChanged(session) {
+    if (session) {
+      const uid = (session.user && session.user.id) || '';
+      const fromSignIn = !viewLogin.classList.contains('hidden') || !document.querySelector('section.view:not(.hidden)');
+      const someoneElse = !!authUserId && !!uid && uid !== authUserId;
+      if (uid) authUserId = uid;
+      showLoggedInUI(session);
+      if (fromSignIn || someoneElse) showStartView();
+      // Business details and the team roster, before the job list draws —
+      // they decide what a report header says and whose name appears on a
+      // job. Not awaited: a cached profile is already on hand, and the app
+      // must not wait on the network to show the diary.
+      if (window.Org) window.Org.refresh().then(() => {
+        // A business on trial gets its feedback button and first-day note.
+        if (window.Tester) window.Tester.check();
+        // The business's own notices: applications and reports waiting (v166).
+        if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
+        renderJobList();
+      });
+      if (window.Sync && typeof window.Sync.pullAll === 'function') window.Sync.pullAll().then(() => {
+        renderJobList();
+        if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
+      });
+      // Xero sends the technician back here with ?code= after they grant
+      // access. It can only be redeemed while signed in, since the exchange
+      // goes through an auth-gated Edge Function.
+      if (window.Xero && !isSubUser()) {
+        window.Xero.captureAuthCodeFromUrl().then((result) => {
+          if (!result) return;
+          toast(result.ok
+            ? `Xero connected — ${result.tenantName || 'organisation'}`
+            : 'Could not connect Xero: ' + result.error);
+        });
+      }
+    } else {
+      loggedInEmail = '';
+      authUserId = '';
+      showLoginView();
+      // Signed out because this device holds another account's work (v160).
+      const why = window.Sync && window.Sync.takeBlockedNotice ? window.Sync.takeBlockedNotice() : '';
+      if (why) showLoginError(why);
+    }
+  }
+  // Test mode has no Sync to call it (sync.js stops first), so the suite
+  // calls it directly, as it does showLoginView.
+  window.authSessionChanged = authSessionChanged;
+
   // ---------- Init ----------
   async function initAuth() {
     // Demo mode never authenticates. That is the whole point: every RLS
@@ -3949,54 +4113,11 @@
 
     Sync.onStatusChange(updateSyncBarText);
 
-    Sync.onAuthChange((session) => {
-      if (session) {
-        // This also fires when a session is only refreshed (about hourly, and
-        // when the tab comes back into view). On a PC (v208) that must not
-        // take somebody off the invoice they are typing, so the start screen
-        // is shown only when arriving from the sign-in screen. A phone does
-        // exactly what it always did.
-        const fromSignIn = !viewLogin.classList.contains('hidden') || !document.querySelector('section.view:not(.hidden)');
-        const onPc = !!(window.HomeUI && typeof window.HomeUI.isStart === 'function' && window.HomeUI.isStart());
-        showLoggedInUI(session);
-        if (fromSignIn || !onPc) showStartView();
-        // Business details and the team roster, before the job list draws —
-        // they decide what a report header says and whose name appears on a
-        // job. Not awaited: a cached profile is already on hand, and the app
-        // must not wait on the network to show the diary.
-        if (window.Org) window.Org.refresh().then(() => {
-          // A business on trial gets its feedback button and first-day note.
-          if (window.Tester) window.Tester.check();
-          // The business's own notices: applications and reports waiting (v166).
-          if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
-          renderJobList();
-        });
-        Sync.pullAll().then(() => {
-          renderJobList();
-          if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
-        });
-        // Xero sends the technician back here with ?code= after they grant
-        // access. It can only be redeemed while signed in, since the exchange
-        // goes through an auth-gated Edge Function.
-        if (window.Xero && !isSubUser()) {
-          window.Xero.captureAuthCodeFromUrl().then((result) => {
-            if (!result) return;
-            toast(result.ok
-              ? `Xero connected — ${result.tenantName || 'organisation'}`
-              : 'Could not connect Xero: ' + result.error);
-          });
-        }
-      } else {
-        loggedInEmail = '';
-        showLoginView();
-        // Signed out because this device holds another account's work (v160).
-        const why = Sync.takeBlockedNotice ? Sync.takeBlockedNotice() : '';
-        if (why) showLoginError(why);
-      }
-    });
+    Sync.onAuthChange(authSessionChanged);
 
     const session = await Sync.getSession();
     if (session) {
+      authUserId = (session.user && session.user.id) || '';
       showLoggedInUI(session);
       showStartView();
       // A restored session does not go through onAuthChange, so the
@@ -4068,7 +4189,17 @@
     btn.type = 'button';
     btn.className = 'btn btn-primary';
     btn.textContent = 'Update now';
-    btn.addEventListener('click', () => window.location.reload());
+    // What is open is kept first (v211, button-mash L6): the invoice, or the
+    // section's draft. A reload straight away lost up to 20 seconds of
+    // typing. Never held up for long: three seconds at most.
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      const saves = [];
+      try { if (window.InvoiceUI && window.InvoiceUI.saveNow) saves.push(window.InvoiceUI.saveNow()); } catch (e) { /* the reload still happens */ }
+      try { if (window.ReportUI && window.ReportUI.saveDraftNow) saves.push(window.ReportUI.saveDraftNow()); } catch (e) { /* the reload still happens */ }
+      await Promise.race([Promise.allSettled(saves), new Promise((r) => setTimeout(r, 3000))]);
+      window.location.reload();
+    });
     const later = document.createElement('button');
     later.type = 'button';
     later.className = 'link-btn';

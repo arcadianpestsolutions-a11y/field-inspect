@@ -89,7 +89,7 @@
       </div>
       ${lines.length ? `<ul class="business-list business-invoices">${lines.map((l) => `
         <li>
-          <button type="button" class="business-invoice-row" data-job="${escapeHtml(l.jobId || '')}">
+          <button type="button" class="business-invoice-row" data-job="${escapeHtml(l.jobId || '')}" data-invoice="${escapeHtml(l.id || '')}">
             <span class="business-list-name">${escapeHtml(l.number)} · ${escapeHtml(l.name || 'Invoice')}</span>
             <span class="business-list-meta${l.overdueDays ? ' business-overdue' : ''}">${escapeHtml(lineMeta(l))}</span>
             <span class="business-invoice-amount">${escapeHtml(money(l.totalCents))}</span>
@@ -107,6 +107,12 @@
     const safe = /^[=+\-@]/.test(s) ? "'" + s : s;
     return /[",\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
   };
+  // v211: the day here, not in London. toISOString() is UTC, so a payment
+  // made at 9:30am in Sydney said "Paid on" the day before (Invoicing's own
+  // local-date helper, as invoice dates use).
+  const localDay = (d) => (window.Invoicing && window.Invoicing.toLocalISODate
+    ? window.Invoicing.toLocalISODate(d)
+    : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
   function downloadCsv() {
     const box = document.getElementById('business-invoice-list');
     const key = box && box.dataset.list;
@@ -116,13 +122,13 @@
       .concat(lines.map((l) => [
         l.number, l.name, (l.totalCents / 100).toFixed(2),
         l.state === 'paid' ? 'Paid' : l.state === 'sent' ? 'Sent, unpaid' : 'Draft',
-        l.dueDate, l.overdueDays || '', l.paidAt ? new Date(l.paidAt).toISOString().slice(0, 10) : '', l.paidMethod,
+        l.dueDate, l.overdueDays || '', l.paidAt ? localDay(new Date(l.paidAt)) : '', l.paidMethod,
       ]));
     const csv = rows.map((r) => r.map(cell).join(',')).join('\r\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `scope-invoices-${key}-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `scope-invoices-${key}-${localDay(new Date())}.csv`;
     document.body.appendChild(a);
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
@@ -144,12 +150,22 @@
     if (e.target.closest('#business-invoice-close')) { closeList(); return; }
     if (e.target.closest('#business-invoice-csv')) { downloadCsv(); return; }
     const row = e.target.closest('.business-invoice-row');
-    if (row && row.dataset.job && window.InvoiceUI) window.InvoiceUI.open(row.dataset.job);
+    // v211: opened from here, Back comes back here (to the same list).
+    if (row && window.InvoiceUI) {
+      const box = document.getElementById('business-invoice-list');
+      const list = box && !box.classList.contains('hidden') && box.contains(row) ? (box.dataset.list || '') : '';
+      const from = { from: 'business', list };
+      if (row.dataset.invoice && window.InvoiceUI.openById) window.InvoiceUI.openById(row.dataset.invoice, from);
+      else if (row.dataset.job) window.InvoiceUI.open(row.dataset.job, from);
+    }
   });
 
   function plural(n, one, many) {
     return n === 1 ? one : (many || one + 's');
   }
+  // v211: on a PC (desk mode) people click; on a phone they tap.
+  const onDesk = () => !!(document.body && document.body.classList.contains('desk'));
+  const tapWord = (cap) => (onDesk() ? (cap ? 'Click' : 'click') : (cap ? 'Tap' : 'tap'));
 
   function render(summary) {
     lastSummary = summary;
@@ -171,15 +187,17 @@
         <div class="card business-headline">
           <span class="business-headline-value">${n.count}</span>
           <span class="business-headline-label">${plural(n.count, 'job', 'jobs')} finished, not invoiced</span>
-          <p class="business-headline-sub">${n.oldestDays
-            ? `The oldest was finished ${n.oldestDays} ${plural(n.oldestDays, 'day')} ago.`
-            : 'Finished today.'}</p>
+          <p class="business-headline-sub">${n.oldestDays === 1
+            ? 'The oldest was finished yesterday.'
+            : n.oldestDays
+              ? `The oldest was finished ${n.oldestDays} ${plural(n.oldestDays, 'day')} ago.`
+              : 'Finished today.'}</p>
           <ul class="business-list">
             ${n.jobs.slice(0, 6).map((j) => `
               <li>
                 <button type="button" class="business-invoice-row" data-job="${escapeHtml(j.jobId)}">
                   <span class="business-list-name">${escapeHtml(j.name || 'Job')}</span>
-                  <span class="business-list-meta">${j.daysAgo === 0 ? 'today' : `${j.daysAgo} ${plural(j.daysAgo, 'day')} ago`} · tap to invoice</span>
+                  <span class="business-list-meta">${j.daysAgo === 0 ? 'today' : j.daysAgo === 1 ? 'yesterday' : `${j.daysAgo} ${plural(j.daysAgo, 'day')} ago`} · ${tapWord()} to invoice</span>
                 </button>
               </li>`).join('')}
           </ul>
@@ -204,7 +222,7 @@
         ${tile('Overdue', money(m.overdueCents), `${m.overdueCount} past the due date`, m.overdueCount ? 'bad' : null, 'overdue')}
       </div>
       <div id="business-invoice-list" class="card business-invoice-list hidden"></div>
-      <p class="business-note">Tap a figure to see the invoices behind it.</p>
+      <p class="business-note">${tapWord(true)} a figure to see the invoices behind it.</p>
       <p class="business-note">
         Invoiced and drafts come from Scope. <strong>Paid comes from Xero</strong>, or from
         "Mark as paid" on the invoice for money taken outside Xero. Xero's figures are only as fresh as
@@ -260,7 +278,9 @@
     }));
   }
 
-  async function open() {
+  // opts.list (v211): the invoice list to show open again, coming back
+  // from an invoice opened on it.
+  async function open(opts) {
     // The business's money is the owner's to see. A subcontractor never has
     // the button, but a forced tap opened the figures from the phone's copy
     // (twenty-tester run, v202). The server holds the real line (migration 048).
@@ -286,6 +306,8 @@
     await refresh();
     if (window.hideAllAppViews) window.hideAllAppViews();
     view.classList.remove('hidden');
+    const list = opts && typeof opts === 'object' ? opts.list : '';
+    if (list && LIST_TITLES[list]) renderList(list);
   }
 
   periodEl.addEventListener('change', () => {

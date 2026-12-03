@@ -57,7 +57,8 @@ const REPORT_SCHEMA = [
       { id: 'clientName', label: 'Client Name', type: 'text', required: true },
       { id: 'clientAddress', label: 'Client Address', type: 'text' },
       { id: 'clientPhone', label: 'Client Phone', type: 'text' },
-      { id: 'clientEmail', label: 'Client Email', type: 'text' },
+      // v211: says so when it is not an email address (form-render checkEmail).
+      { id: 'clientEmail', label: 'Client Email', type: 'text', inputMode: 'email', autocapitalize: 'none', checkEmail: true },
       { id: 'propertyAddress', label: 'Property Inspected Address', type: 'text', required: true },
       { id: 'inspectionDate', label: 'Inspection Date', type: 'date', required: true },
       // v177: required. AS 3660.2 cl 3.4.1 says a report must give the time as

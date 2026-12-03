@@ -17,7 +17,7 @@
 // ORIGINAL file is kept: a photo too big is a nuisance, a photo lost is not
 // acceptable.
 //
-// EXPOSES: window.PhotoPrep = { prepare, MAX_EDGE, QUALITY }
+// EXPOSES: window.PhotoPrep = { prepare, prepareChecked, MAX_EDGE, QUALITY }
 
 (() => {
   'use strict';
@@ -37,32 +37,48 @@
     });
   }
 
-  async function prepare(file, { maxEdge = MAX_EDGE, quality = QUALITY } = {}) {
-    if (!file || !(file instanceof Blob)) return file;
-    if (!/^image\//.test(file.type || 'image/')) return file;
+  // The same, saying whether the file is a photo this browser could read
+  // (v211, button-mash M15): { blob, readable }. Not readable: an empty
+  // file, one that says it is not an image (a PDF, a text file), or one that
+  // will not decode. The inspection screen refuses those rather than keep
+  // one as the report's cover, where it showed as a broken picture.
+  async function prepareChecked(file, { maxEdge = MAX_EDGE, quality = QUALITY } = {}) {
+    if (!file || !(file instanceof Blob) || !file.size) return { blob: file, readable: false };
+    if (!/^image\//.test(file.type || 'image/')) return { blob: file, readable: false };
+    let img;
     try {
-      const img = await loadImage(file);
-      const w = img.naturalWidth;
-      const h = img.naturalHeight;
-      if (!w || !h) return file;
+      img = await loadImage(file);
+    } catch (e) {
+      console.warn('[photo-prep] could not read the photo:', (e && e.message) || e);
+      return { blob: file, readable: false };
+    }
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (!w || !h) return { blob: file, readable: false };
+    try {
       const longEdge = Math.max(w, h);
-      if (longEdge <= maxEdge && file.type === 'image/jpeg' && file.size <= SMALL_ENOUGH_BYTES) return file;
+      if (longEdge <= maxEdge && file.type === 'image/jpeg' && file.size <= SMALL_ENOUGH_BYTES) return { blob: file, readable: true };
       const scale = Math.min(1, maxEdge / longEdge);
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(w * scale);
       canvas.height = Math.round(h * scale);
       const g = canvas.getContext('2d');
-      if (!g) return file;
+      if (!g) return { blob: file, readable: true };
       g.drawImage(img, 0, 0, canvas.width, canvas.height);
       const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
       // Never swap a photo for something bigger, or for nothing.
-      if (!out || !out.size || (out.size >= file.size && longEdge <= maxEdge)) return file;
-      return out;
+      if (!out || !out.size || (out.size >= file.size && longEdge <= maxEdge)) return { blob: file, readable: true };
+      return { blob: out, readable: true };
     } catch (e) {
       console.warn('[photo-prep] kept the original photo:', (e && e.message) || e);
-      return file;
+      return { blob: file, readable: true };
     }
   }
 
-  window.PhotoPrep = { prepare, MAX_EDGE, QUALITY };
+  // The photo made a sensible size, or the original if that fails.
+  async function prepare(file, opts) {
+    return (await prepareChecked(file, opts)).blob;
+  }
+
+  window.PhotoPrep = { prepare, prepareChecked, MAX_EDGE, QUALITY };
 })();

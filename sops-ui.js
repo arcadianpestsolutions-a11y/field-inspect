@@ -356,7 +356,17 @@
     el('sop-edit-body').value = w.body || '';
     el('sop-edit-note').value = current.draft && current.version > 0 ? (current.draft.changeNote || '') : '';
     el('sop-edit-note-row').classList.toggle('hidden', !(current.version > 0));
+    editorOpenedAs = editorValues();
     showOnly(editView);
+  }
+
+  // Every box on the editor, as it is now. Back compares it with how the
+  // editor opened (v211 review, E11: a change to only the category, how often
+  // it is reviewed or the change note was dropped without asking).
+  let editorOpenedAs = '';
+  function editorValues() {
+    return JSON.stringify(['sop-edit-title', 'sop-edit-category', 'sop-edit-owner', 'sop-edit-review', 'sop-edit-body', 'sop-edit-note']
+      .map((id) => { const box = el(id); return box ? box.value : ''; }));
   }
 
   async function saveEditor() {
@@ -402,10 +412,7 @@
   // Back from the editor (the arrow, or the phone's own Back). Anything typed
   // and not saved is asked about rather than dropped.
   function editorChanged() {
-    const w = S.working(current);
-    return el('sop-edit-title').value !== (w.title || '')
-      || el('sop-edit-body').value !== (w.body || '')
-      || el('sop-edit-owner').value !== (w.owner || '');
+    return editorValues() !== editorOpenedAs;
   }
   el('sop-edit-back-btn').addEventListener('click', async () => {
     if (editorChanged()) {

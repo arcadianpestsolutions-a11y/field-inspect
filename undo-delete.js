@@ -47,13 +47,70 @@
     const visible = barWanted && onBarView();
     if (bar) bar.classList.toggle('hidden', !visible);
     if (document.body) document.body.classList.toggle('undo-open', visible); // lets toasts clear it
+    placeBar();
   }
+
+  // v211: the bar sits just above whatever is along the bottom of the screen
+  // right now: the screen's own bottom buttons (the photo Select bar, "+ New
+  // enquiry" on a PC), the tab bar, and the "+ New Job" button. It sat at a
+  // fixed height (16 px, or 134 px with the tab bar), so for ten seconds
+  // after a delete it covered the Select bar's Delete (which then hit Undo)
+  // and a PC's "+ New" buttons, and on a phone on its side it hung mid-list.
+  // Beside "+ New Job" when there is room for it there, above it otherwise.
+  const shown = (el) => {
+    if (!el || el.classList.contains('hidden')) return null;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+    const r = el.getBoundingClientRect();
+    return r.width >= 1 && r.height >= 1 ? r : null;
+  };
+  function placeBar() {
+    if (!bar || !document.body) return;
+    if (bar.classList.contains('hidden')) { document.body.style.removeProperty('--undo-clear'); return; }
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const GAP = 8;
+    let lift = 16; // px between the bottom of the screen and the bar
+    // Along the bottom: the tab bar, and each bottom bar of the screen showing.
+    const view = Array.from(document.querySelectorAll('.view')).find((v) => !v.classList.contains('hidden'));
+    const bottoms = [document.getElementById('tab-bar')]
+      .concat(view ? Array.from(view.querySelectorAll('.action-bar')) : []);
+    for (const el of bottoms) {
+      const r = shown(el);
+      if (r && r.bottom >= vh - 2 && r.top > vh * 0.35) lift = Math.max(lift, vh - r.top + GAP);
+    }
+    let right = '';
+    const fab = shown(document.getElementById('new-job-btn'));
+    if (fab && fab.bottom > vh * 0.5) {
+      if (fab.left - 12 - GAP >= 280) {
+        // Room beside it (a PC, a phone on its side): level with it.
+        right = `${Math.ceil(vw - fab.left + GAP)}px`;
+        lift = Math.max(lift, vh - fab.bottom);
+      } else {
+        lift = Math.max(lift, vh - fab.top + GAP);
+      }
+    }
+    // Nothing along the bottom: the stylesheet's own place (it allows for
+    // the phone's home bar).
+    bar.style.bottom = lift > 16 ? `${Math.round(lift)}px` : '';
+    bar.style.right = right;
+    // Toasts ride above the bar (styles.css body.undo-open .toast).
+    document.body.style.setProperty('--undo-clear', `${Math.round(lift + bar.getBoundingClientRect().height + GAP)}px`);
+  }
+
   let watching = false;
   function watchViews() {
     if (watching) return;
     watching = true;
     const obs = new MutationObserver(applyBar);
     document.querySelectorAll('.view').forEach((v) => obs.observe(v, { attributes: true, attributeFilter: ['class'] }));
+    // What sits along the bottom changes without a screen changing: the
+    // Select bar opens, the keyboard hides the tab bar, desk mode, a turn.
+    const moved = () => placeBar();
+    const sel = document.getElementById('selection-bar');
+    if (sel) new MutationObserver(moved).observe(sel, { attributes: true, attributeFilter: ['class'] });
+    new MutationObserver(moved).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', moved);
   }
 
   // Real use gets ten seconds: long enough for gloves. The test build commits at

@@ -26,9 +26,20 @@
   // Stripping every non-digit used to turn it into -250.00 (break-it test,
   // v186). Only spaces, commas and a dollar sign are tidied away now;
   // anything else makes it zero.
+  // A price as typed, with its dollar sign and spaces gone and commas only
+  // where they sit between thousands ("1,250.50"). Anything else with a comma
+  // in it is not a price (null): "1,5" was read as $15 and "12,50" as
+  // $1,250, without a word (v211 review, R5 and E6). The quantity box reads
+  // "1,5" as one and a half; a price box says to use a full stop instead.
+  function plainMoney(value) {
+    const s = String(value == null ? '' : value).replace(/[\s$]/g, '');
+    if (!s.includes(',')) return s;
+    return /^-?\d{1,3}(,\d{3})+(\.\d*)?$/.test(s) ? s.replace(/,/g, '') : null;
+  }
+
   function centsFromInput(value) {
-    const s = String(value == null ? '' : value).replace(/[\s,$]/g, '');
-    if (!/^-?(\d+\.?\d*|\.\d+)$/.test(s)) return 0;
+    const s = plainMoney(value);
+    if (s == null || !/^-?(\d+\.?\d*|\.\d+)$/.test(s)) return 0;
     const n = Number(s);
     if (!Number.isFinite(n)) return 0;
     return clamp(Math.round(n * 100), -MAX_UNIT_CENTS, MAX_UNIT_CENTS);
@@ -96,17 +107,33 @@
     return (job && job.jobType) || 'termite';
   }
 
+  // The job form's own test of an email address (job-details.js).
+  const looksLikeEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
+
+  // v211: a line worth starting the next invoice with: a price above $0 for
+  // a quantity above 0, and not a referral credit. A discount is a line below
+  // $0, so it is never one. The words are not read (v211 review, R4): a
+  // priced "Discounted re-treatment" line is a rate like any other.
+  function isRememberable(l) {
+    return !!l && !l.referralId && Number(l.unitAmountCents) > 0 && Number(l.quantity) > 0;
+  }
+
   function rememberRates(jobType, lineItems) {
     try {
       const all = JSON.parse(localStorage.getItem(RATE_MEMORY_KEY) || '{}');
       // A referral credit belongs to one invoice for one client. Remembered, it
       // would start every later invoice of this kind with $50 off.
-      all[jobType || 'termite'] = (lineItems || []).filter((l) => !l.referralId).map((l) => ({
+      // v211: and so does a discount, or any line below $0 or for nothing:
+      // a repeat customer's "-$30" started the next client's invoice.
+      const kept = (lineItems || []).filter(isRememberable).map((l) => ({
         description: l.description,
         quantity: l.quantity,
         unitAmountCents: l.unitAmountCents,
         taxExempt: !!l.taxExempt,
       }));
+      // Nothing worth remembering (only a discount, say): the last good set stays.
+      if (!kept.length) return;
+      all[jobType || 'termite'] = kept;
       localStorage.setItem(RATE_MEMORY_KEY, JSON.stringify(all));
     } catch (e) {
       // A full or disabled localStorage must never break invoicing.
@@ -117,8 +144,9 @@
   function recallRates(jobType) {
     try {
       const all = JSON.parse(localStorage.getItem(RATE_MEMORY_KEY) || '{}');
-      const remembered = all[jobType || 'termite'];
-      return Array.isArray(remembered) && remembered.length ? remembered : null;
+      // v211: a discount remembered by v210 is not handed out either.
+      const remembered = Array.isArray(all[jobType || 'termite']) ? all[jobType || 'termite'].filter(isRememberable) : [];
+      return remembered.length ? remembered : null;
     } catch (e) {
       return null;
     }
@@ -329,7 +357,11 @@
       issueDate,
       dueDate: addDaysISO(issueDate, 14),
       clientName: clientDetails.clientName || job.name || '',
-      clientEmail: clientDetails.clientEmail || job.clientEmail || '',
+      // v211: the report's Client Email only when it is an email address.
+      // It is a plain text box on the report, and "not an email" there
+      // became the invoice's address over the checked one on the job.
+      clientEmail: (looksLikeEmail(clientDetails.clientEmail) ? String(clientDetails.clientEmail).trim() : '')
+        || job.clientEmail || '',
       propertyAddress: clientDetails.propertyAddress || job.address || '',
       reference: job.name || '',
       lineItems,
@@ -460,6 +492,7 @@
     MAX_QUANTITY,
     MAX_UNIT_CENTS,
     centsFromInput,
+    plainMoney,
     formatMoney,
     lineSubtotalCents,
     lineGstCents,
@@ -471,5 +504,6 @@
     rateKeyFor,
     addDaysISO,
     todayISO,
+    toLocalISODate,
   };
 })();

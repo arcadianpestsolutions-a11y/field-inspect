@@ -71,8 +71,15 @@
   function matches(client, query) {
     if (!query) return true;
     const q = query.toLowerCase();
-    return [client.name, client.phone, client.email, client.address]
-      .some((v) => String(v || '').toLowerCase().includes(q));
+    if ([client.name, client.phone, client.email, client.address]
+      .some((v) => String(v || '').toLowerCase().includes(q))) return true;
+    // v211: a phone number typed with or without its spaces ("0433887210"
+    // finds "0433 887 210"), and +61 for the leading 0. Only for a search
+    // that is a phone number of 3 digits or more.
+    if (!/^[\d\s+()-]+$/.test(query)) return false;
+    const digits = (v) => String(v || '').replace(/\D/g, '').replace(/^61(?=\d{9}$)/, '0');
+    const qd = digits(query);
+    return qd.length >= 3 && digits(client.phone).includes(qd);
   }
 
   async function renderList() {
@@ -188,6 +195,7 @@
   async function openClient(id) {
     current = await DB.getClient(id);
     if (!current) { toast('That client is no longer here.'); return openList(); }
+    openedWith = { phone: current.phone || '', email: current.email || '' };
 
     values = {
       name: current.name, phone: current.phone, email: current.email,
@@ -266,6 +274,7 @@
     // The form marks the name required; it was saved blank and the list then
     // showed the phone number as the name (overnight run, 29 Nov 2026).
     if (!String(typed().name || '').trim()) { toast('Enter the client\'s name.'); return; }
+    if (await stopForDuplicate()) return;
     const before = Object.assign({}, current);
     current = await DB.saveClient(Object.assign({}, current, typed()));
     const updated = await carryContactToOpenJobs(before, current);
@@ -327,6 +336,43 @@
     });
   }
 
+  // v211: a phone number or email that another client already has. The
+  // same client could be saved again and again ("+ New client" with Ada
+  // Okafor's mobile made a second Ada). Asks first: open the client already
+  // here, or save this one as a new client anyway. Back, Esc or a tap outside
+  // keeps editing. Only for a phone or email changed on this screen.
+  // Returns true when the save should not go ahead.
+  let openedWith = { phone: '', email: '' };
+  let madeHere = '';
+  async function stopForDuplicate() {
+    const C = window.Clients;
+    if (!current || !C || !C.matchClient) return false;
+    const t = typed();
+    const phone = String(t.phone || '').trim();
+    const email = String(t.email || '').trim();
+    const phoneNew = !!phone && C.normalisePhone(phone) !== C.normalisePhone(openedWith.phone);
+    const emailNew = !!email && C.normaliseEmail(email) !== C.normaliseEmail(openedWith.email);
+    if (!phoneNew && !emailNew) return false;
+    const others = (await DB.getClients()).filter((c) => c && c.id !== current.id);
+    const match = C.matchClient(others, { phone: phoneNew ? phone : '', email: emailNew ? email : '' });
+    if (!match) return false;
+    const samePhone = phoneNew && C.normalisePhone(match.phone) === C.normalisePhone(phone);
+    const who = C.labelFor(match);
+    const answer = await askConfirm(
+      `${who} already has this ${samePhone ? 'phone number' : 'email'}${match.archivedAt ? ' (offboarded)' : ''}. Open ${who} instead, or save this as a new client?`,
+      { title: 'Already a client?', okLabel: `Open ${who}`, cancelLabel: 'Save as new', dismissValue: null },
+    );
+    if (answer === null) return true;
+    if (!answer) return false;
+    // The client made just now on "+ New client", with no jobs, is not kept.
+    const made = current;
+    current = null;
+    if (made && made.id === madeHere && !(await DB.getJobsForClient(made.id)).length) await DB.deleteClient(made.id);
+    madeHere = '';
+    await openClient(match.id);
+    return true;
+  }
+
   // One at a time: a second tap before the first finishes made a second blank client.
   let creatingClient = false;
   async function newClient() {
@@ -334,6 +380,7 @@
     creatingClient = true;
     try {
       const created = await DB.addClient({ name: '' });
+      madeHere = created.id;
       await openClient(created.id);
     } finally {
       creatingClient = false;
@@ -350,6 +397,7 @@
         await DB.deleteClient(current.id);
         current = null;
       } else if (changed()) {
+        if (await stopForDuplicate()) return;
         // Back keeps what was typed (v157), the way the invoice screen does.
         // It used to drop a corrected phone number without a word.
         current = await DB.saveClient(Object.assign({}, current, typed()));

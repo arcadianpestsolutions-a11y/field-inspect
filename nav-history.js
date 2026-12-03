@@ -225,6 +225,9 @@
     try {
       const dialog = openDialog();
       if (dialog) {
+        // The question's own "put it away" (dialog.js), the same as Esc: on
+        // "Before you start" the plain button was "Start anyway" (v211).
+        if (typeof dialog.__dismiss === 'function') { dialog.__dismiss(); return 'closed a dialog'; }
         const cancel = dialog.querySelector('.btn-secondary') || dialog.querySelector('button');
         if (cancel) cancel.click();
         return 'closed a dialog';

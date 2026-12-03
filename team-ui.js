@@ -137,6 +137,26 @@
 
   const shownName = (row) => row.displayName || row.email || 'Unnamed';
 
+  // True when it is all right to throw away what is typed in `scope` (one
+  // person's form, or the whole panel): nothing was changed, or the person
+  // said so. Starts on Keep editing.
+  let askingToLeave = false;
+  async function mayLeave(scope) {
+    const forms = scope && scope.classList && scope.classList.contains('team-form')
+      ? [scope] : Array.from((scope || document).querySelectorAll('.team-form'));
+    if (!forms.some((f) => typeof f.__unsaved === 'function' && f.__unsaved())) return true;
+    if (askingToLeave) return false;
+    const ask = window.Common && window.Common.askConfirm;
+    if (!ask) return true;
+    askingToLeave = true;
+    try {
+      return !!(await ask('What you typed in the team details has not been saved.',
+        { title: 'Leave without saving?', okLabel: 'Leave without saving', cancelLabel: 'Keep editing', danger: true }));
+    } finally {
+      askingToLeave = false;
+    }
+  }
+
   function personCard(row, index, redraw) {
     const card = el('li', { class: 'card team-person', 'data-user': row.userId });
     const me = row.userId === myId();
@@ -183,8 +203,17 @@
       const cancelBtn = el('button', { type: 'button', class: 'btn btn-secondary', id: `team-cancel-row-${index}`, text: 'Back to the list' });
       form.appendChild(el('div', { class: 'team-form-actions' }, [saveBtn, cancelBtn]));
       card.appendChild(form);
+      // What the form opened with, so leaving it (Back to the list, Close,
+      // Esc, the phone's Back) asks before typed details are thrown away
+      // (v211 review, E8: they went without a word).
+      const typedNow = () => JSON.stringify([nameIn.value, phoneIn.value, licIn.value]);
+      const openedAs = typedNow();
+      form.__unsaved = () => form.isConnected && typedNow() !== openedAs;
       nameIn.focus();
-      cancelBtn.addEventListener('click', () => redraw());
+      cancelBtn.addEventListener('click', async () => {
+        if (!(await mayLeave(form))) return;
+        redraw();
+      });
       let saving = false;
       saveBtn.addEventListener('click', async () => {
         if (saving) return; // one save per tap, however fast the taps
@@ -225,7 +254,10 @@
     ]);
     const panel = el('section', { id: 'team-panel', class: 'modal' }, [card]);
     document.body.appendChild(panel);
-    close.addEventListener('click', () => panel.remove());
+    close.addEventListener('click', async () => {
+      if (!(await mayLeave(panel))) return;
+      panel.remove();
+    });
 
     const redraw = async () => {
       list.innerHTML = '';

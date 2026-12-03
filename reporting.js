@@ -203,8 +203,14 @@
     const notInvoiced = jobs
       .filter((j) => doneAt(j) && !invoicedJobIds.has(j.id))
       .sort((a, b) => (doneAt(b) || 0) - (doneAt(a) || 0));
+    // v211: calendar days, never below 0 (Common.daysSince). Hours divided by
+    // 24 said "today" for 6pm yesterday at 7am, and "-1 days ago" for a time
+    // later today.
+    const daysAgoOf = (ts) => (window.Common && window.Common.daysSince
+      ? window.Common.daysSince(ts, now)
+      : Math.max(0, Math.floor((now - ts) / 86400000)));
     const oldestNotInvoicedDays = notInvoiced.length
-      ? Math.floor((now - doneAt(notInvoiced[notInvoiced.length - 1])) / 86400000)
+      ? Math.max(...notInvoiced.map((j) => daysAgoOf(doneAt(j))))
       : 0;
 
     // ---- what is coming ----
@@ -274,7 +280,7 @@
         jobs: notInvoiced.slice(0, 20).map((j) => ({
           jobId: j.id, name: j.name, address: j.address || '',
           doneAt: doneAt(j),
-          daysAgo: Math.floor((now - doneAt(j)) / DAY),
+          daysAgo: daysAgoOf(doneAt(j)),
         })),
       },
 

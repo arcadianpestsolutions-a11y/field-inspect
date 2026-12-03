@@ -207,18 +207,49 @@
     }
   }
 
+  // v211: the quoted amount, strictly. "$1,250", "450" and "99.5" are prices;
+  // anything with other words or signs in it is not (null). Above the
+  // invoice's own most per line: 'too-big'. Empty: null, with nothing said.
+  const MAX_QUOTE_CENTS = (window.Invoicing && window.Invoicing.MAX_UNIT_CENTS) || 100000000;
+  // A comma only between thousands (v211 review, R5): "1,5" was kept as $15.
+  function quoteCents(text) {
+    const bare = String(text || '').replace(/[\s$]/g, '');
+    if (bare.includes(',') && !/^\d{1,3}(,\d{3})+(\.\d*)?$/.test(bare)) return null;
+    const s = bare.replace(/,/g, '');
+    if (!s || !/^(\d+\.?\d{0,2}|\.\d{1,2})$/.test(s)) return null;
+    const cents = Math.round(Number(s) * 100);
+    if (!Number.isFinite(cents)) return null;
+    return cents > MAX_QUOTE_CENTS ? 'too-big' : cents;
+  }
+
   // Saving the fields and the stage together, because they are edited
   // together and two save buttons on one screen is one too many.
   async function persist(extra) {
     // "-5" was kept as $5.00 with the sign quietly dropped (overnight run,
     // 29 Nov 2026). A quote below zero is a typing slip; it is not kept.
-    if (/-/.test(String(values.quotedText || ''))) {
-      toast('A quoted amount cannot be below zero. It was not kept.');
+    const clearQuote = () => {
       values.quotedText = '';
       const box = fieldsEl.querySelector('[data-field-row="quotedText"] input');
       if (box) box.value = '';
+    };
+    if (/-/.test(String(values.quotedText || ''))) {
+      toast('A quoted amount cannot be below zero. It was not kept.');
+      clearQuote();
     }
-    const cents = Math.round(parseFloat(String(values.quotedText || '').replace(/[^0-9.]/g, '')) * 100);
+    // v211: a price or nothing. Every non-digit used to be dropped, so
+    // "450 inc GST, 10% off" was kept as $45,010.00 and "1e3" as $13.
+    const typed = String(values.quotedText || '').trim();
+    let cents = quoteCents(typed);
+    if (typed && cents == null) {
+      toast(`"${typed.slice(0, 40)}" is not an amount, so it was not kept. Type a price, like 450${typed.includes(',') ? ', with a full stop for cents, like 12.50' : ''}.`);
+      clearQuote();
+    } else if (cents === 'too-big') {
+      toast(`A quote can be at most ${money(MAX_QUOTE_CENTS)}. It was not kept.`);
+      clearQuote();
+      cents = null;
+    } else if (cents != null && cents !== current.quotedCents) {
+      toast(`Quoted ${money(cents)}`);
+    }
     current = await DB.saveLead(Object.assign({}, current, {
       name: values.name || '',
       phone: values.phone || '',
@@ -227,7 +258,7 @@
       jobType: values.jobType || 'termite',
       source: values.source || '',
       notes: values.notes || '',
-      quotedCents: Number.isFinite(cents) ? cents : null,
+      quotedCents: Number.isInteger(cents) ? cents : null,
     }, extra || {}));
     if (values.source === 'Referral' && values.referredByClientId && window.ReferralsUI) {
       try { await window.ReferralsUI.recordForLead(current, values.referredByClientId); } catch (e) {
@@ -265,6 +296,18 @@
     toast(`Moved to ${stageLabel(stage)}`);
   }
 
+  // v211: the offered service (not hidden) named like the enquiry's "What
+  // they want" choice, or null.
+  function serviceForLead(lead) {
+    const S = window.Services;
+    if (!S || typeof S.list !== 'function') return null;
+    const field = LEAD_SECTION.fields.find((f) => f.id === 'jobType');
+    const opt = field && field.options.find((o) => o.value === ((lead && lead.jobType) || 'termite'));
+    const want = String((opt && opt.label) || '').trim().toLowerCase();
+    if (!want) return null;
+    return S.list().find((s) => String(s.name || '').trim().toLowerCase() === want) || null;
+  }
+
   async function convert() {
     // The Name field only carries an asterisk; nothing stops an enquiry being saved
     // without one. A job with no name shows up as a blank card, so stop here.
@@ -295,6 +338,20 @@
     if (!ok) return;
     await persist({});
     const draft = window.Pipeline.jobFromLead(current);
+    // v211: the service whose name is what the enquiry asked for ("Termite
+    // inspection" is the Termite Inspection service), with its form and
+    // usual length, as New Job books it. No service of that name: no
+    // service, and the job keeps the old label, as before.
+    const service = serviceForLead(current);
+    if (service) {
+      Object.assign(draft, {
+        serviceId: service.id,
+        serviceName: service.name,
+        jobType: window.Services.jobTypeFor ? window.Services.jobTypeFor(service.documentType) : draft.jobType,
+        preferredDocumentType: service.documentType,
+        scheduledDurationMins: service.lengthMins,
+      });
+    }
     // On the client list too (v164), not just a job with a name on it.
     try {
       const client = DB.findOrCreateClient ? await DB.findOrCreateClient({

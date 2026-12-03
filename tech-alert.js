@@ -97,8 +97,17 @@
           if (window.ErrorLog && item.tries === 1) window.ErrorLog.note(e, 'tech alert: send');
         }
       }
-      save(keep);
-      if (keep.length) timer = setTimeout(() => flush(), 60000);
+      // An alert queued while this pass was sending (v211, button-mash M14):
+      // the list is read again, and only what this pass sent, dropped or is
+      // trying again is changed. Writing back the list read at the start
+      // lost the second of two jobs assigned a second apart, without a word.
+      const same = (a, b) => a.jobId === b.jobId && a.email === b.email && a.at === b.at;
+      const queuedSince = load().filter((x) => !list.some((y) => same(x, y)));
+      // A newer entry for the same job speaks for it (see queue).
+      save(keep.filter((k) => !queuedSince.some((n) => n.jobId === k.jobId)).concat(queuedSince));
+      clearTimeout(timer);
+      if (queuedSince.length) timer = setTimeout(() => flush(), 1500);
+      else if (keep.length) timer = setTimeout(() => flush(), 60000);
     } finally {
       busy = false;
     }

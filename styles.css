@@ -1225,6 +1225,8 @@ select {
 .agreement-terms { max-height: 46vh; overflow-y: auto; margin: 0 0 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; font-size: 0.85rem; }
 /* v198: plain words under a question worded by the Standard (form-render.js). */
 .field-help { margin: 2px 0 6px; font-size: 0.8rem; line-height: 1.4; color: var(--text-dim); opacity: 0.9; }
+/* v211: a word under a box whose text cannot be used as typed (the report's Client Email). */
+.field-note-warn { margin: 4px 0 2px; padding: 3px 8px; font-size: 0.8rem; line-height: 1.4; color: var(--text); border-left: 3px solid var(--warning); }
 .ai-badge {
   display: inline-block;
   background: rgba(34,211,238,0.18);
@@ -1831,7 +1833,14 @@ select {
 .backlog-book { flex-shrink: 0; padding: 8px 14px; min-height: 44px; }
 
 /* Slot booking picker */
-.slot-picker-modal { align-items: flex-end; }
+/* v211: a sheet from the bottom over the dimmed diary. .modal is a black
+   column, so align-items:flex-end only pushed it sideways: it drew at the
+   top over a black page. On a wide screen it sits in the middle instead. */
+.slot-picker-modal { justify-content: flex-end; align-items: stretch; background: rgba(0, 0, 0, 0.6); }
+@media (min-width: 700px) {
+  .slot-picker-modal { justify-content: center; align-items: center; }
+  .slot-picker-modal .slot-picker-card { max-width: 560px; border-radius: 18px; border: 1px solid var(--border); }
+}
 .slot-picker-card {
   background: var(--card);
   border-top: 1px solid var(--border);
@@ -3146,6 +3155,16 @@ body.has-tabbar .toast { bottom: calc(138px + var(--safe-bottom)); }
 /* Keyboard open: the bar steps aside. */
 body.tabbar-typing .tab-bar { display: none; }
 body.tabbar-typing .fab { bottom: calc(18px + var(--safe-bottom)); }
+/* v211: a short screen (a PC at 200% zoom, a phone on its side) has room
+   for two or three job cards, and the wide "+ New Job" pill sat over the
+   right-hand end of one of them, its "Due" badge included. There it is a
+   round "+" in the corner (its name is still "New Job" to a reader), and
+   it sits lower over the tab bar's edge. */
+@media (max-height: 450px) {
+  .fab { width: 52px; height: 52px; padding: 0; font-size: 0; display: inline-flex; align-items: center; justify-content: center; }
+  .fab::before { content: '+'; font-size: 1.8rem; line-height: 1; font-weight: 800; }
+  body.has-tabbar .fab { bottom: calc(66px + var(--safe-bottom)); }
+}
 
 /* The three header icons moved into the bar. They stay in the page because they
    are the code that opens those screens; the bar presses them. */
@@ -3216,8 +3235,8 @@ body.tabbar-typing .undo-bar { bottom: calc(16px + var(--safe-bottom)); }
 
 /* Money on the invoice screen wraps rather than stretching the page. */
 #view-invoice .invoice-totals span, #view-invoice [id^="invoice-"] { overflow-wrap: anywhere; }
-body.undo-open .toast { bottom: calc(196px + var(--safe-bottom)); }
-body.undo-open:not(.has-tabbar) .toast { bottom: calc(76px + var(--safe-bottom)); }
+body.undo-open .toast { bottom: var(--undo-clear, calc(196px + var(--safe-bottom))); }
+body.undo-open:not(.has-tabbar) .toast { bottom: var(--undo-clear, calc(76px + var(--safe-bottom))); }
 
 /* ---------- Light theme (theme.js) ---------- */
 /* Paper instead of panel: the same meanings (green fine, amber look, red wrong),
@@ -3713,6 +3732,11 @@ body:has(#inspection-modal:not(.hidden)) .toast { bottom: calc(190px + var(--saf
 /* v163: a booking that clashes is drawn beside the one it clashes with. */
 .slot-job-clash { border-color: var(--danger); border-left-color: var(--danger); }
 .slot-job-clash .slot-job-meta { color: var(--danger); }
+/* v211: the person a job needs is blocked out over it. */
+.slot-job.slot-job-blocked { border-color: var(--danger); border-style: dashed; }
+.slot-job .slot-job-off { color: var(--danger); font-weight: 600; }
+/* v211: a job still going from the night before. */
+.slot-job-carried { opacity: 0.9; border-style: dashed; }
 
 /* v163: booking by tapping (booking-edit.js) */
 .job-booking-card { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
@@ -4257,6 +4281,18 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 #view-job .topbar .topbar-title { flex: 1 1 auto; min-width: 0; }
+/* v211: on a phone the title, the address and (v210) the service left the
+   chip a sliver that read "...". It has its own line under them there, so
+   the whole name shows; the title keeps the width it had. */
+@media (max-width: 599px) {
+  #view-job .topbar { flex-wrap: wrap; row-gap: 4px; }
+  #view-job .topbar #assigned-to-btn {
+    order: 3; flex: 1 1 100%; max-width: none;
+    margin: 0 0 0 52px; text-align: left; justify-content: flex-start;
+    /* A person known only by a long email wraps rather than being cut. */
+    white-space: normal; overflow-wrap: anywhere;
+  }
+}
 
 /* ---------- Team (v204): each person's name, mobile and licence ---------- */
 .team-list { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 10px; }
@@ -4293,6 +4329,25 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 @media (max-width: 420px) {
   .cal-cell .cal-long { display: none; }
   .cal-cell .cal-short { display: inline; }
+}
+/* v211: on a phone a day can hold its number, its hours, four service dots
+   and "Off", and the last was cut in half. There the hatching says "off" on
+   its own (darker, so it can be seen outdoors); the cell's label still
+   names who. */
+@media (max-width: 420px) {
+  .cal-cell .cal-off-mark { display: none; }
+  .cal-cell.cal-off { background-image: repeating-linear-gradient(135deg, transparent 0 5px, rgba(148, 163, 184, 0.32) 5px 8px); }
+}
+/* v211: the diary's header buttons fit their words ("Reminders" is wider
+   than the 50 px each had, and ran into "Calendar"). On the narrowest
+   phones the icons stand alone; each still says what it is to a reader. */
+.icon-btn.labelled { width: auto; min-width: 44px; padding: 0 3px; }
+@media (max-width: 359px) {
+  .icon-btn.labelled .icon-label { display: none; }
+}
+/* v211: a phone on its side: square days made the month three screens tall. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .cal-cell { aspect-ratio: auto; height: 44px; }
 }
 
 /* ---------- Help and the welcome card (v205) ---------- */

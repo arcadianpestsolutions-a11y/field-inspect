@@ -581,6 +581,11 @@
       persist();
       rebuild(step);
       next();
+      // v211 (button-mash run): the roof void question is drawn exactly where
+      // the subfloor one was, so the second tap of a double tap on "No, it's
+      // a slab" answered "No roof void" unseen. A tap on that spot straight
+      // after the new question is drawn is dropped (dialog.js).
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     }
 
     function skip() {

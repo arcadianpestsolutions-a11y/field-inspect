@@ -89,7 +89,10 @@
       for (const inv of batch) {
         const r = byId.get(inv.xeroInvoiceId);
         if (!r || !r.xeroStatus || r.xeroStatus === inv.xeroStatus) continue;
-        const next = { ...inv, xeroStatus: r.xeroStatus };
+        // The stored copy as it is now, not as it was read before asking
+        // Xero (v211): anything saved during the wait, paid included, stays.
+        const latest = (await DB.getInvoice(inv.id).catch(() => null)) || inv;
+        const next = { ...latest, xeroStatus: r.xeroStatus };
         if (String(r.xeroStatus).toUpperCase() === 'PAID' && !next.paidAt) next.paidAt = r.fullyPaidAt || Date.now();
         await DB.saveInvoice(next);
         changed += 1;

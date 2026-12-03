@@ -45,6 +45,20 @@
 
   let current = null;   // the invoice being edited
   let returnToJobId = null;
+  // v211: where Back goes when the invoice was opened from Money (Business
+  // figures): back to Money, on the list it came from, not to the job.
+  let returnTo = null;
+  const returnFrom = (opts) => (opts && opts.from === 'business' ? { kind: 'business', list: String(opts.list || '') } : null);
+  // The copy this screen last read from or wrote to the database (v211,
+  // button-mash H5). A field of `current` that still matches it was not
+  // changed on this screen, so a newer stored value (marked paid on Alex's
+  // phone, a sync pull, Square) is taken rather than written back over.
+  // Before, an invoice left open on the PC wrote its old unpaid copy back
+  // within 20 seconds, and the money showed as owed again.
+  let base = null;
+  const sameValue = (a, b) => (window.SyncMerge && window.SyncMerge.sameValue
+    ? window.SyncMerge.sameValue(a, b) : JSON.stringify(a) === JSON.stringify(b));
+  const copyOf = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 
   // Shared helpers (common.js). The in-app confirm matters here: both uses
   // guard something that costs money to get wrong.
@@ -115,26 +129,42 @@
       const qtyWrap = document.createElement('div');
       qtyWrap.className = 'product-card-field flex1';
       qtyWrap.appendChild(Object.assign(document.createElement('label'), { textContent: 'Qty' }));
+      // v211: a text box like the price, not type=number. The browser
+      // dropped the comma from "1,5" (15 times the price, without a word)
+      // and handed an empty string for ".5" or "1e3" part way through.
       const qty = document.createElement('input');
-      qty.type = 'number';
-      qty.min = '0';
+      qty.type = 'text';
+      qty.inputMode = 'decimal';
+      qty.className = 'invoice-qty';
       qty.max = String(I.MAX_QUANTITY);
-      qty.step = '0.01';
       qty.value = line.quantity;
+      // The quantity the box held before this edit: an emptied box, or one
+      // that is not a number, goes back to it.
+      let qtyBefore = line.quantity;
+      qty.addEventListener('focus', () => { qtyBefore = line.quantity; });
       qty.addEventListener('input', () => {
-        const n = Number(qty.value);
-        line.quantity = Number.isFinite(n) ? Math.min(I.MAX_QUANTITY, Math.max(0, n)) : 0;
+        const n = parseQty(qty.value);
+        line.quantity = n === null ? qtyBefore : Math.min(I.MAX_QUANTITY, Math.max(0, n));
         showLineTotal();
         renderTotals();
       });
       // The box shows what was kept: "-5" was held at 0 while the box still read -5.
       // v201: and says why, so a changed number is never a silent surprise.
       qty.addEventListener('blur', () => {
-        if (String(qty.value) === String(line.quantity)) return;
-        const typed = Number(qty.value);
-        qty.value = line.quantity;
-        toast(!Number.isFinite(typed) || qty.value === '' ? 'The quantity has to be a number.'
-          : (typed < 0 ? 'A quantity cannot be below 0. For money off, use a negative price.' : `The most a quantity can be is ${I.MAX_QUANTITY}.`));
+        const typed = qty.value.trim();
+        const n = parseQty(typed);
+        if (n === null) {
+          line.quantity = qtyBefore;
+          qty.value = String(qtyBefore);
+          showLineTotal();
+          renderTotals();
+          toast(`The quantity has to be a number, so it is back to ${qtyBefore}.`);
+          return;
+        }
+        qty.value = String(line.quantity);
+        if (n < 0) toast('A quantity cannot be below 0. For money off, use a negative price.');
+        else if (n > I.MAX_QUANTITY) toast(`The most a quantity can be is ${I.MAX_QUANTITY}.`);
+        qtyBefore = line.quantity;
       });
       qtyWrap.appendChild(qty);
       numRow.appendChild(qtyWrap);
@@ -159,11 +189,13 @@
         const shown = line.unitAmountCents ? (line.unitAmountCents / 100).toFixed(2) : '';
         // v201: a price that could not be read, or was held at the limit,
         // is said in words rather than quietly changed.
-        const plain = typed.replace(/[$,\s]/g, '');
-        // The same test centsFromInput uses for what a price is.
-        const readable = /^-?(\d+\.?\d*|\.\d+)$/.test(plain);
+        // The same test centsFromInput uses for what a price is. A comma
+        // only between thousands (v211 review): "1,5" is not $15.
+        const plain = I.plainMoney ? I.plainMoney(typed) : typed.replace(/[$,\s]/g, '');
+        const readable = plain != null && /^-?(\d+\.?\d*|\.\d+)$/.test(plain);
         if (typed && (!readable || Math.round(Number(plain) * 100) !== line.unitAmountCents)) {
-          toast(!readable ? `"${typed.slice(0, 20)}" is not a price, so the line is $0.00.`
+          const comma = !readable && typed.includes(',') ? ' Use a full stop for cents, like 12.50.' : '';
+          toast(!readable ? `"${typed.slice(0, 20)}" is not a price, so the line is $0.00.${comma}`
             : `That price is more than the most a line can be, so it is ${I.formatMoney(line.unitAmountCents)}.`);
         }
         amt.value = shown;
@@ -314,6 +346,68 @@
     renderSquare();
   });
 
+  // ---------- another copy saved meanwhile (v211, button-mash H5) ----------
+  // Takes into `current` what was saved somewhere else since this screen read
+  // the invoice: each field this screen has not changed takes the stored
+  // value; a field changed here keeps what was typed or tapped. Returns the
+  // names of the fields taken.
+  const TYPED_FIELDS = ['clientName', 'clientEmail', 'propertyAddress', 'issueDate', 'dueDate', 'gstRegistered', 'lineItems'];
+  let writes = 0; // this screen's own writes, counted: a read that crossed one is stale
+  async function takeStored() {
+    if (!current || !current.id || !base) return [];
+    const id = current.id;
+    const seen = writes;
+    const stored = await DB.getInvoice(id).catch(() => null);
+    if (!stored || !current || current.id !== id || !base || seen !== writes) return [];
+    if (sameValue(stored, base)) return [];
+    const taken = [];
+    const keys = new Set([...Object.keys(stored), ...Object.keys(base), ...Object.keys(current)]);
+    for (const k of keys) {
+      if (k === 'id' || !sameValue(current[k], base[k])) continue;
+      if (sameValue(current[k], stored[k])) continue;
+      if (Object.prototype.hasOwnProperty.call(stored, k)) current[k] = copyOf(stored[k]);
+      else delete current[k];
+      if (k !== 'updatedAt') taken.push(k);
+    }
+    base = copyOf(stored);
+    return taken;
+  }
+
+  // The screen shows what was taken. Lines and boxes are only redrawn when
+  // one of them changed, so a box being typed in is left alone otherwise.
+  function showTaken(taken, wasPaid) {
+    if (!taken.length || !current) return;
+    if (taken.some((k) => TYPED_FIELDS.includes(k))) renderAll();
+    else { renderSubtitle(); renderPaid(); renderEmailStatus(); renderXeroState(); renderSquare(); }
+    if (wasPaid !== !!current.paidAt) {
+      toast(current.paidAt ? 'This invoice has just been marked paid somewhere else.' : 'This invoice has just been marked not paid somewhere else.');
+    }
+  }
+
+  let refreshing = null;
+  function refreshFromStored() {
+    if (!current || view.classList.contains('hidden')) return Promise.resolve([]);
+    if (refreshing) return refreshing;
+    const wasPaid = !!current.paidAt;
+    refreshing = takeStored()
+      .then((taken) => { showTaken(taken, wasPaid); return taken; })
+      .catch(() => [])
+      .finally(() => { refreshing = null; });
+    return refreshing;
+  }
+
+  // When it is looked at again, after a sync, and when something else on
+  // this device saves it (a save from this screen is not "something else").
+  let ownSaves = 0;
+  document.addEventListener('scope-invoice-saved', (e) => {
+    const inv = e && e.detail && e.detail.invoice;
+    if (ownSaves || !inv || !current || inv.id !== current.id) return;
+    refreshFromStored();
+  });
+  document.addEventListener('scope-sync-state', () => { refreshFromStored(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshFromStored(); });
+  window.addEventListener('focus', () => { refreshFromStored(); });
+
   // Mirrors report.js's renderEmailStatus/EMAIL_STATUS_LABELS exactly.
   // Still a copy: the two screens show slightly different things beside it,
   // and the small helpers both use now come from common.js.
@@ -372,6 +466,16 @@
   // Square took the money (v209 part B, square-webhook): paid for good. Any
   // money given back is done in Square, so there is no "Undo: not paid".
   const squarePaid = (inv) => !!inv && !!inv.paidAt && String(inv.squareStatus || '').toUpperCase() === 'PAID';
+  // v211: a quantity as typed: "2", "1.5", ".5", "1,5" (a decimal comma)
+  // or "1,000" (thousands). null for anything else, "1e3" included.
+  function parseQty(text) {
+    let t = String(text == null ? '' : text).trim();
+    if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) t = t.replace(/,/g, '');
+    else if (/^-?\d*,\d+$/.test(t)) t = t.replace(',', '.');
+    if (!/^-?(\d+\.?\d*|\.\d+)$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
   const methodWords = (m) => (m === 'Card (Square)' ? 'card through Square' : String(m || '').toLowerCase());
 
   function renderPaid() {
@@ -437,7 +541,17 @@
         ? `${I.numberLabel(inv)} · ${I.formatMoney(totals.totalCents)}. Paid in the Square app or with the pay-online link? You don't need this: it shows as paid by itself. Only mark it here for cash, a bank transfer or a card taken outside Square.`
         : `${I.numberLabel(inv)} · ${I.formatMoney(totals.totalCents)}. If it was paid through Xero, you do not need this: it shows as paid by itself.`;
       card.append(h, sub);
-      const done = (v) => { overlay.remove(); resolve(v); };
+      const opener = document.activeElement;
+      let answered = false;
+      const done = (v) => {
+        if (answered) return;
+        answered = true;
+        overlay.remove();
+        // The invoice is under the finger now (dialog.js).
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+        try { if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus(); } catch (e) { /* gone */ }
+        resolve(v);
+      };
       for (const m of ['Cash', 'Card', 'Bank transfer', 'Other']) {
         const b = document.createElement('button');
         b.type = 'button';
@@ -462,43 +576,70 @@
       overlay.appendChild(card);
       overlay.addEventListener('click', (e) => { if (e.target === overlay) done(''); });
       document.body.appendChild(overlay);
+      // v211 (button-mash run): on a phone the second tap of a double tap on
+      // "Mark as paid" landed on "Bank transfer" and locked the invoice as
+      // paid that way. A tap there straight after it opens is dropped, and the
+      // keyboard starts on the first answer instead of behind the sheet
+      // (Esc cancels it: nav-history.js presses its Cancel).
+      if (window.Dialog && window.Dialog.armOpenGuard) window.Dialog.armOpenGuard(overlay);
+      const first = card.querySelector('.paid-method-choice');
+      if (first) { try { first.focus({ preventScroll: true }); } catch (e) { /* a nicety */ } }
     });
   }
 
   if (paidBtn) {
     // A full button, not a text link (v163): it is how most jobs get closed off.
     paidBtn.className = 'btn btn-outline';
+    // One paid question at a time (v211, button-mash run): a double Enter on
+    // a PC opened two sheets, and the second answer overwrote the first.
+    let paidBusy = false;
     paidBtn.addEventListener('click', async () => {
-      if (!current) return;
-      if (!current.paidAt) {
-        const problems = invoiceProblems(current, true);
-        if (problems.length) { toast(problems[0]); return; }
-        // How it was paid (v163): the usability test found nowhere to say
-        // "cash", and a question worded only around Xero.
-        const method = await askPaidMethod(current);
-        if (!method) return;
-        current.paidAt = Date.now();
-        current.paidMethod = method;
-      } else {
-        if (!await askConfirm('It will show as owed again, and its amounts can be changed.',
-          { title: 'Mark this invoice not paid?', okLabel: 'Not paid', cancelLabel: 'Keep it paid' })) return;
-        current.paidAt = null;
-        current.paidMethod = '';
-      }
-      await save();
-      renderPaid();
-      // v199: the success tick when it is marked paid (motion.js).
-      if (current.paidAt && window.Motion) window.Motion.successTick();
-      if (window.ReferralsUI) {
-        const { newlyEarned } = await window.ReferralsUI.evaluate();
-        if (newlyEarned.length) {
-          const reward = window.Referrals && window.Referrals.dollars ? window.Referrals.dollars(newlyEarned[0].amountCents) : '$50';
-          toast(`Marked paid. ${newlyEarned[0].referrerName || 'The client who referred them'} has earned a ${reward} referral credit.`);
-          return;
-        }
-      }
-      toast(current.paidAt ? 'Marked paid' : 'Marked not paid');
+      if (!current || paidBusy) return;
+      paidBusy = true;
+      try { await markPaidOrNot(); } finally { paidBusy = false; }
     });
+  }
+  async function markPaidOrNot() {
+    // Marked paid (or not) somewhere else since this screen opened (v211,
+    // H5): the screen now shows that and says so, rather than asking the
+    // opposite of what was tapped.
+    const id = current.id;
+    const wasPaid = !!current.paidAt;
+    await refreshFromStored();
+    if (!current || current.id !== id || !!current.paidAt !== wasPaid) return;
+    if (!current.paidAt) {
+      const problems = invoiceProblems(current, true);
+      if (problems.length) { toast(problems[0]); return; }
+      // How it was paid (v163): the usability test found nowhere to say
+      // "cash", and a question worded only around Xero.
+      const method = await askPaidMethod(current);
+      if (!method) return;
+      // Marked paid meanwhile, somewhere else: that answer stands.
+      if (!current || current.id !== id || current.paidAt) return;
+      current.paidAt = Date.now();
+      current.paidMethod = method;
+    } else {
+      if (!await askConfirm('It will show as owed again, and its amounts can be changed.',
+        { title: 'Mark this invoice not paid?', okLabel: 'Not paid', cancelLabel: 'Keep it paid' })) return;
+      if (!current || current.id !== id || !current.paidAt) return;
+      current.paidAt = null;
+      current.paidMethod = '';
+    }
+    // The one place paid is changed on purpose (db.js keeps the stored paid
+    // otherwise, when this copy is older than the stored one).
+    await save({ paidChanged: true });
+    renderPaid();
+    // v199: the success tick when it is marked paid (motion.js).
+    if (current.paidAt && window.Motion) window.Motion.successTick();
+    if (window.ReferralsUI) {
+      const { newlyEarned } = await window.ReferralsUI.evaluate();
+      if (newlyEarned.length) {
+        const reward = window.Referrals && window.Referrals.dollars ? window.Referrals.dollars(newlyEarned[0].amountCents) : '$50';
+        toast(`Marked paid. ${newlyEarned[0].referrerName || 'The client who referred them'} has earned a ${reward} referral credit.`);
+        return;
+      }
+    }
+    toast(current.paidAt ? 'Marked paid' : 'Marked not paid');
   }
 
   // ---------- referral credit (v121) ----------
@@ -611,8 +752,9 @@
 
   // opts.autosave: the screen's own timed save, while typing (v209 review:
   // square.js sends a change to Square on a real save, not on every one).
+  // opts.paidChanged (v211): only the paid / not paid buttons pass it.
   async function save(opts) {
-    current = await DB.saveInvoice(current, opts && opts.autosave ? { autosave: true } : undefined);
+    await store({ autosave: !!(opts && opts.autosave), paidChanged: !!(opts && opts.paidChanged) });
     // A credit line taken off goes back to being owed; see referrals-ui.js.
     if (window.ReferralsUI) await window.ReferralsUI.reconcileInvoice(current).catch((e) => console.warn('[invoice-ui] referral check failed:', e.message || e));
     // Remember what was charged so the next invoice of this kind starts close
@@ -621,6 +763,18 @@
     // v210 review: per service (I.rateKeyFor), so one service's lines and
     // price never start another service's invoice.
     I.rememberRates(I.rateKeyFor ? I.rateKeyFor(job) : (job && job.jobType), current.lineItems);
+    return current;
+  }
+
+  // Every write of the open invoice goes through here (v211, H5): first what
+  // was saved somewhere else meanwhile, then this screen's copy.
+  async function store(opts) {
+    const wasPaid = !!(current && current.paidAt);
+    showTaken(await takeStored(), wasPaid);
+    ownSaves += 1;
+    try { current = await DB.saveInvoice(current, opts); } finally { ownSaves -= 1; }
+    base = copyOf(current);
+    writes += 1;
     return current;
   }
 
@@ -635,6 +789,15 @@
 
   async function autosaveNow() {
     if (!current || view.classList.contains('hidden')) return;
+    // What was saved somewhere else first, shown; then a write only if
+    // something was changed on this screen since its last save (v211, H5:
+    // an idle screen rewrote its whole copy every 20 seconds).
+    try { await refreshFromStored(); } catch (e) {
+      console.warn('[invoice-ui] autosave could not re-read the invoice:', e.message || e);
+    }
+    if (!current || view.classList.contains('hidden') || (base && sameValue(current, base))) return;
+    // A sent invoice with a problem waits for Save or Back (L12).
+    if (sentWithProblem()) return;
     try { await save({ autosave: true }); } catch (e) {
       console.warn('[invoice-ui] autosave failed:', e.message || e);
     }
@@ -651,7 +814,17 @@
 
   function stopAutosave() {
     if (autosaveTimer) { clearInterval(autosaveTimer); autosaveTimer = null; }
+    clearTimeout(typedTimer);
+    typedTimer = null;
   }
+
+  // Also a second after typing stops (v211, button-mash L6): "Update now",
+  // or a reload, within the 20 seconds lost the line just typed.
+  let typedTimer = null;
+  view.addEventListener('input', () => {
+    clearTimeout(typedTimer);
+    typedTimer = setTimeout(() => { typedTimer = null; autosaveNow(); }, 1000);
+  });
 
   // What stops an invoice being called finished (overnight run, 29 Nov 2026:
   // the tester saved one with no name, a 1901 issue date, a due date before
@@ -676,17 +849,38 @@
     return out;
   }
 
+  // Gone to the client or to Xero (v211, button-mash L12): a problem on one
+  // of those is not "kept as a draft", because it is not one. It is not
+  // saved at all. A due date before the issue date said "Kept as a draft"
+  // and was saved onto the sent invoice anyway.
+  const alreadySent = (inv) => !!inv && (inv.status === 'sent' || !!inv.emailedAt || !!inv.xeroInvoiceId);
+  const notSaved = (problem) => `Not saved: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`;
+  const sentWithProblem = () => (alreadySent(current) ? invoiceProblems(current)[0] || '' : '');
+
   saveBtn.addEventListener('click', async () => {
+    const refused = sentWithProblem();
+    if (refused) { toast(notSaved(refused)); return; }
     await save();
     const problems = invoiceProblems(current);
     toast(problems.length ? `Kept as a draft. ${problems[0]}` : 'Invoice saved');
   });
 
   backBtn.addEventListener('click', async () => {
-    await save();
+    const refused = sentWithProblem();
+    if (refused) {
+      // Changed here and cannot be saved: asked, starting on Keep editing.
+      if (base && !sameValue(current, base) && !await askConfirm(
+        `${refused} This invoice has already gone out, so it is not saved like this.`,
+        { title: 'Not saved', okLabel: 'Leave without saving', cancelLabel: 'Keep editing', danger: true })) return;
+    } else {
+      await save();
+    }
     stopAutosave();
     hide(view);
-    if (returnToJobId && window.showJobViewById) window.showJobViewById(returnToJobId);
+    const back = returnTo;
+    returnTo = null;
+    if (back && back.kind === 'business' && window.BusinessUI) window.BusinessUI.open({ list: back.list });
+    else if (returnToJobId && window.showJobViewById) window.showJobViewById(returnToJobId);
     else if (window.showJobListView) window.showJobListView();
   });
 
@@ -748,7 +942,7 @@
       current.xeroInvoiceId = result.xeroInvoiceId;
       current.xeroStatus = result.xeroStatus;
       current.status = 'sent';
-      await DB.saveInvoice(current);
+      await store();
       toast(`Draft created in Xero (${result.xeroInvoiceNumber || current.number})`);
     } catch (err) {
       if (window.ErrorLog) window.ErrorLog.note(err, 'invoice: send to Xero');
@@ -836,6 +1030,9 @@
     .totals{margin-left:auto;margin-top:16px;width:280px;}
     .totals div{display:flex;justify-content:space-between;padding:6px 0;font-size:14px;}
     .totals .grand{border-top:2px solid #333;font-weight:bold;font-size:17px;padding-top:10px;}
+    .paid-stamp{display:inline-block;margin:10px 0 2px;padding:4px 14px;border:3px solid #1e7a3c;color:#1e7a3c;font-weight:bold;font-size:22px;letter-spacing:.12em;border-radius:6px;transform:rotate(-4deg);}
+    .paid-line{color:#1e7a3c;font-size:14px;font-weight:bold;}
+    .totals .balance{font-weight:bold;font-size:15px;}
     @media print{.no-print{display:none;}}
   `;
 
@@ -859,6 +1056,18 @@
         <td class="num">${I.formatMoney(I.lineSubtotalCents(l))}</td>
       </tr>`).join('');
 
+    // v211: a paid invoice prints as paid: a PAID mark, when and how, "Paid:"
+    // where the due date was, and a balance of $0.00. It printed like a bill
+    // (the due date and the full total), and a client handed it could pay
+    // twice. Money given back in full in Square prints as it did before.
+    const xeroPaid = String(current.xeroStatus || '').toUpperCase() === 'PAID';
+    const refunded = String(current.squareStatus || '').toUpperCase() === 'REFUNDED';
+    const paid = (!!current.paidAt || xeroPaid) && !refunded;
+    const paidOn = current.paidAt ? fmtDay(current.paidAt) : '';
+    const paidLine = !paid ? '' : xeroPaid && !current.paidMethod
+      ? `Paid in Xero${paidOn ? ' on ' + paidOn : ''}`
+      : `Paid${paidOn ? ' on ' + paidOn : ''}${current.paidMethod ? ' by ' + methodWords(current.paidMethod) : ''}`;
+
     // The business's logo and colour (v196), the same way the reports carry them.
     const logo = window.Org && window.Org.logo && window.HtmlSafe ? window.HtmlSafe.imageSrc(window.Org.logo()) : '';
     const brandVars = window.Org && window.Org.brandVars ? window.Org.brandVars() : '';
@@ -868,6 +1077,7 @@
       ${issuer}
       <h1>${totals.gstRegistered ? 'Tax Invoice' : 'Invoice'}</h1>
       <div class="muted">${escapeHtml(I.numberLabel(current))}</div>
+      ${paid ? `<div class="paid-stamp">PAID</div><div class="paid-line">${escapeHtml(paidLine)}</div>` : ''}
       <div class="meta">
         <div>
           <div class="muted">Bill to</div>
@@ -877,7 +1087,9 @@
         </div>
         <div>
           <div class="muted">Issued: ${escapeHtml(printDay(current.issueDate))}</div>
-          <div class="muted">Due: ${escapeHtml(printDay(current.dueDate))}</div>
+          ${paid
+            ? `<div class="muted">Paid: ${escapeHtml(paidOn || 'in full')}</div>`
+            : `<div class="muted">Due: ${escapeHtml(printDay(current.dueDate))}</div>`}
         </div>
       </div>
       <table>
@@ -888,6 +1100,8 @@
         <div><span>Subtotal</span><span>${I.formatMoney(totals.subtotalCents)}</span></div>
         ${totals.gstRegistered ? `<div><span>GST (10%)</span><span>${I.formatMoney(totals.gstCents)}</span></div>` : ''}
         <div class="grand"><span>${totals.gstRegistered ? 'Total incl GST' : 'Total'}</span><span>${I.formatMoney(totals.totalCents)}</span></div>
+        ${paid ? `<div><span>Amount paid</span><span>${I.formatMoney(totals.totalCents)}</span></div>
+        <div class="balance"><span>Balance due</span><span>${I.formatMoney(0)}</span></div>` : ''}
       </div>
     </div>`;
   }
@@ -944,6 +1158,7 @@
   }
 
   function showView() {
+    base = copyOf(current); // what was read, for takeStored (v211)
     renderAll();
     if (window.hideAllAppViews) window.hideAllAppViews();
     else document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
@@ -961,6 +1176,7 @@
     const no = refusal(job);
     if (no) { toast(no); return; }
     returnToJobId = jobId;
+    base = null; // another invoice from here on; showView reads it afresh
     const existing = await DB.getInvoicesForJob(jobId);
     if (existing.length) {
       current = existing[0];
@@ -996,11 +1212,13 @@
   window.InvoiceUI = {
     printableHtml: () => (current ? buildInvoiceHtml() : ''),
     // Opens the newest invoice for a job, or builds a fresh draft.
-    async open(jobId) {
+    // opts.from 'business' (v211): Back returns to Money, on opts.list.
+    async open(jobId, opts) {
       // Once at a time per job (v209 review): a second tap while the first
       // was still asking the counter made a second draft.
       if (!jobId || opening.has(jobId)) return;
       opening.add(jobId);
+      returnTo = returnFrom(opts);
       try { await openJob(jobId); } finally { opening.delete(jobId); }
     },
     // The invoice on screen, if the invoice screen is showing (square.js
@@ -1009,13 +1227,15 @@
     // Opens one particular invoice (v208): a search result or a line on the
     // PC home screen names the invoice, and a job can have more than one.
     // Back still returns to its job.
-    async openById(invoiceId) {
+    async openById(invoiceId, opts) {
       const inv = invoiceId ? await DB.getInvoice(invoiceId) : null;
       if (!inv) { toast('That invoice is no longer here.'); return; }
       const job = inv.jobId ? await DB.getJob(inv.jobId) : null;
       const no = refusal(job);
       if (no) { toast(no); return; }
+      returnTo = returnFrom(opts);
       returnToJobId = inv.jobId || null;
+      base = null;
       current = inv;
       showView();
     },
@@ -1024,5 +1244,8 @@
     mayDelete: () => I.mayDeleteInvoices(),
     // What a technician is told when their invoice could not go to Xero (v210).
     xeroPushWords,
+    // The open invoice's own autosave, now (v211, L6): "Update now" waits
+    // for it before the page reloads.
+    saveNow: () => autosaveNow(),
   };
 })();
