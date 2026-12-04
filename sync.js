@@ -280,14 +280,93 @@
   const writeRefused = (m) => { try { localStorage.setItem(INVOICE_REFUSED_KEY, JSON.stringify(m)); } catch (e) { /* private window: asked again next sync */ } };
   const invoiceStamp = (inv) => Number((inv && (inv.updatedAt || inv.createdAt)) || 0);
   // Kept per login (v209 review): another person signing in on this phone is
-  // asked afresh.
-  const refusedFor = (inv, userId) => `${invoiceStamp(inv)}|${userId || ''}`;
-  function refusedBefore(inv, userId) {
+  // asked afresh. v216: and per context, what the refusal hung on (who the
+  // job is assigned to, and whether the owner lets this technician invoice
+  // jobs nobody is assigned to): once the job is given to them, or the owner
+  // switches that back on, it is sent again by itself, unchanged.
+  const refusedFor = (inv, userId, context) => (context
+    ? `${invoiceStamp(inv)}|${userId || ''}|${context}`
+    : `${invoiceStamp(inv)}|${userId || ''}`);
+  function refusedBefore(inv, userId, context) {
     const m = readRefused();
-    return Object.prototype.hasOwnProperty.call(m, inv.id) && String(m[inv.id]) === refusedFor(inv, userId);
+    return Object.prototype.hasOwnProperty.call(m, inv.id) && String(m[inv.id]) === refusedFor(inv, userId, context);
   }
-  function rememberRefused(inv, userId) { const m = readRefused(); m[inv.id] = refusedFor(inv, userId); writeRefused(m); }
-  function forgetRefused(id) { const m = readRefused(); if (Object.prototype.hasOwnProperty.call(m, id)) { delete m[id]; writeRefused(m); } forgetJobWait(id); }
+  function rememberRefused(inv, userId, context) { const m = readRefused(); m[inv.id] = refusedFor(inv, userId, context); writeRefused(m); }
+  // The context for a technician's invoice on `job` (v216): '' for the owner,
+  // whose refusals hang on nothing a switch changes. The owner's switch is
+  // part of it only for a job nobody is assigned to (v216 review: on a job
+  // given to someone else it changes nothing, and flipping it sent such an
+  // invoice again and said the same thing again).
+  function refusalContext(job, who) {
+    if (!who || who.admin) return '';
+    const assigned = String((job && job.assignedTo) || '').trim().toLowerCase();
+    return assigned || `-|${who.unassigned === false ? 0 : 1}`;
+  }
+  // Said once per invoice for what it hangs on (v216 review), not once per
+  // saved version: an invoice screen saves a second after each pause in
+  // typing, and every one of those versions was refused and said again.
+  // Asked afresh once it is stored, or its context changes.
+  const INVOICE_TOLD_KEY = 'scope.invoice-refusal-told.v1';
+  const readTold = () => { try { return JSON.parse(localStorage.getItem(INVOICE_TOLD_KEY) || '{}') || {}; } catch (e) { return {}; } };
+  const writeTold = (m) => { try { localStorage.setItem(INVOICE_TOLD_KEY, JSON.stringify(m)); } catch (e) { /* private window: said again */ } };
+  const toldFor = (userId, context) => `${userId || ''}|${context || ''}`;
+  function toldBefore(id, userId, context) {
+    const m = readTold();
+    return Object.prototype.hasOwnProperty.call(m, id) && String(m[id]) === toldFor(userId, context);
+  }
+  function rememberTold(id, userId, context) { const m = readTold(); m[id] = toldFor(userId, context); writeTold(m); }
+  function forgetTold(id) { const m = readTold(); if (Object.prototype.hasOwnProperty.call(m, id)) { delete m[id]; writeTold(m); } }
+  // What this phone knows the server has of an invoice (v216 review): the
+  // version both last agreed on (the sync base), or the last version this
+  // phone stored there itself. A sync base is only written by a pull, so an
+  // invoice that went straight up and was then hidden from this login (the
+  // owner switched invoicing jobs nobody has off before the next pull) was
+  // called "kept on this phone" when the server had it all along.
+  const STORED_TABLE = 'invoices-stored';
+  async function noteStored(inv) {
+    if (!inv || !inv.id || !window.DB || typeof window.DB.setSyncBase !== 'function') return;
+    try { await window.DB.setSyncBase(STORED_TABLE, inv.id, { stamp: invoiceStamp(inv) }); } catch (e) { /* known again at the next pull */ }
+  }
+  async function serverHas(inv) {
+    if (!inv || !inv.id || !window.DB || typeof window.DB.getSyncBase !== 'function') return false;
+    const stamp = invoiceStamp(inv);
+    const base = await window.DB.getSyncBase('invoices', inv.id).catch(() => null);
+    if (base && stamp <= invoiceStamp(base)) return true;
+    const stored = await window.DB.getSyncBase(STORED_TABLE, inv.id).catch(() => null);
+    return !!stored && stamp <= (Number(stored.stamp) || 0);
+  }
+  // What the person is told when the server would not take an invoice.
+  // why.unassignedOff (v216): its job is nobody's and the owner set them to
+  // invoice only jobs given to them.
+  function refusalWords(inv, why) {
+    if (why && why.unassignedOff) {
+      const words = (window.Invoicing && window.Invoicing.UNASSIGNED_OFF_WORDS)
+        || 'Nobody is assigned to this job, and you\'re set to invoice only jobs given to you. Ask the owner to give you this job.';
+      return `Invoice ${(inv && inv.number) || ''} is kept on this phone for now. ${words} It then sends by itself.`.replace(/\s{2,}/g, ' ');
+    }
+    return `Invoice ${(inv && inv.number) || ''} is saved on this device only. Scope's server would not take it from your login, `
+      + 'most likely because its job is now assigned to someone else. Ask the office to check that job.';
+  }
+  // v216 review: a technician's invoice on a job nobody is assigned to was
+  // refused while this phone thought the owner allowed it, most likely
+  // because the switch went off since the phone last asked (at most once a
+  // minute). askNow() asks again and resolves the permissions now known.
+  // When the switch is off after all, the refusal is remembered against that
+  // (refusalContext), so it is said once, for the right reason, and not sent
+  // and said again at the next sync. Resolves true when it is off.
+  async function recheckUnassignedRefusal(inv, job, userId, askNow) {
+    let perms = null;
+    try { perms = await askNow(); } catch (e) { return false; }
+    const P = window.TeamPermissions;
+    const off = !!P && typeof P.resolve === 'function' && P.resolve(perms, 'invoiceUnassigned') === false;
+    if (off && inv && inv.id) {
+      const context = refusalContext(job, { admin: false, unassigned: false });
+      rememberRefused(inv, userId, context);
+      rememberTold(inv.id, userId, context);
+    }
+    return off;
+  }
+  function forgetRefused(id) { const m = readRefused(); if (Object.prototype.hasOwnProperty.call(m, id)) { delete m[id]; writeRefused(m); } forgetJobWait(id); forgetTold(id); }
   // A refusal while the invoice's job is not on the server (yet) is tried
   // again for a while: the job's own push is usually seconds behind. After
   // JOB_WAIT_MS it is a refusal like any other (a job given to someone else
@@ -304,9 +383,15 @@
   const missingColumn = (error) => !!error && (error.code === 'PGRST204' || /audit_log|schema_version|document_type/.test(String(error.message || '')));
 
   // deps: { toRow(invoice, columns), numberInvoice(invoice), renumber(invoice),
-  //         onRefused(invoice), onRenumbered(oldNumber, invoice),
+  //         onRefused(invoice, { quiet, repeat }), onRenumbered(oldNumber, invoice),
   //         userId (who is signed in), jobOnServer(jobId) -> true / false /
-  //         null (could not tell) }
+  //         null (could not tell), context (v216, refusalContext's text),
+  //         quiet(invoice) -> true when a refusal needs no word (v216: it
+  //         reached the server before and has not changed since, so the
+  //         server has it and simply no longer shows it to this login),
+  //         onStored(invoice) (v216 review: the server took this version) }
+  // repeat (v216 review): this invoice was already refused, and said, for
+  // the same context; an earlier version of it.
   // Resolves { result, invoice }: 'stored', 'renumbered', 'refused' (the
   // server said no), 'skipped' (said no to this same version before) or
   // 'waiting' (no number yet). Throws on anything else (no signal, a server
@@ -321,7 +406,8 @@
       inv = d.numberInvoice ? await d.numberInvoice(inv) : inv;
       if (!inv || !inv.number) return { result: 'waiting', invoice: inv || invoice };
     }
-    if (refusedBefore(inv, d.userId)) return { result: 'skipped', invoice: inv };
+    const context = typeof d.context === 'string' ? d.context : '';
+    if (refusedBefore(inv, d.userId, context)) return { result: 'skipped', invoice: inv };
     const send = () => client.from('invoices').upsert(d.toRow(inv, invoiceColumns)).select('id');
     let { data, error } = await send();
     if (error && !invoiceColumns.paidMethodMissing && /paid_method/.test(String(error.message || ''))) {
@@ -347,6 +433,7 @@
         ({ data, error } = await send());
         if (!error && !(Array.isArray(data) && data.length === 0)) {
           forgetRefused(inv.id);
+          if (d.onStored) { try { await d.onStored(inv); } catch (e) { /* known again at the next pull */ } }
           if (d.onRenumbered) d.onRenumbered(old, inv);
           return { result: 'renumbered', invoice: inv };
         }
@@ -374,12 +461,19 @@
         }
       }
       forgetJobWait(inv.id);
-      rememberRefused(inv, d.userId);
-      if (d.onRefused) d.onRefused(inv);
-      return { result: 'refused', invoice: inv };
+      rememberRefused(inv, d.userId, context);
+      let quiet = false;
+      if (d.quiet) { try { quiet = !!(await d.quiet(inv)); } catch (e) { quiet = false; } }
+      // v216 review: already said for this invoice and what it hangs on (an
+      // earlier version): not said again.
+      const repeat = !quiet && toldBefore(inv.id, d.userId, context);
+      if (!quiet) rememberTold(inv.id, d.userId, context);
+      if (d.onRefused) d.onRefused(inv, { quiet, repeat });
+      return { result: 'refused', invoice: inv, quiet, repeat };
     }
     if (error) throw error;
     forgetRefused(inv.id);
+    if (d.onStored) { try { await d.onStored(inv); } catch (e) { /* known again at the next pull */ } }
     return { result: 'stored', invoice: inv };
   }
 
@@ -488,7 +582,70 @@
   window.SyncInvoices = {
     pushInvoiceWith, invoiceColumns, refusedBefore, forgetRefused, renumberedWords, REFUSED_KEY: INVOICE_REFUSED_KEY, JOB_WAIT_KEY, JOB_WAIT_MS,
     SQUARE_COLUMNS, SQUARE_FIELDS, squareFieldsFromRow, adoptServerInvoiceFields, remoteInvoiceToLocal,
+    refusalWords, refusalContext,
+    // v216 review: said once per invoice and context; what the server has.
+    TOLD_KEY: INVOICE_TOLD_KEY, toldBefore, noteStored, serverHas, STORED_TABLE, recheckUnassignedRefusal,
   };
+
+  // ---------- Who is signed in: role and permissions (v209 review, v216) ----------
+  // Above the test/demo guard, and handed its client, so the suite can drive
+  // the read with a stand-in.
+  //
+  // The role this device last read for a login (v209 review). With no signal
+  // the lookup fails, and the owner opening Scope offline was drawn a
+  // technician's screens: no invoicing at all, and told to "ask the business
+  // owner". Only ever the same login's own last answer; the server's rules
+  // hold whatever this says. v216: the login's permissions (permissions.js,
+  // migration 062) are kept with it, so a technician with no signal goes by
+  // the last ones read, and by the defaults (allowed) when none ever were.
+  const ROLE_KEY = 'scope.role.v1';
+  const cleanPermissions = (p) => {
+    if (window.TeamPermissions && typeof window.TeamPermissions.clean === 'function') return window.TeamPermissions.clean(p);
+    return p && typeof p === 'object' && !Array.isArray(p) ? { ...p } : {};
+  };
+  const cachedRoleEntry = (uid) => {
+    try {
+      const c = JSON.parse(localStorage.getItem(ROLE_KEY) || 'null');
+      return c && uid && c.userId === uid ? c : null;
+    } catch (e) { return null; }
+  };
+  const cachedRoleFor = (uid) => {
+    const c = cachedRoleEntry(uid);
+    return c && (c.role === 'admin' || c.role === 'technician') ? c.role : '';
+  };
+  const cachedPermissionsFor = (uid) => { const c = cachedRoleEntry(uid); return cleanPermissions(c && c.permissions); };
+  const writeRole = (uid, r, perms) => {
+    try { localStorage.setItem(ROLE_KEY, JSON.stringify({ userId: uid, role: r, permissions: cleanPermissions(perms), at: Date.now() })); } catch (e) { /* asked again next start */ }
+  };
+  const permissionsColumnMissing = (error) => (window.TeamPermissions && typeof window.TeamPermissions.columnMissing === 'function'
+    ? window.TeamPermissions.columnMissing(error)
+    : !!error && (error.code === '42703' || /permissions/i.test(String(error.message || ''))));
+  // A project that has not run migration 016 yet has no user_roles table.
+  const roleTableMissing = (error) => /relation .* does not exist|could not find the table|schema cache/i.test(String((error && error.message) || ''));
+
+  // Reads the signed-in person's own row: { failed: false, row ({ role,
+  // permissions } or null), permissionsKnown } or { failed: true,
+  // tableMissing, error }. Never throws. v216: role and permissions in one
+  // read; a server without the permissions column (migration 062 not run)
+  // is asked again for the role alone, and its permissions are the defaults.
+  // A failed permissions read can never change the role it would have read.
+  async function readRoleRow(client, uid) {
+    const ask = (cols) => client.from('user_roles').select(cols).eq('user_id', uid).maybeSingle();
+    let res;
+    try { res = await ask('role, permissions'); } catch (e) { return { failed: true, tableMissing: false, error: e }; }
+    let { data, error } = res || {};
+    let permissionsKnown = true;
+    if (error && permissionsColumnMissing(error)) {
+      permissionsKnown = false;
+      try { res = await ask('role'); } catch (e) { return { failed: true, tableMissing: false, error: e }; }
+      ({ data, error } = res || {});
+    }
+    if (error) return { failed: true, tableMissing: roleTableMissing(error), error };
+    const row = data ? { role: data.role, permissions: permissionsKnown ? cleanPermissions(data.permissions) : {} } : null;
+    return { failed: false, row, permissionsKnown };
+  }
+
+  window.SyncRole = { ROLE_KEY, readRoleRow, cachedRoleFor, cachedPermissionsFor, writeRole, roleTableMissing };
 
 
   // ---------- v212 review: a job's extra addresses and migration 060 ----------
@@ -699,19 +856,9 @@
     }
   }
 
-  // The role this device last read for a login (v209 review). With no signal
-  // the lookup fails, and the owner opening Scope offline was drawn a
-  // technician's screens: no invoicing at all, and told to "ask the business
-  // owner". Only ever the same login's own last answer; the server's rules
-  // hold whatever this says.
-  const ROLE_KEY = 'scope.role.v1';
-  const cachedRoleFor = (uid) => {
-    try {
-      const c = JSON.parse(localStorage.getItem(ROLE_KEY) || 'null');
-      return c && uid && c.userId === uid && (c.role === 'admin' || c.role === 'technician') ? c.role : '';
-    } catch (e) { return ''; }
-  };
-  const writeRole = (uid, r) => { try { localStorage.setItem(ROLE_KEY, JSON.stringify({ userId: uid, role: r, at: Date.now() })); } catch (e) { /* asked again next start */ } };
+  // What the owner allows this login (v216, permissions.js): the last read,
+  // kept with the role (ROLE_KEY, above the guard). {} means the defaults.
+  let myPermissions = {};
 
   function announceAccess() {
     try { document.dispatchEvent(new CustomEvent('scope-access-changed')); } catch (e) { /* nothing listening */ }
@@ -719,26 +866,28 @@
 
   async function refreshRole() {
     const uid = currentUserId();
-    if (!uid) { currentRole = 'technician'; subState = null; return currentRole; }
+    if (!uid) { currentRole = 'technician'; subState = null; myPermissions = {}; return currentRole; }
     try {
-      const { data, error } = await supabaseClient
-        .from('user_roles').select('role').eq('user_id', uid).maybeSingle();
+      const got = await readRoleRow(supabaseClient, uid);
       // A project that has not run migration 016 yet has no user_roles table
       // at all. Everyone there is still effectively an admin, and treating
       // them as a technician would hide invoicing from a solo operator who
       // has done nothing wrong — so an absent table means admin.
-      if (error) {
-        currentRole = /relation .* does not exist|could not find the table|schema cache/i.test(error.message || '')
-          ? 'admin'
-          : (cachedRoleFor(uid) || 'technician');
+      if (got.failed) {
+        currentRole = got.tableMissing ? 'admin' : (cachedRoleFor(uid) || 'technician');
+        // No answer (usually no signal): what this login was last allowed.
+        myPermissions = cachedPermissionsFor(uid);
         // The lookup failed (usually no signal). A login this device already
         // knows to be a subcontractor stays one.
         subState = currentRole === 'admin' ? null : cachedSubFor(uid);
         if (subState) currentRole = 'subcontractor';
         return currentRole;
       }
+      const data = got.row;
       currentRole = (data && data.role === 'admin') ? 'admin' : 'technician';
-      if (data) writeRole(uid, currentRole);
+      // v216: a server without migration 062 has no permissions: the defaults.
+      myPermissions = data ? cleanPermissions(data.permissions) : {};
+      if (data) writeRole(uid, currentRole, myPermissions);
       else { try { localStorage.removeItem(ROLE_KEY); } catch (e) { /* private window */ } }
       if (data) {
         subState = null;
@@ -752,10 +901,68 @@
       }
     } catch (e) {
       currentRole = cachedRoleFor(uid) || 'technician';
+      myPermissions = cachedPermissionsFor(uid);
       subState = currentRole === 'admin' ? null : cachedSubFor(uid);
       if (subState) currentRole = 'subcontractor';
     }
     return currentRole;
+  }
+
+  // v216: a technician's permissions, read again at every sync, so a switch
+  // the owner changes on the Team screen reaches their phone next time it
+  // syncs (the role itself is read at sign-in and start, as before). A
+  // server without migration 062 is not asked again for ten minutes.
+  let permissionsMissingUntil = 0;
+  let permissionsAskedAt = 0;
+  async function refreshPermissions() {
+    const uid = currentUserId();
+    if (!uid || currentRole !== 'technician' || !isOnline() || Date.now() < permissionsMissingUntil) return;
+    permissionsAskedAt = Date.now();
+    let res;
+    try { res = await supabaseClient.from('user_roles').select('permissions').eq('user_id', uid).maybeSingle(); } catch (e) { return; }
+    const { data, error } = res || {};
+    let next;
+    if (error) {
+      if (!permissionsColumnMissing(error)) return; // no answer this time: keep what was known
+      permissionsMissingUntil = Date.now() + 10 * 60000;
+      next = {};
+    } else if (!data) {
+      return;
+    } else {
+      next = cleanPermissions(data.permissions);
+    }
+    if (currentRole !== 'technician' || uid !== currentUserId()) return;
+    const changed = JSON.stringify(next) !== JSON.stringify(myPermissions);
+    myPermissions = next;
+    writeRole(uid, currentRole, myPermissions);
+    if (changed) announceAccess();
+  }
+
+  // v216 review: asked again just before a technician invoices a job nobody
+  // is assigned to (the invoice screen opening, the invoice going up), at
+  // most once a minute. Scope syncs only on start, sign-in, signal back and
+  // a pull, so a phone could go hours on a switch the owner had since
+  // turned off: it offered the invoice, and every save was refused with the
+  // wrong reason.
+  // opts.now: asked straight away (a refusal that says the phone may be
+  // behind), still one request at a time.
+  const PERMISSIONS_FRESH_MS = 60000;
+  let permissionsAsking = null;
+  function refreshPermissionsSoon(opts) {
+    if (permissionsAsking) return permissionsAsking;
+    const now = !!(opts && opts.now);
+    if (currentRole !== 'technician' || (!now && Date.now() - permissionsAskedAt < PERMISSIONS_FRESH_MS)) return Promise.resolve();
+    permissionsAsking = refreshPermissions().catch(() => {}).finally(() => { permissionsAsking = null; });
+    return permissionsAsking;
+  }
+
+  // A copy of what the owner allows this login ({} = the defaults), and one
+  // permission's answer for it (permissions.js resolve; the owner is never
+  // limited there).
+  function permissions() { return { ...myPermissions }; }
+  function permission(key) {
+    if (window.TeamPermissions && typeof window.TeamPermissions.mine === 'function') return window.TeamPermissions.mine(key);
+    return true;
   }
 
   function role() { return currentRole; }
@@ -1734,10 +1941,23 @@
   }
 
   // Said once for each version of an invoice the server refused (v209).
-  function reportInvoiceRefusal(inv) {
-    const message = `Invoice ${inv.number || ''} is saved on this device only. Scope's server would not take it from your login, `
-      + 'most likely because its job is now assigned to someone else. Ask the office to check that job.';
-    console.warn(`[sync] invoice ${inv.id} refused by a row-level policy, kept on this device and not sent again until it changes.`);
+  // v216: in the words of what it hung on (a job nobody is assigned to, with
+  // the owner's switch off), and not at all for one the server already has
+  // and simply no longer shows this login (info.quiet): that is not lost
+  // work, and saying it for every such invoice at once was noise.
+  function reportInvoiceRefusal(inv, info) {
+    if (info && info.quiet) {
+      console.info(`[sync] invoice ${inv.id} is no longer shown to this login; the server keeps it. Kept on this device too.`);
+      return;
+    }
+    // v216 review: said already for this invoice (an earlier version, the
+    // same reason); kept on this device, and not said for every save.
+    if (info && info.repeat) {
+      console.info(`[sync] invoice ${inv.id} refused again for the same reason; kept on this device, already said.`);
+      return;
+    }
+    const message = refusalWords(inv, info);
+    console.warn(`[sync] invoice ${inv.id} refused by a row-level policy, kept on this device and not sent again until it or its job changes.`);
     setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
     if (window.appToast) window.appToast(message);
   }
@@ -1750,15 +1970,45 @@
     if (!isReady() || hostOnly()) return { result: 'offline', invoice };
     const I = window.Invoicing;
     try {
+      // v216: what a refusal would hang on, for a technician: who the job is
+      // assigned to, and whether the owner lets them invoice jobs nobody is.
+      const job = invoice && invoice.jobId ? await DB.getJob(invoice.jobId).catch(() => null) : null;
+      // v216 review: on a job nobody is assigned to, what the owner allows is
+      // asked again first (at most once a minute), so the refusal says the
+      // right thing and a switch turned back on lets it through.
+      if (currentRole === 'technician' && job && !String(job.assignedTo || '').trim()) await refreshPermissionsSoon();
+      const who = currentRole === 'admin'
+        ? { admin: true }
+        : { admin: false, unassigned: !window.TeamPermissions || window.TeamPermissions.resolve(myPermissions, 'invoiceUnassigned') };
+      const nobodyJob = !!job && !String(job.assignedTo || '').trim();
+      const unassignedOff = !who.admin && nobodyJob && who.unassigned === false;
+      const userId = currentUserId();
       return await pushInvoiceWith(supabaseClient, invoice, {
         toRow: localInvoiceToRemote,
         numberInvoice: I && I.numberInvoice ? (inv) => I.numberInvoice(inv) : null,
         renumber: I && I.renumberInvoice ? (inv) => I.renumberInvoice(inv) : null,
-        onRefused: reportInvoiceRefusal,
+        context: refusalContext(job, who),
+        // Reached the server before and not changed since: the server has it
+        // (a pull agreed on it, or this phone stored it there, v216 review).
+        quiet: serverHas,
+        onStored: noteStored,
+        onRefused: (inv, info) => {
+          const said = { ...(info || {}), unassignedOff };
+          // v216 review: refused on a job nobody has while this phone thought
+          // the owner allowed it (it asks at most once a minute): asked again
+          // straight away, so it is said for the right reason, once.
+          if (!said.quiet && !said.repeat && nobodyJob && !who.admin && who.unassigned !== false) {
+            recheckUnassignedRefusal(inv, job, userId, async () => { await refreshPermissionsSoon({ now: true }); return myPermissions; })
+              .catch(() => false)
+              .then((off) => reportInvoiceRefusal(inv, { ...said, unassignedOff: off }));
+            return;
+          }
+          reportInvoiceRefusal(inv, said);
+        },
         onRenumbered: (old, inv) => {
           if (window.appToast) window.appToast(renumberedWords(old, inv));
         },
-        userId: currentUserId(),
+        userId,
         // Asked only after a refusal: is the invoice's job in the cloud yet?
         jobOnServer: async (jobId) => {
           const { data, error } = await supabaseClient.from('jobs').select('id').eq('id', jobId).maybeSingle();
@@ -2565,6 +2815,8 @@
     // A subcontractor's phone (v166): their jobs come from sub_my_jobs, they
     // delete nothing on the server, and only jobs, reports and photos sync.
     const asSub = currentRole === 'subcontractor';
+    // v216: what the owner allows a technician, before their invoices go up.
+    try { await refreshPermissions(); } catch (e) { /* kept what was known */ }
     try {
       // Before anything else: send deletions this device made while
       // offline, then apply deletions made elsewhere. Doing this first
@@ -2836,6 +3088,11 @@
     role,
     isAdmin,
     refreshRole,
+    // What the owner allows this login (v216, migration 062, permissions.js).
+    permissions,
+    permission,
+    refreshPermissions,
+    refreshPermissionsSoon,
     // Technicians' invoices (v209, migration 057).
     techInvoicingReady,
     // Subcontractors (v166, migration 048).

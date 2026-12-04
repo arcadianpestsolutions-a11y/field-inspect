@@ -12,10 +12,21 @@
 // A subcontractor never sees this screen: their details are their own
 // ("My details", subcontractor.js), not the business's.
 //
-// EXPOSES   window.TeamUI = { open, check, isMobile, refreshMenu, _demoReset }
+// PERMISSIONS (v216). Tal: "put it on a permissions base so you should be
+// able to allow or disallow. start as allowed as default". The owner sees a
+// switch on each technician's card for every permission in permissions.js
+// (for now one: "Can invoice jobs nobody is assigned to", on by default).
+// Not on the owner's own card, and not shown to a technician at all. A tap
+// asks the server (migration 062, public.team_member_set_permission), which
+// holds the line: only the owner, only for a technician of the same
+// business. The phone it is about picks it up when it next syncs.
+//
+// EXPOSES   window.TeamUI = { open, check, isMobile, refreshMenu, setPermission,
+//           _demoReset, _useClient }
 // DEPENDS   Common (toast), Sync (current user, isAdmin), Org (refresh, for
-//           the names everywhere else), Subcontractor (isSub). The demo and
-//           the test page have no cloud: they use a made-up team in memory.
+//           the names everywhere else), Subcontractor (isSub), Permissions
+//           (the list, v216). The demo and the test page have no cloud: they
+//           use a made-up team in memory (or the suite's stand-in client).
 (() => {
   'use strict';
 
@@ -27,7 +38,12 @@
   const MAX_PHONE = 20;
 
   const isSub = () => !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
-  const offline = () => !!(window.IS_DEMO || window.IS_TEST || !window.supabaseClient);
+  // The suite's stand-in for the cloud (v216): with it, this screen talks to
+  // it exactly as it would to Supabase, so the requests can be checked.
+  let testClient = null;
+  const client = () => testClient || window.supabaseClient;
+  const offline = () => !testClient && !!(window.IS_DEMO || window.IS_TEST || !window.supabaseClient);
+  const P = () => window.TeamPermissions || null;
 
   // The made-up team the demo and the suite use: the same two people the demo
   // roster has everywhere else.
@@ -36,7 +52,7 @@
     if (!demoTeam) {
       demoTeam = [
         { userId: 'demo-sam', email: 'sam@samplepest.example', role: 'admin', displayName: 'Sam Rivera', phone: '0400 000 000', licenceNumber: 'DEMO-0001' },
-        { userId: 'demo-alex', email: 'alex@samplepest.example', role: 'technician', displayName: 'Alex Chen', phone: '', licenceNumber: '' },
+        { userId: 'demo-alex', email: 'alex@samplepest.example', role: 'technician', displayName: 'Alex Chen', phone: '', licenceNumber: '', permissions: {} },
       ];
     }
     return demoTeam;
@@ -83,17 +99,60 @@
     return /^4\d{8}$/.test(national);
   }
 
+  const cleanPerms = (p) => (P() ? P().clean(p) : {});
+
   async function load() {
-    if (offline()) return demoRows().map((r) => ({ ...r }));
-    const { data, error } = await window.supabaseClient
-      .from('user_roles')
-      .select('user_id, email, role, display_name, phone, licence_number')
-      .order('email');
+    if (offline()) return demoRows().map((r) => ({ ...r, permissions: cleanPerms(r.permissions) }));
+    const ask = (cols) => client().from('user_roles').select(cols).order('email');
+    // v216: with each person's permissions. A server without migration 062
+    // has no such column: the team is read without it (the defaults).
+    let { data, error } = await ask('user_id, email, role, display_name, phone, licence_number, permissions');
+    if (error && P() && P().columnMissing(error)) {
+      ({ data, error } = await ask('user_id, email, role, display_name, phone, licence_number'));
+    }
     if (error) throw error;
     return (data || []).map((r) => ({
       userId: r.user_id, email: r.email || '', role: r.role || '',
       displayName: r.display_name || '', phone: r.phone || '', licenceNumber: r.licence_number || '',
+      permissions: cleanPerms(r.permissions),
     }));
+  }
+
+  // May the owner switch this person's permissions? A technician of the
+  // business, never the owner's own card (the server's rule, migration 062).
+  // Not at all without the list (v216 review: a page with an older cached
+  // permissions.js missing drew the heading with no switch under it).
+  const permissionsFor = (row) => !!row && !!P() && typeof P().list === 'function' && P().list().length > 0 && amAdmin() && row.role === 'technician' && row.userId !== myId();
+
+  // Switches one permission for one technician (v216). Resolves their
+  // permissions as now kept; throws an Error with words to show.
+  async function setPermission(row, key, allowed) {
+    const Pm = P();
+    if (!Pm || !Pm.known(key)) throw new Error('Scope does not know that permission.');
+    if (typeof allowed !== 'boolean') throw new Error('A permission is either on or off.');
+    // The screen offers it to the owner only; the server holds the line.
+    if (!amAdmin()) throw new Error('Only the business owner can change what someone can do.');
+    if (offline()) {
+      const target = demoRows().find((r) => r.userId === (row && row.userId));
+      if (!target) throw new Error('That person is not on your team.');
+      if (target.role !== 'technician' || target.userId === myId()) throw new Error('Only a technician\'s permissions can be changed. The owner can do everything.');
+      target.permissions = Object.assign(cleanPerms(target.permissions), { [key]: allowed });
+      return cleanPerms(target.permissions);
+    }
+    let res;
+    try {
+      res = await client().rpc('team_member_set_permission', { p_user: row.userId, p_key: key, p_allowed: allowed });
+    } catch (e) {
+      throw new Error('Not changed: Scope could not reach the server. Try again when you have signal.');
+    }
+    const { data, error } = res || {};
+    if (error) {
+      // A database without migration 062 has no such function yet.
+      if (Pm.functionMissing(error)) throw new Error('Permissions cannot be changed yet: the server needs one more update. Nothing was changed.');
+      if (/fetch|network/i.test(String(error.message || ''))) throw new Error('Not changed: Scope could not reach the server. Try again when you have signal.');
+      throw new Error(error.message || 'Not changed. Try again.');
+    }
+    return cleanPerms(data);
   }
 
   async function save(row, changes) {
@@ -111,7 +170,7 @@
       Object.assign(target, clean);
       return { ...target };
     }
-    const { data, error } = await window.supabaseClient.rpc('team_member_save', {
+    const { data, error } = await client().rpc('team_member_save', {
       p_user: row.userId, p_display_name: clean.displayName, p_phone: clean.phone, p_licence: clean.licenceNumber,
     });
     if (error) {
@@ -157,6 +216,49 @@
     }
   }
 
+  // The owner's switches for one technician (v216): one row per permission
+  // in permissions.js. A tap is saved at once; if the server says no, the
+  // switch goes back and the toast says why.
+  function permissionsBlock(row, index) {
+    const Pm = P();
+    const block = el('div', { class: 'team-perms', id: `team-perms-${index}` });
+    block.appendChild(el('h3', { class: 'team-perms-head', text: 'Permissions' }));
+    for (const perm of Pm ? Pm.list() : []) {
+      const id = `team-perm-${index}-${perm.key}`;
+      const box = el('input', { type: 'checkbox', id, role: 'switch', 'data-perm': perm.key, 'aria-describedby': `${id}-help` });
+      box.checked = Pm.resolve(row.permissions, perm.key);
+      const label = el('label', { class: 'team-perm-row', for: id }, [
+        box,
+        el('span', { class: 'team-perm-words' }, [
+          el('strong', { class: 'team-perm-label', text: perm.label }),
+          el('span', { class: 'team-perm-help', id: `${id}-help`, text: perm.help }),
+        ]),
+      ]);
+      block.appendChild(label);
+      let saving = false;
+      box.addEventListener('change', async () => {
+        if (saving) return;
+        const want = box.checked;
+        saving = true;
+        box.disabled = true;
+        try {
+          const kept = await setPermission(row, perm.key, want);
+          row.permissions = kept;
+          box.checked = Pm.resolve(kept, perm.key);
+          toast(`${shownName(row)} ${box.checked ? perm.saidOn : perm.saidOff}`);
+        } catch (e) {
+          box.checked = !want;
+          toast(e.message || 'Not changed. Try again.');
+        } finally {
+          saving = false;
+          box.disabled = false;
+        }
+      });
+    }
+    block.appendChild(el('p', { class: 'team-perm-note', text: 'Changes reach their phone next time it syncs.' }));
+    return block;
+  }
+
   function personCard(row, index, redraw) {
     const card = el('li', { class: 'card team-person', 'data-user': row.userId });
     const me = row.userId === myId();
@@ -170,6 +272,7 @@
       : (isMobile(row.phone) ? `Mobile ${row.phone}` : `Phone ${row.phone} (not a mobile, so no texts)`);
     card.appendChild(el('div', { class: `team-person-line${row.phone && isMobile(row.phone) ? '' : ' team-person-warn'}`, text: mobileLine }));
     card.appendChild(el('div', { class: 'team-person-line', text: row.licenceNumber ? `Licence ${row.licenceNumber}` : 'No licence number' }));
+    if (permissionsFor(row)) card.appendChild(permissionsBlock(row, index));
 
     if (!canEdit(row)) return card;
     const edit = el('button', { type: 'button', class: 'btn btn-secondary team-edit', id: `team-edit-${index}`, text: me ? 'Edit my details' : 'Edit' });
@@ -300,5 +403,10 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
   else wire();
 
-  window.TeamUI = { open, check, isMobile, refreshMenu, _demoReset: () => { demoTeam = null; } };
+  window.TeamUI = {
+    open, check, isMobile, refreshMenu, setPermission,
+    _demoReset: () => { demoTeam = null; },
+    // The suite only: a stand-in client (null puts the made-up team back).
+    _useClient: (c) => { testClient = c || null; },
+  };
 })();

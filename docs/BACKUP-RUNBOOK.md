@@ -1,7 +1,70 @@
 # Backing up Scope's cloud data
 
-Read this once. After the one-off setup, a backup is one command and takes about a
-minute.
+## Photos only (with Supabase Pro)
+
+Supabase Pro copies the database every day by itself. It **never copies the photos**
+(or the report PDFs), on any plan. This keeps your own copy of them, up to date.
+
+**What it does**
+
+* Keeps one copy of every photo and PDF in
+  `C:\Users\Tal\OneDrive\Scope-Photo-Backup\photos`, in the same folders as online.
+  Because that is inside OneDrive, the copy also goes up to your Microsoft cloud, so it
+  survives this computer failing too, **but only while the OneDrive program is running
+  and signed in** (the OneDrive cloud icon by the clock). If it is not running, the
+  backup still works but warns you, and the copy stays on this computer only. (On a
+  computer without OneDrive it goes in `Documents\Scope-Photo-Backup`.)
+* Each run copies **only the new files**. A photo deleted in Scope stays in the copy.
+  A file in the copy is never replaced or deleted.
+* It only ever **downloads**. It cannot change, delete or upload anything online.
+* No database password is needed.
+
+**The two commands.** Open PowerShell and go to the Scope folder first:
+`cd C:\Users\Tal\Desktop\CLaude`
+
+1. The first backup, by hand. The first time takes about 5 minutes (a few seconds per
+   file); after that, a few seconds a day:
+
+   `powershell -ExecutionPolicy Bypass -File tools\backup-scope.ps1 -PhotosOnly`
+
+2. Then switch on the daily copy (every day at 8 pm; if the computer is off it runs
+   when it is next on, while you are logged in):
+
+   `powershell -ExecutionPolicy Bypass -File tools\install-backup-schedule.ps1 -PhotosOnly`
+
+   Add `-DryRun` to see what it would set up without doing it, or `-At 07:30` for a
+   different time. To stop it: add `-Remove -PhotosOnly` instead. The weekly full
+   backup task further down is a separate thing and is not affected.
+
+**How to check it worked.** Open `OneDrive\Scope-Photo-Backup`:
+
+* `LAST-PHOTO-BACKUP-OK.txt` says when the last good run was and how many files were
+  copied. If its date is more than two days old, the daily copy is not running.
+* `PHOTO-BACKUP-FAILED.txt` means the last run failed. It says what went wrong and what
+  to do, in plain words. The usual cause is that the Supabase sign-in on this computer
+  has run out: run `.tools\supabase.exe login` in the Scope folder, then run step 1
+  again. A failed run never removes anything from the copy.
+* To test the set-up without copying anything, add `-Check` to the step 1 command.
+* Once, after the first backup: sign in at onedrive.live.com and check the
+  `Scope-Photo-Backup` folder is there. That proves the copy reached the cloud.
+* OneDrive keeps the folder the same everywhere: deleting it on this computer or on the
+  website deletes it in both places (it sits in the OneDrive recycle bin for about 30
+  days). So never delete it to "tidy up".
+
+**Getting a photo back.** Find it in the `photos` folder (same folders as online). In
+the Supabase dashboard open **Storage**, then the **inspection-media** bucket, go to the
+same folder, and use **Upload file**. The backup script itself never uploads anything.
+(If you have to make the folder first, the dashboard leaves a small empty marker file in
+it; the backup knows to skip that.) For bringing back the whole bucket, see "Getting it
+back" further down.
+
+**Keep it private.** This folder holds your clients' photos, including the inside of
+their homes. Do not share the folder or a OneDrive link to it.
+
+---
+
+Read the rest once. After the one-off setup, a full backup is one command and takes
+about a minute.
 
 ## Why you need to do this yourself
 
@@ -9,7 +72,9 @@ Your data lives in two places: each phone, and the cloud (Supabase). **Neither i
 backup.** If the cloud is lost or damaged, or someone deletes the project, the phones
 are all that is left, and phones get lost too.
 
-I checked Supabase's own documentation on 8 October 2026:
+I checked Supabase's own documentation on 8 October 2026 (when Scope was on the free
+plan; on Supabase Pro the database is copied daily by Supabase, but the photos still
+are not, which is what the section at the top is for):
 
 * Your cloud is on the **free plan, which takes no automatic backups at all.** Supabase
   tell free-plan users to export their data regularly and keep copies somewhere else.

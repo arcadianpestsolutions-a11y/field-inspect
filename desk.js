@@ -74,6 +74,9 @@
       sub, admin,
       invoicing: !sub && (acc ? !!acc.invoicing : admin),
       email: acc ? acc.email : '',
+      // v216: jobs nobody is assigned to count as theirs to invoice, unless
+      // the owner switched that off for them (invoicing.js access).
+      unassigned: acc ? acc.unassigned !== false : true,
       parts: { enquiries: part('enquiries'), followups: part('followups'), figures: part('figures'), stations: part('stations'), invoices: part('invoices') },
     };
   }

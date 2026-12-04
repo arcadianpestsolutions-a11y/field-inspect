@@ -37271,6 +37271,747 @@
     }
   });
 
+  // ---------- v216 B216: team permissions (Tal: "put it on a permissions base") ----------
+  // Every person, email and id here is made up. Nothing is sent: the Team
+  // screen and sync are driven with stand-in clients.
+  const B216_OFF_WORDS = 'Nobody is assigned to this job, and you\'re set to invoice only jobs given to you. Ask the owner to give you this job.';
+  // A technician signed in on the test page, with what the owner allows them
+  // (perms: an object, or undefined for a phone that does not know).
+  async function b216AsTech(win, email, perms, fn) {
+    const original = win.Sync;
+    win.Sync = {
+      isAdmin: () => false,
+      role: () => 'technician',
+      currentUser: () => ({ id: 'b216-tech', email }),
+      currentUserId: () => 'b216-tech',
+      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushInvoice: () => {},
+    };
+    if (perms !== undefined) win.Sync.permissions = () => ({ ...perms });
+    try { await fn(); } finally { win.Sync = original; }
+  }
+
+  test('Permissions (v216 B216): one list with its defaults, the same on the server; an unknown key is never allowed; a stored value is cleaned; loaded before what asks it', async () => {
+    const win = frame.contentWindow;
+    const P = win.TeamPermissions;
+    assert(P && typeof P.resolve === 'function', 'the app has the permissions list');
+    assertEqual(P.keys().join(), 'invoiceUnassigned', 'one permission for now');
+    const p = P.find('invoiceUnassigned');
+    assertEqual(p.label, 'Can invoice jobs nobody is assigned to', 'its label');
+    assertEqual(p.help, 'Off: they can invoice only jobs given to them. They can still do the job.', 'its help');
+    assertEqual(P.defaultFor('invoiceUnassigned'), true, 'on by default (Tal: "start as allowed as default")');
+    assertEqual(P.defaultFor('deleteEverything'), false, 'a key Scope does not know is off');
+    assertEqual(P.resolve({}, 'invoiceUnassigned'), true, 'nothing stored: the default');
+    assertEqual(P.resolve(null, 'invoiceUnassigned'), true, 'no permissions at all: the default');
+    assertEqual(P.resolve({ invoiceUnassigned: false }, 'invoiceUnassigned'), false, 'switched off');
+    assertEqual(P.resolve({ invoiceUnassigned: true }, 'invoiceUnassigned'), true, 'switched on');
+    assertEqual(P.resolve({ invoiceUnassigned: 'no' }, 'invoiceUnassigned'), true, 'a value that is not true / false counts for nothing: the default');
+    assertEqual(P.resolve({ deleteEverything: true }, 'deleteEverything'), false, 'an unknown key stays off whatever is stored');
+    assertEqual(JSON.stringify(P.clean({ invoiceUnassigned: false, other: true, x: 'y' })), '{"invoiceUnassigned":false}', 'only known keys with true / false are kept');
+    assertEqual(JSON.stringify(P.clean(['x'])), '{}', 'a list is nothing');
+    assertEqual(JSON.stringify(P.clean('text')), '{}', 'nor is text');
+    // Whose answer: the test page has no sign-in code, so the defaults.
+    assertEqual(P.mine('invoiceUnassigned'), true, 'no sign-in code here: the default');
+    assertEqual(P.mine('deleteEverything'), false, 'and an unknown key is off');
+    await b216AsTech(win, 'b216.tech@example.test', { invoiceUnassigned: false }, async () => {
+      assertEqual(P.mine('invoiceUnassigned'), false, 'a technician the owner switched off');
+    });
+    await b216AsTech(win, 'b216.tech@example.test', undefined, async () => {
+      assertEqual(P.mine('invoiceUnassigned'), true, 'a phone that does not know (an older sync.js): allowed');
+    });
+    const realSync = win.Sync;
+    win.Sync = { isAdmin: () => true, permissions: () => ({ invoiceUnassigned: false }) };
+    try { assertEqual(P.mine('invoiceUnassigned'), true, 'the owner is never limited, whatever is stored'); } finally { win.Sync = realSync; }
+    // The server not having migration 062 yet, in each way it can say so.
+    assert(P.columnMissing({ code: '42703', message: 'column user_roles.permissions does not exist' }), 'Postgres: no such column');
+    assert(P.columnMissing({ code: 'PGRST204', message: "Could not find the 'permissions' column of 'user_roles' in the schema cache" }), 'PostgREST: no such column');
+    assert(P.columnMissing({ message: "Could not find the 'permissions' column of 'user_roles' in the schema cache" }), 'the words alone');
+    assert(!P.columnMissing({ code: '42P01', message: 'relation "public.user_roles" does not exist' }), 'no table is not "no column"');
+    assert(!P.columnMissing({ message: 'TypeError: Failed to fetch' }), 'no signal is not "no column"');
+    assert(P.functionMissing({ code: 'PGRST202', message: 'Could not find the function public.team_member_set_permission(p_allowed, p_key, p_user) in the schema cache' }), 'no such function');
+    assert(P.functionMissing({ code: '42883', message: 'function public.team_member_set_permission(uuid, text, boolean) does not exist' }), 'Postgres says the same');
+    assert(!P.functionMissing({ code: '42501', message: 'Only the business owner can change what someone can do.' }), 'a refusal is not a missing function');
+    // The server keeps the same list (migration 062).
+    const sql = await (await fetch('../supabase-migration-062-team-permissions.sql', { cache: 'reload' })).text();
+    const m = sql.match(/create or replace function public\.team_permission_defaults\(\)[\s\S]*?select '(\{[^']*\})'::jsonb;/);
+    assert(m, 'the server has one list of permissions and defaults');
+    const server = JSON.parse(m[1]);
+    assertEqual(Object.keys(server).sort().join(), P.keys().slice().sort().join(), 'the same keys as the app');
+    for (const k of P.keys()) assertEqual(server[k], P.defaultFor(k), `the same default for ${k}`);
+    // Loaded before the files that ask it, and kept for offline.
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(idx.matchAll(/<script src="([^"]+)"><\/script>/g)).map((x) => x[1]);
+    const at = (name) => scripts.indexOf(name);
+    assert(at('permissions.js') >= 0 && at('permissions.js') < at('invoicing.js') && at('permissions.js') < at('sync.js') && at('permissions.js') < at('team-ui.js'), 'before invoicing.js, sync.js and team-ui.js');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./permissions.js',"), 'in the offline copy');
+    const harness = await (await fetch('run-tests.html', { cache: 'reload' })).text();
+    assert(harness.indexOf('../permissions.js') > 0 && harness.indexOf('../permissions.js') < harness.indexOf('../invoicing.js'), 'and in this page, before invoicing.js');
+  });
+
+  test('Invoicing (v216 B216): the owner always; a technician their own jobs; a job nobody is assigned to only while the owner allows it (on, off, not known); Home counts the same', async () => {
+    const win = frame.contentWindow;
+    const I = win.Invoicing;
+    const own = { id: 'b216-own', assignedTo: 'B216.Tech@Example.test', status: 'completed' };
+    const nobody = { id: 'b216-nobody', assignedTo: '', status: 'completed' };
+    const other = { id: 'b216-other', assignedTo: 'someone.else@example.test', status: 'completed' };
+    const jobs = [own, nobody, other];
+    const owner = { admin: true, sub: false, invoicing: true, email: 'b216.owner@example.test', unassigned: false };
+    const base = { admin: false, sub: false, technician: true, invoicing: true, email: 'b216.tech@example.test' };
+    const on = { ...base, unassigned: true };
+    const off = { ...base, unassigned: false };
+    const unknown = { ...base };
+    const may = (w) => jobs.map((j) => (I.mayInvoiceJob(j, w) ? 'Y' : 'n')).join('');
+    assertEqual(may(owner), 'YYY', 'the owner: every job, never limited');
+    assertEqual(may(on), 'YYn', 'switch on: their own and the one nobody has, not someone else\'s');
+    assertEqual(may(off), 'Ynn', 'switch off: only the one given to them');
+    assertEqual(may(unknown), 'YYn', 'not known on this phone: allowed (the default)');
+    const invs = [{ id: 'i-own', jobId: own.id }, { id: 'i-nobody', jobId: nobody.id }, { id: 'i-other', jobId: other.id }];
+    const sees = (w) => I.visibleInvoices(invs, jobs, w).map((i) => i.id).join();
+    assertEqual(sees(owner), 'i-own,i-nobody,i-other', 'the owner sees every invoice');
+    assertEqual(sees(on), 'i-own,i-nobody', 'switch on: theirs and the one nobody has');
+    assertEqual(sees(off), 'i-own', 'switch off: the invoice on the job nobody has stops showing');
+    assertEqual(sees(unknown), 'i-own,i-nobody', 'not known: as before');
+    assertEqual(I.whyNot(nobody, off), B216_OFF_WORDS, 'why not, in Tal\'s plain words');
+    assertEqual(I.UNASSIGNED_OFF_WORDS, B216_OFF_WORDS, 'one wording, kept once');
+    assertEqual(I.whyNot(other, off), 'This job is assigned to someone else, so its invoice is theirs.', 'someone else\'s job: as before');
+    assertEqual(I.whyNot(own, off), '', 'their own job: nothing to say');
+    assertEqual(I.whyNot(nobody, on), '', 'switch on: nothing to say');
+    // What access() reads from this phone.
+    await b216AsTech(win, 'b216.tech@example.test', { invoiceUnassigned: false }, async () => {
+      const w = I.access();
+      assert(w.technician && w.invoicing && w.unassigned === false, 'a technician switched off reads as such');
+      assertEqual(I.mayInvoiceJob(nobody), false, 'and the one rule says no to the job nobody has');
+      assertEqual(I.mayInvoiceJob(own), true, 'yes to their own');
+    });
+    await b216AsTech(win, 'b216.tech@example.test', {}, async () => {
+      assertEqual(I.access().unassigned, true, 'nothing switched: allowed');
+    });
+    // Home's invoice counts and "Invoice a job" list follow the same rule.
+    const now = Date.now();
+    const data = { jobs: [{ ...own, inspectionEndedAt: now - 3600000 }, { ...nobody, inspectionEndedAt: now - 7200000 }, { ...other, inspectionEndedAt: now - 10800000 }], reports: [], invoices: [], clients: [], leads: [] };
+    const listed = (opts) => win.Home.build(data, now, { invoices: true, ...opts }).lists.notInvoiced.map((x) => x.job.id).join();
+    assertEqual(listed({ mine: 'b216.tech@example.test' }), 'b216-own,b216-nobody', 'switch on (or not said): their own and the one nobody has');
+    assertEqual(listed({ mine: 'b216.tech@example.test', mineUnassigned: false }), 'b216-own', 'switch off: only their own');
+    assertEqual(listed({}), 'b216-own,b216-nobody,b216-other', 'the owner: every finished job');
+  });
+
+  test('Invoice screen (v216 B216): with the switch off, a finished job nobody is assigned to offers no invoice and says why; a forced open says the same; their own job still invoices; switched back on it is offered again', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const make = async (name, assignedTo) => {
+      const j = await win.DB.addJob({ name, address: `${name} St` });
+      await win.DB.updateJob(j.id, { status: 'completed', assignedTo });
+      return win.DB.getJob(j.id);
+    };
+    const nobody = await make('B216 Nobody Billable', '');
+    const own = await make('B216 Own Billable', 'b216.tech@example.test');
+    const btn = () => doc.getElementById('view-invoice-btn');
+    const note = () => doc.getElementById('invoice-unassigned-note');
+    const noteShown = () => !!note() && !note().classList.contains('hidden') && note().offsetParent !== null;
+    try {
+      await b216AsTech(win, 'b216.tech@example.test', { invoiceUnassigned: false }, async () => {
+        await win.showJobViewById(nobody.id);
+        await waitFor(() => noteShown(), 'the job nobody has says why there is no invoice');
+        assert(btn().classList.contains('hidden'), 'no Invoice button on it');
+        assertEqual(note().textContent, B216_OFF_WORDS, 'in plain words');
+        const said = await catchToasts(win, () => win.InvoiceUI.open(nobody.id));
+        assertEqual(said[0], B216_OFF_WORDS, 'a forced open (a search result, a stale link) says the same');
+        assert(doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice screen stays shut');
+        assertEqual((await win.DB.getInvoicesForJob(nobody.id)).length, 0, 'and no invoice was made');
+        await win.showJobViewById(own.id);
+        await waitFor(() => !btn().classList.contains('hidden'), 'their own job has its Invoice button');
+        assert(!noteShown(), 'and no note');
+      });
+      await b216AsTech(win, 'b216.tech@example.test', {}, async () => {
+        await win.showJobViewById(nobody.id);
+        await waitFor(() => !btn().classList.contains('hidden'), 'switched on: the job nobody has has its Invoice button again');
+        assert(!noteShown(), 'and the note is gone');
+      });
+      // The owner, as before.
+      await win.showJobViewById(nobody.id);
+      await waitFor(() => !btn().classList.contains('hidden'), 'the owner has Invoice on it');
+      assert(!noteShown(), 'and no note');
+    } finally {
+      await atJobList(win, doc);
+      await win.DB.deleteJob(nobody.id).catch(() => {});
+      await win.DB.deleteJob(own.id).catch(() => {});
+    }
+  });
+
+  test('Sync role (v216 B216): role and permissions are read together; a server without the permissions column is asked again for the role alone, so the owner stays the owner; no signal keeps the last ones read', async () => {
+    const win = frame.contentWindow;
+    const SR = win.SyncRole;
+    assert(SR && typeof SR.readRoleRow === 'function', 'the read is reachable without a cloud');
+    // A stand-in client: each select takes the answer for its columns.
+    const fake = (answers) => {
+      const asked = [];
+      return {
+        asked,
+        from: (table) => ({ select: (cols) => ({ eq: (col, val) => ({ maybeSingle: async () => {
+          asked.push(`${table}:${cols}:${col}=${val}`);
+          const a = answers[cols];
+          if (a instanceof Error) throw a;
+          return a || { data: null, error: null };
+        } }) }) }),
+      };
+    };
+    let c = fake({ 'role, permissions': { data: { role: 'technician', permissions: { invoiceUnassigned: false, junk: 1 } }, error: null } });
+    let got = await SR.readRoleRow(c, 'u-1');
+    assert(!got.failed && got.permissionsKnown, 'read in one go');
+    assertEqual(got.row.role, 'technician', 'the role');
+    assertEqual(JSON.stringify(got.row.permissions), '{"invoiceUnassigned":false}', 'and the permissions, cleaned');
+    assertEqual(c.asked.join('|'), 'user_roles:role, permissions:user_id=u-1', 'one request, for their own row');
+
+    // Migration 062 not run: Postgres has no such column.
+    c = fake({
+      'role, permissions': { data: null, error: { code: '42703', message: 'column user_roles.permissions does not exist' } },
+      role: { data: { role: 'admin' }, error: null },
+    });
+    got = await SR.readRoleRow(c, 'u-owner');
+    assert(!got.failed, 'not a failed read');
+    assertEqual(got.row.role, 'admin', 'the owner stays the owner');
+    assert(!got.permissionsKnown && JSON.stringify(got.row.permissions) === '{}', 'with the defaults');
+    assertEqual(c.asked.map((a) => a.split(':')[1]).join('|'), 'role, permissions|role', 'asked again for the role alone');
+    // The same, as PostgREST's schema cache says it.
+    c = fake({
+      'role, permissions': { data: null, error: { code: 'PGRST204', message: "Could not find the 'permissions' column of 'user_roles' in the schema cache" } },
+      role: { data: { role: 'admin' }, error: null },
+    });
+    got = await SR.readRoleRow(c, 'u-owner');
+    assert(!got.failed && !got.tableMissing && got.row.role === 'admin', 'the owner stays the owner (not read as "no table")');
+    // No signal.
+    c = fake({ 'role, permissions': new Error('Failed to fetch') });
+    got = await SR.readRoleRow(c, 'u-1');
+    assert(got.failed && !got.tableMissing, 'no signal: a failed read, not "no table"');
+    // A project before migration 016: no table at all (as before: the owner).
+    c = fake({ 'role, permissions': { data: null, error: { code: '42P01', message: 'relation "public.user_roles" does not exist' } } });
+    got = await SR.readRoleRow(c, 'u-1');
+    assert(got.failed && got.tableMissing, 'no table is still "no table"');
+    assertEqual(c.asked.length, 1, 'and not asked again for the role alone');
+    // No row (a subcontractor, or not linked yet).
+    c = fake({ 'role, permissions': { data: null, error: null } });
+    got = await SR.readRoleRow(c, 'u-sub');
+    assert(!got.failed && got.row === null, 'no row is no row');
+
+    // Kept on the device, per login.
+    const kept = win.localStorage.getItem(SR.ROLE_KEY);
+    try {
+      SR.writeRole('u-1', 'technician', { invoiceUnassigned: false, other: true });
+      assertEqual(SR.cachedRoleFor('u-1'), 'technician', 'the role is kept');
+      assertEqual(JSON.stringify(SR.cachedPermissionsFor('u-1')), '{"invoiceUnassigned":false}', 'with the permissions, cleaned');
+      assertEqual(JSON.stringify(SR.cachedPermissionsFor('u-2')), '{}', 'another login on this phone gets the defaults');
+      win.localStorage.setItem(SR.ROLE_KEY, JSON.stringify({ userId: 'u-1', role: 'admin', at: 1 }));
+      assertEqual(SR.cachedRoleFor('u-1'), 'admin', 'a role kept before v216 still reads');
+      assertEqual(JSON.stringify(SR.cachedPermissionsFor('u-1')), '{}', 'with the defaults');
+    } finally {
+      if (kept === null) win.localStorage.removeItem(SR.ROLE_KEY); else win.localStorage.setItem(SR.ROLE_KEY, kept);
+    }
+
+    // How sync.js uses it.
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const refresh = sync.slice(sync.indexOf('async function refreshRole()'), sync.indexOf('function role() {'));
+    assert(refresh.includes('await readRoleRow(supabaseClient, uid)'), 'refreshRole reads role and permissions together');
+    assert(/if \(got\.failed\) \{[\s\S]*?myPermissions = cachedPermissionsFor\(uid\);/.test(refresh), 'a failed read keeps the permissions last read');
+    assert(refresh.includes('writeRole(uid, currentRole, myPermissions)'), 'a good read is kept with the role');
+    const pull = sync.slice(sync.indexOf('async function pullAll()'), sync.indexOf('async function pullAll()') + 1200);
+    assert(pull.includes('await refreshPermissions()'), 'each sync reads a technician\'s permissions again, so a switch reaches their phone');
+    assert(/\n\s+permissions,\n\s+permission,\n/.test(sync), 'Sync tells the app what is allowed');
+  });
+
+  test('Team screen (v216 B216): the owner sees a Permissions switch on a technician\'s card only, on by default; a tap saves it with the right request; a refusal puts it back and says why; a server without 062 says it is not ready; a technician sees none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const realSync = win.Sync;
+    const box = () => doc.querySelector('#team-list input[data-perm="invoiceUnassigned"]');
+    const closePanel = () => { const p = doc.getElementById('team-panel'); if (p) p.remove(); };
+    T._demoReset();
+    await atJobList(win, doc);
+    try {
+      // The made-up team the test page has (no cloud).
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'the team is listed');
+      const cards = doc.querySelectorAll('#team-list .team-person');
+      assert(!cards[0].querySelector('.team-perms'), 'no switches on the owner\'s own card');
+      const perms = cards[1].querySelector('.team-perms');
+      assert(perms, 'the technician\'s card has Permissions');
+      assertEqual(perms.querySelector('.team-perms-head').textContent, 'Permissions', 'under a "Permissions" heading');
+      assertEqual(box().getAttribute('role'), 'switch', 'a switch');
+      assert(box().checked, 'on by default');
+      assertEqual(perms.querySelector('.team-perm-label').textContent, 'Can invoice jobs nobody is assigned to', 'its label');
+      assert(/Off: they can invoice only jobs given to them\. They can still do the job\./.test(perms.textContent), 'its help');
+      assert(/Changes reach their phone next time it syncs\./.test(perms.textContent), 'and when it takes effect');
+      // Fits a phone: nothing wider than the card.
+      const card = cards[1].getBoundingClientRect();
+      for (const node of perms.querySelectorAll('.team-perm-row, .team-perm-label, .team-perm-help, .team-perm-note')) {
+        const r = node.getBoundingClientRect();
+        assert(r.right <= card.right + 1 && r.left >= card.left - 1, `${node.className} fits inside the card (${Math.round(r.left)}-${Math.round(r.right)} in ${Math.round(card.left)}-${Math.round(card.right)})`);
+      }
+      assert(perms.querySelector('.team-perm-row').getBoundingClientRect().height >= 44, 'a tap target a thumb can hit');
+      let said = await catchToasts(win, async () => {
+        box().click();
+        await waitFor(() => !box().disabled && !box().checked, 'switched off');
+      });
+      assertEqual(said[0], 'Alex Chen can now invoice only jobs given to them.', 'and it says what that means');
+      closePanel();
+      await T.open();
+      await waitFor(() => box(), 'open again');
+      assert(!box().checked, 'it stays off');
+      closePanel();
+
+      // With the cloud (a stand-in client): the request, a refusal, no 062.
+      const calls = [];
+      const answers = [];
+      let rows = [
+        { user_id: 'u-owner', email: 'b216.owner@example.test', role: 'admin', display_name: 'Owner Person', phone: '', licence_number: '', permissions: {} },
+        { user_id: 'u-tech', email: 'b216.tech@example.test', role: 'technician', display_name: 'Tech Person', phone: '', licence_number: '', permissions: {} },
+      ];
+      let noColumn = false;
+      const selects = [];
+      const client = {
+        from: (table) => ({ select: (cols) => ({ order: async () => {
+          selects.push(cols);
+          if (noColumn && cols.includes('permissions')) return { data: null, error: { code: '42703', message: 'column user_roles.permissions does not exist' } };
+          return { data: rows.map((r) => ({ ...r })), error: null };
+        } }) }),
+        rpc: async (name, args) => { calls.push({ name, args }); return answers.length ? answers.shift() : { data: null, error: { message: 'no answer set' } }; },
+      };
+      T._useClient(client);
+      win.Sync = { isAdmin: () => true, role: () => 'admin', currentUserId: () => 'u-owner', currentUser: () => ({ id: 'u-owner', email: 'b216.owner@example.test' }) };
+      await T.open();
+      await waitFor(() => box(), 'the technician\'s switch, from the server');
+      assertEqual(doc.querySelectorAll('#team-list .team-perms').length, 1, 'one card with switches: the technician\'s');
+      assert(box().checked, 'nothing stored: on');
+      answers.push({ data: { invoiceUnassigned: false }, error: null });
+      said = await catchToasts(win, async () => {
+        box().click();
+        await waitFor(() => calls.length === 1 && !box().disabled, 'saved');
+      });
+      assertEqual(JSON.stringify(calls[0]), JSON.stringify({ name: 'team_member_set_permission', args: { p_user: 'u-tech', p_key: 'invoiceUnassigned', p_allowed: false } }), 'the one request, with the right person, key and value');
+      assert(!box().checked, 'off, as the server kept it');
+      assertEqual(said[0], 'Tech Person can now invoice only jobs given to them.', 'said');
+      answers.push({ data: null, error: { code: '42501', message: 'Only the business owner can change what someone can do.' } });
+      said = await catchToasts(win, async () => {
+        box().click();
+        await waitFor(() => calls.length === 2 && !box().disabled, 'answered');
+      });
+      assertEqual(calls[1].args.p_allowed, true, 'asked to switch it on');
+      assert(!box().checked, 'refused: the switch goes back');
+      assertEqual(said[0], 'Only the business owner can change what someone can do.', 'and says why');
+      answers.push({ data: null, error: { code: 'PGRST202', message: 'Could not find the function public.team_member_set_permission(p_allowed, p_key, p_user) in the schema cache' } });
+      said = await catchToasts(win, async () => {
+        box().click();
+        await waitFor(() => calls.length === 3 && !box().disabled, 'answered');
+      });
+      assert(!box().checked, 'no 062 yet: the switch goes back');
+      assertEqual(said[0], 'Permissions cannot be changed yet: the server needs one more update. Nothing was changed.', 'and says the server is not ready');
+      closePanel();
+      // A server without the column: the team still loads, switches at their defaults.
+      noColumn = true;
+      selects.length = 0;
+      await T.open();
+      await waitFor(() => box(), 'the team loads without the column');
+      assert(box().checked, 'at the default');
+      assertEqual(selects.length, 2, 'asked again without the column');
+      assert(!selects[1].includes('permissions'), 'the second time without it');
+      closePanel();
+      // A technician sees no switches, not even on their own card.
+      noColumn = false;
+      win.Sync = { isAdmin: () => false, role: () => 'technician', currentUserId: () => 'u-tech', currentUser: () => ({ id: 'u-tech', email: 'b216.tech@example.test' }) };
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'their team is listed');
+      assertEqual(doc.querySelectorAll('#team-list .team-perms').length, 0, 'no switches for a technician');
+      let refused = null;
+      try { await T.setPermission({ userId: 'u-tech' }, 'invoiceUnassigned', false); } catch (e) { refused = e; }
+      assertEqual(refused && refused.message, 'Only the business owner can change what someone can do.', 'a forced call is refused in the same words as the server');
+      assertEqual(calls.length, 3, 'without asking the server');
+    } finally {
+      closePanel();
+      if (typeof T._useClient === 'function') T._useClient(null);
+      win.Sync = realSync;
+      T._demoReset();
+    }
+  });
+
+  test('Sync (v216 B216): an unsynced invoice refused on a job nobody is assigned to stays on the phone, says why in plain words, and goes by itself once the job is given to them or the switch is back on; one the server already has is not reported', async () => {
+    const win = frame.contentWindow;
+    const SI = win.SyncInvoices;
+    assert(SI && typeof SI.refusalContext === 'function' && typeof SI.refusalWords === 'function', 'the refusal knows what it hung on');
+    const fakeClient = (answers) => {
+      const sent = [];
+      return { sent, from: (table) => ({ upsert: (row) => ({ select: async () => { sent.push({ table, row }); return answers.length ? answers.shift() : { data: [{ id: row.id }], error: null }; } }) }) };
+    };
+    const told = [];
+    const deps = (extra) => Object.assign({
+      toRow: (inv) => ({ id: inv.id, number: inv.number, updated_at: inv.updatedAt }),
+      numberInvoice: async (inv) => inv,
+      renumber: async (inv) => inv,
+      onRefused: (inv, info) => told.push({ id: inv.id, quiet: !!(info && info.quiet) }),
+      userId: 'b216-tech',
+    }, extra || {});
+    const rls = () => ({ data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "invoices"' } });
+    const job = await win.DB.addJob({ name: 'B216 Refused Nobody Job' });
+    try {
+      win.localStorage.removeItem(SI.REFUSED_KEY);
+      const inv = await win.DB.saveInvoice({ id: win.DB.uid(), jobId: job.id, number: 'INV-2026-0216', clientName: 'B216 Client', lineItems: [], gstRegistered: true, status: 'draft', createdAt: Date.now() });
+      const offCtx = SI.refusalContext(await win.DB.getJob(job.id), { admin: false, unassigned: false });
+      assertEqual(offCtx, '-|0', 'what it hangs on: nobody has the job, and the switch is off');
+      assertEqual(SI.refusalContext(await win.DB.getJob(job.id), { admin: true }), '', 'the owner\'s refusals hang on nothing a switch changes');
+      let client = fakeClient([rls()]);
+      let r = await SI.pushInvoiceWith(client, inv, deps({ context: offCtx }));
+      assertEqual(r.result, 'refused', 'the server says no');
+      assertEqual(JSON.stringify(told), JSON.stringify([{ id: inv.id, quiet: false }]), 'the person is told (it is not on the server)');
+      const still = await win.DB.getInvoice(inv.id);
+      assert(still && still.number === 'INV-2026-0216' && still.clientName === 'B216 Client', 'the invoice stays on the phone, untouched');
+      r = await SI.pushInvoiceWith(client, still, deps({ context: offCtx }));
+      assertEqual(r.result, 'skipped', 'next sync, nothing changed: not sent again');
+      assertEqual(client.sent.length, 1, 'no second request');
+      const words = SI.refusalWords(still, { unassignedOff: true });
+      assert(words.includes(B216_OFF_WORDS), `the reason in plain words: ${words}`);
+      assert(/^Invoice INV-2026-0216 is kept on this phone for now\./.test(words) && /It then sends by itself\.$/.test(words), 'kept, and it goes by itself');
+
+      // Through the real merge, as a full sync runs it, with the server not
+      // showing it: pushed (refused, skipped), never taken off the phone.
+      const SR = win.SyncReconcile;
+      SR.reset();
+      await SR.reconcileTable({
+        table: 'invoices', remoteRows: [], localRows: [still],
+        remoteId: (row) => row.id, localId: (l) => l.id, toLocal: (row) => row,
+        putRaw: async () => {}, push: (l) => SI.pushInvoiceWith(client, l, deps({ context: offCtx })),
+      });
+      assert(await win.DB.getInvoice(inv.id), 'a pull with the server not showing it leaves it on the phone');
+      assertEqual(client.sent.length, 1, 'and does not ask again');
+
+      // The owner switches it back on: sent again by itself, unchanged.
+      client = fakeClient([]);
+      r = await SI.pushInvoiceWith(client, still, deps({ context: SI.refusalContext(await win.DB.getJob(job.id), { admin: false, unassigned: true }) }));
+      assertEqual(r.result, 'stored', 'switch back on: sent by itself and stored');
+      assertEqual(client.sent.length, 1, 'one request');
+      // Refused again with the switch off, then the job is given to them.
+      client = fakeClient([rls()]);
+      r = await SI.pushInvoiceWith(client, still, deps({ context: offCtx }));
+      assertEqual(r.result, 'refused', 'off again: refused');
+      await win.DB.updateJob(job.id, { assignedTo: 'b216.tech@example.test' });
+      const givenCtx = SI.refusalContext(await win.DB.getJob(job.id), { admin: false, unassigned: false });
+      assertEqual(givenCtx, 'b216.tech@example.test', 'what it hangs on now: the job is theirs (the switch no longer matters to it)');
+      client = fakeClient([]);
+      r = await SI.pushInvoiceWith(client, still, deps({ context: givenCtx }));
+      assertEqual(r.result, 'stored', 'given the job: sent by itself and stored');
+      assert(!SI.refusedBefore(still, 'b216-tech', givenCtx), 'and the refusal is forgotten');
+
+      // One the server already has, unchanged, that it simply no longer shows
+      // this login: refused, kept, and not reported.
+      told.length = 0;
+      client = fakeClient([rls()]);
+      r = await SI.pushInvoiceWith(client, { ...still, updatedAt: (still.updatedAt || 0) + 5 }, deps({ context: offCtx, quiet: async () => true }));
+      assertEqual(`${r.result} ${r.quiet}`, 'refused true', 'refused, quietly');
+      assertEqual(JSON.stringify(told), JSON.stringify([{ id: inv.id, quiet: true }]), 'the report hears it is quiet');
+      const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+      const report = sync.slice(sync.indexOf('function reportInvoiceRefusal(inv, info)'), sync.indexOf('async function pushInvoice(invoice)'));
+      assert(/if \(info && info\.quiet\) \{[\s\S]*?return;\s*\}/.test(report) && report.indexOf('return;') < report.indexOf('appToast'), 'a quiet refusal has no toast and no sync error');
+      assert(report.includes('refusalWords(inv, info)'), 'the others are said in the words of what it hung on');
+      const push = sync.slice(sync.indexOf('async function pushInvoice(invoice)'), sync.indexOf('// ---------- The business\'s invoice counter'));
+      assert(push.includes('context: refusalContext(job, who)') && push.includes('quiet: serverHas'), 'the real push says what it hangs on, and is quiet only for one the server already has');
+    } finally {
+      win.localStorage.removeItem(SI.REFUSED_KEY);
+      win.localStorage.removeItem(SI.JOB_WAIT_KEY);
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Migration 062 (v216 B216): additive, with explicit grants and revokes, the check on the column, the invoice rule mirrors owns_job\'s "nobody", and only the owner sets a technician\'s permission', async () => {
+    const res = await fetch('../supabase-migration-062-team-permissions.sql', { cache: 'reload' });
+    assert(res.ok, 'migration 062 is there');
+    const sql = await res.text();
+    assert(/^-- 062: /.test(sql), 'with a header that says what it is for');
+    const code = sql.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n');
+    assert(code.includes("alter table public.user_roles add column if not exists permissions jsonb not null default '{}'::jsonb;"), 'the column, never null, {} to start, safe to run twice');
+    assert(/drop constraint if exists user_roles_permissions_known;[\s\S]*add constraint user_roles_permissions_known\s+check \(public\.team_permissions_ok\(permissions\)\);/.test(code), 'its check, made again each run');
+    const ok = code.slice(code.indexOf('create or replace function public.team_permissions_ok'), code.indexOf('comment on function public.team_permissions_ok'));
+    assert(ok.includes("jsonb_typeof(p) <> 'object' then false") && ok.includes('public.team_permission_defaults() ? e.key') && ok.includes("jsonb_typeof(e.value) <> 'boolean'"), 'an object, of known keys, of true / false');
+    for (const sig of ['public.my_permission(text)', 'public.team_member_set_permission(uuid, text, boolean)', 'public.tech_may_invoice_job(text)', 'public.team_permission_defaults()', 'public.team_permissions_ok(jsonb)']) {
+      assert(code.includes(`revoke all on function ${sig} from public, anon;`), `${sig}: not for anyone signed out`);
+      assert(new RegExp(`grant execute on function ${sig.replace(/[()]/g, '\\$&')} to authenticated`).test(code), `${sig}: granted to signed-in people explicitly`);
+    }
+    assert(code.includes('grant select (permissions) on public.user_roles to authenticated;'), 'the team reads the column, said explicitly');
+    const fn = (name) => { const at = code.indexOf(`create or replace function public.${name}(`); return code.slice(at, code.indexOf('$$;', code.indexOf('as $$', at)) + 3); };
+    for (const name of ['my_permission', 'team_member_set_permission', 'tech_may_invoice_job']) {
+      assert(/security definer/.test(fn(name)) && fn(name).includes('set search_path = public, pg_temp'), `${name}: runs as its owner, search path pinned`);
+    }
+    assert(fn('my_permission').includes('where r.user_id = auth.uid()') && fn('my_permission').includes('), false)'), 'my_permission answers for the caller only; no row is false');
+    // "Nobody", exactly as owns_job says it.
+    const m016 = await (await fetch('../supabase-migration-016-roles-and-permissions.sql', { cache: 'reload' })).text();
+    assert(m016.includes("select coalesce(assigned_to, '') = ''"), 'owns_job\'s "nobody" (016)');
+    const rule = fn('tech_may_invoice_job');
+    assert(rule.includes('and public.owns_job(j.assigned_to)'), 'the job must still be theirs by owns_job');
+    assert(rule.includes("and (coalesce(j.assigned_to, '') <> '' or public.my_permission('invoiceUnassigned'))"), 'and one nobody is assigned to only while the owner allows it');
+    assert(rule.includes("r.role = 'technician'") && rule.includes('j.org_id = r.org_id'), 'a technician of the job\'s own business, as in 057');
+    assert(!/create or replace function public\.(owns_job|is_admin|my_org_id)\(/.test(code), 'owns_job and the functions every rule rests on are untouched');
+    assert(!/create policy|drop policy|alter policy/i.test(code), 'no rule on any table is changed');
+    const set = fn('team_member_set_permission');
+    assert(set.includes("errcode = '28000'") && set.includes("errcode = '42501'") && set.includes("errcode = '22023'"), 'plain errors, in the 056 style');
+    assert(set.includes('if not public.is_admin() then'), 'only the owner');
+    assert(set.includes('target.org_id is distinct from my_org or my_org is null'), 'only their own business');
+    assert(set.includes("if p_user = me or target.role is distinct from 'technician' then"), 'only a technician, never the owner\'s own row');
+    assert(set.includes('not (public.team_permission_defaults() ? p_key)') && set.includes('if p_allowed is null then'), 'only a known key, only on or off');
+    const update = (set.match(/update public\.user_roles\s+set([\s\S]*?)where user_id = p_user/) || [])[1] || '';
+    assert(update && !/\b(role|org_id|email|user_id|display_name|phone|licence_number)\s*=/.test(update) && /permissions\s*=/.test(update) && /updated_at\s*=\s*now\(\)/.test(update), `it changes that permission and updated_at, nothing else: ${update.trim()}`);
+    for (const said of ['That person is not on your team.', 'Only the business owner can change what someone can do.', 'Scope does not know that permission.', 'A permission is either on or off.']) {
+      assert(sql.includes(said), `the server says it as the app does: ${said}`);
+    }
+    const check = sql.slice(sql.indexOf('-- --------------------------------------------------------------- check ---'));
+    assert(check.length > 100 && /permissions_check/.test(check) && /set_not_anon/.test(check) && /invoice_rule_asks/.test(check), 'a final check of booleans');
+    const team = await (await fetch('../team-ui.js', { cache: 'reload' })).text();
+    for (const said of ['That person is not on your team.', 'Only the business owner can change what someone can do.', 'Scope does not know that permission.', 'A permission is either on or off.']) {
+      assert(team.includes(said.replace(/'/g, '\\\'')) || team.includes(said), `the demo team says the same: ${said}`);
+    }
+  });
+
+  // ---------- v216 F216: review fixes (a phone behind on the switch, said once, what the server has) ----------
+  // Every person, email and id here is made up. Nothing is sent: stand-in
+  // clients and a stand-in Sync only.
+  const F216_OFF_WORDS = 'Nobody is assigned to this job, and you\'re set to invoice only jobs given to you. Ask the owner to give you this job.';
+  const f216Rls = () => ({ data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "invoices"' } });
+  const f216Client = (answers) => {
+    const sent = [];
+    return { sent, from: (table) => ({ upsert: (row) => ({ select: async () => { sent.push({ table, row }); return answers.length ? answers.shift() : { data: [{ id: row.id }], error: null }; } }) }) };
+  };
+  const f216Forget = (win) => {
+    const SI = win.SyncInvoices;
+    for (const k of [SI.REFUSED_KEY, SI.JOB_WAIT_KEY, SI.TOLD_KEY || 'scope.invoice-refusal-told.v1']) win.localStorage.removeItem(k);
+  };
+
+  test('Sync (v216 F216): a refused invoice is said once for what it hangs on, not again for every saved version; the owner\'s switch is part of that only for a job nobody has', async () => {
+    const win = frame.contentWindow;
+    const SI = win.SyncInvoices;
+    const told = [];
+    const deps = (extra) => Object.assign({
+      toRow: (inv) => ({ id: inv.id, number: inv.number, updated_at: inv.updatedAt }),
+      numberInvoice: async (inv) => inv,
+      renumber: async (inv) => inv,
+      onRefused: (inv, info) => told.push(info && info.repeat ? 'again' : 'said'),
+      userId: 'f216-tech',
+    }, extra || {});
+    const id = win.DB.uid();
+    const version = (n) => ({ id, jobId: 'f216-job', number: 'INV-2026-0316', clientName: 'F216 Client', lineItems: [], status: 'draft', createdAt: 1000, updatedAt: 1000 + n });
+    try {
+      f216Forget(win);
+      const offCtx = SI.refusalContext({ assignedTo: '' }, { admin: false, unassigned: false });
+      // The invoice screen saves a second after each pause in typing: each
+      // version is refused, and the person is told once.
+      for (let n = 1; n <= 4; n++) {
+        const r = await SI.pushInvoiceWith(f216Client([f216Rls()]), version(n), deps({ context: offCtx }));
+        assertEqual(r.result, 'refused', `version ${n} is refused`);
+      }
+      assertEqual(told.join(), 'said,again,again,again', 'said for the first version, not again for each save after it');
+      // A different reason (the switch back on, and refused anyway): said.
+      const onCtx = SI.refusalContext({ assignedTo: '' }, { admin: false, unassigned: true });
+      await SI.pushInvoiceWith(f216Client([f216Rls()]), version(5), deps({ context: onCtx }));
+      assertEqual(told[told.length - 1], 'said', 'a new reason is said');
+      // Stored, then refused later: news again.
+      const stored = await SI.pushInvoiceWith(f216Client([]), version(6), deps({ context: onCtx }));
+      assertEqual(stored.result, 'stored', 'stored');
+      await SI.pushInvoiceWith(f216Client([f216Rls()]), version(7), deps({ context: onCtx }));
+      assertEqual(told[told.length - 1], 'said', 'refused after it was stored: said again');
+
+      // A job given to someone else: the switch changes nothing for it.
+      const bobs = { assignedTo: 'Bob.F216@Example.test' };
+      assertEqual(SI.refusalContext(bobs, { admin: false, unassigned: true }), SI.refusalContext(bobs, { admin: false, unassigned: false }), 'someone else\'s job: the same with the switch on or off');
+      assert(SI.refusalContext({ assignedTo: '' }, { admin: false, unassigned: true }) !== offCtx, 'a job nobody has: the switch is part of it');
+      f216Forget(win);
+      told.length = 0;
+      const other = { ...version(10), id: win.DB.uid() };
+      const client = f216Client([f216Rls()]);
+      await SI.pushInvoiceWith(client, other, deps({ context: SI.refusalContext(bobs, { admin: false, unassigned: true }) }));
+      const r = await SI.pushInvoiceWith(client, other, deps({ context: SI.refusalContext(bobs, { admin: false, unassigned: false }) }));
+      assertEqual(r.result, 'skipped', 'the owner flips the switch: not sent again');
+      assertEqual(client.sent.length, 1, 'one request only');
+      assertEqual(told.join(), 'said', 'and said once');
+
+      // Refused while the phone still thought it was allowed (the switch went
+      // off within the last minute): asked again straight away. Off after
+      // all, so the refusal is kept against that, and the next sync, now
+      // knowing, neither sends it again nor says it again.
+      f216Forget(win);
+      told.length = 0;
+      const late = { ...version(20), id: win.DB.uid() };
+      const late2 = f216Client([f216Rls()]);
+      await SI.pushInvoiceWith(late2, late, deps({ context: onCtx }));
+      const off = await SI.recheckUnassignedRefusal(late, { assignedTo: '' }, 'f216-tech', async () => ({ invoiceUnassigned: false }));
+      assertEqual(off, true, 'asked again: it is off after all');
+      const again = await SI.pushInvoiceWith(late2, late, deps({ context: offCtx }));
+      assertEqual(`${again.result} ${late2.sent.length}`, 'skipped 1', 'the next sync, now knowing: not sent again');
+      await SI.pushInvoiceWith(f216Client([f216Rls()]), { ...late, updatedAt: late.updatedAt + 1 }, deps({ context: offCtx }));
+      assertEqual(told.join(), 'said,again', 'and a later save is not said again');
+      const allowed = await SI.recheckUnassignedRefusal({ ...late, id: 'f216-still-on' }, { assignedTo: '' }, 'f216-tech', async () => ({}));
+      assertEqual(allowed, false, 'still allowed when asked: the other reason stands');
+
+      // How the real sync uses it.
+      const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+      const report = sync.slice(sync.indexOf('function reportInvoiceRefusal(inv, info)'), sync.indexOf('async function pushInvoice(invoice)'));
+      assert(/if \(info && info\.repeat\) \{[\s\S]*?return;\s*\}/.test(report) && report.indexOf('info.repeat') < report.indexOf('appToast'), 'a refusal said before has no toast');
+      const push = sync.slice(sync.indexOf('async function pushInvoice(invoice)'), sync.indexOf('// ---------- The business\'s invoice counter'));
+      assert(/if \(!said\.quiet && !said\.repeat && nobodyJob && !who\.admin && who\.unassigned !== false\) \{\s*recheckUnassignedRefusal\(inv, job, userId,/.test(push), 'the real push asks again when a job nobody has is refused while it thought it was allowed');
+    } finally { f216Forget(win); }
+  });
+
+  test('Sync (v216 F216): an invoice this phone stored, then hidden from it before the next pull, is refused quietly; a newer version is said', async () => {
+    const win = frame.contentWindow;
+    const SI = win.SyncInvoices;
+    const told = [];
+    const deps = (extra) => Object.assign({
+      toRow: (inv) => ({ id: inv.id, number: inv.number, updated_at: inv.updatedAt }),
+      numberInvoice: async (inv) => inv,
+      renumber: async (inv) => inv,
+      onRefused: (inv, info) => told.push(info && info.quiet ? 'quiet' : 'said'),
+      onStored: SI.noteStored,
+      quiet: SI.serverHas,
+      userId: 'f216-tech',
+    }, extra || {});
+    const job = await win.DB.addJob({ name: 'F216 Stored Then Hidden' });
+    let invId = '';
+    try {
+      f216Forget(win);
+      const inv = await win.DB.saveInvoice({ id: win.DB.uid(), jobId: job.id, number: 'INV-2026-0317', clientName: 'F216 Client', lineItems: [], gstRegistered: true, status: 'draft', createdAt: Date.now() });
+      invId = inv.id;
+      assert(!(await win.DB.getSyncBase('invoices', inv.id)), 'never pulled: no sync base for it');
+      let r = await SI.pushInvoiceWith(f216Client([]), inv, deps({ context: '-|1' }));
+      assertEqual(r.result, 'stored', 'it goes straight up while allowed');
+      // The owner switches it off before this phone pulls again. The next
+      // start sends it (only the phone shows it now) and is refused.
+      r = await SI.pushInvoiceWith(f216Client([f216Rls()]), inv, deps({ context: '-|0' }));
+      assertEqual(`${r.result} ${told.join()}`, 'refused quiet', 'refused quietly: the server has that very version');
+      // A version made after it: only the phone has that, so it is said.
+      r = await SI.pushInvoiceWith(f216Client([f216Rls()]), { ...inv, reference: 'F216 later', updatedAt: (inv.updatedAt || inv.createdAt) + 5 }, deps({ context: '-|0' }));
+      assertEqual(`${r.result} ${told[told.length - 1]}`, 'refused said', 'a newer version is said');
+      assert(await win.DB.getInvoice(inv.id), 'and the invoice is on the phone throughout');
+      const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+      const push = sync.slice(sync.indexOf('async function pushInvoice(invoice)'), sync.indexOf('// ---------- The business\'s invoice counter'));
+      assert(push.includes('quiet: serverHas') && push.includes('onStored: noteStored'), 'the real push records what it stored, and asks that before saying anything');
+    } finally {
+      f216Forget(win);
+      if (invId) await win.DB.deleteInvoiceLocalOnly(invId).catch(() => {});
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Invoice screen (v216 F216): a phone that has not heard the switch go off asks first and makes no invoice; an open invoice closes, saved, when the phone hears; a slow answer is not waited on; the owner never asks', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const j = await win.DB.addJob({ name: 'F216 Stale Nobody', address: '16 F216 St' });
+    await win.DB.updateJob(j.id, { status: 'completed', assignedTo: '' });
+    const view = () => doc.getElementById('view-invoice');
+    const isOpen = () => !view().classList.contains('hidden');
+    const closeInvoice = async () => {
+      if (!isOpen()) return;
+      doc.getElementById('invoice-back-btn').click();
+      await waitFor(() => !isOpen(), 'the invoice screen closes');
+    };
+    const realSync = win.Sync;
+    let perms = {};
+    let asked = 0;
+    let serverSays = 'off';
+    const announce = () => doc.dispatchEvent(new win.CustomEvent('scope-access-changed'));
+    const techSync = (extra) => Object.assign({
+      isAdmin: () => false,
+      role: () => 'technician',
+      currentUser: () => ({ id: 'f216-tech', email: 'f216.tech@example.test' }),
+      currentUserId: () => 'f216-tech',
+      permissions: () => ({ ...perms }),
+      // The server, asked: it says what serverSays; a change is announced, as sync.js does.
+      refreshPermissionsSoon: async () => {
+        asked += 1;
+        if (serverSays === 'off' && perms.invoiceUnassigned !== false) { perms = { invoiceUnassigned: false }; announce(); }
+      },
+      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushInvoice: () => {},
+    }, extra || {});
+    try {
+      await atJobList(win, doc);
+      // 1. The phone still thinks it may; the server, asked, says no.
+      win.Sync = techSync();
+      let said = await catchToasts(win, () => win.InvoiceUI.open(j.id));
+      assertEqual(asked, 1, 'it asked the server first');
+      assertEqual(said[0], F216_OFF_WORDS, 'and says why there is no invoice');
+      assert(!isOpen(), 'the invoice screen stays shut');
+      assertEqual((await win.DB.getInvoicesForJob(j.id)).length, 0, 'and no invoice was made');
+
+      // 2. Open while allowed; then the phone hears the switch go off.
+      perms = {};
+      serverSays = 'on';
+      said = await catchToasts(win, async () => {
+        await win.InvoiceUI.open(j.id);
+        await waitFor(() => isOpen(), 'opened while allowed');
+        const name = doc.getElementById('invoice-client-name');
+        name.value = 'F216 Typed Just Now';
+        name.dispatchEvent(new win.Event('input', { bubbles: true }));
+        perms = { invoiceUnassigned: false };
+        announce();
+        await waitFor(() => !isOpen(), 'the open invoice closes when the phone hears');
+      });
+      assert(said.some((m) => m.startsWith(F216_OFF_WORDS) && /This invoice is kept on this phone\.$/.test(m)), `it says why, and that the invoice is kept: ${said.join(' | ')}`);
+      let kept = await win.DB.getInvoicesForJob(j.id);
+      assertEqual(kept.length, 1, 'the invoice stays on the phone');
+      assertEqual(kept[0].clientName, 'F216 Typed Just Now', 'with what was typed a moment before');
+
+      // 3. The server slow to answer: opened after a moment, not held up.
+      perms = {};
+      win.Sync = techSync({ refreshPermissionsSoon: () => { asked += 1; return new Promise(() => {}); } });
+      const t0 = Date.now();
+      // Raced, so a screen that waited for ever fails here instead of stalling the run.
+      await Promise.race([win.InvoiceUI.open(j.id), wait(8000)]);
+      await waitFor(() => isOpen(), 'it opens anyway');
+      assert(Date.now() - t0 < 6000, `waited a moment only (${Date.now() - t0}ms)`);
+      await closeInvoice();
+
+      // 4. The owner is never limited, so never asks.
+      asked = 0;
+      win.Sync = { isAdmin: () => true, role: () => 'admin', refreshPermissionsSoon: async () => { asked += 1; }, pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushInvoice: () => {} };
+      await win.InvoiceUI.open(j.id);
+      await waitFor(() => isOpen(), 'the owner opens it');
+      assertEqual(asked, 0, 'without asking');
+      await closeInvoice();
+
+      // How the real sync asks.
+      const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+      const push = sync.slice(sync.indexOf('async function pushInvoice(invoice)'), sync.indexOf('// ---------- The business\'s invoice counter'));
+      assert(/if \(currentRole === 'technician' && job && !String\(job\.assignedTo \|\| ''\)\.trim\(\)\) await refreshPermissionsSoon\(\);/.test(push), 'an invoice on a job nobody has asks again before it goes up');
+      const soonAt = sync.indexOf('function refreshPermissionsSoon(');
+      const soon = soonAt >= 0 ? sync.slice(soonAt, soonAt + 600) : '';
+      assert(sync.includes('const PERMISSIONS_FRESH_MS = 60000;') && soon.includes('PERMISSIONS_FRESH_MS') && soon.includes('if (permissionsAsking) return permissionsAsking;'), 'at most once a minute, one at a time');
+      assert(/\n\s+refreshPermissionsSoon,\n/.test(sync), 'and the invoice screen can ask it');
+    } finally {
+      win.Sync = realSync;
+      await closeInvoice().catch(() => {});
+      await atJobList(win, doc);
+      for (const inv of await win.DB.getInvoicesForJob(j.id).catch(() => [])) await win.DB.deleteInvoiceLocalOnly(inv.id).catch(() => {});
+      await win.DB.deleteJob(j.id).catch(() => {});
+    }
+  });
+
+  test('Team screen (v216 F216): a page without the permissions list (an older cached file) draws no Permissions heading at all', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const closePanel = () => { const p = doc.getElementById('team-panel'); if (p) p.remove(); };
+    const list = win.TeamPermissions;
+    T._demoReset();
+    await atJobList(win, doc);
+    try {
+      win.TeamPermissions = undefined;
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'the team is listed');
+      assertEqual(doc.querySelectorAll('#team-list .team-perms, #team-list .team-perm-note').length, 0, 'no heading, and no note with nothing under it');
+      closePanel();
+      win.TeamPermissions = list;
+      await T.open();
+      await waitFor(() => doc.querySelector('#team-list input[data-perm="invoiceUnassigned"]'), 'with the list: the switch is there');
+    } finally {
+      win.TeamPermissions = list;
+      closePanel();
+      T._demoReset();
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

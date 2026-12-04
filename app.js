@@ -1572,6 +1572,7 @@
     if (viewInvoiceBtn) {
       const billable = (job.status === 'review' || job.status === 'completed') && canInvoiceJob(job);
       viewInvoiceBtn.classList.toggle('hidden', !billable);
+      renderUnassignedInvoiceNote(job, billable).catch(() => {});
       if (billable) {
         DB.getInvoicesForJob(job.id).then((invoices) => {
           const invoice = invoices[0];
@@ -1587,6 +1588,36 @@
         }).catch(() => { viewInvoiceBtn.textContent = '💰 Invoice'; });
       }
     }
+  }
+
+  // v216: a technician the owner set to invoice only jobs given to them is
+  // told, under where the Invoice button would be, why a finished job nobody
+  // is assigned to has none (Tal: "put it on a permissions base"). Made
+  // here, not in index.html, so a page from an older build never misses it.
+  let unassignedNoteTicket = 0;
+  async function renderUnassignedInvoiceNote(job, billable) {
+    const ticket = ++unassignedNoteTicket;
+    const I = window.Invoicing;
+    let note = document.getElementById('invoice-unassigned-note');
+    const done = job && (job.status === 'review' || job.status === 'completed');
+    const partOn = !window.Parts || typeof window.Parts.isOn !== 'function' || window.Parts.isOn('invoices');
+    const words = (!billable && done && partOn && I && typeof I.whyNot === 'function' && I.UNASSIGNED_OFF_WORDS
+      && I.whyNot(job) === I.UNASSIGNED_OFF_WORDS) ? I.UNASSIGNED_OFF_WORDS : '';
+    if (!words) { if (note) note.classList.add('hidden'); return; }
+    if (!note) {
+      note = document.createElement('p');
+      note.id = 'invoice-unassigned-note';
+      note.className = 'invoice-unassigned-note';
+      note.setAttribute('role', 'note');
+      viewInvoiceBtn.parentNode.insertBefore(note, viewInvoiceBtn.nextSibling);
+    }
+    // An invoice already made for it (before the switch went off) is never
+    // lost: it stays on this phone (sync.js, v216).
+    let kept = false;
+    try { kept = (await DB.getInvoicesForJob(job.id)).length > 0; } catch (e) { kept = false; }
+    if (ticket !== unassignedNoteTicket || job.id !== currentJobId) return;
+    note.textContent = kept ? `${words} The invoice already made for it is kept on this phone.` : words;
+    note.classList.remove('hidden');
   }
 
   window.refreshJobViewStatus = async function (jobId) {

@@ -69,6 +69,8 @@
   // Invoices on Home (v209): the owner's, or a technician's own jobs' ones.
   const invoicesOn = (w) => !w.sub && (w.invoicing === undefined ? w.admin : w.invoicing) && w.parts.invoices;
   const squareOn = (w) => !!(w.admin && !w.sub && invoicesOn(w) && window.SquareCopy && window.SquareCopy.on());
+  // v216: may this technician invoice jobs nobody is assigned to (permissions.js)?
+  const unassignedOn = (w) => !!w.admin || w.unassigned !== false;
   const press = (id) => { const b = document.getElementById(id); if (b) b.click(); return !!b; };
   const timeLabel = (ts) => (window.Today ? window.Today.timeLabel(ts) : new Date(ts).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' }));
   const firstSync = () => !!(window.SyncState && typeof window.SyncState.isFirstSync === 'function' && window.SyncState.isFirstSync());
@@ -660,6 +662,8 @@
       invoices: invoicesOn(w),
       // A technician's invoice counts are their own jobs' (v209).
       mine: w.admin ? '' : (w.email || '\u0000'),
+      // v216: and not the jobs nobody is assigned to, if the owner said so.
+      mineUnassigned: unassignedOn(w),
       enquiries: !w.sub && w.parts.enquiries,
       clients: !w.sub,
       reminders: remindersOn,

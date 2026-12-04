@@ -128,6 +128,8 @@
   //         which parts this person sees), hours (working hours for enquiries),
   //         mine (a technician's email, v209: the invoice counts and lines
   //         are only for their own jobs and those jobs' invoices),
+  //         mineUnassigned (v216: false leaves out the jobs nobody is
+  //         assigned to from `mine`; left out means they count),
   //         todayFor (v213, a team: whose jobs "today" lists and counts: an
   //         email, '' for the ones nobody has yet; left out for everyone's) }
   function build(data, now, opts) {
@@ -138,7 +140,10 @@
     const todayHas = (j) => todayFor === null || String(j.assignedTo || '').trim().toLowerCase() === todayFor;
     const reports = Array.isArray(d.reports) ? d.reports : [];
     // A technician's own jobs (v209), for everything to do with invoices.
-    const ownIds = o.mine ? new Set(jobs.filter((j) => j && j.id && ownsJob(j, o.mine)).map((j) => j.id)) : null;
+    // v216: without the jobs nobody is assigned to when the owner set them
+    // to invoice only jobs given to them (mineUnassigned: false).
+    const mineHas = (j) => ownsJob(j, o.mine) && (o.mineUnassigned !== false || !!String(j.assignedTo || '').trim());
+    const ownIds = o.mine ? new Set(jobs.filter((j) => j && j.id && mineHas(j)).map((j) => j.id)) : null;
     const invoices = (Array.isArray(d.invoices) ? d.invoices : []).filter((inv) => !ownIds || (inv && ownIds.has(inv.jobId)));
     const clients = Array.isArray(d.clients) ? d.clients : [];
     const leads = Array.isArray(d.leads) ? d.leads : [];

@@ -412,7 +412,12 @@
     // migration 057; until sync.js has seen that, their phone offers none,
     // so nothing they make is stranded on it.
     const serverTakesThem = !S || typeof S.techInvoicingReady !== 'function' || S.techInvoicingReady() === true;
-    return { admin, sub, email, technician: !admin && !sub, invoicing: !sub && (admin || serverTakesThem) };
+    // v216: may they invoice a job nobody is assigned to? The owner always;
+    // a technician unless the owner switched it off for them (permissions.js,
+    // migration 062). Not known on this phone: allowed, the default.
+    const P = window.TeamPermissions;
+    const unassigned = admin || !P || typeof P.mine !== 'function' || P.mine('invoiceUnassigned') !== false;
+    return { admin, sub, email, technician: !admin && !sub, invoicing: !sub && (admin || serverTakesThem), unassigned };
   }
 
   // public.owns_job (migration 016): assigned to them, or to nobody yet.
@@ -422,10 +427,38 @@
     return !!email && assigned === lower(email);
   }
 
+  // Nobody is assigned to it yet.
+  const unassignedJob = (job) => !!job && !lower(job.assignedTo);
+
+  // A job whose invoices are this person's, as a technician (v216): their
+  // own (owns_job), except one nobody is assigned to when the owner has
+  // switched that off for them. The same rule as the database's
+  // public.tech_may_invoice_job (migration 062).
+  function ownsJobForInvoice(job, w) {
+    if (!ownsJob(job, w && w.email)) return false;
+    return !unassignedJob(job) || !w || w.unassigned !== false;
+  }
+
   function mayInvoiceJob(job, who) {
     const w = who || access();
     if (!job || w.sub || !w.invoicing) return false;
-    return w.admin || ownsJob(job, w.email);
+    return w.admin || ownsJobForInvoice(job, w);
+  }
+
+  // What a technician is told when a job nobody is assigned to is not theirs
+  // to invoice (v216): on the job screen, a forced open, and a refused sync.
+  const UNASSIGNED_OFF_WORDS = 'Nobody is assigned to this job, and you\'re set to invoice only jobs given to you. Ask the owner to give you this job.';
+
+  // Why this person may not invoice this job, in words; '' when they may.
+  function whyNot(job, who) {
+    const w = who || access();
+    if (w.sub) return 'Invoices are made by the business you work for.';
+    if (w.admin) return '';
+    if (!w.invoicing) return 'Invoicing from your login is not switched on yet. Ask the business owner.';
+    if (!job) return 'That invoice is no longer here.';
+    if (!ownsJob(job, w.email)) return 'This job is assigned to someone else, so its invoice is theirs.';
+    if (!ownsJobForInvoice(job, w)) return UNASSIGNED_OFF_WORDS;
+    return '';
   }
 
   // Deleting an invoice is the owner's alone (057 gives technicians no delete).
@@ -438,7 +471,7 @@
     const list = Array.isArray(invoices) ? invoices.filter(Boolean) : [];
     if (w.sub || !w.invoicing) return [];
     if (w.admin) return list;
-    const mine = new Set((jobs || []).filter((j) => j && ownsJob(j, w.email)).map((j) => j.id));
+    const mine = new Set((jobs || []).filter((j) => j && ownsJobForInvoice(j, w)).map((j) => j.id));
     return list.filter((inv) => mine.has(inv.jobId));
   }
 
@@ -478,6 +511,10 @@
     isIssued,
     access,
     ownsJob,
+    ownsJobForInvoice,
+    unassignedJob,
+    whyNot,
+    UNASSIGNED_OFF_WORDS,
     mayInvoiceJob,
     mayDeleteInvoices,
     visibleInvoices,

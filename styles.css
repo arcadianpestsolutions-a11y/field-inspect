@@ -4360,6 +4360,18 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .team-hint { margin: -8px 0 14px; font-size: 0.8rem; color: var(--text-dim); line-height: 1.4; }
 .team-form-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .team-form-actions .btn { flex: 1 1 auto; min-height: 44px; }
+/* v216: the owner's switches for a technician (permissions.js). A label row,
+   never a button, so older Chromium draws its lines at the row's width. */
+.team-perms { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.team-perms-head { margin: 0; font-size: 0.9rem; color: var(--text-dim); }
+.team-perm-row { display: flex; align-items: flex-start; gap: 12px; padding: 8px 0; min-height: 44px; min-width: 0; cursor: pointer; }
+.team-perm-row input[type="checkbox"] { width: 22px; height: 22px; flex: 0 0 22px; margin: 2px 0 0; accent-color: var(--accent); }
+.team-perm-words { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 100%; flex: 1 1 auto; }
+.team-perm-label { font-size: 0.92rem; overflow-wrap: anywhere; }
+.team-perm-help, .team-perm-note { font-size: max(12px, 0.82rem); line-height: 1.35; color: var(--text-dim); overflow-wrap: anywhere; }
+.team-perm-note { margin: 0; }
+/* v216: why a finished job nobody is assigned to has no Invoice button. */
+.invoice-unassigned-note { margin: 4px 0 0; font-size: max(12px, 0.86rem); line-height: 1.4; color: var(--text-dim); overflow-wrap: anywhere; }
 
 /* v205: a question still needing an answer on the Finish step, marked as
    well as named in the message. */

@@ -1399,14 +1399,61 @@
   // The owner opens every invoice; a technician those of their own jobs; a
   // subcontractor none. The job screen only offers the button to the right
   // people, so this answers a forced open (a search result, a stale link).
+  // v216: a job nobody is assigned to, for a technician the owner set to
+  // invoice only jobs given to them, says so (invoicing.js whyNot).
   function refusal(job) {
     const w = I.access();
+    if (typeof I.whyNot === 'function') return I.whyNot(job, w);
     if (w.sub) return 'Invoices are made by the business you work for.';
     if (w.admin) return '';
     if (!w.invoicing) return 'Invoicing from your login is not switched on yet. Ask the business owner.';
     if (!I.mayInvoiceJob(job, w)) return job ? 'This job is assigned to someone else, so its invoice is theirs.' : 'That invoice is no longer here.';
     return '';
   }
+
+  // v216 review: a technician about to invoice a job nobody is assigned to
+  // asks the server first whether the owner still allows it (sync.js, at
+  // most once a minute, and waited on for a moment only). Scope syncs only
+  // now and then, so a phone that had not heard the switch go off made the
+  // invoice anyway, and every save of it was refused.
+  async function askAllowedFirst(job) {
+    const S = window.Sync;
+    if (!job || !S || typeof S.refreshPermissionsSoon !== 'function') return;
+    const w = I.access();
+    if (w.admin || w.sub || !w.invoicing || typeof I.unassignedJob !== 'function' || !I.unassignedJob(job)) return;
+    let timer = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => S.refreshPermissionsSoon()).catch(() => {}),
+        new Promise((r) => { timer = setTimeout(r, 1500); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+
+  // What this login may do changed while an invoice is open (v216 review):
+  // the phone has just heard the owner switch off invoicing jobs nobody is
+  // assigned to. What is typed is saved and kept on this phone, and the
+  // screen closes saying why, as opening it now would.
+  document.addEventListener('scope-access-changed', async () => {
+    if (!current || view.classList.contains('hidden')) return;
+    const id = current.id;
+    const job = current.jobId ? await DB.getJob(current.jobId).catch(() => null) : null;
+    if (!current || current.id !== id || view.classList.contains('hidden')) return;
+    const no = refusal(job);
+    if (!no) return;
+    try {
+      if (!(base && sameValue(current, base)) && !sentWithProblem()) await save({ autosave: true });
+    } catch (e) {
+      console.warn('[invoice-ui] could not save before closing:', e.message || e);
+    }
+    if (!current || current.id !== id || view.classList.contains('hidden')) return;
+    stopAutosave();
+    hide(view);
+    returnTo = null;
+    toast(`${no} This invoice is kept on this phone.`);
+    if (returnToJobId && window.showJobViewById) window.showJobViewById(returnToJobId);
+    else if (window.showJobListView) window.showJobListView();
+  });
 
   function showView() {
     base = copyOf(current); // what was read, for takeStored (v211)
@@ -1424,6 +1471,7 @@
   async function openJob(jobId) {
     const job = await DB.getJob(jobId);
     if (!job) return;
+    await askAllowedFirst(job);
     const no = refusal(job);
     if (no) { toast(no); return; }
     returnToJobId = jobId;
