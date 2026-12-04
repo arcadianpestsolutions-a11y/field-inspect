@@ -148,7 +148,10 @@
     const { data, error } = res || {};
     if (error) {
       // A database without migration 062 has no such function yet.
-      if (Pm.functionMissing(error)) throw new Error('Permissions cannot be changed yet: the server needs one more update. Nothing was changed.');
+      // v217 review (R217 P4): a server with 062 but not 063 does not know
+      // takeUnassigned yet (22023, "Scope does not know that permission.").
+      const unknownKey = error.code === '22023' && /does not know that permission/i.test(String(error.message || ''));
+      if (Pm.functionMissing(error) || unknownKey) throw new Error('Permissions cannot be changed yet: the server needs one more update. Nothing was changed.');
       if (/fetch|network/i.test(String(error.message || ''))) throw new Error('Not changed: Scope could not reach the server. Try again when you have signal.');
       throw new Error(error.message || 'Not changed. Try again.');
     }

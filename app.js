@@ -681,6 +681,9 @@
     jobSubtitleEl.textContent = jobSubtitleText(job);
     await renderAssignedToButton(job);
     renderJobPermissions(job);
+    // v217: a request to move this job: the owner's to decide, or the
+    // technician's own one waiting (job-requests.js).
+    if (window.JobRequests && window.JobRequests.renderJobLine) window.JobRequests.renderJobLine(job);
     // Messages to the client, the booking and the repeat plan are the
     // business's to manage, not a subcontractor's (v166).
     const asSub = isSubUser();
@@ -945,18 +948,40 @@
     // it was saved on the phone and refused by the server without a word.
     const T = window.Team;
     const owner = !T || T.amAdmin();
+    // v217: the people this technician can only ask the owner for (team.js
+    // canAsk): Tal, "or it opens a request to put it on someone else".
+    let askFor = [];
     if (!owner) {
-      if (!T.canChange(job)) { toast(T.refusal(job, '')); return; }
-      technicians = technicians.filter((e) => T.canReassign(job, e));
-      // Themselves, even before they have a job of their own to be listed by.
       const mine = T.me();
-      if (mine && T.canReassign(job, mine) && !technicians.some((e) => String(e).toLowerCase() === mine)) technicians.unshift(mine);
+      const direct = technicians.filter((e) => T.canReassign(job, e));
+      // Themselves, even before they have a job of their own to be listed by.
+      if (mine && T.canReassign(job, mine) && !direct.some((e) => String(e).toLowerCase() === mine)) direct.unshift(mine);
+      if (T.canAsk) {
+        const team = [mine].concat(T.technicians(allJobs, { onTeamOnly: true }).map((t) => t.email));
+        askFor = Array.from(new Set(team.filter(Boolean).map((e) => String(e).toLowerCase())))
+          .filter((e) => !direct.includes(e) && T.canAsk(job, e));
+      }
+      if (!direct.length && !askFor.length && !T.canReassign(job, '')) { toast(T.refusal(job, '')); return; }
+      technicians = direct;
     }
     // v200: a list to tap instead of a number to type, saying who is blocked
     // out at the job's time. The person given the job is told by email (and
     // text) through TechAlert.
-    const email = await pickAssignee(job, technicians, { allowOther: owner });
+    const email = await pickAssignee(job, technicians, {
+      allowOther: owner, ask: askFor, allowNobody: owner || T.canReassign(job, ''),
+    });
     if (email === null) return;
+    // v217: someone this technician cannot give the job to: asked of the
+    // owner instead (job-requests.js), with an optional note.
+    if (askFor.includes(email) && window.JobRequests) {
+      await window.JobRequests.ask(job, email);
+      if (currentJobId === jobId) {
+        const fresh = await DB.getJob(jobId);
+        await renderAssignedToButton(fresh);
+        window.JobRequests.renderJobLine(fresh);
+      }
+      return;
+    }
     // v213: the one path for giving a job to someone (team.js), shared with
     // a drag between the diary's columns: the same question about blocked
     // out time, the same save, the same alert queued.
@@ -1003,23 +1028,36 @@
       // back, and nobody is emailed about their own job, so the email line
       // is for the owner only.
       const tells = !(opts && opts.allowOther === false);
+      // v217: people marked "Ask the owner" are asked for, not given the job.
+      const askFor = (opts && Array.isArray(opts.ask)) ? opts.ask.map((e) => String(e).toLowerCase()) : [];
+      const askLine = askFor.length ? ' Anyone marked "Ask the owner" needs the owner\'s OK first.' : '';
       hint.textContent = start
-        ? `${job.name}.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up) about it.' : ''}`
-        : `${job.name}. It is not booked yet.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up).' : ''}`;
+        ? `${job.name}.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up) about it.' : askLine}`
+        : `${job.name}. It is not booked yet.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up).' : askLine}`;
       card.append(h, hint);
       const list = document.createElement('div');
       list.className = 'assign-list';
       const current = String(job.assignedTo || '').toLowerCase();
-      for (const email of people) {
+      const everyone = people.map((e) => String(e).toLowerCase());
+      for (const e of askFor) if (!everyone.includes(e)) everyone.push(e);
+      for (const email of everyone) {
         const e = String(email).toLowerCase();
+        const asking = askFor.includes(e);
         const b = document.createElement('button');
         b.type = 'button';
-        b.className = 'choice-button assign-person' + (e === current ? ' active' : '');
+        b.className = 'choice-button assign-person' + (e === current ? ' active' : '') + (asking ? ' assign-ask' : '');
         b.dataset.email = e;
+        if (asking) b.dataset.ask = '1';
         const name = document.createElement('span');
         name.className = 'assign-name';
         name.textContent = personLabel(e) + (e === me ? ' (you)' : '');
         b.appendChild(name);
+        if (asking) {
+          const ask = document.createElement('span');
+          ask.className = 'assign-ask-hint';
+          ask.textContent = e === me ? 'Ask the owner for it' : 'Ask the owner';
+          b.appendChild(ask);
+        }
         const hits = U && start ? U.conflictsFor(e, start, end) : [];
         if (hits.length) {
           const off = document.createElement('span');
@@ -1056,7 +1094,8 @@
       if (!opts || opts.allowOther !== false) card.appendChild(row);
       const actions = document.createElement('div');
       actions.className = 'row gap';
-      if (current) {
+      // v217: not for someone else's job a technician can only ask about.
+      if (current && !(opts && opts.allowNobody === false)) {
         const none = document.createElement('button');
         none.type = 'button';
         none.id = 'assign-nobody';
@@ -1663,6 +1702,8 @@
     jobsCache = await Promise.all(jobs.map(async (job) => ({ job, count: await DB.getCaptureCount(job.id) })));
     applyJobListFilters();
     if (window.TodayUI) window.TodayUI.render(jobs);
+    // v217: the owner's Requests card at the top of Home (job-requests.js).
+    if (window.JobRequests && window.JobRequests.renderHome) window.JobRequests.renderHome().catch(() => {});
   }
 
   // "Due" isn't a job status — it's a completed job whose property has come
@@ -2006,7 +2047,10 @@
     // column said, not quietly nobody's.
     const slot = newJobFrom && newJobFrom.team ? lowerEmail(newJobFrom.person) : '';
     if (slot && T.amAdmin() && !people.includes(slot)) people.push(slot);
-    return people.concat(['']).filter((p) => T.canReassign({ assignedTo: '' }, p));
+    // v217: a new job is made, not taken: never limited by "Can take jobs
+    // nobody is assigned to" (team.js canGiveNew).
+    const may = T.canGiveNew || ((p) => T.canReassign({ assignedTo: '' }, p));
+    return people.concat(['']).filter((p) => may(p));
   }
   function newJobWhoDefault(options) {
     const T = window.Team;

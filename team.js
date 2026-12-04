@@ -10,7 +10,8 @@
 // EXPOSES   window.Team = { technicians, isTeamMode, find, nameFor, label,
 //           shortName, chipName, initialsFor, colourFor, me, amAdmin,
 //           personOf, canChange, canReassign, mayMoveTo, isFinished,
-//           tellWords, refusal, assignJob, PALETTE }
+//           tellWords, refusal, assignJob, PALETTE, mayTake, canGiveNew,
+//           canAsk (v217) }
 // DEPENDS   Org (the team from user_roles, names, subcontractors), Sync (who
 //           is signed in, admin or not), Unavailability (the demo's "me",
 //           blocked-out time), TechAlert (telling the person), Common.
@@ -31,6 +32,16 @@
 // someone else or move someone else's. The app offers only what the server
 // will keep: a change the server refuses would sit on the phone and never
 // reach anyone, without a word.
+//
+// v217, ASKING INSTEAD. Tal: "as default alex should be able to assign
+// himself jobs or switch them around, or it opens a request to put it on
+// someone else." Taking a job nobody has is now a permission
+// (permissions.js takeUnassigned, on by default; the server refuses it when
+// off, migration 063). Anything a technician cannot do themselves that puts
+// a job on a person (their job to Bob, Bob's job to them, a job nobody has
+// to Bob, or to them with the switch off) is offered as asking the owner
+// (canAsk; job-requests.js keeps the request). A new job is not "taking":
+// a technician can still make one for themselves (canGiveNew).
 // ---------------------------------------------------------------------------
 (() => {
   'use strict';
@@ -82,12 +93,53 @@
     return amAdmin() || owns(job.assignedTo);
   }
 
+  // v217: may this person take a job nobody is assigned to? The owner
+  // always; a technician while the owner allows it (permissions.js), and a
+  // page without the list goes by the default (allowed), as the server does.
+  // v217 review (R217 P5a): an older permissions.js (v216, still cached next
+  // to this file) does not know the key, and its mine() says false for any
+  // key it does not know: that is "not known", so the default, not "off".
+  function mayTake() {
+    if (amAdmin()) return true;
+    const P = window.TeamPermissions;
+    if (!P || typeof P.mine !== 'function') return true;
+    if (typeof P.known !== 'function' || !P.known('takeUnassigned')) return true;
+    return P.mine('takeUnassigned') !== false;
+  }
+
   // May this person give this job to `to` ('' for nobody)? Before and after
-  // must both pass the server's rule.
+  // must both pass the server's rule. v217: and a job nobody has becomes
+  // theirs only while they may take it (migration 063's guard on jobs).
   function canReassign(job, to) {
     if (!job || isSub()) return false;
     if (amAdmin()) return true;
-    return owns(job.assignedTo) && owns(to);
+    if (!(owns(job.assignedTo) && owns(to))) return false;
+    if (!personOf(job) && lower(to) && !mayTake()) return false;
+    return true;
+  }
+
+  // v217: who a NEW job may be given to (New Job's chips, + New job here in
+  // the diary). Making a job is not taking one: the server never limits an
+  // insert, so a technician can still make a job for themselves or nobody.
+  function canGiveNew(to) {
+    if (isSub()) return false;
+    if (amAdmin()) return true;
+    return owns(to);
+  }
+
+  // v217: may this person ASK the owner to give this job to `to`? A
+  // technician, about a job of the business, for a change they cannot make
+  // themselves that puts the job on a person (never "nobody": taking a job
+  // off someone is the owner's to do). Needs job-requests.js.
+  function canAsk(job, to) {
+    const t = lower(to);
+    if (!job || job.deletedAt || isSub() || amAdmin() || !t || t === personOf(job)) return false;
+    // A finished job is a record of who did it (v213 review, P3).
+    if (isFinished(job)) return false;
+    // Someone on the team: a subcontractor has no place on it (048), and the
+    // server takes a request only for a person on the team (063).
+    if (isSubEmail(t) || !window.JobRequests || !me()) return false;
+    return !canReassign(job, t);
   }
 
   function nameFor(email) {
@@ -226,6 +278,8 @@
     const from = personOf(job);
     if (from && !owns(from)) return `This is ${shortName(from)}'s job. Only the business owner can change it.`;
     if (lower(to) && !owns(to)) return `Only the business owner can give a job to ${shortName(to)}.`;
+    // v217: the owner has them ask for jobs nobody has, not take them.
+    if (!from && lower(to) && !mayTake()) return 'You\'re set to ask the owner for jobs nobody is assigned to. Ask for this one instead.';
     return 'Only the business owner can change who does this job.';
   }
 
@@ -264,6 +318,10 @@
   //   opts.skipClashCheck    the caller already checked that person's day
   //   opts.also              more fields saved in the same write (a new time)
   //   opts.quiet             no "Assigned to" toast (the caller says more)
+  //   opts.beforeSave        v217: async, run after the questions and just
+  //                          before the save; false stops it (nothing saved,
+  //                          nobody told). Approving a request (job-requests.js)
+  //                          looks at the job and the request again there.
   async function assignJob(jobId, email, opts) {
     const o = opts || {};
     const job = window.DB ? await window.DB.getJob(jobId) : null;
@@ -293,6 +351,7 @@
           { title: 'Already booked at that time', okLabel: to === me() ? 'Take it anyway' : 'Give it anyway', startOnCancel: true }))) return false;
       }
     }
+    if (typeof o.beforeSave === 'function' && !(await o.beforeSave())) return false;
     await window.DB.updateJob(jobId, Object.assign({ assignedTo: to }, o.also || {}));
     if (!o.quiet) toast(to ? `Assigned to ${label(to)}` : 'Nobody is assigned now');
     // Told only when it is someone new, exactly as v200 does (TechAlert
@@ -305,5 +364,7 @@
   window.Team = {
     technicians, isTeamMode, find, nameFor, label, shortName, chipName, initialsFor, colourFor,
     me, amAdmin, personOf, canChange, canReassign, mayMoveTo, isFinished, tellWords, refusal, assignJob, PALETTE,
+    // v217
+    mayTake, canGiveNew, canAsk,
   };
 })();

@@ -117,7 +117,19 @@
   function mayBookFor(person) {
     const T = TeamApi();
     if (!T || person === undefined) return true;
+    // v217: a new job is made, not taken (team.js canGiveNew); a job that is
+    // waiting is offered only where it may go (openPicker).
+    if (T.canGiveNew) return T.canGiveNew(person);
     return T.canReassign({ assignedTo: '' }, person);
+  }
+  // v217: may this technician pick up this job on a PC's columns only to ask
+  // the owner to move it (someone else's, or one nobody has while they are
+  // set to ask)? Never a finished job; never on a phone.
+  function mayAskAbout(job) {
+    const T = TeamApi();
+    if (!T || !T.canAsk || T.amAdmin() || !window.JobRequests || (T.isFinished && T.isFinished(job))) return false;
+    if (!slotsEl.classList.contains('slot-list-team')) return false;
+    return T.technicians(jobs).some((t) => T.canAsk(job, t.email));
   }
 
   // ---------- Travel between jobs ----------
@@ -710,6 +722,7 @@
       openJob(job.id);
     });
     if (canChange(job)) makeMovable(b, job);
+    else if (mayAskAbout(job)) makeMovable(b, job, { askOnly: true });
     return b;
   }
 
@@ -751,7 +764,19 @@
     });
     // v213: only a job this person may change can be dragged (team.js).
     if (canChange(job)) makeMovable(btn, job);
+    // v217: someone else's job (or one nobody has, while this technician is
+    // set to ask) can be picked up on a PC's columns, only to ask the owner.
+    else if (mayAskAbout(job)) { makeMovable(btn, job, { askOnly: true }); btn.classList.add('slot-job-askable'); }
     else btn.classList.add('slot-job-fixed');
+    // v217: a request to move it, waiting for the owner (job-requests.js).
+    const asked = window.JobRequests && window.JobRequests.diaryMark ? window.JobRequests.diaryMark(job) : '';
+    if (asked) {
+      btn.classList.add('slot-job-asked');
+      const mark = document.createElement('span');
+      mark.className = 'slot-job-meta slot-job-request';
+      mark.textContent = asked;
+      btn.appendChild(mark);
+    }
 
     // The drive to get here from the previous job, and whether the day
     // actually allows for it. Shown on the arriving job rather than the
@@ -1059,6 +1084,16 @@
     const T = TeamApi();
     const changePerson = toPerson !== undefined && !!T && lowerEmail(toPerson) !== personKey(job);
     const to = changePerson ? lowerEmail(toPerson) : undefined;
+    // v217: a move this technician can only ask the owner for: a request
+    // (job-requests.js), with the job left exactly as it is meanwhile.
+    if (changePerson && !T.canReassign(job, to) && T.canAsk && T.canAsk(job, to) && window.JobRequests
+      && !(T.isFinished && T.isFinished(job))) {
+      if (!(await stillAsDrawn(job))) return null;
+      const timeMoved = startMins !== minsOfDay(job.scheduledAt) || endMins - startMins !== durationOf(job);
+      await window.JobRequests.ask(job, to, timeMoved ? { extra: 'Only who does it is asked about. The time stays as it is.' } : undefined);
+      await refresh();
+      return null;
+    }
     // What the server keeps (team.js): said now, not refused in silence later.
     if (!canChange(job)) { toast(T.refusal(job, '')); return null; }
     if (changePerson && !T.canReassign(job, to)) { toast(T.refusal(job, to)); return null; }
@@ -1148,7 +1183,7 @@
   }
 
   // One drag in progress: where the job would run if dropped now.
-  function beginDrag(job, mode, grabSlot) {
+  function beginDrag(job, mode, grabSlot, opts) {
     const s0 = minsOfDay(job.scheduledAt);
     const e0 = s0 + durationOf(job);
     const grabOffset = mode === 'move' && grabSlot !== null ? grabSlot - slotFloor(s0) : 0;
@@ -1166,8 +1201,13 @@
           // v213 review (U3): the preview goes only where the job may land:
           // a technician's job is not shown dropping into someone else's
           // column only to be refused on letting go, nor a finished one.
-          if (p !== null && (!T || !T.mayMoveTo || T.mayMoveTo(job, p))) drag.person = p;
+          // v217: or where it may be asked for (team.js canAsk), and always
+          // back into its own column (no change at all).
+          const askable = p !== null && !!T && !!T.canAsk && T.canAsk(job, p) && !(T.isFinished && T.isFinished(job));
+          if (p !== null && (!T || !T.mayMoveTo || T.mayMoveTo(job, p) || askable || p === personKey(job))) drag.person = p;
         }
+        // v217: picked up only to ask about it: its time stays as it is.
+        if (opts && opts.askOnly) { paintPreview(drag.from, drag.to, drag.person); return; }
         const slot = slotUnder(x, y);
         if (slot === null) { paintPreview(drag.from, drag.to, drag.person); return; }
         if (mode === 'end') { drag.from = s0; drag.to = Math.max(slotFloor(s0) + SLOT_MINS, slot + SLOT_MINS); }
@@ -1186,6 +1226,9 @@
         paintPreview(null, 0, drag.person);
         const pending = redrawPending;
         redrawPending = false;
+        // v217: picked up only to ask, and let go in its own column: nothing
+        // to ask, and nothing of theirs to change.
+        if (opts && opts.askOnly && drag.person === personKey(job)) commit = false;
         lastDrop = commit ? reschedule(job, drag.from, drag.to, drag.person) : Promise.resolve(null);
         const saved = await lastDrop;
         // A redraw asked for while it was held: now (a save redraws anyway).
@@ -1260,7 +1303,7 @@
   // still scrolls the day.
   const HOLD_MS = 350;
   const SLOP_PX = 6;
-  function makeMovable(btn, job) {
+  function makeMovable(btn, job, opts) {
     let press = null;
     let drag = null;
     const start = () => {
@@ -1269,7 +1312,7 @@
       try { btn.setPointerCapture(press.id); } catch (err) { /* still works without capture */ }
       btn.classList.add('slot-job-lifted');
       if (navigator.vibrate) { try { navigator.vibrate(15); } catch (err) { /* a nicety */ } }
-      drag = beginDrag(job, 'move', slotUnder(press.x, press.y));
+      drag = beginDrag(job, 'move', slotUnder(press.x, press.y), opts);
       cancelLiveDrag = () => clear(false);
     };
     const clear = (commit) => {
@@ -2216,6 +2259,10 @@
   }
   document.addEventListener('scope-sync-state', () => { redrawIfChanged(); });
   document.addEventListener('scope-job-refused', () => { redrawIfChanged(); });
+  // v217: a request made, answered or cancelled: its mark on the job.
+  document.addEventListener('scope-job-requests', () => {
+    if (!view.classList.contains('hidden')) renderAll();
+  });
 
   window.Scheduler = {
     async open() {

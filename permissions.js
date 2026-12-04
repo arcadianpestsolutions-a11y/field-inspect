@@ -8,12 +8,19 @@
 // THE LIST. One entry per permission: its key, what the owner reads on the
 // Team screen (label, help), what the toast says once it is switched, and
 // its default. The server keeps the same keys and defaults in
-// public.team_permission_defaults() (migration 062). A new permission is one
+// public.team_permission_defaults() (migration 062; 063 the latest). A new permission is one
 // entry here and one key there.
 //
 // HOW IT IS KEPT. user_roles.permissions on the server: a JSON object of
 // key -> true / false. A key that is missing means its default, so every
 // technician starts with the defaults and nothing has to be filled in.
+//
+// v217: takeUnassigned. Asked whether a technician with invoiceUnassigned
+// off could still give a job nobody has to himself and invoice it, Tal
+// said: "as default alex should be able to assign himself jobs or switch
+// them around, or it opens a request to put it on someone else." On by
+// default; off, taking a job nobody has becomes asking the owner for it
+// (job-requests.js), and the server refuses the take (migration 063).
 //
 // WHO IT LIMITS. Technicians only. The owner (admin) is never limited, and a
 // subcontractor has no team record at all (migration 048), so none of this
@@ -38,6 +45,14 @@
       help: 'Off: they can invoice only jobs given to them. They can still do the job.',
       saidOn: 'can now invoice jobs nobody is assigned to.',
       saidOff: 'can now invoice only jobs given to them.',
+      default: true,
+    }),
+    Object.freeze({
+      key: 'takeUnassigned',
+      label: 'Can take jobs nobody is assigned to',
+      help: 'Off: they ask you for the job instead of taking it.',
+      saidOn: 'can now take jobs nobody is assigned to.',
+      saidOff: 'will now ask you for jobs nobody is assigned to.',
       default: true,
     }),
   ]);

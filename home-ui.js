@@ -539,6 +539,18 @@
     else { if (window.TodayUI) window.TodayUI.setTab('today'); if (window.showJobListView) window.showJobListView(); }
   }
 
+  // v217: the owner's open requests to move a job (job-requests.js), at the
+  // top: a technician is waiting on the answer. Nothing when there are none.
+  function requestsBlock(data, w) {
+    const R = window.JobRequests;
+    if (!R || !R.card || w.sub || !w.admin) return null;
+    const jobs = new Map(((data && data.jobs) || []).map((j) => [j.id, j]));
+    const body = R.card(jobs, { id: 'home-requests', noHeading: true });
+    if (!body) return null;
+    const n = body.querySelectorAll('.requests-item').length;
+    return section('home-requests-section', n === 1 ? 'Requests' : `Requests (${n})`, body);
+  }
+
   // The rows under Needs attention, in the order they are shown.
   function attentionRows(model, w) {
     const c = model.counts;
@@ -689,7 +701,7 @@
       syncBlock(),
     ]);
     const cols = el('div', { class: 'home-cols' }, [
-      el('div', { class: 'home-main' }, [tilesBlock(w), attentionBlock(model, w, loading), todayBlock(model, w, loading, team)]),
+      el('div', { class: 'home-main' }, [requestsBlock(data, w), tilesBlock(w), attentionBlock(model, w, loading), todayBlock(model, w, loading, team)]),
       el('div', { class: 'home-side' }, [activityBlock(model, loading)]),
     ]);
     const frag = document.createDocumentFragment();
@@ -823,6 +835,9 @@
   document.addEventListener('scope-sync-state', () => { if (live()) refresh(); });
   document.addEventListener('scope-org', () => { if (live()) refresh(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && live()) refresh(); });
+  // v217: a request asked, answered or closed: the Requests card, from what
+  // was already read (an approve also saves the job, which refresh reads).
+  document.addEventListener('scope-job-requests', () => { if (shown()) { if (live()) refresh(); else redraw(); } });
   // Each minute the greeting, "today", the times and the sync line move on.
   // Nothing is read again unless it was written to.
   setInterval(() => {

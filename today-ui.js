@@ -343,6 +343,21 @@
       const b = el('button', { type: 'button', class: 'today-btn today-take', 'data-take': job.id, text: 'Take it', 'aria-label': `Take ${job.name || 'this job'}: make it your job` });
       b.addEventListener('click', (e) => { e.stopPropagation(); take(job, b); });
       row.appendChild(b);
+    } else if (T.canAsk && T.canAsk(job, T.me()) && window.JobRequests) {
+      // v217: the owner has this technician ask for jobs nobody has
+      // (permissions.js takeUnassigned off): a request, not a take.
+      if (window.JobRequests.mineFor(job.id)) {
+        row.appendChild(el('span', { class: 'today-asked', 'data-asked': job.id, text: 'Asked the owner' }));
+      } else {
+        const b = el('button', { type: 'button', class: 'today-btn today-take today-ask', 'data-ask': job.id, text: 'Ask for it', 'aria-label': `Ask the owner for ${job.name || 'this job'}` });
+        b.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          b.disabled = true;
+          try { await window.JobRequests.ask(job, T.me()); } finally { b.disabled = false; }
+          await render();
+        });
+        row.appendChild(b);
+      }
     }
     return row;
   }
@@ -500,6 +515,11 @@
   document.addEventListener('scope-sync-state', () => {
     const panel = document.getElementById('today-panel');
     if (panel && panel.offsetParent !== null) render();
+  });
+  // v217: "Ask for it" becomes "Asked the owner", and back after a Cancel.
+  document.addEventListener('scope-job-requests', () => {
+    const panel = document.getElementById('today-panel');
+    if (panel && panel.offsetParent !== null && panel.querySelector('#today-waiting')) render();
   });
 
   // While the screen is open, keep "next up" and "past its time" current.

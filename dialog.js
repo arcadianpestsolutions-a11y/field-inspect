@@ -324,6 +324,8 @@
       input.className = 'app-dialog-input';
       if (!opts.multiline) input.type = opts.inputType || 'text';
       if (opts.placeholder) input.placeholder = opts.placeholder;
+      // v217: a short note (a job request's) has a limit the box keeps to.
+      if (Number.isInteger(opts.maxLength) && opts.maxLength > 0) input.maxLength = opts.maxLength;
       input.value = defaultValue == null ? '' : String(defaultValue);
       card.appendChild(input);
 

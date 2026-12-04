@@ -1172,6 +1172,14 @@
         changes.createdAt = Date.now() - ((spec.dayOffset || 0) + 1) * 60 * 1000 - (spec.hour || 0) * 1000;
       }
       if (Object.keys(changes).length) await DB.updateJob(job.id, changes);
+      // v217: one sample request from Alex to the owner (job-requests.js),
+      // so the Requests card on Home can be seen and tried.
+      if (spec.key === 'todayDental' && window.JobRequests && window.JobRequests._seedDemo) {
+        window.JobRequests._seedDemo(job.id, {
+          from: DEMO_TEAM.alex, to: DEMO_TEAM.sam,
+          note: 'Running behind at Ingleburn. Could you take this one?',
+        });
+      }
 
       if (spec.report) {
         const media = await buildMedia(spec);

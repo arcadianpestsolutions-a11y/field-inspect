@@ -1635,7 +1635,7 @@
   // is read and taken, so this phone stops saying the job is this person's,
   // and it is said in plain words. Whatever else this phone changed on it
   // stays here (the usual "Not saved to the cloud").
-  async function jobRefusedByServer(job) {
+  async function jobRefusedByServer(job, error) {
     let row = null;
     try {
       const { data } = await supabaseClient.from('jobs').select('id, assigned_to').eq('id', job.id).maybeSingle();
@@ -1644,6 +1644,23 @@
     const lowerOf = (s) => String(s == null ? '' : s).trim().toLowerCase();
     const theirs = row ? lowerOf(row.assigned_to) : '';
     const local = await DB.getJob(job.id).catch(() => null);
+    // v217 (migration 063): a job nobody has, taken on a phone that had not
+    // heard the owner switch "Can take jobs nobody is assigned to" off. It
+    // is nobody's again here, said in plain words, and the switch is read
+    // again so the phone offers "Ask for it" from now on.
+    const takeRefused = !!error && (/scope:take-refused/.test(String(error.hint || ''))
+      || /ask the owner for jobs nobody is assigned to/i.test(String(error.message || '')));
+    if (takeRefused && row && !theirs && local && lowerOf(local.assignedTo)) {
+      await DB.putJobRaw({ ...local, assignedTo: '' });
+      const what = local.name ? `the ${local.name} job` : 'that job';
+      const message = `You're set to ask the owner for jobs nobody is assigned to, so ${what} was not taken. Ask for it instead.`;
+      console.warn(`[sync] job ${job.id} refused: taking a job nobody has is switched off for this login.`);
+      setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
+      if (window.appToast) window.appToast(message);
+      try { document.dispatchEvent(new CustomEvent('scope-job-refused', { detail: { jobId: job.id, assignedTo: '' } })); } catch (e) { /* nothing listening */ }
+      if (typeof refreshPermissionsSoon === 'function') refreshPermissionsSoon({ now: true }).catch(() => {});
+      return;
+    }
     if (row && theirs && local && lowerOf(local.assignedTo) !== theirs) {
       await DB.putJobRaw({ ...local, assignedTo: theirs });
       const name = window.Team && window.Team.shortName ? window.Team.shortName(theirs)
@@ -1740,7 +1757,7 @@
         await DB.putJobRaw(job).catch(() => {});
         ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
       }
-      if (error && isPolicyRefusal(error)) { await jobRefusedByServer(job); return; }
+      if (error && isPolicyRefusal(error)) { await jobRefusedByServer(job, error); return; }
       if (error) throw error;
       if (refusedByPolicy(data)) { reportPolicyRefusal('job', job.id); return; }
       // v212 review: the server holds this job's list now, so a '{}' from it
@@ -2961,6 +2978,14 @@
           console.warn(`[sync] ${c.table} did not sync:`, e.message || e);
           failed.push({ table: c.table, error: e });
         }
+      }
+
+      // v217: requests to the owner to move a job (job-requests.js). After
+      // the jobs, so the owner's are checked against the jobs as they are
+      // now. Sends what waited for signal, reads them back and tells a
+      // requester the answer. Never fails or holds up the rest.
+      if (!asSub && window.JobRequests && typeof window.JobRequests.sync === 'function') {
+        try { await window.JobRequests.sync(); } catch (e) { console.warn('[sync] job requests did not sync:', e.message || e); }
       }
 
       // Records are cheap and now consistent; bytes are expensive, so they're

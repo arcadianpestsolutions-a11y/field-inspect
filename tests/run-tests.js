@@ -32396,7 +32396,7 @@
     }
   });
 
-  test('Team diary (v213): a technician can change only what the server lets them: their own jobs and nobody\'s, never someone else\'s', async () => {
+  test('Team diary (v213): a technician can change only what the server lets them: their own jobs and nobody\'s; someone else\'s only by asking the owner (v217)', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const keep = v213Keep(win);
@@ -32420,18 +32420,25 @@
       assert(T.canReassign(waiting, V213_ANA) && T.canReassign(mine, ''), 'she can take a job nobody has, and give her own back');
       assert(!T.canReassign(waiting, V213_BEN) && !T.canReassign(mine, V213_BEN) && !T.canReassign(bens, V213_ANA), 'but not give a job to Ben, nor take Ben\'s');
 
-      // The job's "who" picker.
+      // The job's "who" picker. v217 (Tal: "or it opens a request to put it
+      // on someone else"): Ben's job offers her only a request to the owner,
+      // never a change of her own; the job nobody has is hers straight away.
       await win.showJobViewById(bens.id);
       await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'Ben\'s job shows who is doing it');
       doc.getElementById('assigned-to-btn').click();
-      await waitFor(() => /This is Ben's job\. Only the business owner can change it\./.test(doc.getElementById('toast').textContent), 'a tap says why, in plain words');
-      assert(!doc.getElementById('assign-panel'), 'and offers no list');
+      await waitFor(() => doc.getElementById('assign-panel'), 'a tap opens the picker');
+      const onBens = Array.from(doc.querySelectorAll('#assign-panel [data-email]'));
+      assert(onBens.length && onBens.every((b) => b.dataset.ask === '1'), `everyone on Ben's job is "Ask the owner" (${onBens.map((b) => b.dataset.email + ':' + (b.dataset.ask || '')).join(',')})`);
+      assert(onBens.some((b) => b.dataset.email === V213_ANA) && !onBens.some((b) => b.dataset.email === V213_BEN), 'herself to ask for, not Ben, who has it');
+      assert(!doc.getElementById('assign-nobody') && !doc.getElementById('assign-other'), 'no Nobody and no box to type someone new');
+      doc.getElementById('assign-cancel').click();
       await win.showJobViewById(waiting.id);
       await waitFor(() => !doc.getElementById('assigned-to-btn').classList.contains('hidden'), 'the waiting job shows who is doing it');
       doc.getElementById('assigned-to-btn').click();
       await waitFor(() => doc.getElementById('assign-panel'), 'the picker opens for a job nobody has');
-      const offered = Array.from(doc.querySelectorAll('#assign-panel [data-email]')).map((b) => b.dataset.email);
-      assertEqual(offered.join(','), V213_ANA, 'only herself is offered');
+      const offered = Array.from(doc.querySelectorAll('#assign-panel [data-email]:not([data-ask])')).map((b) => b.dataset.email);
+      assertEqual(offered.join(','), V213_ANA, 'only herself is offered straight away');
+      assert(Array.from(doc.querySelectorAll('#assign-panel [data-ask]')).some((b) => b.dataset.email === V213_BEN), 'Ben only to ask the owner for');
       assert(!doc.getElementById('assign-other'), 'and no box to type someone new');
       doc.getElementById('assign-cancel').click();
 
@@ -37294,7 +37301,8 @@
     const win = frame.contentWindow;
     const P = win.TeamPermissions;
     assert(P && typeof P.resolve === 'function', 'the app has the permissions list');
-    assertEqual(P.keys().join(), 'invoiceUnassigned', 'one permission for now');
+    // v217 added the second (takeUnassigned, migration 063): its own test below.
+    assertEqual(P.keys().join(), 'invoiceUnassigned,takeUnassigned', 'the list, in order');
     const p = P.find('invoiceUnassigned');
     assertEqual(p.label, 'Can invoice jobs nobody is assigned to', 'its label');
     assertEqual(p.help, 'Off: they can invoice only jobs given to them. They can still do the job.', 'its help');
@@ -37330,8 +37338,9 @@
     assert(P.functionMissing({ code: 'PGRST202', message: 'Could not find the function public.team_member_set_permission(p_allowed, p_key, p_user) in the schema cache' }), 'no such function');
     assert(P.functionMissing({ code: '42883', message: 'function public.team_member_set_permission(uuid, text, boolean) does not exist' }), 'Postgres says the same');
     assert(!P.functionMissing({ code: '42501', message: 'Only the business owner can change what someone can do.' }), 'a refusal is not a missing function');
-    // The server keeps the same list (migration 062).
-    const sql = await (await fetch('../supabase-migration-062-team-permissions.sql', { cache: 'reload' })).text();
+    // The server keeps the same list (migration 062, made again by 063: the
+    // latest file that defines it is the one the server runs now).
+    const sql = await (await fetch('../supabase-migration-063-job-requests.sql', { cache: 'reload' })).text();
     const m = sql.match(/create or replace function public\.team_permission_defaults\(\)[\s\S]*?select '(\{[^']*\})'::jsonb;/);
     assert(m, 'the server has one list of permissions and defaults');
     const server = JSON.parse(m[1]);
@@ -38010,6 +38019,1361 @@
       closePanel();
       T._demoReset();
     }
+  });
+
+  // =====================================================================
+  // v217 B217: asking the owner to move a job (job-requests.js, migration
+  // 063). Tal: "as default alex should be able to assign himself jobs or
+  // switch them around, or it opens a request to put it on someone else."
+  // Every person, email and id here is made up. Nothing is sent: the test
+  // page keeps requests on the page, the cloud is a stand-in client, and
+  // alerts are counted by a stand-in TechAlert.queue.
+  // =====================================================================
+  const B217_ALEX = 'alex.b217@example.test';
+  const B217_BEN = 'ben.b217@example.test';
+  const B217_SAM = 'sam.b217@example.test';
+  const B217_OWNER = 'tal.b217@example.test';
+  // Alex, Ben and Sam on the business's team (user_roles, as org.js keeps
+  // it), with names; the owner, Tal, named too.
+  function b217Names(win) {
+    const real = win.Org.nameFor;
+    const realTeam = win.Org.team;
+    const names = { [B217_OWNER]: 'Tal Owner', [B217_ALEX]: 'Alex Test', [B217_BEN]: 'Ben Test', [B217_SAM]: 'Sam Test' };
+    win.Org.nameFor = (e) => names[String(e || '').toLowerCase()] || real(e);
+    win.Org.team = () => realTeam().concat([B217_ALEX, B217_BEN, B217_SAM].map((email) => ({ email, name: names[email] })));
+    return () => { win.Org.nameFor = real; win.Org.team = realTeam; };
+  }
+  // Signed in as a technician, with what the owner allows (undefined: a
+  // phone that does not know).
+  function b217AsTech(win, email, perms) {
+    const un = v213AsTech(win, email);
+    if (perms !== undefined) win.Sync.permissions = () => ({ ...perms });
+    return un;
+  }
+  function b217AsOwner(win) {
+    const un = v213AsTech(win, B217_OWNER);
+    win.Sync.isAdmin = () => true;
+    win.Sync.role = () => 'admin';
+    win.Sync.currentUserId = () => 'u-b217-owner';
+    win.Sync.currentUser = () => ({ id: 'u-b217-owner', email: B217_OWNER });
+    return un;
+  }
+  // Nothing kept from one test to the next: no stand-in, no requests.
+  function b217Reset(win) {
+    const R = win.JobRequests;
+    if (!R) return;
+    R._useClient(null);
+    R._reset();
+    try {
+      for (let i = win.localStorage.length - 1; i >= 0; i--) {
+        const k = win.localStorage.key(i);
+        if (k && k.indexOf('scope.job-requests.v1') === 0) win.localStorage.removeItem(k);
+      }
+    } catch (e) { /* nothing kept */ }
+    R._useClient(null);
+  }
+  // Answers the next "Ask the owner" question with a note (null: Cancel),
+  // whichever dialog is in place: the suite's double (routed to
+  // window.prompt, which would block a headless run) or the real one in a
+  // ?only= run. Call it BEFORE the tap; await what it returns after: the
+  // words of the question.
+  function b217Answer(win, doc, note) {
+    if (win.__realDialog) {
+      const real = win.prompt;
+      let asked = null;
+      win.prompt = (m) => { asked = String(m); return note; };
+      return async () => {
+        const until = performance.now() + 4000;
+        while (asked === null && performance.now() < until) await wait(20);
+        win.prompt = real;
+        return asked || '';
+      };
+    }
+    return async () => {
+      await waitFor(() => doc.querySelector('.app-dialog textarea.app-dialog-input'), 'asked for a note');
+      const words = doc.querySelector('.app-dialog .app-dialog-card').textContent;
+      if (note === null) dialogButton(doc, 'Cancel').click();
+      else { doc.querySelector('.app-dialog textarea.app-dialog-input').value = note; dialogButton(doc, 'Ask the owner').click(); }
+      return words;
+    };
+  }
+  // Asks straight through job-requests.js, answering the question.
+  async function b217Ask(win, doc, job, to, note) {
+    const answer = b217Answer(win, doc, note);
+    const p = win.JobRequests.ask(job, to);
+    const words = await answer();
+    const kept = await p;
+    return { kept, words };
+  }
+  // A stand-in for the cloud: requests kept by id, as the server's table
+  // keeps them (the same id twice is the same row); every call counted.
+  // mode: 'ok', 'offline' (no signal), 'missing' (no migration 063 yet) or
+  // 'lost' (the server keeps the request, the answer never arrives; once).
+  function b217Cloud(opts) {
+    const o = opts || {};
+    const rows = new Map();
+    const calls = [];
+    const pulls = [];
+    const state = { mode: o.mode || 'ok' };
+    const client = {
+      rpc: async (name, args) => {
+        calls.push({ name, args: { ...args } });
+        if (state.mode === 'offline') throw new TypeError('Failed to fetch');
+        if (state.mode === 'missing') return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name} in the schema cache` } };
+        if (o.answer) { const a = o.answer(name, args); if (a) return a; }
+        if (name === 'job_request_make') {
+          let row = rows.get(args.p_id);
+          if (!row) {
+            row = {
+              id: args.p_id, org_id: 'org-b217', job_id: args.p_job_id, requested_by: 'u-v213', requested_by_email: o.email || B217_ALEX,
+              from_assignee: args.p_from, to_assignee: args.p_to, note: args.p_note, status: 'open',
+              created_at: args.p_created_at, updated_at: Date.now(), decided_at: null, decided_by: null, decided_by_email: '',
+            };
+            rows.set(row.id, row);
+          }
+          if (state.mode === 'lost') { state.mode = 'ok'; return { data: null, error: { message: 'TypeError: Failed to fetch' } }; }
+          return { data: { ...row }, error: null };
+        }
+        const row = rows.get(args.p_id);
+        if (!row) return { data: null, error: null };
+        if (row.status === 'open') {
+          if (name === 'job_request_cancel') row.status = 'cancelled';
+          if (name === 'job_request_decide') { row.status = args.p_status; row.decided_at = Date.now(); row.decided_by_email = B217_OWNER; }
+          row.updated_at = Date.now();
+        }
+        return { data: { ...row }, error: null };
+      },
+      from: (table) => ({ select: (cols) => ({ or: (filter) => ({ order: async () => {
+        pulls.push({ table, cols, filter });
+        if (state.mode === 'offline') throw new TypeError('Failed to fetch');
+        if (state.mode === 'missing') return { data: null, error: { code: '42P01', message: 'relation "public.job_requests" does not exist' } };
+        return { data: [...rows.values()].map((r) => ({ ...r })), error: null };
+      } }) }) }),
+    };
+    return { rows, calls, pulls, state, client };
+  }
+  // A request row as the server keeps one (for the owner's pulls).
+  const b217Row = (id, jobId, from, to, extra) => ({
+    id, org_id: 'org-b217', job_id: jobId, requested_by: 'u-b217-alex', requested_by_email: B217_ALEX, from_assignee: from, to_assignee: to,
+    note: '', status: 'open', created_at: Date.now() - 60000, updated_at: Date.now() - 60000, decided_at: null, decided_by: null, decided_by_email: '', ...(extra || {}),
+  });
+  const b217Drag = (win, doc, blk, target) => {
+    blk.scrollIntoView({ block: 'center' });
+    const from = centreOf(blk);
+    const to = centreOf(target);
+    const hit = doc.elementFromPoint(to.x, to.y);
+    assert(hit && target.contains(hit), 'the column dropped on is under the pointer');
+    const P = (type, p) => new win.PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'mouse', isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: p.x, clientY: p.y });
+    blk.dispatchEvent(P('pointerdown', from));
+    blk.dispatchEvent(P('pointermove', { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }));
+    blk.dispatchEvent(P('pointermove', to));
+    blk.dispatchEvent(P('pointerup', to));
+  };
+  const b217Fits = (win, node, label) => {
+    const r = node.getBoundingClientRect();
+    assert(r.left >= -1 && r.right <= win.innerWidth + 1, `${label} fits the screen (${Math.round(r.left)}-${Math.round(r.right)} of ${win.innerWidth})`);
+  };
+
+  test('Job requests (v217 B217): a second permission, "Can take jobs nobody is assigned to", on by default and the same on the server (063); job-requests.js is in the page and kept for no signal', async () => {
+    const win = frame.contentWindow;
+    const P = win.TeamPermissions;
+    assertEqual(P.keys().join(), 'invoiceUnassigned,takeUnassigned', 'two permissions, the new one second');
+    const p = P.find('takeUnassigned');
+    assert(p, 'the new one is in the list');
+    assertEqual(p.label, 'Can take jobs nobody is assigned to', 'its label');
+    assertEqual(p.help, 'Off: they ask you for the job instead of taking it.', 'its help');
+    assertEqual(P.defaultFor('takeUnassigned'), true, 'on by default (Tal: "as default alex should be able to assign himself jobs")');
+    assertEqual(P.resolve({}, 'takeUnassigned'), true, 'nothing stored: the default');
+    assertEqual(P.resolve({ takeUnassigned: false }, 'takeUnassigned'), false, 'switched off');
+    assertEqual(P.resolve({ takeUnassigned: false }, 'invoiceUnassigned'), true, 'and the invoice switch is its own');
+    assertEqual(JSON.stringify(P.clean({ takeUnassigned: false, other: true })), '{"takeUnassigned":false}', 'kept when a stored value is cleaned');
+    await b216AsTech(win, 'b217.tech@example.test', { takeUnassigned: false }, async () => {
+      assertEqual(P.mine('takeUnassigned'), false, 'a technician the owner switched off');
+      assertEqual(P.mine('invoiceUnassigned'), true, 'still invoicing as before');
+    });
+    await b216AsTech(win, 'b217.tech@example.test', undefined, async () => {
+      assertEqual(P.mine('takeUnassigned'), true, 'a phone that does not know: allowed, as before');
+    });
+    const sql = await (await fetch('../supabase-migration-063-job-requests.sql', { cache: 'reload' })).text();
+    const m = sql.match(/create or replace function public\.team_permission_defaults\(\)[\s\S]*?select '(\{[^']*\})'::jsonb;/);
+    assert(m, '063 makes the server\'s one list again');
+    const server = JSON.parse(m[1]);
+    assertEqual(Object.keys(server).sort().join(), P.keys().slice().sort().join(), 'the same keys as the app');
+    for (const k of P.keys()) assertEqual(server[k], P.defaultFor(k), `the same default for ${k}`);
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(idx.matchAll(/<script src="([^"]+)"><\/script>/g)).map((x) => x[1]);
+    const at = (n) => scripts.indexOf(n);
+    assert(at('team.js') >= 0 && at('job-requests.js') > at('team.js') && at('job-requests.js') < at('scheduler.js') && at('job-requests.js') < at('app.js'),
+      'after team.js, before the diary and app.js');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./job-requests.js',"), 'in the offline copy');
+    assert(win.JobRequests && typeof win.JobRequests.ask === 'function', 'and it runs');
+  });
+
+  test('Job requests (v217 B217): the owner sees both switches on a technician\'s card, the new one on by default; a tap saves takeUnassigned and says what it means; both fit a phone', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const realSync = win.Sync;
+    const boxOf = (k) => doc.querySelector(`#team-list input[data-perm="${k}"]`);
+    const closePanel = () => { const p = doc.getElementById('team-panel'); if (p) p.remove(); };
+    T._demoReset();
+    await atJobList(win, doc);
+    try {
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'the team is listed');
+      const cards = doc.querySelectorAll('#team-list .team-person');
+      assert(!cards[0].querySelector('.team-perms'), 'nothing on the owner\'s own card');
+      const perms = cards[1].querySelector('.team-perms');
+      assert(perms, 'the technician\'s card has Permissions');
+      const rows = perms.querySelectorAll('.team-perm-row');
+      assertEqual(rows.length, 2, 'two switches');
+      assertEqual(Array.from(perms.querySelectorAll('.team-perm-label')).map((l) => l.textContent).join(' | '),
+        'Can invoice jobs nobody is assigned to | Can take jobs nobody is assigned to', 'in the list\'s order');
+      assert(boxOf('takeUnassigned') && boxOf('takeUnassigned').getAttribute('role') === 'switch' && boxOf('takeUnassigned').checked, 'the new one is a switch, on by default');
+      assert(/Off: they ask you for the job instead of taking it\./.test(perms.textContent), 'its help');
+      const card = cards[1].getBoundingClientRect();
+      for (const node of perms.querySelectorAll('.team-perm-row, .team-perm-label, .team-perm-help')) {
+        const r = node.getBoundingClientRect();
+        assert(r.right <= card.right + 1 && r.left >= card.left - 1, `${node.className} fits inside the card (${Math.round(r.left)}-${Math.round(r.right)} in ${Math.round(card.left)}-${Math.round(card.right)})`);
+      }
+      for (const r of rows) assert(r.getBoundingClientRect().height >= 44, 'a tap target a thumb can hit');
+      let said = await catchToasts(win, async () => {
+        boxOf('takeUnassigned').click();
+        await waitFor(() => !boxOf('takeUnassigned').disabled && !boxOf('takeUnassigned').checked, 'switched off');
+      });
+      assertEqual(said[0], 'Alex Chen will now ask you for jobs nobody is assigned to.', 'and it says what that means');
+      assert(boxOf('invoiceUnassigned').checked, 'the other switch is untouched');
+      closePanel();
+      // With the cloud (a stand-in client): the one request, with the new key.
+      const calls = [];
+      const client = {
+        from: () => ({ select: () => ({ order: async () => ({ data: [
+          { user_id: 'u-owner', email: B217_OWNER, role: 'admin', display_name: 'Tal Owner', phone: '', licence_number: '', permissions: {} },
+          { user_id: 'u-alex', email: B217_ALEX, role: 'technician', display_name: 'Alex Test', phone: '', licence_number: '', permissions: { invoiceUnassigned: false } },
+        ], error: null }) }) }),
+        rpc: async (name, args) => { calls.push({ name, args }); return { data: { invoiceUnassigned: false, takeUnassigned: false }, error: null }; },
+      };
+      T._useClient(client);
+      win.Sync = { isAdmin: () => true, role: () => 'admin', currentUserId: () => 'u-owner', currentUser: () => ({ id: 'u-owner', email: B217_OWNER }) };
+      await T.open();
+      await waitFor(() => boxOf('takeUnassigned'), 'Alex\'s switches, from the server');
+      assert(!boxOf('invoiceUnassigned').checked && boxOf('takeUnassigned').checked, 'as the server keeps them: one off, the new one at its default');
+      said = await catchToasts(win, async () => {
+        boxOf('takeUnassigned').click();
+        await waitFor(() => calls.length === 1 && !boxOf('takeUnassigned').disabled, 'saved');
+      });
+      assertEqual(JSON.stringify(calls[0]), JSON.stringify({ name: 'team_member_set_permission', args: { p_user: 'u-alex', p_key: 'takeUnassigned', p_allowed: false } }), 'one request: Alex, takeUnassigned, off');
+      assert(!boxOf('takeUnassigned').checked, 'off, as the server kept it');
+      assertEqual(said[0], 'Alex Test will now ask you for jobs nobody is assigned to.', 'said with his name');
+    } finally {
+      closePanel();
+      if (typeof T._useClient === 'function') T._useClient(null);
+      win.Sync = realSync;
+      T._demoReset();
+    }
+  });
+
+  test('Job requests (v217 B217): who may take, give back or only ask: the switch on, off and not known; the owner is never limited; a new job is made, not taken', async () => {
+    const win = frame.contentWindow;
+    const T = win.Team;
+    const unName = b217Names(win);
+    const nobody = { id: 'b217-r-nobody', name: 'Nobody Job', assignedTo: '', status: 'new' };
+    const mine = { id: 'b217-r-mine', name: 'Alex Job', assignedTo: B217_ALEX.toUpperCase(), status: 'new' };
+    const bens = { id: 'b217-r-bens', name: 'Ben Job', assignedTo: B217_BEN, status: 'new' };
+    const bensDone = { ...bens, id: 'b217-r-done', status: 'completed' };
+    const bensGone = { ...bens, id: 'b217-r-gone', deletedAt: 1 };
+    let un = null;
+    try {
+      assert(typeof T.canAsk === 'function' && typeof T.mayTake === 'function' && typeof T.canGiveNew === 'function', 'team.js knows who may ask');
+      // On (nothing stored): as before, and the rest is asked for.
+      un = b217AsTech(win, B217_ALEX, {});
+      assert(T.mayTake(), 'allowed to take');
+      assert(T.canReassign(nobody, B217_ALEX) && T.canReassign(mine, ''), 'he takes a job nobody has and gives his own back, straight away');
+      assert(!T.canAsk(nobody, B217_ALEX) && !T.canAsk(mine, ''), 'so there is nothing to ask for those');
+      assert(!T.canReassign(bens, B217_ALEX) && T.canAsk(bens, B217_ALEX), 'Ben\'s job: asked for, never taken');
+      assert(!T.canReassign(mine, B217_BEN) && T.canAsk(mine, B217_BEN), 'his own to Ben: asked');
+      assert(T.canAsk(nobody, B217_BEN) && T.canAsk(bens, B217_SAM), 'a job nobody has to Ben, and Ben\'s to Sam: asked');
+      assert(!T.canAsk(bens, B217_BEN) && !T.canAsk(bens, '') && !T.canAsk(mine, B217_ALEX), 'never to the person who has it, nor to nobody');
+      assert(!T.canAsk(bensDone, B217_ALEX) && !T.canAsk(bensGone, B217_ALEX), 'nor about a finished or deleted job');
+      un(); un = null;
+      // Off: a job nobody has is asked for; his own still goes back.
+      un = b217AsTech(win, B217_ALEX, { takeUnassigned: false });
+      assert(!T.mayTake(), 'set to ask');
+      assert(!T.canReassign(nobody, B217_ALEX) && T.canAsk(nobody, B217_ALEX), 'a job nobody has: asked for');
+      assertEqual(T.refusal(nobody, B217_ALEX), 'You\'re set to ask the owner for jobs nobody is assigned to. Ask for this one instead.', 'a take that got through anyway is refused in plain words');
+      assert(T.canReassign(mine, '') && T.canChange(nobody) && T.canChange(mine), 'his own job still goes back, and both can still be changed (a time, a note)');
+      assert(T.canGiveNew(B217_ALEX) && T.canGiveNew('') && !T.canGiveNew(B217_BEN), 'a new job is still made for himself (or nobody), never for Ben');
+      un(); un = null;
+      // A phone that does not know (an older sync.js): allowed, as before.
+      un = b217AsTech(win, B217_ALEX, undefined);
+      assert(T.mayTake() && T.canReassign(nobody, B217_ALEX), 'not known: allowed');
+      un(); un = null;
+      // The owner: every change made straight away, nothing to ask.
+      un = b217AsOwner(win);
+      win.Sync.permissions = () => ({ takeUnassigned: false });
+      assert(T.amAdmin() && T.mayTake(), 'the owner is never limited, whatever is stored');
+      assert(T.canReassign(bens, B217_SAM) && T.canReassign(nobody, B217_OWNER), 'gives anything to anyone');
+      assert(!T.canAsk(bens, B217_SAM) && !T.canAsk(nobody, B217_BEN), 'and never asks');
+    } finally {
+      if (un) un();
+      unName();
+    }
+  });
+
+  test('Job requests (v217 B217): a technician\'s "who" picker offers what he can do straight away and, marked "Ask the owner", what he can only ask for; choosing one asks with an optional note and leaves the job as it is', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    const realAsk = R ? R.ask : null;
+    let asking = null;
+    if (R) R.ask = (...a) => (asking = realAsk(...a));
+    try {
+      const at = (h) => v213At(2026, 11, 17, h); // Thu 17 Dec 2026
+      const mine = await v213Job(win, ids, 'B217 Pick Alex', at(9), 60, B217_ALEX);
+      const bens = await v213Job(win, ids, 'B217 Pick Ben', at(11), 60, B217_BEN);
+      const nobody = await v213Job(win, ids, 'B217 Pick Waiting', at(13), 60, '');
+      un = b217AsTech(win, B217_ALEX, {});
+      const open = async (job) => {
+        const old = doc.getElementById('assign-panel');
+        if (old) old.remove();
+        await win.showJobViewById(job.id);
+        await waitFor(() => doc.getElementById('job-title').textContent === job.name && !doc.getElementById('assigned-to-btn').classList.contains('hidden'), `${job.name} shows who is doing it`);
+        doc.getElementById('assigned-to-btn').click();
+        await waitFor(() => doc.getElementById('assign-panel'), `the picker opens on ${job.name}`);
+        const rows = Array.from(doc.querySelectorAll('#assign-panel [data-email]'));
+        return { rows, direct: rows.filter((b) => !b.dataset.ask).map((b) => b.dataset.email), ask: rows.filter((b) => b.dataset.ask === '1').map((b) => b.dataset.email) };
+      };
+
+      // Ben's job: nothing straight away; himself (and Sam) to ask for.
+      let o = await open(bens);
+      assert(!o.direct.length, `nothing he can do straight away (${o.direct.join(',')})`);
+      assert(o.ask.includes(B217_ALEX) && o.ask.includes(B217_SAM) && !o.ask.includes(B217_BEN), `himself and Sam to ask for; not Ben, who has it (${o.ask.join(',')})`);
+      const meRow = doc.querySelector(`#assign-panel [data-email="${B217_ALEX}"]`);
+      assertEqual(meRow.querySelector('.assign-ask-hint').textContent, 'Ask the owner for it', 'his own row says so');
+      assertEqual(doc.querySelector(`#assign-panel [data-email="${B217_SAM}"] .assign-ask-hint`).textContent, 'Ask the owner', 'and Sam\'s');
+      assert(/Anyone marked "Ask the owner" needs the owner's OK first\./.test(doc.querySelector('#assign-panel .business-hint').textContent), 'the picker says what the mark means');
+      assert(!doc.getElementById('assign-nobody') && !doc.getElementById('assign-other'), 'no Nobody (it is not his to take off Ben) and no box for someone new');
+      for (const b of o.rows) b217Fits(win, b, b.dataset.email);
+      for (const b of o.rows) assert(b.scrollWidth <= b.clientWidth + 1, `${b.dataset.email}: nothing wider than its row`);
+      const answer = b217Answer(win, doc, '  Running late at the last one  ');
+      let said = await catchToasts(win, async () => {
+        meRow.click();
+        o.words = await answer();
+        await waitFor(() => asking !== null, 'it asks');
+        await asking;
+      });
+      assert(/Ask the owner to give you this job\?/.test(o.words) && /up to 200 letters/.test(o.words), `asked first, with room for a note (${String(o.words).slice(0, 160)})`);
+      const r = R.mineFor(bens.id);
+      assert(r, 'the request is kept');
+      assertEqual([r.fromAssignee, r.toAssignee, r.note, r.status].join('|'), `${B217_BEN}|${B217_ALEX}|Running late at the last one|open`, 'from Ben, to him, with his note (trimmed), open');
+      assert(said.some((s) => /^Asked the owner to give you this job\. You'll see their answer here\./.test(s)), `and said (${said.join(' | ')})`);
+      assertEqual((await win.DB.getJob(bens.id)).assignedTo, B217_BEN, 'the job stays Ben\'s until the owner says yes');
+      await waitFor(() => doc.getElementById('job-request-line'), 'the job says it is waiting');
+      const line = doc.getElementById('job-request-line');
+      assert(/Waiting for the owner: give it to you\./.test(line.textContent) && /Running late at the last one/.test(line.textContent), `"Waiting for the owner", with the note (${line.textContent})`);
+      assertEqual((line.querySelector('[data-cancel]') || {}).textContent, 'Cancel', 'and a Cancel');
+      b217Fits(win, line, 'the waiting line');
+
+      // A job nobody has: himself straight away, Ben to ask for.
+      asking = null;
+      o = await open(nobody);
+      assert(o.direct.includes(B217_ALEX) && !o.ask.includes(B217_ALEX), 'himself, straight away');
+      assert(o.ask.includes(B217_BEN), 'Ben, to ask for');
+      doc.getElementById('assign-cancel').click();
+      // His own: Ben to ask for, and Nobody gives it back.
+      o = await open(mine);
+      assert(o.ask.includes(B217_BEN) && doc.getElementById('assign-nobody'), 'Ben to ask for; Nobody gives it back');
+      doc.getElementById('assign-cancel').click();
+
+      // Switched off: a job nobody has is asked for too; Cancel keeps nothing.
+      un(); un = b217AsTech(win, B217_ALEX, { takeUnassigned: false });
+      o = await open(nobody);
+      assert(!o.direct.includes(B217_ALEX) && o.ask.includes(B217_ALEX), 'set to ask: himself, to ask for');
+      const no = b217Answer(win, doc, null);
+      doc.querySelector(`#assign-panel [data-email="${B217_ALEX}"]`).click();
+      const words = await no();
+      assert(/Ask the owner to give you this job\?/.test(words), `asked (${words.slice(0, 120)})`);
+      await waitFor(() => asking !== null, 'it asked');
+      assertEqual(await asking, null, 'Cancel: nothing asked');
+      assert(!R.mineFor(nobody.id), 'no request kept');
+      assertEqual((await win.DB.getJob(nobody.id)).assignedTo, '', 'and nothing taken');
+      assertEqual(alerts.calls.length, 0, 'nobody was told anything');
+    } finally {
+      if (R) R.ask = realAsk;
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): asking again about a job replaces his own earlier request (one open per job); Cancel takes it back; someone else\'s request first is said in plain words', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const at = (h) => v213At(2026, 11, 17, h);
+      const bens = await v213Job(win, ids, 'B217 One Ben', at(15), 60, B217_BEN);
+      const mine = await v213Job(win, ids, 'B217 One Alex', at(16), 60, B217_ALEX);
+      un = b217AsTech(win, B217_ALEX, {});
+      const first = await b217Ask(win, doc, bens, B217_ALEX, 'first');
+      assert(first.kept && first.kept.status === 'open', 'the first request');
+      const second = await b217Ask(win, doc, bens, B217_SAM, 'second');
+      assert(/This replaces what you asked before \(to give it to you\)\./.test(second.words), `the question says it replaces the first (${second.words.slice(0, 200)})`);
+      assertEqual(R.all().find((x) => x.id === first.kept.id).status, 'cancelled', 'the first is cancelled');
+      assertEqual(R.openList().filter((x) => x.jobId === bens.id).length, 1, 'one open request for the job');
+      assertEqual(R.mineFor(bens.id).toAssignee, B217_SAM, 'the new one: give it to Sam');
+      // Cancel from the job.
+      await win.showJobViewById(bens.id);
+      await waitFor(() => doc.querySelector('#job-request-line [data-cancel]'), 'the waiting line with Cancel');
+      assert(/Waiting for the owner: give to Sam\./.test(doc.getElementById('job-request-line').textContent), 'says what is asked');
+      const said = await catchToasts(win, async () => {
+        doc.querySelector('#job-request-line [data-cancel]').click();
+        await waitFor(() => !R.mineFor(bens.id) && !doc.getElementById('job-request-line'), 'taken back, and the line goes');
+      });
+      assert(said.includes('Request cancelled.'), `said (${said.join(' | ')})`);
+      assertEqual(R.openList().length, 0, 'nothing left open');
+
+      // The cloud: asking again sends the cancel first, then the new one.
+      const cloud = b217Cloud();
+      R._useClient(cloud.client);
+      const c1 = await b217Ask(win, doc, mine, B217_BEN, '');
+      await b217Ask(win, doc, mine, B217_SAM, '');
+      const names = cloud.calls.map((c) => `${c.name}:${c.args.p_id === c1.kept.id ? 'first' : 'second'}`).join(',');
+      assertEqual(names, 'job_request_make:first,job_request_cancel:first,job_request_make:second', 'the cancel goes before the new request');
+      assertEqual([...cloud.rows.values()].filter((x) => x.status === 'open').length, 1, 'one open on the server too');
+      // Someone else asked about the job first: the server says so.
+      const taken = b217Cloud({ answer: (name) => (name === 'job_request_make'
+        ? { data: null, error: { code: '23505', hint: 'scope:already-asked', message: 'Someone else has already asked about this job. The owner will answer that first.' } } : null) });
+      R._useClient(taken.client);
+      let t = null;
+      const said2 = await catchToasts(win, async () => { t = await b217Ask(win, doc, bens, B217_ALEX, ''); });
+      assert(said2.some((s) => /Someone else has already asked about the B217 One Ben job\. The owner will answer that first\./.test(s)), `said in plain words (${said2.join(' | ')})`);
+      assert(!R.mineFor(bens.id) && t.kept && t.kept.status === 'closed', 'nothing kept open here');
+    } finally {
+      if (un) un();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): Today offers "Take it" while he may take, and "Ask for it" once the owner has him ask; asking shows "Asked the owner" and takes nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213bKeep(win);
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    try {
+      await v213Job(win, ids, 'B217 Today Alex', v213bToday(9), 60, B217_ALEX);
+      await v213Job(win, ids, 'B217 Today Ben', v213bToday(11), 60, B217_BEN);
+      const nobody = await v213Job(win, ids, 'B217 Today Waiting', v213bToday(13), 60, '');
+      const row = () => doc.querySelector(`#today-waiting .today-waiting[data-job="${nobody.id}"]`);
+      un = b217AsTech(win, B217_ALEX, {});
+      await v213bShowToday(win, doc);
+      await waitFor(row, 'the job nobody has is listed');
+      assert(row().querySelector('[data-take]') && !row().querySelector('[data-ask]'), 'allowed: "Take it", as before');
+      un(); un = b217AsTech(win, B217_ALEX, { takeUnassigned: false });
+      await v213bShowToday(win, doc);
+      await waitFor(() => row() && row().querySelector('[data-ask]'), 'set to ask: "Ask for it"');
+      const btn = row().querySelector('[data-ask]');
+      assertEqual(btn.textContent, 'Ask for it', 'in those words');
+      assert(!row().querySelector('[data-take]'), 'and no "Take it"');
+      b217Fits(win, row(), 'the row');
+      b217Fits(win, btn, '"Ask for it"');
+      const answer = b217Answer(win, doc, '');
+      btn.click();
+      const words = await answer();
+      assert(/Ask the owner to give you this job\?/.test(words), `asked first (${words.slice(0, 120)})`);
+      await waitFor(() => row() && row().querySelector('[data-asked]'), 'the row then says "Asked the owner"');
+      assertEqual(row().querySelector('[data-asked]').textContent, 'Asked the owner', 'in those words');
+      const req = win.JobRequests.mineFor(nobody.id);
+      assert(req && req.fromAssignee === '' && req.toAssignee === B217_ALEX && req.note === '', 'a request for it, with no note');
+      assertEqual((await win.DB.getJob(nobody.id)).assignedTo, '', 'nothing taken');
+      assertEqual(alerts.calls.length, 0, 'nobody told anything');
+    } finally {
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      await v213bDone(win, doc, ids, keep);
+    }
+  });
+
+  test('Job requests (v217 B217): on a PC\'s diary a technician picks up Ben\'s job and drops it in his own column to ask for it; the job stays as it is; set to ask, a job nobody has is asked for the same way, the time not', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    try {
+      const at = (h, m = 0) => v213At(2026, 11, 18, h, m); // Fri 18 Dec 2026
+      await v213Job(win, ids, 'B217 Drag Alex', at(7), 60, B217_ALEX);
+      const bens = await v213Job(win, ids, 'B217 Drag Ben', at(9), 60, B217_BEN);
+      const nobody = await v213Job(win, ids, 'B217 Drag Waiting', at(11), 60, '');
+      un = b217AsTech(win, B217_ALEX, {});
+      await deskOn(win, doc);
+      await v213OpenDay(win, doc, 2026, 11, 18);
+      const blk = (id) => doc.querySelector(`.slot-job[data-job="${id}"]`);
+      await waitFor(() => v213Cell(doc, 540, B217_BEN) && v213Cell(doc, 540, B217_BEN).querySelector(`.slot-job[data-job="${bens.id}"]`) && v213Cell(doc, 540, B217_ALEX), 'Ben\'s job in Ben\'s column, and a column for Alex');
+      assert(blk(bens.id).classList.contains('slot-job-askable') && !blk(bens.id).classList.contains('slot-job-fixed'), 'his job can be picked up, to ask');
+      assert(!doc.querySelector(`[data-resize="${bens.id}"]`), 'but not stretched');
+      // Let go back in Ben's own column: nothing asked, nothing said.
+      const back = await catchToasts(win, async () => {
+        b217Drag(win, doc, blk(bens.id), v213Cell(doc, 600, B217_BEN));
+        if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      });
+      assertEqual(back.join(' | '), '', 'dropped back where it was: nothing said');
+      assert(!win.JobRequests.mineFor(bens.id), 'and nothing asked');
+      // Into his own column: asked.
+      const answer = b217Answer(win, doc, 'I am closer');
+      b217Drag(win, doc, blk(bens.id), v213Cell(doc, 540, B217_ALEX));
+      const words = await answer();
+      assert(/Ask the owner to give you this job\?/.test(words) && !/The time stays/.test(words), `asked (${words.slice(0, 160)})`);
+      await waitFor(() => win.JobRequests.mineFor(bens.id), 'the request is kept');
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      const still = await win.DB.getJob(bens.id);
+      assertEqual(`${still.assignedTo}|${still.scheduledAt}`, `${B217_BEN}|${at(9)}`, 'the job is Ben\'s, at 9am, until the owner says yes');
+      await waitFor(() => blk(bens.id) && /🙋 Asked: give it to you/.test(blk(bens.id).textContent), 'his diary marks it asked');
+      assert(blk(bens.id).querySelector('.slot-job-request'), 'on a line of its own');
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scroll');
+
+      // Set to ask: the job nobody has, dragged into his column at noon.
+      un(); un = b217AsTech(win, B217_ALEX, { takeUnassigned: false });
+      await win.Scheduler.open();
+      await v213OpenDay(win, doc, 2026, 11, 18);
+      await waitFor(() => blk(nobody.id) && v213Cell(doc, 720, B217_ALEX), 'the job nobody has, and noon in his column');
+      const a2 = b217Answer(win, doc, '');
+      b217Drag(win, doc, blk(nobody.id), v213Cell(doc, 720, B217_ALEX));
+      const w2 = await a2();
+      assert(/Ask the owner to give you this job\?/.test(w2) && /Only who does it is asked about\. The time stays as it is\./.test(w2), `asked, and the time is not (${w2.slice(0, 200)})`);
+      await waitFor(() => win.JobRequests.mineFor(nobody.id), 'asked for');
+      if (win.Scheduler.dropSettled) await win.Scheduler.dropSettled();
+      const n2 = await win.DB.getJob(nobody.id);
+      assertEqual(`${n2.assignedTo || ''}|${n2.scheduledAt}`, `|${at(11)}`, 'still nobody\'s, at 11am');
+      assertEqual(alerts.calls.length, 0, 'nobody told anything');
+    } finally {
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Job requests (v217 B217): the owner approves through the same path as the "who" picker: asked about that person\'s day and their time off, the job given, the new person\'s alert queued, the request approved', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const T = win.Team;
+    const realAssign = T.assignJob;
+    const assigns = [];
+    T.assignJob = (...a) => { assigns.push(a); return realAssign(...a); };
+    const realConfirm = win.confirm;
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const at = (h) => v213At(2026, 11, 21, h); // Mon 21 Dec 2026
+      const bens = await v213Job(win, ids, 'B217 Approve Ben', at(9), 60, B217_BEN);
+      await v213Job(win, ids, 'B217 Approve Sam Busy', at(9), 60, B217_SAM);
+      const waiting = await v213Job(win, ids, 'B217 Approve Waiting', at(13), 60, '');
+      win.Unavailability._reset();
+      await win.Unavailability.add({ personEmail: B217_ALEX, startsAt: at(13), endsAt: at(14), allDay: false, reason: 'Dentist' });
+      un = b217AsTech(win, B217_ALEX, { takeUnassigned: false });
+      const r1 = (await b217Ask(win, doc, bens, B217_SAM, 'Sam is next door')).kept;
+      const r2 = (await b217Ask(win, doc, waiting, B217_ALEX, '')).kept;
+      assert(r1 && r2 && r1.status === 'open' && r2.status === 'open', 'Alex asked twice');
+      un(); un = null;
+      assert(T.amAdmin(), 'the test page has no sign-in: the owner');
+      assertEqual(R.openList().length, 2, 'two to decide');
+      const asked = [];
+      let answer = false;
+      win.confirm = (m) => { asked.push(String(m)); return answer; };
+      // Sam already has a job at 9: asked, and No leaves everything as it was.
+      assertEqual(await R.approve(r1.id), false, 'not approved on No');
+      assert(asked.some((q) => /Already booked at that time/.test(q) && /Sam Test already has B217 Approve Sam Busy/.test(q)), `asked about Sam's day (${asked.join(' | ').slice(0, 240)})`);
+      assertEqual((await win.DB.getJob(bens.id)).assignedTo, B217_BEN, 'still Ben\'s');
+      assertEqual(R.all().find((x) => x.id === r1.id).status, 'open', 'and the request still open');
+      assertEqual(alerts.calls.length, 0, 'nobody told');
+      // Yes: given to Sam through Team.assignJob, Sam's alert queued.
+      answer = true;
+      asked.length = 0;
+      const said = await catchToasts(win, async () => { assertEqual(await R.approve(r1.id), true, 'approved on Yes'); });
+      assertEqual((await win.DB.getJob(bens.id)).assignedTo, B217_SAM, 'Sam\'s now');
+      assert(assigns.some((a) => a[0] === bens.id && a[1] === B217_SAM), 'through Team.assignJob, the one path for giving a job to someone');
+      assertEqual(JSON.stringify(alerts.calls), JSON.stringify([{ jobId: bens.id, email: B217_SAM }]), 'Sam is queued to be told, once (stubbed: nothing sent)');
+      assertEqual(R.all().find((x) => x.id === r1.id).status, 'approved', 'the request is approved');
+      assert(said.some((s) => /^Approved\. The B217 Approve Ben job is Sam's now\./.test(s)), `said (${said.join(' | ')})`);
+      // Alex is blocked out at 1pm: asked, Yes, his.
+      asked.length = 0;
+      assertEqual(await R.approve(r2.id), true, 'approved');
+      assert(asked.some((q) => /Alex Test is blocked out then/.test(q)), `asked about his time off (${asked.join(' | ').slice(0, 200)})`);
+      assertEqual((await win.DB.getJob(waiting.id)).assignedTo, B217_ALEX, 'his now');
+      assert(alerts.calls.some((c) => c.jobId === waiting.id && c.email === B217_ALEX), 'his alert queued the same way');
+      assertEqual(R.openList().length, 0, 'nothing left to decide');
+      assertEqual(await R.approve(r2.id), false, 'an answered request is not answered twice');
+    } finally {
+      win.confirm = realConfirm;
+      T.assignJob = realAssign;
+      win.Unavailability._reset();
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): the owner says no; a request whose job changed, was finished or deleted closes by itself and is never applied; approving one that changed moves nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const at = (h) => v213At(2026, 11, 22, h); // Tue 22 Dec 2026
+      const bens = await v213Job(win, ids, 'B217 Close Ben', at(9), 60, B217_BEN);
+      const other = await v213Job(win, ids, 'B217 Close Other', at(10), 60, B217_BEN);
+      un = b217AsTech(win, B217_ALEX, {});
+      const r1 = (await b217Ask(win, doc, bens, B217_ALEX, '')).kept;
+      const r2 = (await b217Ask(win, doc, other, B217_ALEX, '')).kept;
+      un(); un = null;
+      // Say no.
+      let said = await catchToasts(win, async () => { assertEqual(await R.decline(r2.id), true, 'said no'); });
+      assert(said.includes('Said no. Alex will see it next time their phone syncs.'), `said (${said.join(' | ')})`);
+      assertEqual(R.all().find((x) => x.id === r2.id).status, 'declined', 'declined');
+      assertEqual((await win.DB.getJob(other.id)).assignedTo, B217_BEN, 'nothing moved');
+      // The job given to Sam another way first: approving moves nothing.
+      await win.DB.updateJob(bens.id, { assignedTo: B217_SAM });
+      said = await catchToasts(win, async () => { assertEqual(await R.approve(r1.id), false, 'not approved'); });
+      assert(said.some((s) => s === 'The B217 Close Ben job has changed since Alex asked, so nothing was moved. The request is closed.'), `said (${said.join(' | ')})`);
+      assertEqual((await win.DB.getJob(bens.id)).assignedTo, B217_SAM, 'still Sam\'s');
+      assertEqual(R.all().find((x) => x.id === r1.id).status, 'closed', 'the request is closed');
+      assertEqual(alerts.calls.length, 0, 'nobody told anything');
+
+      // The owner's sync (a stand-in cloud): what no longer applies closes.
+      b217Reset(win);
+      const changed = await v213Job(win, ids, 'B217 Close Changed', at(11), 60, B217_SAM);
+      const done = await v213Job(win, ids, 'B217 Close Done', at(12), 60, B217_BEN);
+      await win.DB.updateJob(done.id, { status: 'completed' });
+      const gone = await v213Job(win, ids, 'B217 Close Gone', at(13), 60, B217_BEN);
+      const fine = await v213Job(win, ids, 'B217 Close Fine', at(14), 60, B217_BEN);
+      await win.DB.deleteJob(gone.id);
+      const cloud = b217Cloud();
+      for (const row of [
+        b217Row('b217-rq-changed', changed.id, B217_BEN, B217_ALEX),
+        b217Row('b217-rq-done', done.id, B217_BEN, B217_ALEX),
+        b217Row('b217-rq-gone', gone.id, B217_BEN, B217_ALEX),
+        b217Row('b217-rq-fine', fine.id, B217_BEN, B217_ALEX),
+      ]) cloud.rows.set(row.id, row);
+      un = b217AsOwner(win);
+      R._useClient(cloud.client);
+      await R.sync();
+      const closes = cloud.calls.filter((c) => c.name === 'job_request_decide' && c.args.p_status === 'closed').map((c) => c.args.p_id).sort().join(',');
+      assertEqual(closes, 'b217-rq-changed,b217-rq-done,b217-rq-gone', 'the three that no longer apply are closed on the server');
+      assertEqual(cloud.calls.filter((c) => c.name === 'job_request_decide').length, 3, 'and nothing else is answered');
+      assertEqual(R.openList().map((x) => x.id).join(), 'b217-rq-fine', 'one left to decide');
+      assertEqual(cloud.pulls[0] && cloud.pulls[0].table, 'job_requests', 'read from job_requests');
+      assert(/status\.eq\.open/.test(cloud.pulls[0].filter) && /updated_at\.gte\./.test(cloud.pulls[0].filter), 'the open ones and recent answers');
+      const card = R.card(new Map([[fine.id, fine]]), {});
+      assertEqual(card ? card.querySelectorAll('.requests-item').length : 0, 1, 'the card shows only that one');
+      assertEqual((await win.DB.getJob(changed.id)).assignedTo, B217_SAM, 'and nothing was moved');
+      assertEqual(alerts.calls.length, 0, 'nobody told anything');
+    } finally {
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): the person who asked learns each answer once, in one plain line, the next time their phone syncs; an answer to a request made elsewhere is not told', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const at = (h) => v213At(2026, 11, 23, h); // Wed 23 Dec 2026
+      const bens = await v213Job(win, ids, 'B217 Told Ben', at(9), 60, B217_BEN);
+      const mine = await v213Job(win, ids, 'B217 Told Alex', at(10), 60, B217_ALEX);
+      const nobody = await v213Job(win, ids, 'B217 Told Waiting', at(11), 60, '');
+      un = b217AsTech(win, B217_ALEX, {});
+      const cloud = b217Cloud();
+      R._useClient(cloud.client);
+      const r1 = (await b217Ask(win, doc, bens, B217_ALEX, '')).kept;
+      const r2 = (await b217Ask(win, doc, mine, B217_SAM, '')).kept;
+      const r3 = (await b217Ask(win, doc, nobody, B217_BEN, '')).kept;
+      assert(r1 && r2 && r3 && cloud.rows.size === 3 && !r1.pending, 'three requests, each sent once');
+      // The owner answers on their phone: no, yes, and one closed.
+      const later = Date.now() + 5;
+      Object.assign(cloud.rows.get(r1.id), { status: 'declined', decided_at: later, decided_by_email: B217_OWNER, updated_at: later });
+      let said = await catchToasts(win, async () => { await R.sync(); });
+      assertEqual(said.join(' | '), 'Tal said no to giving you the B217 Told Ben job.', 'one plain line');
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assertEqual(said.join(' | '), '', 'said once, not on every sync');
+      Object.assign(cloud.rows.get(r2.id), { status: 'approved', decided_at: later, decided_by_email: B217_OWNER, updated_at: later + 1 });
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assertEqual(said.join(' | '), 'Tal gave the B217 Told Alex job to Sam.', 'a yes, to Sam');
+      Object.assign(cloud.rows.get(r3.id), { status: 'closed', decided_at: later, decided_by_email: B217_OWNER, updated_at: later + 2 });
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assertEqual(said.join(' | '), 'The B217 Told Waiting job changed before the owner decided, so your request was closed.', 'closed, in plain words');
+      // One answered on another phone of his, never seen open here.
+      cloud.rows.set('b217-elsewhere', { ...b217Row('b217-elsewhere', bens.id, B217_BEN, B217_ALEX), requested_by: 'u-v213', status: 'declined', decided_by_email: B217_OWNER, updated_at: later + 3 });
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assertEqual(said.join(' | '), '', 'not told on this phone');
+      assertEqual(R.openList().length, 0, 'nothing waiting');
+    } finally {
+      if (un) un();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): with no signal a request is kept on the phone ("Waiting to send") and sent later; a lost answer is sent again with the same id, so the server never has two', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const bens = await v213Job(win, ids, 'B217 Offline Ben', v213At(2026, 11, 24, 9), 60, B217_BEN);
+      un = b217AsTech(win, B217_ALEX, {});
+      const cloud = b217Cloud({ mode: 'offline' });
+      R._useClient(cloud.client);
+      let r = null;
+      const said = await catchToasts(win, async () => { r = (await b217Ask(win, doc, bens, B217_ALEX, 'when you can')).kept; });
+      assert(r && r.status === 'open' && r.pending === 'make', 'kept on the phone, waiting to send');
+      assert(said.includes('Saved on this phone. It goes to the owner when you have signal.'), `said (${said.join(' | ')})`);
+      await win.showJobViewById(bens.id);
+      await waitFor(() => doc.getElementById('job-request-line'), 'the job says so');
+      const line = doc.getElementById('job-request-line');
+      assert(line.classList.contains('requests-unsent') && /Waiting to send: give it to you\. It goes to the owner when you have signal\./.test(line.textContent), `"Waiting to send" (${line.textContent})`);
+      // Kept, not lost: read again from the phone (as after a restart).
+      R._useClient(cloud.client);
+      const again = R.mineFor(bens.id);
+      assert(again && again.id === r.id && again.pending === 'make', 'still on the phone, still waiting');
+      // Signal back, but the answer is lost on the way: the server kept it.
+      cloud.state.mode = 'lost';
+      await R.flush();
+      assertEqual(cloud.rows.size, 1, 'the server has it');
+      assertEqual(R.mineFor(bens.id).pending, 'make', 'this phone does not know, so it waits');
+      await R.flush();
+      assertEqual(cloud.rows.size, 1, 'sent again: still one on the server');
+      assert(!R.mineFor(bens.id).pending, 'and this phone knows now');
+      const makes = cloud.calls.filter((c) => c.name === 'job_request_make');
+      assert(makes.length === 3 && makes.every((c) => c.args.p_id === r.id), `the same id every time (${makes.map((c) => c.args.p_id).join(',')})`);
+      assertEqual(JSON.stringify(Object.keys(makes[0].args).sort()), JSON.stringify(['p_created_at', 'p_from', 'p_id', 'p_job_id', 'p_note', 'p_to']), 'what the server function takes');
+      assertEqual(`${makes[0].args.p_from}|${makes[0].args.p_to}|${makes[0].args.p_note}`, `${B217_BEN}|${B217_ALEX}|when you can`, 'from Ben, to him, the note');
+      await R.flush();
+      assertEqual(cloud.calls.length, 3, 'nothing more to send');
+    } finally {
+      if (un) un();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): a server without migration 063 says "the server needs one more update" once, keeps every request, does not ask again for a while, and sends them once it has its update', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const bens = await v213Job(win, ids, 'B217 Missing Ben', v213At(2026, 11, 24, 11), 60, B217_BEN);
+      const mine = await v213Job(win, ids, 'B217 Missing Alex', v213At(2026, 11, 24, 12), 60, B217_ALEX);
+      un = b217AsTech(win, B217_ALEX, {});
+      const cloud = b217Cloud({ mode: 'missing' });
+      R._useClient(cloud.client);
+      let said = await catchToasts(win, async () => { await b217Ask(win, doc, bens, B217_ALEX, ''); });
+      assert(said.some((s) => s.includes('Your request is saved on this phone. The server needs one more update before it can reach the owner.')), `said (${said.join(' | ')})`);
+      said = await catchToasts(win, async () => { await b217Ask(win, doc, mine, B217_SAM, ''); });
+      assert(!said.some((s) => /needs one more update/.test(s)), 'not said again');
+      assert(said.includes('Saved on this phone. It goes to the owner once the server has its update.'), `the second is kept, said briefly (${said.join(' | ')})`);
+      assertEqual(R.openList().filter((x) => x.pending === 'make').length, 2, 'both kept, waiting');
+      const before = cloud.calls.length;
+      await R.flush();
+      await R.sync();
+      assertEqual(cloud.calls.length, before, 'not asked again straight away');
+      // The server has its update now.
+      cloud.state.mode = 'ok';
+      R._resetMissing();
+      await R.flush();
+      assertEqual(cloud.rows.size, 2, 'both sent');
+      assertEqual(R.openList().filter((x) => x.pending).length, 0, 'nothing waiting');
+    } finally {
+      if (un) un();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): the owner sees a Requests card at the top of the phone\'s Home, on the job and in the diary, readable in light and dark and no wider than a 375 px phone; Say no from the job', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const unName = b217Names(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    const root = doc.documentElement;
+    const theme = root.getAttribute('data-theme');
+    try {
+      const bens = await v213Job(win, ids, 'B217 Card Ben', v213At(2026, 11, 28, 9), 60, B217_BEN);
+      un = b217AsTech(win, B217_ALEX, {});
+      await b217Ask(win, doc, bens, B217_ALEX, 'Running behind at Ingleburn, could you move this one to me?');
+      un(); un = null;
+      assert(win.innerWidth <= 375, `a phone (${win.innerWidth} px)`);
+      await atJobList(win, doc);
+      await win.renderJobListPublic();
+      await waitFor(() => doc.querySelector('#job-requests-home .requests-item'), 'a Requests card on Home');
+      const host = doc.getElementById('job-requests-home');
+      assertEqual(host.previousElementSibling && host.previousElementSibling.id, 'home-tabs', 'at the top, under the Today / All jobs tabs');
+      assertEqual(host.querySelector('h2').textContent, 'Requests', 'headed "Requests"');
+      assertEqual(host.querySelector('.requests-what').textContent, 'Alex Test asks for this job.', 'who asks for what');
+      assert(/B217 Card Ben/.test(host.querySelector('.requests-job').textContent), 'which job');
+      assertEqual(host.querySelector('.requests-now').textContent, 'Ben Test has it now.', 'who has it now');
+      assertEqual(host.querySelector('.requests-note').textContent, '“Running behind at Ingleburn, could you move this one to me?”', 'his note');
+      const yes = host.querySelector('[data-approve]');
+      const no = host.querySelector('[data-decline]');
+      assert(yes && yes.textContent === 'Approve' && no && no.textContent === 'Say no', 'Approve and Say no');
+      assert(yes.getBoundingClientRect().height >= 44 && no.getBoundingClientRect().height >= 44, 'tap targets a thumb can hit');
+      for (const n of host.querySelectorAll('*')) b217Fits(win, n, n.className || n.tagName);
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scroll');
+      for (const t of ['light', 'dark']) {
+        root.setAttribute('data-theme', t);
+        const a = window.ContrastAudit.audit(doc, { root: host });
+        assert(a.checked >= 5 && a.failures.length === 0, `readable in ${t} (${JSON.stringify(a.failures).slice(0, 300)})`);
+      }
+      if (theme == null) root.removeAttribute('data-theme'); else root.setAttribute('data-theme', theme);
+      // A tap on the job line opens the job, with the request on it.
+      host.querySelector('.requests-job-link').click();
+      await waitFor(() => navView(doc) === 'view-job' && doc.getElementById('job-title').textContent === 'B217 Card Ben', 'the job opens');
+      await waitFor(() => doc.querySelector('#job-request-line [data-approve]'), 'the request on the job, to answer there');
+      b217Fits(win, doc.getElementById('job-request-line'), 'the request on the job');
+      // The diary marks it.
+      await v213OpenDay(win, doc, 2026, 11, 28);
+      await waitFor(() => doc.querySelector(`.slot-job[data-job="${bens.id}"] .slot-job-request`), 'the diary marks the job');
+      assertEqual(doc.querySelector(`.slot-job[data-job="${bens.id}"] .slot-job-request`).textContent, '🙋 Alex asks for this job', 'in a few words');
+      // Say no, from the job.
+      await win.showJobViewById(bens.id);
+      await waitFor(() => doc.querySelector('#job-request-line [data-decline]'), 'on the job');
+      const said = await catchToasts(win, async () => {
+        doc.querySelector('#job-request-line [data-decline]').click();
+        await waitFor(() => !doc.getElementById('job-request-line'), 'answered: the request goes from the job');
+      });
+      assert(said.includes('Said no. Alex will see it next time their phone syncs.'), `said (${said.join(' | ')})`);
+      assertEqual((await win.DB.getJob(bens.id)).assignedTo, B217_BEN, 'nothing moved');
+      await atJobList(win, doc);
+      await win.renderJobListPublic();
+      await waitFor(() => !doc.getElementById('job-requests-home'), 'and nothing left on Home');
+    } finally {
+      if (theme == null) root.removeAttribute('data-theme'); else root.setAttribute('data-theme', theme);
+      if (un) un();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('Job requests (v217 B217): on a PC the Requests card is the first thing on Home; Approve gives the job and the card goes; a technician sees no card', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const bens = await v213Job(win, ids, 'B217 Desk Ben', v213At(2026, 11, 29, 9), 60, B217_BEN);
+      un = b217AsTech(win, B217_ALEX, {});
+      await b217Ask(win, doc, bens, B217_ALEX, '');
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      await waitFor(() => navView(doc) === 'view-home' && doc.querySelector('.home-main'), 'his Home');
+      assert(!doc.getElementById('home-requests-section'), 'a technician sees no Requests card');
+      un(); un = null;
+      await win.HomeUI.open();
+      await waitFor(() => doc.querySelector('.home-main > #home-requests-section .requests-item'), 'the owner\'s Home has the card');
+      const main = doc.querySelector('.home-main');
+      const sec = doc.getElementById('home-requests-section');
+      assertEqual(main.firstElementChild, sec, 'first, above everything else');
+      assertEqual(sec.querySelector('.home-section-title').textContent, 'Requests', 'headed "Requests"');
+      const box = sec.getBoundingClientRect();
+      for (const n of sec.querySelectorAll('.requests-item, .requests-item *')) {
+        const r = n.getBoundingClientRect();
+        assert(r.left >= box.left - 1 && r.right <= box.right + 1, `${n.className || n.tagName} fits the card`);
+      }
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scroll');
+      const realConfirm = win.confirm;
+      win.confirm = () => true;
+      try {
+        sec.querySelector('[data-approve]').click();
+        await waitFor(async () => (await win.DB.getJob(bens.id)).assignedTo === B217_ALEX, 'Approve gives Alex the job');
+      } finally { win.confirm = realConfirm; }
+      await waitFor(() => !doc.getElementById('home-requests-section'), 'and the card goes');
+      assertEqual(JSON.stringify(alerts.calls), JSON.stringify([{ jobId: bens.id, email: B217_ALEX }]), 'Alex queued to be told (stubbed: nothing sent)');
+    } finally {
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 B217): the demo shows one sample request from a made-up technician to the owner, once however often it starts, and only in the demo', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(/spec\.key === 'todayDental'[\s\S]{0,200}JobRequests\._seedDemo\(job\.id, \{\s*from: DEMO_TEAM\.alex, to: DEMO_TEAM\.sam/.test(demo), 'demo.js seeds one request, Alex\'s job to Sam, on a job of Alex\'s');
+    const wasDemo = win.IS_DEMO;
+    const ids = [];
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const job = await v213Job(win, ids, 'B217 Demo Dental', v213At(2026, 11, 30, 11), 60, 'alex@samplepest.example');
+      R._seedDemo(job.id, { from: 'alex@samplepest.example', to: 'sam@samplepest.example', note: 'Running behind' });
+      assertEqual(R.openList().length, 0, 'not outside the demo');
+      win.IS_DEMO = true;
+      R._seedDemo(job.id, { from: 'alex@samplepest.example', to: 'sam@samplepest.example', note: 'Running behind' });
+      R._seedDemo(job.id, { from: 'alex@samplepest.example', to: 'sam@samplepest.example', note: 'Running behind' });
+      assertEqual(R.openList().length, 1, 'one sample, however often the demo starts');
+      const card = R.card(new Map([[job.id, job]]), {});
+      assert(card && card.querySelectorAll('.requests-item').length === 1 && /asks to give this job to/.test(card.textContent), 'the owner\'s card shows it');
+      assert(R.stillApplies(R.openList()[0], job), 'and it applies to that job, so Approve can be tried');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      b217Reset(win);
+      for (const id of ids) await win.DB.deleteJob(id).catch(() => {});
+    }
+  });
+
+  test('Migration 063 (v217 B217): additive and safe twice, explicit grants and revokes, the guard on jobs for a technician only, requests read by row-level security and written only through three functions, a check at the end; the app calls them by the same names', async () => {
+    const sql = await (await fetch('../supabase-migration-063-job-requests.sql', { cache: 'reload' })).text();
+    assert(sql.length > 5000, 'the file is there');
+    assert(sql.replace(/\s*\n--\s*/g, ' ').includes('as default alex should be able to assign himself jobs or switch them around, or it opens a request to put it on someone else.'), 'it quotes Tal');
+    const code = sql.replace(/--[^\n]*/g, '');
+    assert(!/\bdrop\s+table\b|\bdelete\s+from\b|\btruncate\b|\bdrop\s+column\b/i.test(code), 'additive: nothing dropped or deleted');
+    assert(/create table if not exists public\.job_requests/.test(code), 'the table only if it is not there');
+    assert(!/create table public\./.test(code) && !/\bcreate function\b/.test(code) && !/create (unique )?index (?!if not exists)/.test(code),
+      'safe twice: every function made with "or replace", the table and its indexes "if not exists"');
+    assert(/drop trigger if exists jobs_guard_take_unassigned on public\.jobs;\s*create trigger jobs_guard_take_unassigned\s+before update of assigned_to on public\.jobs/.test(code), 'the guard: before an update of assigned_to on jobs, made again safely');
+    assert(/drop constraint if exists user_roles_permissions_known/.test(code), 'the check on permissions made again safely');
+    for (const p of ['org owner can read job requests', 'requester can read own job requests']) {
+      assert(code.includes(`drop policy if exists "${p}" on public.job_requests;`) && code.includes(`create policy "${p}" on public.job_requests\n  for select to authenticated`), `"${p}": dropped first, for select only`);
+    }
+    assertEqual((code.match(/create policy/g) || []).length, 2, 'two rules, both for reading');
+    assert(/alter table public\.job_requests enable row level security;/.test(code), 'row-level security on');
+    assert(/revoke all on public\.job_requests from public, anon, authenticated;\s*grant select on public\.job_requests to authenticated;/.test(code), 'explicit: everything revoked, then reading granted');
+    assert(!/grant[^;]*(insert|update|delete)[^;]*on public\.job_requests to authenticated/.test(code), 'no insert, update or delete for the app');
+    assert(/create unique index if not exists job_requests_one_open on public\.job_requests \(job_id\) where status = 'open';/.test(code), 'one open request per job');
+    const guard = code.slice(code.indexOf('create or replace function public.jobs_guard_take_unassigned()'), code.indexOf('comment on function public.jobs_guard_take_unassigned()'));
+    assert(/security definer/.test(guard) && /set search_path = public, pg_temp/.test(guard), 'the guard: security definer, its search_path set');
+    assert(/request\.jwt\.claims/.test(guard) && /caller not in \('authenticated', 'anon'\)/.test(guard), 'only the app\'s logins (Edge Functions and SQL by hand are not held back)');
+    assert(/coalesce\(old\.assigned_to, ''\) <> '' or coalesce\(new\.assigned_to, ''\) = ''/.test(guard), 'only nobody to someone (owns_job()\'s own "nobody")');
+    assert(/g\.role = 'technician'/.test(guard) && /my_permission\('takeUnassigned'\)/.test(guard), 'a technician, unless the owner allows it');
+    assert(/errcode = '42501', hint = 'scope:take-refused'/.test(guard), 'refused as 42501 with a hint the app reads');
+    assert(/revoke all on function public\.jobs_guard_take_unassigned\(\) from public, anon, authenticated;/.test(code), 'nobody calls the guard directly');
+    for (const f of ['job_request_make', 'job_request_cancel', 'job_request_decide']) {
+      const body = code.slice(code.indexOf(`create or replace function public.${f}(`), code.indexOf(`comment on function public.${f}(`));
+      assert(/security definer/.test(body) && /set search_path = public, pg_temp/.test(body), `${f}: security definer, search_path set`);
+      assert(new RegExp(`revoke all on function public\\.${f}\\([^)]*\\) from public, anon;`).test(code) && new RegExp(`grant execute on function public\\.${f}\\([^)]*\\) to authenticated;`).test(code), `${f}: revoked from anon, granted to signed-in`);
+    }
+    const make = code.slice(code.indexOf('create or replace function public.job_request_make('), code.indexOf('comment on function public.job_request_make('));
+    assert(/v_role is distinct from 'technician'/.test(make) && /where id = p_job_id and org_id = v_org/.test(make), 'a technician, about a job of their own business');
+    assert(/char_length\(v_note\) > 200/.test(make) && /in \('completed', 'review'\)/.test(make), 'a short note; never a finished job');
+    assert(/scope:job-changed/.test(make) && /scope:already-asked/.test(make), 'changed and already-asked, said with hints the app reads');
+    const decide = code.slice(code.indexOf('create or replace function public.job_request_decide('), code.indexOf('comment on function public.job_request_decide('));
+    assert(/public\.is_admin\(\)/.test(decide) && /v_row\.org_id is distinct from v_org/.test(decide), 'only the owner of that business answers');
+    const check = sql.slice(sql.lastIndexOf('-- --------------------------------------------------------------- check ---'));
+    for (const name of ['take_permission_listed', 'take_guard', 'guard_not_callable', 'requests_rls', 'requests_read_rules_only', 'team_can_read', 'team_cannot_write', 'anon_cannot_read', 'one_open_per_job', 'team_can_ask', 'anon_cannot_ask', 'every_row_valid']) {
+      assert(new RegExp(`as ${name}[,;]`).test(check), `the check at the end says ${name}`);
+    }
+    assert(/as every_row_valid;\s*$/.test(sql), 'and it is the last thing in the file');
+    // The app calls them by the same names, with the same arguments.
+    const js = await (await fetch('../job-requests.js', { cache: 'reload' })).text();
+    assert(js.includes("name = 'job_request_make';") && js.includes("args = { p_id: r.id, p_job_id: r.jobId, p_from: r.fromAssignee, p_to: r.toAssignee, p_note: r.note || '', p_created_at: r.createdAt };"), 'make, with the function\'s arguments');
+    assert(js.includes("name = 'job_request_cancel';") && js.includes("name = 'job_request_decide';") && js.includes('p_status: r.pending'), 'cancel and decide');
+    assert(/p_id text, p_job_id text, p_from text, p_to text, p_note text default '', p_created_at bigint default null/.test(code), 'the same arguments on the server');
+    assert(js.includes("const TABLE = 'job_requests';"), 'the same table');
+    assert(!/functions\.invoke|send-|sendEmail|sendSms|TechAlert/.test(js.replace(/\/\/[^\n]*/g, '')), 'nothing in job-requests.js sends an email or a text (the alert on approve is Team.assignJob\'s, as before)');
+    // sync.js: requests after the jobs; a take refused by the guard said in words.
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const pull = sync.slice(sync.indexOf('async function pullAll()'));
+    assert(/if \(!asSub && window\.JobRequests && typeof window\.JobRequests\.sync === 'function'\)/.test(pull), 'each sync sends and reads requests (not for a subcontractor)');
+    const refused = sync.slice(sync.indexOf('async function jobRefusedByServer('), sync.indexOf('async function pushJobAsSubcontractor('));
+    assert(/scope:take-refused/.test(refused) && refused.includes("so ${what} was not taken. Ask for it instead."), 'a take the server refused is put back to nobody and said');
+  });
+
+  // =====================================================================
+  // v217 F217: what the two reviews of v217 found (R217 app review, S217
+  // server review). Everything made up, nothing sent: the cloud is the
+  // b217Cloud stand-in and alerts are counted, never queued.
+  // =====================================================================
+  test('Job requests (v217 F217): a request about a job made with no signal waits for its job: signal coming back sends nothing by itself, a server that has not got the job yet keeps it waiting and says why, and it goes once the job has synced', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      // Made on Alex's phone with no signal: the server has never heard of it.
+      const job = await v213Job(win, ids, 'F217 Made Offline', v213At(2026, 11, 28, 9), 60, B217_ALEX);
+      const onServer = new Set();
+      const cloud = b217Cloud({ mode: 'offline', answer: (name, args) => (name === 'job_request_make' && !onServer.has(args.p_job_id)
+        ? { data: null, error: { code: '42501', message: 'That job is not in your business.', hint: 'scope:job-missing' } } : null) });
+      un = b217AsTech(win, B217_ALEX, {});
+      R._useClient(cloud.client);
+      let r = null;
+      let said = await catchToasts(win, async () => { r = (await b217Ask(win, doc, job, B217_BEN, 'Off sick on Tuesday')).kept; });
+      assert(r && r.status === 'open' && r.pending === 'make', 'kept on the phone, waiting to send');
+      assert(said.includes('Saved on this phone. It goes to the owner when you have signal.'), `said (${said.join(' | ')})`);
+      // Signal back. sync.js runs a sync then: the jobs first, then the
+      // requests. job-requests.js must not send on its own before the job.
+      cloud.state.mode = 'ok';
+      const before = cloud.calls.length;
+      await catchToasts(win, async () => {
+        win.dispatchEvent(new win.Event('online'));
+        await wait(400);
+      });
+      assertEqual(cloud.calls.length, before, 'signal coming back sends nothing by itself (it went before the job and was lost: R217 P6)');
+      // A send that still beats the job: the server has not got the job yet.
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assertEqual(cloud.calls.slice(before).filter((c) => c.name === 'job_request_make').length, 1, 'tried once now that there is signal');
+      const kept = R.mineFor(job.id);
+      assert(kept && kept.id === r.id && kept.status === 'open' && kept.pending === 'make', `still kept and waiting, never closed (${kept ? `${kept.status}/${kept.pending}` : 'gone'})`);
+      assert(!said.some((s) => /not sent/.test(s)), `nothing said about it not being sent (${said.join(' | ')})`);
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-request-line'), 'the job says so');
+      const line = () => (doc.getElementById('job-request-line') || {}).textContent || '';
+      assert(/Waiting to send: give to Ben\. It goes to the owner once this job has synced\./.test(line()), `why it waits (${line()})`);
+      // The job's own sync gets there: the next sync sends the request, once.
+      onServer.add(job.id);
+      await catchToasts(win, async () => { await R.sync(); });
+      const sent = R.mineFor(job.id);
+      assert(sent && sent.id === r.id && !sent.pending && sent.status === 'open', 'sent, and waiting for the owner');
+      assertEqual(cloud.rows.size, 1, 'one request on the server');
+      assertEqual(`${cloud.rows.get(r.id).to_assignee}|${cloud.rows.get(r.id).note}`, `${B217_BEN}|Off sick on Tuesday`, 'to Ben, with the note');
+      await waitFor(() => /Waiting for the owner: give to Ben\./.test(line()), 'the job now waits for the owner');
+    } finally {
+      if (un) un();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 F217): the owner\'s Approve asks the server first and moves the job only if the server takes it: a request taken back, or answered on another device, moves nothing and says so, even when it happens while the owner is being asked about the person\'s day', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const realConfirm = win.confirm;
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      win.Unavailability._reset();
+      const at = (h) => v213At(2026, 11, 29, h); // Tue 29 Dec 2026
+      const jA = await v213Job(win, ids, 'F217 Taken Back', at(9), 60, B217_BEN);
+      const jB = await v213Job(win, ids, 'F217 Said No Elsewhere', at(10), 60, B217_BEN);
+      const jC = await v213Job(win, ids, 'F217 Back Mid Question', at(11), 60, B217_BEN);
+      await v213Job(win, ids, 'F217 Alex Busy', at(11), 60, B217_ALEX);
+      const jD = await v213Job(win, ids, 'F217 Still Open', at(13), 60, B217_BEN);
+      const jE = await v213Job(win, ids, 'F217 No Signal Answer', at(15), 60, B217_BEN);
+      const cloud = b217Cloud();
+      for (const [id, j] of [['f217-a', jA], ['f217-b', jB], ['f217-c', jC], ['f217-d', jD], ['f217-e', jE]]) cloud.rows.set(id, b217Row(id, j.id, B217_BEN, B217_ALEX));
+      un = b217AsOwner(win);
+      R._useClient(cloud.client);
+      await R.sync();
+      assertEqual(R.openList().length, 5, 'five to decide on the owner\'s phone');
+      const decides = (id) => cloud.calls.filter((c) => c.name === 'job_request_decide' && c.args.p_id === id);
+      const asked = [];
+      win.confirm = (m) => { asked.push(String(m)); return true; };
+      // A: Alex took it back on his phone; the owner's phone has not synced since.
+      cloud.rows.get('f217-a').status = 'cancelled';
+      let said = await catchToasts(win, async () => { assertEqual(await R.approve('f217-a'), false, 'not approved'); });
+      assertEqual((await win.DB.getJob(jA.id)).assignedTo, B217_BEN, 'still Ben\'s: nothing moved (R217 P3-B)');
+      assert(said.some((s) => s.includes('Alex took this request back, so nothing was moved.')), `said (${said.join(' | ')})`);
+      assertEqual(R.all().find((x) => x.id === 'f217-a').status, 'cancelled', 'cancelled here too');
+      assertEqual(cloud.rows.get('f217-a').status, 'cancelled', 'and still cancelled on the server');
+      // B: the owner's other phone said no first.
+      Object.assign(cloud.rows.get('f217-b'), { status: 'declined', decided_by_email: B217_OWNER, decided_at: Date.now() });
+      said = await catchToasts(win, async () => { assertEqual(await R.approve('f217-b'), false, 'not approved'); });
+      assertEqual((await win.DB.getJob(jB.id)).assignedTo, B217_BEN, 'still Ben\'s (R217 P3-C)');
+      assert(said.some((s) => s.includes('This request was already answered on another device (said no), so nothing was moved.')), `said (${said.join(' | ')})`);
+      assertEqual(cloud.rows.get('f217-b').status, 'declined', 'the first answer stands on the server');
+      // C: taken back while the owner is being asked about Alex's day.
+      asked.length = 0;
+      win.confirm = (m) => { asked.push(String(m)); cloud.rows.get('f217-c').status = 'cancelled'; return true; };
+      said = await catchToasts(win, async () => { assertEqual(await R.approve('f217-c'), false, 'not approved'); });
+      assert(asked.some((q) => /Already booked at that time/.test(q)), `the owner was asked about Alex's day (${asked.join(' | ').slice(0, 200)})`);
+      assertEqual((await win.DB.getJob(jC.id)).assignedTo, B217_BEN, 'still Ben\'s: looked at again just before the save');
+      assert(said.some((s) => s.includes('Alex took this request back, so nothing was moved.')), `said (${said.join(' | ')})`);
+      assertEqual(alerts.calls.length, 0, 'nobody told anything so far');
+      // D: still open on the server: approved there first, then the job moves.
+      win.confirm = () => true;
+      said = await catchToasts(win, async () => { assertEqual(await R.approve('f217-d'), true, 'approved'); });
+      assertEqual((await win.DB.getJob(jD.id)).assignedTo, B217_ALEX, 'Alex\'s now');
+      assertEqual(cloud.rows.get('f217-d').status, 'approved', 'approved on the server');
+      assertEqual(decides('f217-d').length, 1, 'the server asked once, not again after the save');
+      assertEqual(JSON.stringify(alerts.calls), JSON.stringify([{ jobId: jD.id, email: B217_ALEX }]), 'Alex queued to be told, once (stubbed: nothing sent)');
+      assert(said.some((s) => /^Approved\. The F217 Still Open job is Alex's now\./.test(s)), `said (${said.join(' | ')})`);
+      // E: approved with no signal; by the time it gets through Alex had taken it back.
+      cloud.state.mode = 'offline';
+      assertEqual(await R.approve('f217-e'), true, 'approved on this phone with no signal, as before');
+      assertEqual((await win.DB.getJob(jE.id)).assignedTo, B217_ALEX, 'moved here');
+      cloud.rows.get('f217-e').status = 'cancelled';
+      cloud.state.mode = 'ok';
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assert(said.some((s) => s.includes('Alex had already taken back the request about the F217 No Signal Answer job. The job stays as you left it.')), `said once it got through (${said.join(' | ')})`);
+      assertEqual(cloud.rows.get('f217-e').status, 'cancelled', 'the server keeps the first answer');
+    } finally {
+      win.confirm = realConfirm;
+      win.Unavailability._reset();
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 F217): Cancel after the owner already answered shows the owner\'s answer, never "Request cancelled."; a cancel sent later that meets an answer is told at that sync', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      const at = (h) => v213At(2026, 11, 30, h); // Wed 30 Dec 2026
+      const j1 = await v213Job(win, ids, 'F217 Cancel Late', at(9), 60, B217_BEN);
+      const j2 = await v213Job(win, ids, 'F217 Cancel No Signal', at(10), 60, B217_BEN);
+      un = b217AsTech(win, B217_ALEX, {});
+      const cloud = b217Cloud();
+      R._useClient(cloud.client);
+      const r1 = (await b217Ask(win, doc, j1, B217_ALEX, '')).kept;
+      const r2 = (await b217Ask(win, doc, j2, B217_ALEX, '')).kept;
+      assert(r1 && r2 && !r1.pending && !r2.pending && cloud.rows.size === 2, 'both with the server');
+      // The owner approves on his phone; Alex's has not synced and he taps Cancel on the job.
+      Object.assign(cloud.rows.get(r1.id), { status: 'approved', decided_by_email: B217_OWNER, decided_at: Date.now(), updated_at: Date.now() });
+      await win.showJobViewById(j1.id);
+      await waitFor(() => doc.querySelector('#job-request-line [data-cancel]'), 'the waiting line with Cancel');
+      let said = await catchToasts(win, async (s) => {
+        doc.querySelector('#job-request-line [data-cancel]').click();
+        await waitFor(() => s.length > 0 && !doc.getElementById('job-request-line'), 'an answer said, and the line gone');
+      });
+      assertEqual(said.join(' | '), 'Tal gave you the F217 Cancel Late job.', 'the owner\'s answer, in one line (R217 P3-D)');
+      assertEqual(R.all().find((x) => x.id === r1.id).status, 'approved', 'kept as approved here');
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assert(!said.some((s) => /F217 Cancel Late/.test(s)), `not said again at the next sync (${said.join(' | ')})`);
+      // With no signal: cancelled here (and said so); the owner said no before it got there.
+      cloud.state.mode = 'offline';
+      said = await catchToasts(win, async () => { assertEqual(await R.cancel(r2.id), true, 'cancelled here'); });
+      assert(said.includes('Request cancelled.'), `said (${said.join(' | ')})`);
+      Object.assign(cloud.rows.get(r2.id), { status: 'declined', decided_by_email: B217_OWNER, decided_at: Date.now(), updated_at: Date.now() });
+      cloud.state.mode = 'ok';
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assert(said.some((s) => s.includes('Tal said no to giving you the F217 Cancel No Signal job.')), `the owner's answer told when the cancel got there (${said.join(' | ')})`);
+      assertEqual(R.all().find((x) => x.id === r2.id).status, 'declined', 'kept as declined here');
+      said = await catchToasts(win, async () => { await R.sync(); });
+      assert(!said.some((s) => /F217 Cancel No Signal/.test(s)), 'told once');
+    } finally {
+      if (un) un();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 F217): the owner\'s phone never closes a request about a job it has not got yet, or has only an older copy of; Approve says to let it sync, and works once the job is here', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const unName = b217Names(win);
+    const alerts = v213Alerts(win);
+    const realConfirm = win.confirm;
+    const ids = [];
+    let un = null;
+    b217Reset(win);
+    const R = win.JobRequests;
+    try {
+      win.Unavailability._reset();
+      // This phone's copy says nobody: Alex took it and then asked to give it
+      // to Ben, and neither has reached this phone yet.
+      const older = await v213Job(win, ids, 'F217 Older Copy', v213At(2026, 11, 31, 9), 60, '');
+      const cloud = b217Cloud();
+      cloud.rows.set('f217-new', b217Row('f217-new', 'f217-job-not-here-yet', B217_ALEX, B217_BEN));
+      cloud.rows.set('f217-old', b217Row('f217-old', older.id, B217_ALEX, B217_BEN, { created_at: Date.now() + 60000 }));
+      un = b217AsOwner(win);
+      R._useClient(cloud.client);
+      await R.sync();
+      const answers = () => cloud.calls.filter((c) => c.name === 'job_request_decide').length;
+      assertEqual(answers(), 0, 'nothing closed on the server (S217 / R217 P3-G)');
+      assertEqual(R.openList().map((x) => x.id).sort().join(), 'f217-new,f217-old', 'both still to decide');
+      win.confirm = () => true;
+      let said = await catchToasts(win, async () => { assertEqual(await R.approve('f217-new'), false, 'not approved'); });
+      assert(said.some((s) => s.includes('That job isn\'t on this phone yet, so nothing was moved. Let it sync, then try again.')), `said (${said.join(' | ')})`);
+      said = await catchToasts(win, async () => { assertEqual(await R.approve('f217-old'), false, 'not approved'); });
+      assert(said.some((s) => s.includes('This phone doesn\'t have the latest copy of the F217 Older Copy job yet, so nothing was moved. Let it sync, then try again.')), `said (${said.join(' | ')})`);
+      assertEqual((await win.DB.getJob(older.id)).assignedTo, '', 'nothing moved');
+      assertEqual(R.openList().length, 2, 'both still open');
+      assertEqual(answers(), 0, 'and nothing answered on the server');
+      // The next sync brings Alex's take: the request applies, Approve works.
+      await win.DB.updateJob(older.id, { assignedTo: B217_ALEX });
+      await R.sync();
+      assertEqual(R.openList().length, 2, 'still open after the next sync');
+      assertEqual(await R.approve('f217-old'), true, 'approved');
+      assertEqual((await win.DB.getJob(older.id)).assignedTo, B217_BEN, 'Ben\'s now');
+      assertEqual(cloud.rows.get('f217-old').status, 'approved', 'approved on the server');
+      assertEqual(JSON.stringify(alerts.calls), JSON.stringify([{ jobId: older.id, email: B217_BEN }]), 'Ben queued to be told (stubbed: nothing sent)');
+    } finally {
+      win.confirm = realConfirm;
+      win.Unavailability._reset();
+      if (un) un();
+      alerts.restore();
+      unName();
+      b217Reset(win);
+      await v213Done(win, doc, ids, null);
+    }
+  });
+
+  test('Job requests (v217 F217): a phone still holding the older permissions list (v216, without takeUnassigned) next to the new team.js takes jobs nobody has, as the server\'s default allows', async () => {
+    const win = frame.contentWindow;
+    const T = win.Team;
+    const real = win.TeamPermissions;
+    const nobody = { id: 'f217-p-nobody', name: 'Nobody Job', assignedTo: '', status: 'new' };
+    let un = null;
+    try {
+      // v216's permissions.js: one key, and mine() of a key it does not know is false.
+      const known = (k) => k === 'invoiceUnassigned';
+      win.TeamPermissions = {
+        ...real,
+        LIST: [real.find('invoiceUnassigned')],
+        list: () => [real.find('invoiceUnassigned')],
+        keys: () => ['invoiceUnassigned'],
+        known,
+        find: (k) => (known(k) ? real.find(k) : null),
+        defaultFor: (k) => known(k),
+        resolve: (p, k) => (known(k) ? real.resolve(p, k) : false),
+        mine: (k) => (known(k) ? real.mine(k) : false),
+      };
+      un = b217AsTech(win, B217_ALEX, {});
+      assert(T.mayTake(), 'not known on this phone: the default (allowed), not "off" (R217 P5a)');
+      assert(T.canReassign(nobody, B217_ALEX) && !T.canAsk(nobody, B217_ALEX), 'he takes it straight away; nothing to ask');
+      // The new list still switches it off.
+      win.TeamPermissions = real;
+      win.Sync.permissions = () => ({ takeUnassigned: false });
+      assert(!T.mayTake() && T.canAsk(nobody, B217_ALEX), 'with the new list and the switch off: asked for');
+    } finally {
+      win.TeamPermissions = real;
+      if (un) un();
+    }
+  });
+
+  test('Job requests (v217 F217): the new switch on a server that has 062 but not 063 yet says the server needs one more update, not "Scope does not know that permission."', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const realSync = win.Sync;
+    const boxOf = (k) => doc.querySelector(`#team-list input[data-perm="${k}"]`);
+    const closePanel = () => { const p = doc.getElementById('team-panel'); if (p) p.remove(); };
+    T._demoReset();
+    await atJobList(win, doc);
+    try {
+      const calls = [];
+      const client = {
+        from: () => ({ select: () => ({ order: async () => ({ data: [
+          { user_id: 'u-owner', email: B217_OWNER, role: 'admin', display_name: 'Tal Owner', phone: '', licence_number: '', permissions: {} },
+          { user_id: 'u-alex', email: B217_ALEX, role: 'technician', display_name: 'Alex Test', phone: '', licence_number: '', permissions: {} },
+        ], error: null }) }) }),
+        // 062's team_member_set_permission, before 063 adds the key.
+        rpc: async (name, args) => { calls.push({ name, args }); return { data: null, error: { code: '22023', message: 'Scope does not know that permission.' } }; },
+      };
+      T._useClient(client);
+      win.Sync = { isAdmin: () => true, role: () => 'admin', currentUserId: () => 'u-owner', currentUser: () => ({ id: 'u-owner', email: B217_OWNER }) };
+      await T.open();
+      await waitFor(() => boxOf('takeUnassigned'), 'Alex\'s switches');
+      assert(boxOf('takeUnassigned').checked, 'on (the default)');
+      const said = await catchToasts(win, async () => {
+        boxOf('takeUnassigned').click();
+        await waitFor(() => calls.length === 1 && !boxOf('takeUnassigned').disabled, 'tried');
+      });
+      assertEqual(said[0], 'Permissions cannot be changed yet: the server needs one more update. Nothing was changed.', 'plain words (R217 P4)');
+      assert(boxOf('takeUnassigned').checked, 'and the switch is back as it was');
+    } finally {
+      closePanel();
+      if (typeof T._useClient === 'function') T._useClient(null);
+      win.Sync = realSync;
+      T._demoReset();
+    }
+  });
+
+  test('Migration 063 (v217 F217): answers lock the request row so two at once never overwrite each other, a job not on the server has its own hint the app reads, the service role only reads requests, and the check at the end says so', async () => {
+    const sql = await (await fetch('../supabase-migration-063-job-requests.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    for (const f of ['job_request_cancel', 'job_request_decide']) {
+      const body = code.slice(code.indexOf(`create or replace function public.${f}(`), code.indexOf(`comment on function public.${f}(`));
+      assert(/select \* into v_row from public\.job_requests where id = p_id for update;/.test(body), `${f}: reads the row locked (S217: the second answer overwrote the first)`);
+      assert(/where id = p_id and status = 'open'\s*returning \* into v_row;/.test(body), `${f}: and changes it only while it is still open`);
+    }
+    const make = code.slice(code.indexOf('create or replace function public.job_request_make('), code.indexOf('comment on function public.job_request_make('));
+    assert(/'That job is not in your business\.' using errcode = '42501', hint = 'scope:job-missing'/.test(make), 'a job not on the server (yet): its own hint (R217 P6)');
+    assert(/revoke all on public\.job_requests from service_role;\s*grant select on public\.job_requests to service_role;/.test(code), 'the service role: everything revoked, then reading only');
+    assert(!/grant[^;]*(insert|update|delete)[^;]*on public\.job_requests to service_role/.test(code), 'no write grant for the service role');
+    const check = sql.slice(sql.lastIndexOf('-- --------------------------------------------------------------- check ---'));
+    for (const name of ['answers_locked', 'service_reads_only']) assert(new RegExp(`as ${name}[,;]`).test(check), `the check at the end says ${name}`);
+    assert(/pg_get_triggerdef\(oid\) ~\* 'before update of assigned_to on/.test(check), 'take_guard: the trigger is before an update of assigned_to');
+    assert(/i\.indisunique and i\.indpred is not null/.test(check), 'one_open_per_job: unique, for open requests only');
+    assert(/as every_row_valid;\s*$/.test(sql), 'still the last thing in the file');
+    const js = await (await fetch('../job-requests.js', { cache: 'reload' })).text();
+    const jsCode = js.replace(/\/\/[^\n]*/g, '');
+    assert(jsCode.includes('scope:job-missing'), 'the app reads the hint');
+    assert(!/addEventListener\('online'/.test(jsCode), 'and sends nothing of its own when signal comes back (sync sends requests after the jobs)');
+    assert(/c\.rpc\('job_request_decide', \{ p_id: id, p_status: 'approved' \}\)/.test(jsCode), 'Approve asks the server first');
   });
 
   async function runAll() {
