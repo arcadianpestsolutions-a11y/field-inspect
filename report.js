@@ -2105,6 +2105,71 @@
       }
       return places.length;
     },
+    // v219 review: exactly where a photo sits in the report, kept before a
+    // technician's or subcontractor's delete, so a delete the server refuses
+    // later can put it back: [{ sectionId, fieldId, index, item }].
+    async captureReportEntries(jobId, captureId) {
+      if (!jobId || !captureId) return [];
+      const report = await DB.getReport(jobId).catch(() => null);
+      const out = [];
+      if (!report || !report.sections) return out;
+      for (const [sectionId, values] of Object.entries(report.sections)) {
+        if (!values || typeof values !== 'object' || Array.isArray(values)) continue;
+        for (const [fieldId, value] of Object.entries(values)) {
+          if (!Array.isArray(value)) continue;
+          value.forEach((p, index) => {
+            if (p && typeof p === 'object' && p.captureId === captureId) out.push({ sectionId, fieldId, index, item: p });
+          });
+        }
+      }
+      return out;
+    },
+    // v219 review: the server refused a delete this phone had already taken
+    // out of the report (sent once there was signal, after the report was
+    // signed elsewhere). The photo goes back where it was, and the history
+    // lines this phone wrote for taking it out (at or after `since`) go,
+    // since on the server it never happened. Without this the next sync
+    // merged the photo-less copy into the signed report. Stored as the sync
+    // layer stores (no push of its own): the sync that follows merges it.
+    // Resolves the number of places it went back into.
+    async restoreCaptureToReport(jobId, captureId, entries, since) {
+      if (!jobId || !captureId || !Array.isArray(entries) || !entries.length) return 0;
+      const report = await DB.getReport(jobId).catch(() => null);
+      if (!report || !report.sections) return 0;
+      const byField = new Map();
+      for (const e of entries) {
+        if (!e || !e.sectionId || !e.fieldId || !e.item) continue;
+        const k = `${e.sectionId}\u0000${e.fieldId}`;
+        if (!byField.has(k)) byField.set(k, []);
+        byField.get(k).push(e);
+      }
+      let put = 0;
+      const touched = new Set();
+      for (const list of byField.values()) {
+        const { sectionId, fieldId } = list[0];
+        const values = { ...(report.sections[sectionId] || {}) };
+        const now = Array.isArray(values[fieldId]) ? values[fieldId].slice() : [];
+        if (now.some((p) => p && typeof p === 'object' && p.captureId === captureId)) continue; // still there
+        list.sort((a, b) => (a.index || 0) - (b.index || 0));
+        for (const e of list) now.splice(Math.min(Math.max(0, e.index || 0), now.length), 0, e.item);
+        values[fieldId] = now;
+        report.sections[sectionId] = values;
+        touched.add(`${sectionId}\u0000${fieldId}`);
+        put += list.length;
+      }
+      if (!put) return 0;
+      const from = Number(since) || 0;
+      if (Array.isArray(report.auditLog)) {
+        report.auditLog = report.auditLog.filter((a) => !(a && a.via === 'photo deleted from the job'
+          && (Number(a.at) || 0) >= from && touched.has(`${a.sectionId}\u0000${a.fieldId}`)));
+      }
+      await DB.putReportRaw(report);
+      if (currentJobId === jobId && currentReport && currentReport.jobId === jobId) {
+        currentReport = report;
+        if (viewReport && !viewReport.classList.contains('hidden')) renderSectionList();
+      }
+      return put;
+    },
     async openReview(jobId, documentType) {
       // No job, no report. A report built without an id could be opened and typed
       // into, and then fail at Save with an error about a key path.

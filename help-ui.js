@@ -43,6 +43,8 @@
       'Start inspection opens the walk-through. If the client has not signed the agreement yet, you are asked first.',
       'The 👤 name at the top assigns the job to someone on your team; they get a text or an email.',
       'Booking, the repeat plan and messages to the client are folded into one line on the job screen: tap it to open them.',
+      // v219 (Tal: a technician deletes a photo until the report is signed).
+      'A wrong photo? Tap it, then 🗑 to delete it. Once the report is signed, only the office can delete it.',
     ] },
     { id: 'walk', title: 'The walk-through', points: [
       'It starts with a photo of the front of the property: that becomes the report cover.',

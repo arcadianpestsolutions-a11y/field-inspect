@@ -312,6 +312,131 @@
     return !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
   }
 
+  // ---------- Who may delete a photo (v219) ----------
+  // Tal, 9 Dec 2026: "The technician should be able to delete a photo unless
+  // he has submitted his report." Submitted means signed. So:
+  //   the owner (admin): any photo, any time (a signed report asks why);
+  //   a technician: photos on a job they may edit (canEditJob, their own or
+  //     nobody's) while its report is not signed. No report yet is not signed;
+  //   a subcontractor: photos on their own jobs until they sign and submit.
+  // Migration 068 is the same rule on the server (captures delete policies
+  // and can_mark_deleted). As with canEditJob, the server is the lock and
+  // this is the courtesy: if the two ever disagree the server refuses and
+  // the photo stays (DB.deleteCapture puts it back and says so).
+  // Resolves { ok, why, signed, job }: why is 'not-yours' | 'signed' |
+  // 'submitted' when ok is false.
+  async function photoDeleteRule(jobId) {
+    const job = jobId ? await DB.getJob(jobId).catch(() => null) : null;
+    const report = jobId ? await DB.getReport(jobId).catch(() => null) : null;
+    const signed = !!(report && report.finalizedAt);
+    if (isSubUser()) {
+      if (!job || !canEditJob(job)) return { ok: false, why: 'not-yours', signed, job };
+      return signed ? { ok: false, why: 'submitted', signed, job } : { ok: true, signed, job };
+    }
+    if (isAdminUser()) return { ok: true, signed, job };
+    if (!job || !canEditJob(job)) return { ok: false, why: 'not-yours', signed, job };
+    return signed ? { ok: false, why: 'signed', signed, job } : { ok: true, signed, job };
+  }
+
+  // Whether Delete shows at all. On someone else's job a technician changes
+  // nothing (the read-only notice says so), so it is not offered. On their
+  // own job it shows even once the report is signed: the tap says why not,
+  // rather than a button that quietly went missing.
+  function photoDeleteOffered(job) {
+    return isAdminUser() || canEditJob(job);
+  }
+
+  const officeOrHost = () => (isSubUser()
+    ? (window.Subcontractor && window.Subcontractor.hostName ? window.Subcontractor.hostName() : 'the business')
+    : 'the office');
+
+  // Why a photo can't be deleted, said plainly. `count` > 1 for several.
+  // `late`: the report was signed after Delete was tapped, while the Undo
+  // bar was up, so nothing was deleted after all.
+  function photoDeleteRefusalText(rule, count, late) {
+    const many = count > 1;
+    const it = many ? 'them' : 'it';
+    if (rule.why === 'not-yours') {
+      const who = rule.job && rule.job.assignedTo
+        ? (window.technicianDisplayName ? window.technicianDisplayName(rule.job.assignedTo) : rule.job.assignedTo)
+        : 'someone else';
+      return { title: 'Not your job', text: `This job is assigned to ${who}, so you can't delete its photos.` };
+    }
+    if (rule.why === 'submitted') {
+      return late
+        ? { title: many ? 'Photos not deleted' : 'Photo not deleted', text: `The report was submitted before the delete went through, so the ${many ? 'photos stay' : 'photo stays'} on the job. Ask ${officeOrHost()} to send the report back first.` }
+        : { title: 'Report already submitted', text: `You've submitted this report, so its photos can't be deleted now. Ask ${officeOrHost()} to send the report back first.` };
+    }
+    return late
+      ? { title: many ? 'Photos not deleted' : 'Photo not deleted', text: `The report was signed before the delete went through, so the ${many ? 'photos stay' : 'photo stays'} on the job. Ask the office to delete ${it}.` }
+      : { title: 'Report is signed', text: `This report is signed, so photos can't be deleted from your phone. Ask the office to delete ${it}.` };
+  }
+
+  async function sayPhotoDeleteRefused(rule, count, late) {
+    const { title, text } = photoDeleteRefusalText(rule, count, late);
+    if (window.Dialog && window.Dialog.alert) await window.Dialog.alert(text, { title });
+    else toast(text);
+  }
+
+  // The server kept a photo this phone tried to delete (the report was
+  // signed on another phone, say). v219 review: no "office copy" (that is
+  // the emailed copy) and no "server" for anyone. `jobName` when it is said
+  // later, from a sync, when another job may be on screen.
+  function photoServerRefusedText(count, jobName) {
+    const many = count > 1;
+    const subject = jobName
+      ? (many ? `${count} photos on ${jobName}` : `A photo on ${jobName}`)
+      : (many ? 'Those photos' : 'That photo');
+    const back = `so ${many ? "they're" : "it's"} back on the job.`;
+    const text = (isAdminUser() && !isSubUser())
+      ? `${subject} couldn't be deleted, ${back}`
+      : `${subject} couldn't be deleted from this phone, ${back} Ask ${officeOrHost()} to delete ${many ? 'them' : 'it'}.`;
+    return { title: many ? 'Photos not deleted' : 'Photo not deleted', text };
+  }
+  async function sayPhotoServerRefused(count, jobName) {
+    const { title, text } = photoServerRefusedText(count, jobName);
+    if (window.Dialog && window.Dialog.alert) await window.Dialog.alert(text, { title });
+    else toast(text);
+  }
+
+  // One photo off the job, and out of the report where it is filed (v219
+  // review). The owner: as v218, out of the report first, then off the job;
+  // a refusal is said by the 'scope:photo-delete-refused' listener. A
+  // technician or subcontractor: the server is asked first and the report is
+  // changed only once it has agreed, or given no answer (no signal: the
+  // delete waits, and where the photo sat is kept with it, so a later no
+  // puts it back in the report too). Before, a refused delete left this
+  // phone's report without the photo, and the next sync merged that into a
+  // report signed on another phone. Refused: nothing changes here and the
+  // caller says so. Resolves 'deleted' | 'refused'.
+  const PHOTO_DELETE_WAIT_MS = 8000;
+  async function deletePhotoFromJob(jobId, captureId, inReport, reason) {
+    const fromReport = async () => {
+      if (inReport && window.ReportUI && window.ReportUI.removeCaptureFromReport) await window.ReportUI.removeCaptureFromReport(jobId, captureId, reason);
+    };
+    if (isAdminUser() && !isSubUser()) {
+      await fromReport();
+      await DB.deleteCapture(captureId);
+      return 'deleted';
+    }
+    const entries = inReport && window.ReportUI && window.ReportUI.captureReportEntries
+      ? await window.ReportUI.captureReportEntries(jobId, captureId).catch(() => []) : [];
+    // `quiet` is read when the answer comes: the caller says a prompt no; a
+    // no after the wait is said by the listener.
+    const opts = { reportEntries: entries, quiet: true };
+    const res = await DB.deleteCapture(captureId, opts);
+    let timer = null;
+    const r = await Promise.race([
+      (res && res.remote) || Promise.resolve({ status: 'local' }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ status: 'waiting' }), PHOTO_DELETE_WAIT_MS); }),
+    ]);
+    clearTimeout(timer);
+    if (r && r.status === 'refused') return 'refused';
+    if (r && r.status === 'waiting') opts.quiet = false;
+    await fromReport();
+    return 'deleted';
+  }
+
   // Who may invoice this job (v209, Tal: "Alex raises invoices on site"): the
   // owner any job, a technician their own (the canEditJob rule, which is the
   // database's), a subcontractor none. invoicing.js holds the one rule; the
@@ -3045,7 +3170,12 @@
   });
 
   // ---------- Gallery / captures ----------
+  // Whether this job's photos offer Delete (photoDeleteOffered, v219). Kept
+  // here because the Select bar is drawn without waiting on the database.
+  let photoDeleteShown = true;
   async function renderGallery() {
+    const galleryJob = currentJobId ? await DB.getJob(currentJobId).catch(() => null) : null;
+    photoDeleteShown = photoDeleteOffered(galleryJob);
     currentCaptures = await DB.getCaptures(currentJobId);
     revokeAllUrls();
     renderZoneChips();
@@ -3246,10 +3376,10 @@
       selectionSaveBtn.classList.toggle('hidden', !window.SaveToPhone);
       selectionSaveBtn.disabled = selectedCaptureIds.size === 0;
     }
-    // Deleting a capture takes the only copy of what was on site with it, so
-    // it is admin-only (migration 016) — hidden rather than disabled, since a
-    // disabled button with no explanation just reads as broken.
-    selectionDeleteBtn.classList.toggle('hidden', !isAdminUser());
+    // v219: the owner, or whoever may edit this job (photoDeleteRule says
+    // whether its report still allows it, and why not). Hidden only on
+    // someone else's job, where nothing can be changed.
+    selectionDeleteBtn.classList.toggle('hidden', !photoDeleteShown);
     selectionDeleteBtn.disabled = selectedCaptureIds.size === 0;
   }
 
@@ -3319,6 +3449,11 @@
     if (!n) return;
     const ids = Array.from(selectedCaptureIds);
     const jobAtDelete = currentJobId;
+    // v219: a technician's report signed, or not their job: said plainly,
+    // nothing deleted. A subcontractor's submitted report is said below, by
+    // the v218 words when a chosen photo is in it.
+    const rule = await photoDeleteRule(jobAtDelete);
+    if (!rule.ok && rule.why !== 'submitted') { await sayPhotoDeleteRefused(rule, n, false); return; }
     // v218 (30-user test, B11): as for one photo (detailDeleteBtn below), a
     // photo that is also in the report comes out of the report too.
     const inReport = [];
@@ -3337,6 +3472,7 @@
       else toast(msg);
       return;
     }
+    if (!rule.ok) { await sayPhotoDeleteRefused(rule, n, false); return; }
     const inReportLine = inReport.length
       ? ` ${inReport.length === 1 ? 'One of them is' : `${inReport.length} of them are`} also in the ${signed ? 'signed ' : ''}report and will be taken out of it too.`
       : '';
@@ -3355,8 +3491,20 @@
       ids,
       message: `${n} capture${n === 1 ? '' : 's'} deleted`,
       commit: async () => {
-        for (const { id } of inReport) await window.ReportUI.removeCaptureFromReport(jobAtDelete, id, reason);
-        for (const id of ids) await DB.deleteCapture(id);
+        // v219: asked again now. The delete waited out the Undo bar, and the
+        // report may have been signed meanwhile (here, or on another phone).
+        const still = await photoDeleteRule(jobAtDelete);
+        // Not awaited, here and below: the photo is shown again (the Undo
+        // bar's hold ends with this commit) while the message is up.
+        if (!still.ok) { sayPhotoDeleteRefused(still, n, true).catch(() => {}); return; }
+        // v219 review: photo by photo (deletePhotoFromJob), and any the
+        // server keeps are said once, after the rest.
+        const filed = new Set(inReport.map((x) => x.id));
+        let refused = 0;
+        for (const id of ids) {
+          if (await deletePhotoFromJob(jobAtDelete, id, filed.has(id), reason) === 'refused') refused += 1;
+        }
+        if (refused) sayPhotoServerRefused(refused).catch(() => {});
       },
       refresh: async () => { if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
     });
@@ -4660,7 +4808,10 @@
     const capture = currentCaptures.find((c) => c.id === captureId) || await findCaptureById(captureId);
     if (!capture) return;
     currentDetailCaptureId = captureId;
-    if (detailDeleteBtn) detailDeleteBtn.classList.toggle('hidden', !isAdminUser());
+    // v219: offered to whoever may edit the job (photoDeleteOffered).
+    const detailJob = await DB.getJob(capture.jobId || currentJobId).catch(() => null);
+    if (currentDetailCaptureId !== captureId) return; // another photo was opened meanwhile
+    if (detailDeleteBtn) detailDeleteBtn.classList.toggle('hidden', !photoDeleteOffered(detailJob));
 
     const list = getVisibleCaptures();
     currentDetailIndex = list.findIndex((c) => c.id === captureId);
@@ -4836,6 +4987,11 @@
     const captureId = currentDetailCaptureId; // read once, before the question
     if (!captureId) return;
     const jobAtDelete = currentJobId;
+    // v219: a technician's report signed, or not their job: said plainly,
+    // nothing deleted. A subcontractor's submitted report is said below, by
+    // the v218 words when the photo is in it.
+    const rule = await photoDeleteRule(jobAtDelete);
+    if (!rule.ok && rule.why !== 'submitted') { await sayPhotoDeleteRefused(rule, 1, false); return; }
     // v218 (30-user test, B11): the report keeps its own copy of a photo
     // filed into it, so deleting it here left it in the report (a wrong
     // damage photo printed in a report that found none). It now comes out of
@@ -4853,6 +5009,7 @@
       else toast(msg);
       return;
     }
+    if (!rule.ok) { await sayPhotoDeleteRefused(rule, 1, false); return; }
     if (inReport && inReport.signed) {
       reason = (await askPrompt(
         `This photo is also in the signed report, under ${where}. Deleting it takes it out of the report too, and the report's history will show it.\n\nGive a reason (recorded with the change):`,
@@ -4872,13 +5029,50 @@
       kind: 'capture',
       ids: [captureId],
       message: inReport ? 'Photo deleted, and taken out of the report' : 'Capture deleted',
-      // Out of the report first: if that fails, the photo is still on the job.
+      // The owner: out of the report first; if that fails, the photo is
+      // still on the job. Anyone else: see deletePhotoFromJob.
       commit: async () => {
-        if (inReport && window.ReportUI && window.ReportUI.removeCaptureFromReport) await window.ReportUI.removeCaptureFromReport(jobAtDelete, captureId, reason);
-        await DB.deleteCapture(captureId);
+        // v219: asked again now (see the Select bar's Delete above).
+        const still = await photoDeleteRule(jobAtDelete);
+        if (!still.ok) { sayPhotoDeleteRefused(still, 1, true).catch(() => {}); return; }
+        if (await deletePhotoFromJob(jobAtDelete, captureId, !!inReport, reason) === 'refused') sayPhotoServerRefused(1).catch(() => {});
       },
       refresh: async () => { if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
     });
+  });
+
+  // ---------- The server would not delete a photo (v219) ----------
+  // db.js has put it back on this phone (and back in the report, if it had
+  // come out of it); this says so, so a photo never quietly vanishes here
+  // while it stays on the server, nor comes back with no word. Most likely
+  // the report was signed on another phone, or the server has not had
+  // migration 068 yet. A technician's delete answered while they wait is
+  // said by the delete itself (deletePhotoFromJob); this hears the rest: the
+  // owner's, an answer that came after the wait, and a delete made with no
+  // signal and refused at a later sync (sent once that sync has brought the
+  // photo back, naming the job). Several close together are said once.
+  let refusedPhotos = [];
+  let refusedTimer = null;
+  window.addEventListener('scope:photo-delete-refused', async (e) => {
+    const d = (e && e.detail) || {};
+    refusedPhotos.push(d);
+    try {
+      if (currentJobId && (!d.jobId || d.jobId === currentJobId)) await renderGallery();
+    } catch (err) { /* the next redraw catches up */ }
+    clearTimeout(refusedTimer);
+    refusedTimer = setTimeout(async () => {
+      const list = refusedPhotos;
+      refusedPhotos = [];
+      const jobs = new Set(list.map((x) => x.jobId || ''));
+      const oneJob = jobs.size === 1 ? Array.from(jobs)[0] : '';
+      // Named when it is said later, or when another job is on screen.
+      let jobName = '';
+      if (oneJob && (list.some((x) => x.late) || oneJob !== currentJobId)) {
+        const job = await DB.getJob(oneJob).catch(() => null);
+        jobName = job ? (job.name || job.address || '') : '';
+      }
+      await sayPhotoServerRefused(list.length, jobName);
+    }, 300);
   });
 
   // ---------- Signed in, or the session refreshed ----------

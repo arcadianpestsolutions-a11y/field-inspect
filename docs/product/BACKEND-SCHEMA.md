@@ -162,6 +162,10 @@ Separate databases exist for demo and test.
   (Edge Functions; bypasses RLS, so its grants are its only limit).
 * Policies by pattern: team reads everything in its org; insert for any member;
   update own-or-admin on jobs; delete admin-only; `organisations` update admin-only.
+* `captures` delete (migration 068): the owner any time; a technician on their own
+  or unassigned job, and a subcontractor on their own job, until that job's report
+  is signed (`reports.finalized_at`). Only the owner may change a photo's `job_id`
+  (trigger `captures_keep_job`), since the delete rule goes by it.
 * Helper functions: `my_org_id()`, `is_admin()` (security definer so policies can
   ask without recursing).
 * **Grant matrix after migration 033** (privileges beyond SELECT/INSERT/UPDATE/

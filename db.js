@@ -365,7 +365,11 @@ const DB = {
   // the failure mode of pruning too early is the bug coming back — a device
   // that was offline longer than the retention window resurrects everything
   // it still holds.
-  async recordDeletion(table, recordId) {
+  // `extra` (v219): { jobId } for a photo, so a delete made with no signal
+  // can still name its job when it is sent later; { reportEntries } where
+  // it sat in the report, dropped once the server has the delete
+  // (markDeletionSynced), so a refusal can put it back.
+  async recordDeletion(table, recordId, extra) {
     const store = await tx('deletions', 'readwrite');
     await reqToPromise(store.put({
       key: `${table}:${recordId}`,
@@ -375,7 +379,17 @@ const DB = {
       // Null until sync.js has told the server. Anything still null is a
       // delete this device made while it had no signal.
       syncedAt: null,
+      ...(extra && extra.jobId ? { jobId: extra.jobId } : {}),
+      ...(extra && Array.isArray(extra.reportEntries) && extra.reportEntries.length ? { reportEntries: extra.reportEntries } : {}),
     }));
+  },
+
+  // v219: a delete the server refused is not a delete. The marker goes, so
+  // this phone neither keeps telling other devices to remove the record nor
+  // hides the server's copy from itself.
+  async forgetDeletion(table, recordId) {
+    const store = await tx('deletions', 'readwrite');
+    await reqToPromise(store.delete(`${table}:${recordId}`));
   },
 
   async getDeletions() {
@@ -398,6 +412,10 @@ const DB = {
     const existing = await reqToPromise(readStore.get(key));
     if (!existing) return;
     existing.syncedAt = Date.now();
+    // v219 review: the server has the delete, so where a photo sat in the
+    // report (kept in case it was refused) is not needed, and markers are
+    // kept for ever.
+    delete existing.reportEntries;
     const writeStore = await tx('deletions', 'readwrite');
     await reqToPromise(writeStore.put(existing));
   },
@@ -922,12 +940,60 @@ const DB = {
     return reqToPromise(store.getAll());
   },
 
-  async deleteCapture(id) {
+  // v219: the server's answer is listened for. A delete the server refuses
+  // (a technician's report signed on another phone, or a server without
+  // migration 068) used to leave the photo gone from this phone and still on
+  // the server, until a sync quietly brought it back. Now the photo is put
+  // back here at once, its marker forgotten, and 'scope:photo-delete-refused'
+  // tells the screen to say so. Not awaited by the caller's delete: resolves
+  // { remote } where remote is a promise of Sync's { status }.
+  // `opts` (v219 review): { reportEntries } where the photo sat in the
+  // report (ReportUI.captureReportEntries), kept with the marker so a delete
+  // the server refuses later (sent when there was signal again) puts it back
+  // in the report too; { quiet } (read when the answer comes) when the
+  // caller says the refusal itself.
+  async deleteCapture(id, opts) {
+    const o = opts || {};
+    const readStore = await tx('captures', 'readonly');
+    const before = await reqToPromise(readStore.get(id)).catch(() => null);
     const store = await tx('captures', 'readwrite');
     await reqToPromise(store.delete(id));
-    await this.recordDeletion('captures', id);
-    if (window.Sync) window.Sync.deleteCaptureRemote(id);
+    await this.recordDeletion('captures', id, { jobId: before ? before.jobId : null, reportEntries: o.reportEntries });
     capturesChanged();
+    if (!window.Sync || typeof window.Sync.deleteCaptureRemote !== 'function') return { remote: Promise.resolve({ status: 'local' }) };
+    const remote = Promise.resolve()
+      .then(() => window.Sync.deleteCaptureRemote(id, { jobId: before ? before.jobId : null }))
+      .then(async (r) => {
+        if (r && r.status === 'refused') await this.undoRefusedCaptureDelete(id, before, { quiet: !!o.quiet });
+        return r || { status: 'unknown' };
+      })
+      .catch((e) => ({ status: 'unknown', error: e }));
+    return { remote };
+  },
+
+  // v219: the server kept a photo this phone deleted. Back it comes, with
+  // its bytes when this phone still had them (otherwise the next sync
+  // downloads it), and the screen is told (unless opts.quiet: the caller
+  // says it). v219 review: if it had already come out of the report here,
+  // it goes back in (the marker kept where it was), before any sync can
+  // merge the photo-less report into one signed elsewhere.
+  async undoRefusedCaptureDelete(id, before, opts) {
+    const o = opts || {};
+    const marker = await this.getDeletionRecord('captures', id).catch(() => null);
+    await this.forgetDeletion('captures', id).catch(() => {});
+    if (before) await this.putCaptureRaw(before);
+    const jobId = (before && before.jobId) || (marker && marker.jobId) || null;
+    const entries = marker && Array.isArray(marker.reportEntries) ? marker.reportEntries : [];
+    if (jobId && entries.length && window.ReportUI && typeof window.ReportUI.restoreCaptureToReport === 'function') {
+      try { await window.ReportUI.restoreCaptureToReport(jobId, id, entries, marker.deletedAt); } catch (e) {
+        console.warn('[db] could not put a photo back in its report:', e.message || e);
+      }
+    }
+    if (o.quiet) return { id, jobId, restored: !!before };
+    try {
+      window.dispatchEvent(new CustomEvent('scope:photo-delete-refused', { detail: { id, jobId, restored: !!before } }));
+    } catch (e) { /* nothing on screen to tell */ }
+    return { id, jobId, restored: !!before };
   },
 
   async getCaptures(jobId) {

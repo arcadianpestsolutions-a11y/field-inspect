@@ -829,6 +829,79 @@
   }
   window.SyncJobExtras = { settleExtraEmailRows, column: extraEmailsColumn, noteColumn: noteExtraEmailsColumn, HELD_TABLE: EXTRA_HELD_TABLE };
 
+  // ---------- v219: deleting a photo on the server, honestly ----------
+  // A row-level policy that refuses a DELETE raises no error: Postgres
+  // deletes nothing and supabase-js hands back { error: null }. So the
+  // deleted row is asked for back (.select()), and when none comes back the
+  // row is looked for: still there means refused (a technician's report was
+  // signed, or the server has not had migration 068 yet); not there means it
+  // never reached the server, or is already gone. Pure apart from the client
+  // it is given, so the suite can hand it a stand-in.
+  // Resolves { status }: 'deleted' | 'gone' | 'refused' | 'offline' | 'unknown'.
+  const looksOffline = (err) => /fetch|network|timed? ?out|load failed/i.test((err && (err.message || err.details)) || String(err || ''));
+  async function deleteCaptureOnServer(client, id) {
+    let res;
+    try { res = await client.from('captures').delete().eq('id', id).select('id'); }
+    catch (e) { return { status: looksOffline(e) ? 'offline' : 'unknown', error: e }; }
+    const { data, error } = res || {};
+    if (error && looksOffline(error)) return { status: 'offline', error };
+    if (!error && Array.isArray(data) && data.length) return { status: 'deleted' };
+    let still;
+    try { still = await client.from('captures').select('id').eq('id', id).limit(1); }
+    catch (e) { return { status: looksOffline(e) ? 'offline' : 'unknown', error: e }; }
+    if (!still || still.error) return { status: (still && looksOffline(still.error)) ? 'offline' : 'unknown', error: (still && still.error) || error };
+    if (Array.isArray(still.data) && still.data.length) return { status: 'refused', error };
+    return error ? { status: 'unknown', error } : { status: 'gone' };
+  }
+
+  // What follows the server's answer (v219; above the guard since the v219
+  // review so the suite runs the real decision with stand-ins).
+  //   refused: no deletion marker is sent, or every other device would
+  //     remove its copy (and the owner's phone would delete the row) of a
+  //     photo the server kept; the caller puts it back here and says so.
+  //   offline / unknown: the marker waits, unsynced; the next sync tries
+  //     the row again (flushCaptureDeletesWith).
+  //   deleted / gone: the marker is sent. A subcontractor has no team row,
+  //     so theirs goes through migration 068's sub_mark_capture_deleted.
+  // deps: { client, role, pushTombstone(table, id), markSub(id, jobId), warn? }.
+  async function deleteCaptureRemoteWith(deps, id, opts) {
+    const warn = deps.warn || ((...a) => console.warn(...a));
+    const r = await deleteCaptureOnServer(deps.client, id);
+    if (r.status === 'refused') {
+      warn(`[sync] the server would not delete photo ${id}; it stays.`);
+      return r;
+    }
+    if (r.status === 'offline' || r.status === 'unknown') {
+      warn('[sync] delete capture remote failed, will retry:', (r.error && (r.error.message || r.error)) || r.status);
+      return r;
+    }
+    if (deps.role === 'subcontractor') await deps.markSub(id, opts && opts.jobId);
+    else await deps.pushTombstone('captures', id);
+    return r;
+  }
+
+  // Photos deleted with no signal (v219). Before, only their markers were
+  // sent later, so the row stayed on the server and the next pull put the
+  // photo straight back on this phone with no word. Now the row is deleted
+  // first (deleteRemote sends the marker after). Refused: undoRefused puts
+  // it back (and into the report, if it came out of it here) and forgets
+  // the marker. Resolves the refused markers, so the caller can say so once
+  // the same sync has brought the photo back.
+  // deps: { deleteRemote(id, { jobId }), undoRefused(marker) }.
+  async function flushCaptureDeletesWith(deps, pending) {
+    const refused = [];
+    for (const t of pending || []) {
+      if (!t || t.table !== 'captures') continue;
+      const r = await deps.deleteRemote(t.recordId, { jobId: t.jobId || null });
+      if (r && r.status === 'refused') {
+        try { await deps.undoRefused(t); } catch (e) { /* the marker stays; tried again next sync */ }
+        refused.push({ id: t.recordId, jobId: t.jobId || null });
+      }
+    }
+    return refused;
+  }
+  window.SyncCaptureDelete = { deleteCaptureOnServer, deleteCaptureRemoteWith, flushCaptureDeletesWith };
+
   // Test and demo modes never touch the cloud. Syncing from a browser that
   // holds a real session would pull production records into the sandbox and
   // push every fixture back up to the live database.
@@ -1566,7 +1639,33 @@
     if (clientIds.length > 1) await pushTombstones('clients', clientIds);
     for (const t of pending) {
       if (t.table === 'clients' && clientIds.length > 1) continue;
+      if (t.table === 'captures') continue; // below
       await pushTombstone(t.table, t.recordId);
+    }
+    await flushPendingCaptureDeletes(pending);
+  }
+
+  // v219: a photo deleted with no signal (flushCaptureDeletesWith above).
+  // Also run for a subcontractor, whose phone skips the other markers.
+  // v219 review: the refusals are said at the end of pullAll, once its
+  // captures pass has brought the photos back, not before.
+  let refusedPhotoNotices = [];
+  async function flushPendingCaptureDeletes(given) {
+    if (!isReady()) return;
+    const pending = given || await DB.getUnsyncedDeletions().catch(() => []);
+    const refused = await flushCaptureDeletesWith({
+      deleteRemote: (id, o) => deleteCaptureRemote(id, o),
+      undoRefused: (t) => DB.undoRefusedCaptureDelete(t.recordId, null, { quiet: true }),
+    }, pending);
+    refusedPhotoNotices = refusedPhotoNotices.concat(refused);
+  }
+  function tellRefusedPhotoDeletes() {
+    const list = refusedPhotoNotices;
+    refusedPhotoNotices = [];
+    for (const n of list) {
+      try {
+        window.dispatchEvent(new CustomEvent('scope:photo-delete-refused', { detail: { id: n.id, jobId: n.jobId, restored: false, late: true } }));
+      } catch (e) { /* nothing on screen to tell */ }
     }
   }
 
@@ -2021,6 +2120,15 @@
       });
       if (error && isPolicyRefusal(error)) { reportPolicyRefusal('photo', capture.jobId, capture.updatedAt || capture.createdAt); return; }
       if (error) throw error;
+      // v219 review: deleted on this phone while it was uploading (a wrong
+      // photo deleted straight away, on weak signal). The delete may have
+      // found no row and sent its marker; this upsert then put the row back.
+      // So the row comes off again, and the photo is not written back here.
+      if (await DB.isDeleted('captures', capture.id).catch(() => false)) {
+        const r = await deleteCaptureRemote(capture.id, { jobId: capture.jobId });
+        if (r && r.status === 'refused') await DB.undoRefusedCaptureDelete(capture.id, { ...capture, photoPath, audioPath });
+        return;
+      }
       // Remember the paths so the next edit doesn't re-upload the same bytes.
       if (photoPath !== (capture.photoPath || null) || audioPath !== (capture.audioPath || null)) {
         await DB.putCaptureRaw({ ...capture, photoPath, audioPath });
@@ -2050,11 +2158,39 @@
     };
   }
 
-  async function deleteCaptureRemote(id) {
-    if (!isReady()) return;
-    try { await supabaseClient.from('captures').delete().eq('id', id); }
-    catch (e) { console.warn('[sync] delete capture remote failed:', e.message || e); }
-    await pushTombstone('captures', id);
+  // v219: the server's answer decides what happens next (deleteCaptureOnServer
+  // above). Refused: no deletion marker is sent, or every other device would
+  // remove its copy (and the owner's phone would delete the row) of a photo
+  // the server kept; db.js puts it back here and says so. No signal: the
+  // marker waits, and flushPendingTombstones tries the row again. Resolves
+  // { status }.
+  async function deleteCaptureRemote(id, opts) {
+    if (!isReady()) return { status: 'offline' };
+    return deleteCaptureRemoteWith({
+      client: supabaseClient,
+      role: currentRole,
+      pushTombstone: (table, rid) => pushTombstone(table, rid),
+      markSub: (rid, jobId) => markSubCaptureDeleted(rid, jobId),
+    }, id, opts);
+  }
+
+  // v219: a subcontractor has no team row, so the deletions table's own
+  // rules (050) do not let them write a marker. Without one the business's
+  // phones, which still hold the photo, would send it straight back up.
+  // Migration 068's sub_mark_capture_deleted writes it for them, in their
+  // job's business, once the photo is gone from the server. Before 068 the
+  // delete itself is refused, so this is never reached.
+  async function markSubCaptureDeleted(id, jobId) {
+    if (!jobId || deletionsTableMissing) return false;
+    try {
+      const { data, error } = await supabaseClient.rpc('sub_mark_capture_deleted', { p_capture_id: id, p_job_id: jobId });
+      if (error) throw error;
+      if (data === true) await DB.markDeletionSynced(`captures:${id}`);
+      return data === true;
+    } catch (e) {
+      console.warn('[sync] could not record the deletion of photo', id, e.message || e);
+      return false;
+    }
   }
 
   // Same reasoning as reportAuditColumnsMissing/jobExtraColumnsMissing —
@@ -2983,6 +3119,9 @@
       if (!asSub) {
         await flushPendingTombstones();
         await applyRemoteTombstones();
+      } else {
+        // v219: photos they deleted with no signal (migration 068).
+        await flushPendingCaptureDeletes();
       }
     } catch (e) { console.warn('[sync] tombstone pass failed:', e.message || e); }
     try {
@@ -3165,6 +3304,9 @@
       return { ok: false, error: e };
     } finally {
       pulling = false;
+      // v219 review: after the captures pass, so a refused photo is back
+      // (and redrawn) when the message says it is.
+      tellRefusedPhotoDeletes();
     }
   }
 

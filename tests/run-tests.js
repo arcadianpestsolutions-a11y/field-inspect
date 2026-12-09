@@ -40002,6 +40002,555 @@
     }
   });
 
+  // ---------- v219: a technician deletes photos until the report is signed ----------
+  // Tal, 9 Dec 2026: "The technician should be able to delete a photo unless
+  // he has submitted his report." Submitted is signed. Migration 068 is the
+  // server's half; these cover the app's.
+  // "Signed in as a technician" with a stand-in for the server's answer to a
+  // photo delete (Sync.deleteCaptureRemote): 'deleted' unless told otherwise.
+  async function asPhotoTech(win, email, fn, answer, admin) {
+    const original = win.Sync;
+    const calls = [];
+    win.Sync = {
+      isAdmin: () => !!admin,
+      role: () => (admin ? 'admin' : 'technician'),
+      currentUser: () => ({ id: 'tech-1', email }),
+      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushInvoice: () => {},
+      deleteCaptureRemote: async (id, opts) => {
+        calls.push({ id, jobId: opts && opts.jobId });
+        return answer ? answer(id) : { status: 'deleted' };
+      },
+    };
+    try { await fn(calls); } finally { win.Sync = original; }
+  }
+  // A termite job with two photos, the first filed in the report's Damage
+  // Photos. opts: { report: false } for none yet, { signed: true }.
+  async function v219Job(win, name, assignedTo, opts) {
+    const o = opts || {};
+    const job = await win.DB.addJob({ name, jobType: 'termite' });
+    await win.DB.updateJob(job.id, { assignedTo });
+    const blob = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/jpeg' });
+    const one = await win.DB.addCapture({ jobId: job.id, zone: 'Roof', type: 'photo', photoBlob: blob });
+    const two = await win.DB.addCapture({ jobId: job.id, zone: 'Subfloor', type: 'photo', photoBlob: blob });
+    if (o.report !== false) {
+      const sections = fillRequired(win, win.REPORT_SCHEMA);
+      sections.findings = { ...sections.findings, workingsFound: 'Yes', damagePhotos: [{ id: 'p1', captureId: one.id, blob }] };
+      const at = o.signed ? Date.now() - 3600000 : null;
+      await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', schemaVersion: win.REPORT_SCHEMA_VERSION, finalizedAt: at, emailedAt: at, auditLog: [] });
+    }
+    return { job, one, two };
+  }
+  const v219Tile = (doc, id) => doc.querySelector(`.capture-tile[data-id="${id}"]`);
+  async function v219Show(win, doc, jobId, captureId) {
+    await win.showJobViewById(jobId);
+    await waitFor(() => v219Tile(doc, captureId), 'the photo shows');
+  }
+  async function v219Open(doc, captureId) {
+    v219Tile(doc, captureId).click();
+    await waitFor(() => !doc.getElementById('detail-modal').classList.contains('hidden'), 'the photo is open');
+  }
+  async function v219Select(doc, ids) {
+    doc.getElementById('gallery-select-toggle').click();
+    await waitFor(() => !doc.getElementById('selection-bar').classList.contains('hidden'), 'choosing photos');
+    for (const id of ids) v219Tile(doc, id).click();
+    await waitFor(() => doc.getElementById('selection-count').textContent === `${ids.length} selected`, 'the photos are chosen');
+  }
+  const v219Has = async (win, jobId, id) => (await win.DB.getCaptures(jobId)).some((c) => c.id === id);
+  async function v219Tidy(win, doc, jobs) {
+    const modal = doc.getElementById('detail-modal');
+    if (modal) modal.classList.add('hidden');
+    const bar = doc.getElementById('selection-bar');
+    if (bar && !bar.classList.contains('hidden')) doc.getElementById('selection-cancel-btn').click();
+    win.UndoDelete.delayMs = null;
+    await win.UndoDelete.flush();
+    win.showJobListView();
+    for (const j of jobs) await win.DB.deleteJob(j.id).catch(() => {});
+  }
+
+  test('Photos (v219): a technician deletes a photo on their own job while the report is not signed, and it leaves the report too', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm, alert: win.alert };
+    const a = await v219Job(win, 'V219 Own Open', 'tech@example.com');
+    const b = await v219Job(win, 'V219 Nobody No Report', '', { report: false });
+    try {
+      await asPhotoTech(win, 'tech@example.com', async (calls) => {
+        await v219Show(win, doc, a.job.id, a.one.id);
+        await v219Open(doc, a.one.id);
+        assert(!doc.getElementById('detail-delete').classList.contains('hidden'), 'Delete is offered to the technician on their own job');
+        let asked = '';
+        win.confirm = (m) => { asked = String(m); return true; };
+        doc.getElementById('detail-delete').click();
+        await waitFor(async () => !(await v219Has(win, a.job.id, a.one.id)), 'the photo is deleted');
+        win.confirm = real.confirm;
+        assert(/also in the report, under Damage Photos/.test(asked), `asked first, saying where it is in the report: ${asked}`);
+        // v219 review: out of the report once the server has said yes.
+        await waitFor(async () => (await win.DB.getReport(a.job.id)).sections.findings.damagePhotos.length === 0, 'and it is taken out of the report');
+        const report = await win.DB.getReport(a.job.id);
+        assert(report.auditLog.some((e) => e.fieldId === 'damagePhotos' && e.via === 'photo deleted from the job'), 'with a line in its history');
+        await waitFor(() => calls.some((c) => c.id === a.one.id), 'the server is asked to delete it');
+        assertEqual(calls.find((c) => c.id === a.one.id).jobId, a.job.id, 'naming its job');
+        assert(await win.DB.isDeleted('captures', a.one.id), 'with a marker for the other phones');
+        assert(await v219Has(win, a.job.id, a.two.id), 'the other photo is left');
+
+        // No report yet, on a job nobody is on: theirs to tidy too.
+        await v219Show(win, doc, b.job.id, b.one.id);
+        await v219Open(doc, b.one.id);
+        assert(!doc.getElementById('detail-delete').classList.contains('hidden'), 'offered on a job nobody is on');
+        win.confirm = () => true;
+        doc.getElementById('detail-delete').click();
+        await waitFor(async () => !(await v219Has(win, b.job.id, b.one.id)), 'deleted with no report yet');
+        win.confirm = real.confirm;
+      });
+      const helpJob = win.HelpUI.TOPICS.find((t) => t.id === 'job');
+      assert(helpJob.points.some((p) => /^A wrong photo\? Tap it, then .+ to delete it\. Once the report is signed, only the office can delete it\.$/.test(p)), 'Help on the job screen says so');
+    } finally {
+      win.confirm = real.confirm; win.alert = real.alert;
+      await v219Tidy(win, doc, [a.job, b.job]);
+    }
+  });
+
+  test('Photos (v219): a technician deletes several chosen photos at once while the report is not signed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm };
+    const a = await v219Job(win, 'V219 Several', 'tech@example.com');
+    try {
+      await asPhotoTech(win, 'tech@example.com', async () => {
+        await v219Show(win, doc, a.job.id, a.one.id);
+        await v219Select(doc, [a.one.id, a.two.id]);
+        assert(!doc.getElementById('selection-delete-btn').classList.contains('hidden'), 'Delete is in the Select bar for the technician');
+        let asked = '';
+        win.confirm = (m) => { asked = String(m); return true; };
+        doc.getElementById('selection-delete-btn').click();
+        await waitFor(async () => (await win.DB.getCaptures(a.job.id)).length === 0, 'both photos are deleted');
+        win.confirm = real.confirm;
+        assert(/Delete 2 selected captures\? One of them is also in the report/.test(asked), `asked first: ${asked}`);
+        await waitFor(async () => (await win.DB.getReport(a.job.id)).sections.findings.damagePhotos.length === 0, 'and out of the report');
+      });
+    } finally {
+      win.confirm = real.confirm;
+      await v219Tidy(win, doc, [a.job]);
+    }
+  });
+
+  test('Photos (v219): once a technician\'s report is signed, Delete says why not and nothing is deleted', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm, prompt: win.prompt, alert: win.alert };
+    const a = await v219Job(win, 'V219 Own Signed', 'tech@example.com', { signed: true });
+    const said = [];
+    let asked = 0;
+    try {
+      await asPhotoTech(win, 'tech@example.com', async (calls) => {
+        win.alert = (m) => { said.push(String(m)); };
+        win.confirm = () => { asked++; return true; };
+        win.prompt = () => { asked++; return 'a reason'; };
+        await v219Show(win, doc, a.job.id, a.two.id);
+        await v219Open(doc, a.two.id);
+        assert(!doc.getElementById('detail-delete').classList.contains('hidden'), 'Delete can still be found, not quietly missing');
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => said.length === 1, 'it says why');
+        assertEqual(said[0], "Report is signed\n\nThis report is signed, so photos can't be deleted from your phone. Ask the office to delete it.", 'in plain words');
+        doc.getElementById('detail-modal').classList.add('hidden');
+
+        await v219Select(doc, [a.one.id, a.two.id]);
+        assert(!doc.getElementById('selection-delete-btn').classList.contains('hidden'), 'the Select bar\'s Delete too');
+        doc.getElementById('selection-delete-btn').click();
+        await waitFor(() => said.length === 2, 'it says why for several');
+        assertEqual(said[1], "Report is signed\n\nThis report is signed, so photos can't be deleted from your phone. Ask the office to delete them.", 'for several');
+        await wait(150);
+        assertEqual(asked, 0, 'no question is asked: there is nothing to decide');
+        assertEqual(calls.length, 0, 'the server is not asked');
+        assertEqual((await win.DB.getCaptures(a.job.id)).length, 2, 'both photos are kept');
+        assertEqual((await win.DB.getReport(a.job.id)).sections.findings.damagePhotos.length, 1, 'and the signed report is untouched');
+        assert(!(await win.DB.isDeleted('captures', a.one.id)) && !(await win.DB.isDeleted('captures', a.two.id)), 'and no marker tells other phones to remove them');
+      });
+    } finally {
+      win.confirm = real.confirm; win.prompt = real.prompt; win.alert = real.alert;
+      await v219Tidy(win, doc, [a.job]);
+    }
+  });
+
+  test('Photos (v219): a technician cannot delete photos on someone else\'s job', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm, alert: win.alert };
+    const a = await v219Job(win, 'V219 Someone Else', 'someone.else@example.com');
+    const said = [];
+    try {
+      await asPhotoTech(win, 'tech@example.com', async (calls) => {
+        win.alert = (m) => { said.push(String(m)); };
+        win.confirm = () => true;
+        await v219Show(win, doc, a.job.id, a.two.id);
+        await v219Open(doc, a.two.id);
+        assert(doc.getElementById('detail-delete').classList.contains('hidden'), 'Delete is not offered on a job they cannot change');
+        doc.getElementById('detail-delete').click(); // even if it were tapped
+        await waitFor(() => said.length === 1, 'it says why');
+        assert(/^Not your job\n\nThis job is assigned to .+, so you can't delete its photos\.$/.test(said[0]), `in plain words: ${said[0]}`);
+        doc.getElementById('detail-modal').classList.add('hidden');
+        await v219Select(doc, [a.two.id]);
+        assert(doc.getElementById('selection-delete-btn').classList.contains('hidden'), 'nor in the Select bar');
+        await wait(100);
+        assertEqual(calls.length, 0, 'the server is not asked');
+        assertEqual((await win.DB.getCaptures(a.job.id)).length, 2, 'nothing is deleted');
+      });
+    } finally {
+      win.confirm = real.confirm; win.alert = real.alert;
+      await v219Tidy(win, doc, [a.job]);
+    }
+  });
+
+  test('Photos (v219): a subcontractor deletes photos on their own job until they submit the report, then is told to ask for it back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm, alert: win.alert };
+    const a = await v219Job(win, 'V219 Sub Job', 'sub@example.com');
+    const blob = new Blob([new Uint8Array([4, 5, 6])], { type: 'image/jpeg' });
+    const three = await win.DB.addCapture({ jobId: a.job.id, zone: 'Garage', type: 'photo', photoBlob: blob });
+    const said = [];
+    try {
+      await asSubcontractor(win, {}, async () => {
+        win.alert = (m) => { said.push(String(m)); };
+        await v219Show(win, doc, a.job.id, a.two.id);
+        await v219Open(doc, a.two.id);
+        assert(!doc.getElementById('detail-delete').classList.contains('hidden'), 'Delete is offered on their own job');
+        win.confirm = () => true;
+        doc.getElementById('detail-delete').click();
+        await waitFor(async () => !(await v219Has(win, a.job.id, a.two.id)), 'deleted before the report is submitted');
+        win.confirm = real.confirm;
+
+        const report = await win.DB.getReport(a.job.id);
+        report.finalizedAt = Date.now() - 600000;
+        await win.DB.saveReport(report);
+        await v219Show(win, doc, a.job.id, three.id);
+        await v219Open(doc, three.id);
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => said.length === 1, 'submitted: it says why');
+        assertEqual(said[0], "Report already submitted\n\nYou've submitted this report, so its photos can't be deleted now. Ask Host Pest to send the report back first.", 'in plain words');
+        doc.getElementById('detail-modal').classList.add('hidden');
+        await v219Open(doc, a.one.id);
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => said.length === 2, 'a photo in the report: the v218 words still');
+        assert(/This photo is in the report you submitted, under Damage Photos .*Ask Host Pest to send the report back before deleting it\./.test(said[1]), `got: ${said[1]}`);
+        await wait(100);
+        assert(await v219Has(win, a.job.id, three.id) && await v219Has(win, a.job.id, a.one.id), 'both kept');
+      });
+    } finally {
+      win.confirm = real.confirm; win.alert = real.alert;
+      await v219Tidy(win, doc, [a.job]);
+    }
+  });
+
+  test('Photos (v219): the owner deletes as before, on a signed report too', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm };
+    const a = await v219Job(win, 'V219 Owner Signed', 'someone.else@example.com', { signed: true });
+    try {
+      // No Sync stand-in: test mode reads as the owner.
+      await v219Show(win, doc, a.job.id, a.two.id);
+      await v219Open(doc, a.two.id);
+      assert(!doc.getElementById('detail-delete').classList.contains('hidden'), 'Delete is offered to the owner on anyone\'s job');
+      let asked = '';
+      win.confirm = (m) => { asked = String(m); return true; };
+      doc.getElementById('detail-delete').click();
+      await waitFor(async () => !(await v219Has(win, a.job.id, a.two.id)), 'deleted');
+      win.confirm = real.confirm;
+      assertEqual(asked, 'Delete capture\n\nDelete this capture?', 'asked as before');
+    } finally {
+      win.confirm = real.confirm;
+      await v219Tidy(win, doc, [a.job]);
+    }
+  });
+
+  test('Photos (v219): a delete is asked again when it really happens; signed meanwhile, nothing is deleted and it says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm, alert: win.alert };
+    const a = await v219Job(win, 'V219 Signed Meanwhile', 'tech@example.com');
+    const said = [];
+    const sign = async (at) => { const r = await win.DB.getReport(a.job.id); r.finalizedAt = at; await win.DB.saveReport(r); };
+    try {
+      await asPhotoTech(win, 'tech@example.com', async (calls) => {
+        win.alert = (m) => { said.push(String(m)); };
+        win.UndoDelete.delayMs = 60000; // the Undo bar is up
+        await v219Show(win, doc, a.job.id, a.two.id);
+        await v219Open(doc, a.two.id);
+        win.confirm = () => true;
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => win.UndoDelete.pending(), 'held back behind Undo');
+        await sign(Date.now()); // signed on another phone, say
+        await win.UndoDelete.flush();
+        await waitFor(() => said.length === 1, 'it says so');
+        assertEqual(said[0], 'Photo not deleted\n\nThe report was signed before the delete went through, so the photo stays on the job. Ask the office to delete it.', 'in plain words');
+        assert(await v219Has(win, a.job.id, a.two.id), 'the photo is still on the job');
+        assert(!(await win.DB.isDeleted('captures', a.two.id)), 'with no marker');
+        await waitFor(() => v219Tile(doc, a.two.id), 'and back on screen');
+
+        await sign(null);
+        await v219Show(win, doc, a.job.id, a.one.id);
+        await v219Select(doc, [a.one.id, a.two.id]);
+        doc.getElementById('selection-delete-btn').click();
+        await waitFor(() => win.UndoDelete.pending(), 'several held back');
+        await sign(Date.now());
+        await win.UndoDelete.flush();
+        await waitFor(() => said.length === 2, 'said for several');
+        assertEqual(said[1], 'Photos not deleted\n\nThe report was signed before the delete went through, so the photos stay on the job. Ask the office to delete them.', 'for several');
+        assertEqual((await win.DB.getCaptures(a.job.id)).length, 2, 'both kept');
+        assertEqual((await win.DB.getReport(a.job.id)).sections.findings.damagePhotos.length, 1, 'and the signed report keeps its photo');
+        assertEqual(calls.length, 0, 'the server was never asked');
+      });
+    } finally {
+      win.confirm = real.confirm; win.alert = real.alert;
+      await v219Tidy(win, doc, [a.job]);
+    }
+  });
+
+  test('Photos (v219): a delete the server refuses puts the photo back on the phone and says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm, alert: win.alert };
+    const a = await v219Job(win, 'V219 Refused', 'tech@example.com');
+    const s = await v219Job(win, 'V219 Sub Refused', 'sub@example.com');
+    const said = [];
+    try {
+      win.alert = (m) => { said.push(String(m)); };
+      win.confirm = () => true;
+      await asPhotoTech(win, 'tech@example.com', async (calls) => {
+        await v219Show(win, doc, a.job.id, a.two.id);
+        await v219Open(doc, a.two.id);
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => calls.length === 1, 'the server is asked');
+        await waitFor(() => said.length === 1, 'and its no is said');
+        assertEqual(said[0], "Photo not deleted\n\nThat photo couldn't be deleted from this phone, so it's back on the job. Ask the office to delete it.", 'in plain words');
+        const back = (await win.DB.getCaptures(a.job.id)).find((c) => c.id === a.two.id);
+        assert(back && back.photoBlob && back.photoBlob.size === 3, 'the photo is back on the phone, with its picture');
+        assert(!(await win.DB.isDeleted('captures', a.two.id)), 'and no marker tells other phones to remove it');
+        await waitFor(() => v219Tile(doc, a.two.id), 'and back on screen');
+
+        // v219 review: a photo filed in the report stays in it. Before, it
+        // came out of this phone's report first, and the next sync merged
+        // that into the report signed on another phone.
+        await v219Open(doc, a.one.id);
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => said.length === 2, 'its no is said too');
+        await waitFor(async () => v219Has(win, a.job.id, a.one.id), 'the photo is back');
+        const report = await win.DB.getReport(a.job.id);
+        assertEqual(report.sections.findings.damagePhotos.map((p) => p.captureId).join(','), a.one.id, 'and still in the report');
+        assert(!report.auditLog.some((e) => e.via === 'photo deleted from the job'), 'with no history line for a change that never happened');
+        await waitFor(() => v219Tile(doc, a.one.id), 'and back on screen');
+      }, () => ({ status: 'refused' }));
+
+      // Several refused: one message, even when the answers come apart.
+      await asPhotoTech(win, 'tech@example.com', async (calls) => {
+        await v219Show(win, doc, a.job.id, a.one.id);
+        await v219Select(doc, [a.one.id, a.two.id]);
+        doc.getElementById('selection-delete-btn').click();
+        await waitFor(() => calls.length === 2, 'the server is asked about both');
+        await waitFor(() => said.length === 3, 'said');
+        assertEqual(said[2], "Photos not deleted\n\nThose photos couldn't be deleted from this phone, so they're back on the job. Ask the office to delete them.", 'once, for both');
+        await waitFor(() => v219Tile(doc, a.one.id) && v219Tile(doc, a.two.id), 'both back on screen');
+        await wait(450);
+        assertEqual(said.length, 3, 'and only once');
+        assertEqual((await win.DB.getCaptures(a.job.id)).length, 2, 'both kept');
+      }, (id) => new Promise((resolve) => setTimeout(() => resolve({ status: 'refused' }), id === a.one.id ? 400 : 0)));
+
+      // A subcontractor is sent to the business, not "the office".
+      await asSubcontractor(win, {}, async () => {
+        win.Sync.deleteCaptureRemote = async () => ({ status: 'refused' });
+        await v219Show(win, doc, s.job.id, s.two.id);
+        await v219Open(doc, s.two.id);
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => said.length === 4, 'said to the subcontractor');
+        assertEqual(said[3], "Photo not deleted\n\nThat photo couldn't be deleted from this phone, so it's back on the job. Ask Host Pest to delete it.", 'for a subcontractor');
+        await waitFor(async () => v219Has(win, s.job.id, s.two.id), 'kept');
+      });
+
+      // The owner is told the same, without being sent to the office.
+      await asPhotoTech(win, 'owner@example.com', async () => {
+        await v219Show(win, doc, a.job.id, a.two.id);
+        await v219Open(doc, a.two.id);
+        doc.getElementById('detail-delete').click();
+        await waitFor(() => said.length === 5, 'said to the owner');
+        assertEqual(said[4], "Photo not deleted\n\nThat photo couldn't be deleted, so it's back on the job.", 'for the owner');
+        await waitFor(async () => v219Has(win, a.job.id, a.two.id), 'kept');
+      }, () => ({ status: 'refused' }), true);
+    } finally {
+      win.confirm = real.confirm; win.alert = real.alert;
+      await v219Tidy(win, doc, [a.job, s.job]);
+    }
+  });
+
+  test('Photos (v219 review): a delete made with no signal and refused later goes back into the report, and says which job', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { confirm: win.confirm, alert: win.alert };
+    const a = await v219Job(win, 'V219 Offline Refused', 'tech@example.com');
+    const said = [];
+    try {
+      win.alert = (m) => { said.push(String(m)); };
+      win.confirm = () => true;
+      await asPhotoTech(win, 'tech@example.com', async () => {
+        await v219Show(win, doc, a.job.id, a.one.id);
+        await v219Open(doc, a.one.id);
+        doc.getElementById('detail-delete').click();
+        await waitFor(async () => !(await v219Has(win, a.job.id, a.one.id)), 'deleted here');
+        await waitFor(async () => (await win.DB.getReport(a.job.id)).sections.findings.damagePhotos.length === 0, 'and out of the report: no signal, so the delete waits');
+        const marker = await win.DB.getDeletionRecord('captures', a.one.id);
+        assert(marker && !marker.syncedAt && marker.jobId === a.job.id, 'its marker waits, naming its job');
+        assert(Array.isArray(marker.reportEntries) && marker.reportEntries.length === 1 && marker.reportEntries[0].fieldId === 'damagePhotos', 'with where it sat in the report');
+
+        // Signal again, but the report was signed on another phone meanwhile:
+        // the server says no at the next sync.
+        const pending = (await win.DB.getUnsyncedDeletions()).filter((t) => t.table === 'captures' && t.recordId === a.one.id);
+        const refused = await win.SyncCaptureDelete.flushCaptureDeletesWith({
+          deleteRemote: async () => ({ status: 'refused' }),
+          undoRefused: (t) => win.DB.undoRefusedCaptureDelete(t.recordId, null, { quiet: true }),
+        }, pending);
+        assertEqual(JSON.stringify(refused), JSON.stringify([{ id: a.one.id, jobId: a.job.id }]), 'the refusal is handed back to be said');
+        const report = await win.DB.getReport(a.job.id);
+        assertEqual(report.sections.findings.damagePhotos.map((p) => p.captureId).join(','), a.one.id, 'back in the report, before any merge');
+        assert(!report.auditLog.some((e) => e.via === 'photo deleted from the job'), 'and the history this phone wrote for taking it out goes: on the server it never happened');
+        assert(!(await win.DB.isDeleted('captures', a.one.id)), 'and the marker is forgotten');
+        assertEqual(said.length, 0, 'nothing said yet: it is said once the sync has brought the photo back');
+
+        // What the sync sends at its end, while another screen is up.
+        win.showJobListView();
+        win.dispatchEvent(new win.CustomEvent('scope:photo-delete-refused', { detail: { id: a.one.id, jobId: a.job.id, restored: false, late: true } }));
+        await waitFor(() => said.length === 1, 'then said');
+        assertEqual(said[0], "Photo not deleted\n\nA photo on V219 Offline Refused couldn't be deleted from this phone, so it's back on the job. Ask the office to delete it.", 'naming the job');
+      }, () => ({ status: 'offline' }));
+
+      // Once the server has a delete, where the photo sat is not kept.
+      await win.DB.recordDeletion('captures', 'v219-kept-x', { jobId: a.job.id, reportEntries: [{ sectionId: 'findings', fieldId: 'damagePhotos', index: 0, item: { id: 'p9', captureId: 'v219-kept-x' } }] });
+      assertEqual((await win.DB.getDeletionRecord('captures', 'v219-kept-x')).reportEntries.length, 1, 'kept while it waits');
+      await win.DB.markDeletionSynced('captures:v219-kept-x');
+      assert(!('reportEntries' in (await win.DB.getDeletionRecord('captures', 'v219-kept-x'))), 'dropped once sent (markers are kept for ever)');
+    } finally {
+      win.confirm = real.confirm; win.alert = real.alert;
+      await win.DB.forgetDeletion('captures', 'v219-kept-x').catch(() => {});
+      await v219Tidy(win, doc, [a.job]);
+    }
+  });
+
+  test('Photos (v219): the server\'s answer to a photo delete is read honestly: deleted, refused, never there, or no signal', async () => {
+    const S = frame.contentWindow.SyncCaptureDelete;
+    assert(S && typeof S.deleteCaptureOnServer === 'function', 'one place reads it');
+    // A stand-in for supabase-js: delete().eq().select() answers `del`,
+    // select().eq().limit() answers `look`. An Error is thrown.
+    const client = (del, look) => {
+      const seen = [];
+      return {
+        seen,
+        from: (table) => {
+          seen.push(table);
+          let op = '';
+          const give = (v) => Promise.resolve().then(() => { if (v instanceof Error) throw v; return v; });
+          const q = {
+            delete() { op = 'delete'; return q; },
+            eq() { return q; },
+            select() { if (op === 'delete') return give(del); op = 'select'; return q; },
+            limit() { return give(look); },
+          };
+          return q;
+        },
+      };
+    };
+    const ask = async (del, look) => (await S.deleteCaptureOnServer(client(del, look), 'c1')).status;
+    assertEqual(await ask({ data: [{ id: 'c1' }], error: null }), 'deleted', 'the row came back deleted');
+    assertEqual(await ask({ data: [], error: null }, { data: [{ id: 'c1' }], error: null }), 'refused', 'nothing deleted and still there: refused (RLS says no without an error)');
+    assertEqual(await ask({ data: [], error: null }, { data: [], error: null }), 'gone', 'nothing deleted and not there: it never got there, or is already gone');
+    assertEqual(await ask(new TypeError('Failed to fetch')), 'offline', 'no signal, thrown');
+    assertEqual(await ask({ data: null, error: { message: 'TypeError: Failed to fetch' } }), 'offline', 'no signal, answered');
+    assertEqual(await ask({ data: null, error: { code: '42501', message: 'permission denied for table captures' } }, { data: [{ id: 'c1' }], error: null }), 'refused', 'a refusal with an error, still there');
+    assertEqual(await ask({ data: [], error: null }, { data: null, error: { message: 'something else' } }), 'unknown', 'cannot tell: left for the next sync');
+  });
+
+  test('Photos (v219 review): after the server answers a photo delete, the marker is sent only when it really went', async () => {
+    const S = frame.contentWindow.SyncCaptureDelete;
+    assert(S && typeof S.deleteCaptureRemoteWith === 'function' && typeof S.flushCaptureDeletesWith === 'function', 'the real decision is reachable from the suite');
+    // The same stand-in for supabase-js as the test above.
+    const client = (del, look) => ({
+      from: () => {
+        let op = '';
+        const give = (v) => Promise.resolve().then(() => { if (v instanceof Error) throw v; return v; });
+        const q = {
+          delete() { op = 'delete'; return q; },
+          eq() { return q; },
+          select() { if (op === 'delete') return give(del); op = 'select'; return q; },
+          limit() { return give(look); },
+        };
+        return q;
+      },
+    });
+    const run = async (role, del, look) => {
+      const sent = [];
+      const subs = [];
+      const r = await S.deleteCaptureRemoteWith({
+        client: client(del, look), role, warn: () => {},
+        pushTombstone: async (t, id) => { sent.push(`${t}:${id}`); },
+        markSub: async (id, jobId) => { subs.push(`${id}@${jobId}`); },
+      }, 'c1', { jobId: 'j1' });
+      return `${r.status} marker=[${sent.join()}] sub=[${subs.join()}]`;
+    };
+    const gone = { data: [], error: null };
+    const still = { data: [{ id: 'c1' }], error: null };
+    assertEqual(await run('technician', gone, still), 'refused marker=[] sub=[]', 'refused: no marker, so no other phone drops a photo the server kept');
+    assertEqual(await run('subcontractor', gone, still), 'refused marker=[] sub=[]', 'refused, a subcontractor: no marker either');
+    assertEqual(await run('technician', still), 'deleted marker=[captures:c1] sub=[]', 'deleted: the marker goes to the other phones');
+    assertEqual(await run('subcontractor', still), 'deleted marker=[] sub=[c1@j1]', 'deleted, a subcontractor: through 068\'s marker, naming the job');
+    assertEqual(await run('technician', gone, gone), 'gone marker=[captures:c1] sub=[]', 'never reached the server: the marker still goes');
+    assertEqual(await run('technician', new TypeError('Failed to fetch')), 'offline marker=[] sub=[]', 'no signal: the marker waits');
+    assertEqual(await run('technician', gone, { data: null, error: { message: 'something else' } }), 'unknown marker=[] sub=[]', 'cannot tell: the marker waits');
+
+    // A sync sending deletes made with no signal: each photo's row first,
+    // a refusal put back and handed back to be said; other markers left.
+    const asked = [];
+    const undone = [];
+    const refused = await S.flushCaptureDeletesWith({
+      deleteRemote: async (id, o) => { asked.push(`${id}@${o.jobId}`); return { status: id === 'a' ? 'refused' : 'deleted' }; },
+      undoRefused: async (t) => { undone.push(t.recordId); },
+    }, [
+      { table: 'captures', recordId: 'a', jobId: 'j1' },
+      { table: 'jobs', recordId: 'x' },
+      { table: 'captures', recordId: 'b', jobId: 'j2' },
+      null,
+    ]);
+    assertEqual(asked.join(), 'a@j1,b@j2', 'photos only, each with its job');
+    assertEqual(undone.join(), 'a', 'the refused one is put back');
+    assertEqual(JSON.stringify(refused), JSON.stringify([{ id: 'a', jobId: 'j1' }]), 'and handed back to be said');
+  });
+
+  test('Migration 068 (v219): written, not run: a technician deletes photos on their own open job, a subcontractor until submitted, the owner always', async () => {
+    const sql = await (await fetch('../supabase-migration-068-technician-photo-delete.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    for (const old of ['admin can delete captures', 'org admin can delete captures']) {
+      assert(code.includes(`drop policy if exists "${old}" on public.captures;`), `the old rule "${old}" goes`);
+      assert(!code.includes(`create policy "${old}"`), `and is not made again: ${old}`);
+    }
+    assert(/create policy "org admin or own open job can delete captures" on public\.captures\s+for delete to authenticated\s+using \(org_id = public\.my_org_id\(\) and \(public\.is_admin\(\) or public\.tech_may_delete_photos\(job_id\)\)\);/.test(code), 'the owner, or a technician on their own open job, in their own business');
+    assert(/create policy "subcontractor can delete own photos before submitting" on public\.captures\s+for delete to authenticated\s+using \(public\.sub_can_touch_job\(job_id\) and not public\.job_report_signed\(job_id\)\);/.test(code), 'a subcontractor on their own job until submitted');
+    const fn = (name) => code.slice(code.indexOf(`create or replace function public.${name}(`), code.indexOf('$$;', code.indexOf(`create or replace function public.${name}(`)) + 3);
+    assert(/r\.job_id = p_job_id and r\.finalized_at is not null/.test(fn('job_report_signed')) && /security definer/.test(fn('job_report_signed')), 'signed is finalized_at, read past the reports rules');
+    assert(/public\.owns_job\(j\.assigned_to\)/.test(fn('tech_may_delete_photos')) && /not public\.job_report_signed\(p_job_id\)/.test(fn('tech_may_delete_photos')), 'their own (or nobody\'s) job, not signed');
+    const mark = fn('can_mark_deleted');
+    assert(/public\.owns_job\(j\.assigned_to\)\s+and not public\.job_report_signed\(j\.id\)/.test(mark), 'the deletion marker follows the same rule');
+    assert(mark.includes('public.invoice_is_paid_row(i.paid_at, i.xero_status)') && mark.includes('public.is_admin() and not public.report_is_kept(p_record)'), 'and keeps 064\'s other rules');
+    assert(/if exists \(select 1 from public\.captures c where c\.id = p_capture_id\) then return false;/.test(code) && /if not public\.sub_can_touch_job\(p_job_id\) then return false;/.test(code), 'a subcontractor\'s marker only for their own job, once the photo is gone');
+    // v219 review: the delete rule goes by job_id, so only the owner (or the
+    // server) may move a photo to another job.
+    const keepAt = code.indexOf('create or replace function public.captures_keep_job()');
+    const keep = keepAt < 0 ? '' : code.slice(keepAt, code.indexOf('$fn$;', keepAt));
+    assert(/new\.job_id is distinct from old\.job_id/.test(keep) && /current_user in \('authenticated', 'anon'\)/.test(keep) && /not coalesce\(public\.is_admin\(\), false\)/.test(keep) && /errcode = '42501'/.test(keep), 'a photo stays on its job unless the owner moves it');
+    assert(/create trigger captures_keep_job\s+before update of job_id on public\.captures\s+for each row execute function public\.captures_keep_job\(\);/.test(code), 'checked on every change of job');
+    assert(code.includes('revoke execute on function public.captures_keep_job() from public, anon, authenticated;'), 'a trigger function nobody calls directly');
+    for (const f of ['job_report_signed(text)', 'tech_may_delete_photos(text)', 'can_mark_deleted(text, text)', 'sub_mark_capture_deleted(text, text)']) {
+      assert(code.includes(`revoke execute on function public.${f} from public, anon;`), `${f}: not for anon`);
+      assert(code.includes(`grant execute on function public.${f} to authenticated, service_role;`), `${f}: explicit grant`);
+    }
+  });
+
   test('Warranty (v218, B28): with no warranty offered the conditions are not asked and nothing prints under them', async () => {
     const win = frame.contentWindow;
     const U = win.ReportSchemaUtils;
