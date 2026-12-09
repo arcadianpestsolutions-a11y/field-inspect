@@ -576,6 +576,11 @@
     // ---- proposed works, when the form raised them ----
     const works = sec(report, 'proposedWorks');
     const warranty = sec(report, 'worksWarranty');
+    // v218 (30-user test, B28): with no warranty offered nothing prints under
+    // "To keep the warranty valid" (an answer left from before the period was
+    // changed included). A report signed before set 14 prints as signed.
+    const signedUnder = report && report.finalizedAt ? (Number(report.schemaVersion) || 0) : Infinity;
+    const noWarranty = warranty.warrantyPeriod === 'No warranty offered' && signedUnder >= 14;
     const worksFacts = facts([
       ['Management method proposed', list(works.managementMethod)],
       ['Extent of treatment', works.treatmentExtent],
@@ -587,7 +592,7 @@
       ['Estimated time on site', works.estimatedDuration],
       ['What the occupants must do on the day', works.occupantRequirements],
       ['Warranty period offered', warranty.warrantyPeriod],
-      ['To keep the warranty valid', list(warranty.warrantyConditions)],
+      ['To keep the warranty valid', noWarranty ? [] : list(warranty.warrantyConditions)],
       ['First inspection after the works', warranty.reinspectionAfterWorks],
       ['Anything else', warranty.worksNotes],
     ]);
@@ -643,7 +648,12 @@
     ]) + image('sig', agr.agreementSignature, "Client's signature on the agreement");
 
     // v214: the business's own terms, or those frozen at signing (report-terms.js).
-    if (P && (P.termsFor || P.termsHtmlFor)) html += `<h2>Terms and conditions</h2><div class="terms">${P.termsFor ? P.termsFor(report, job) : P.termsHtmlFor(report)}</div>`;
+    // v218 (B16): the client's copy: Scope's note to the business is taken
+    // out of the HTML (it was only hidden here by a style).
+    if (P && (P.termsFor || P.termsHtmlFor)) {
+      const terms = P.clientTermsFor ? P.clientTermsFor(report, job) : (P.termsFor ? P.termsFor(report, job) : P.termsHtmlFor(report));
+      html += `<h2>Terms and conditions</h2><div class="terms">${terms}</div>`;
+    }
 
     html += `<h2>Signed</h2>` + facts([
       ['Inspector', insp.inspectorName],
@@ -708,8 +718,13 @@
 
   // Opens the report in its own window, the way Export does. Opened first,
   // filled second: a window opened after an await is treated as a pop-up.
+  // v218 (B18): never for a subcontractor (report-print.js says why).
+  const subSignedIn = () => !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
+  const subNo = () => (window.ReportPrint && window.ReportPrint.subRefusal ? window.ReportPrint.subRefusal() : 'The business makes the client\'s PDF.');
+
   async function open(job, report, o) {
     const opts = o || {};
+    if (subSignedIn()) { toast(subNo()); return null; }
     const win = window.open('', '_blank');
     if (!win) { toast(opts.preview ? 'Allow pop-ups to see the preview' : 'Allow pop-ups to export the PDF'); return null; }
     const captions = await captionsFor(job.id);
@@ -729,6 +744,7 @@
   const PDF_WIDTH = 700;
 
   async function generatePdfBlob(job, report) {
+    if (subSignedIn()) throw new Error(subNo());
     await window.Common.ensureHtml2pdf();
     const trackedUrls = [];
     const captions = await captionsFor(job.id);

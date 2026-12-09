@@ -1467,6 +1467,31 @@
   // Books a job at a time. A finished job in the backlog is a property due
   // again: its next visit is raised and booked, and the finished job keeps
   // its own record (v162). Returns the job that was booked.
+  // How long a job from the waiting list is booked for, by either route
+  // (a slot in the diary with "Each job's usual length", or one-tap Book).
+  // v218 (30-user test, B32): the same waiting job got 2 hours from a slot
+  // (its service's usual length) and 1.5 hours from one-tap Book (its own
+  // length), and the 2 hours set off a false travel warning. Now both use:
+  //   - a job still to do: its own length, then its service's, then 1 hour;
+  //   - a finished job (the backlog books its NEXT visit, v211): that next
+  //     visit's service's usual length, then 1 hour. The finished visit's
+  //     own length says nothing about the next one.
+  async function usualLengthFor(job) {
+    if (!job) return 60;
+    if (job.status === 'completed') {
+      let next = null;
+      if (DB.nextVisitPlan) {
+        try { next = (await DB.nextVisitPlan(job)).nextSvc; } catch (e) { next = null; }
+      }
+      if (!next && job.serviceId && window.Services) next = window.Services.get(job.serviceId);
+      return (next && next.lengthMins) || 60;
+    }
+    const own = Number(job.scheduledDurationMins);
+    if (Number.isFinite(own) && own > 0) return own;
+    const service = job.serviceId && window.Services ? window.Services.get(job.serviceId) : null;
+    return (service && service.lengthMins) || 60;
+  }
+
   async function bookJobAt(job, scheduledAt, mins) {
     if (job.status === 'completed') {
       return DB.raiseNextVisit(job.id, { scheduledAt, scheduledDurationMins: mins });
@@ -1483,12 +1508,10 @@
     // v211: a finished job in the backlog books its NEXT visit, which may be
     // a different service (a retic refill is followed by a station check):
     // that visit's own usual length, not the finished one's.
-    let service = job.serviceId && window.Services ? window.Services.get(job.serviceId) : null;
-    if (job.status === 'completed' && DB.nextVisitPlan) {
-      try { service = (await DB.nextVisitPlan(job)).nextSvc; } catch (e) { /* keep this job's service */ }
-    }
+    // v218 (30-user test, B32): a waiting job's own length first, the same
+    // as one-tap Book (usualLengthFor).
     const mins = pickerDuration.value === 'usual'
-      ? ((service && service.lengthMins) || 60)
+      ? await usualLengthFor(job)
       : (parseInt(pickerDuration.value, 10) || 60);
     // The grid only ever shows the tapped hour as free — it says nothing
     // about whether the chosen duration runs into the hour after, which is
@@ -1604,7 +1627,8 @@
   async function bookIntoFirstFreeSlot(job) {
     const dayStart = new Date(selected).setHours(0, 0, 0, 0);
     const dayEnd = new Date(selected).setHours(23, 59, 59, 999);
-    const mins = durationOf(job);
+    // v218 (B32): the same length a slot in the diary books it for.
+    const mins = await usualLengthFor(job);
     // v213: what the server keeps (team.js).
     if (!canChange(job)) { toast(TeamApi().refusal(job, '')); return; }
     // v213: with a team, the first time free in this job's person's day.

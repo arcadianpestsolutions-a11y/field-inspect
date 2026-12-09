@@ -10,7 +10,7 @@
 //           except deleting the job.
 // EXPOSES   window.JobDetails = { LIMITS, clean, validate, validateField,
 //           changesFor, clientUpdateFor, offerClientUpdate, telHref,
-//           directionsUrl, render, leave }
+//           directionsUrl, render, leave, subNotesLine }
 // DEPENDS   DB (updateJob), HtmlSafe (not needed: all text uses textContent).
 // TOUCHES   IndexedDB jobs store through DB.updateJob only.
 // TESTS     tests/run-tests.js - "Job details" group.
@@ -200,6 +200,22 @@
     return [el('label', { class: 'field-label', for: id, text: label }), input];
   }
 
+  // v218 (G38): a subcontractor given a job reads its notes word for word
+  // (sub_my_jobs). Said plainly wherever notes are written or shown, once the
+  // business has subcontractors or this job is with one. '' otherwise, and
+  // never on a subcontractor's own phone.
+  function subNotesLine(job) {
+    const O = window.Org;
+    if (!O || (window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub())) return '';
+    const to = job && job.assignedTo;
+    if (to && O.isSubcontractorEmail && O.isSubcontractorEmail(to)) {
+      const name = (O.nameFor && O.nameFor(to)) || to;
+      return `${name} (subcontractor) can read these notes, word for word.`;
+    }
+    const subs = O.subcontractors ? O.subcontractors() : [];
+    return subs.length ? 'Subcontractors can read these notes, word for word, if this job is given to one.' : '';
+  }
+
   // The Edit details form while it is open (see leave below).
   let openForm = null;
 
@@ -207,6 +223,11 @@
     const host = document.querySelector('#view-job .content');
     if (!host || !job) return;
     const old = document.getElementById('job-details-card');
+    // v218 review (R1): drawn again for the same job (the report's Back
+    // arrow redraws the job) while Edit details is open, what was typed
+    // stays typed. It used to be dropped without a word.
+    const kept = old && openForm && openForm.jobId === job.id && typeof openForm.typedNow === 'function'
+      ? openForm.typedNow() : null;
     if (old) old.remove();
     openForm = null;
 
@@ -260,7 +281,11 @@
         if (alsoValue) { alsoValue.style.overflowWrap = 'anywhere'; alsoValue.style.whiteSpace = 'pre-line'; }
         view.appendChild(also);
       }
-      if (str(current.notes).trim()) view.appendChild(line('Notes', current.notes));
+      if (str(current.notes).trim()) {
+        view.appendChild(line('Notes', current.notes));
+        const who = subNotesLine(current);
+        if (who) view.appendChild(el('p', { class: 'calendar-feed-hint job-notes-sub-note', id: 'job-notes-sub-note', text: who }));
+      }
       if (canEdit) {
         const edit = el('button', { type: 'button', id: 'job-details-edit-btn', class: 'btn btn-outline full', text: 'Edit details' });
         edit.addEventListener('click', () => showForm(current));
@@ -270,7 +295,7 @@
       form.classList.add('hidden');
     }
 
-    function showForm(current) {
+    function showForm(current, opts) {
       form.textContent = '';
       const parts = [];
       parts.push(...field('jd-name', 'Client name (who the report and invoice are for)', str(current.name), { attrs: { type: 'text', maxlength: String(LIMITS.name), autocapitalize: 'words' } }));
@@ -278,6 +303,8 @@
       parts.push(...field('jd-phone', 'Client phone', str(current.clientPhone), { attrs: { type: 'tel', maxlength: String(LIMITS.phone) } }));
       parts.push(...field('jd-email', 'Client email', str(current.clientEmail), { attrs: { type: 'email', maxlength: String(LIMITS.email), autocapitalize: 'none' } }));
       parts.push(...field('jd-notes', 'Notes', str(current.notes), { tag: 'textarea', attrs: { maxlength: String(LIMITS.notes) } }));
+      const subNote = subNotesLine(current);
+      if (subNote) parts.push(el('p', { class: 'calendar-feed-hint job-notes-sub-note', id: 'jd-notes-sub-note', text: subNote }));
       // v212: under the job's other details, never on New Job. Not for a
       // subcontractor, who is not given the client's email either.
       // v212 review: not while this business's database has no place for it
@@ -350,6 +377,14 @@
       // kept, as on the client screen, rather than dropped without a word.
       // Something that cannot be saved asks first, starting on Keep editing.
       openForm = {
+        jobId: current.id,
+        // Every box's text by its id, to be typed back in if the card is
+        // drawn again for this job (see render above).
+        typedNow() {
+          const out = {};
+          form.querySelectorAll('input[id], textarea[id]').forEach((b) => { out[b.id] = b.value; });
+          return out;
+        },
         // Plain true when nothing was changed, so leaving stays as quick as
         // before; a promise only when there is something to save or ask.
         leave() {
@@ -384,10 +419,17 @@
       view.classList.add('hidden');
       form.classList.remove('hidden');
       const first = form.querySelector('#jd-name');
-      if (first) first.focus();
+      if (first && !(opts && opts.noFocus)) first.focus();
     }
 
     showView(job);
+    if (kept && canEdit) {
+      showForm(job, { noFocus: true });
+      Object.keys(kept).forEach((id) => {
+        const box = form.querySelector('#' + id);
+        if (box) box.value = kept[id];
+      });
+    }
     const anchor = host.querySelector('.inspection-card');
     if (anchor) host.insertBefore(card, anchor); else host.insertBefore(card, host.firstChild);
   }
@@ -401,5 +443,5 @@
     return f.leave();
   }
 
-  window.JobDetails = { LIMITS, clean, validate, validateField, changesFor, clientUpdateFor, offerClientUpdate, telHref, directionsUrl, render, leave };
+  window.JobDetails = { LIMITS, clean, validate, validateField, changesFor, clientUpdateFor, offerClientUpdate, telHref, directionsUrl, render, leave, subNotesLine };
 })();

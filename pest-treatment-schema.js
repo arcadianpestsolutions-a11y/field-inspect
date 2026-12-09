@@ -91,10 +91,12 @@ const PEST_TREATMENT_SCHEMA = [
       { id: 'clientPhone', label: 'Client Phone', type: 'text', required: true },
       { id: 'clientEmail', label: 'Client Email', type: 'text' },
       { id: 'propertyAddress', label: 'Treated Property Address', type: 'text', required: true },
+      // v218 (30-user test, B05): no starting answer, so it is asked. A
+      // bakery's station record printed as "Residential" because nobody was.
       {
         id: 'propertyType', label: 'Property Type', type: 'select', required: true,
+        formerDefault: { value: 'Residential', before: 14 },
         options: ['Residential', 'Commercial', 'Industrial'],
-        default: 'Residential',
       },
       { id: 'inspectionDate', label: 'Service Date', type: 'date', required: true },
       // Start AND finish time are both required by the NSW Pesticides
@@ -157,10 +159,13 @@ const PEST_TREATMENT_SCHEMA = [
       // target rodents by other means entirely, and a property can be on a
       // standing station programme in a visit where rodents were not the
       // reason for attending.
+      // v218 (30-user test, B05): no starting answer. "No" was assumed, so a
+      // station job signed off with no station section at all.
       {
         id: 'rodentStationsInUse',
+        formerDefault: { value: 'No', before: 14 },
         label: 'Are rodent bait stations in use at this property?',
-        type: 'select', required: true, default: 'No',
+        type: 'select', required: true,
         options: ['No', 'Yes — serviced this visit', 'Yes — installed this visit'],
       },
     ],
@@ -199,9 +204,12 @@ const PEST_TREATMENT_SCHEMA = [
       {
         id: 'stationBaitProduct', label: 'Bait used in the stations', type: 'productList',
       },
+      // v218: no starting answer. It is what was done at the stations on the
+      // day, printed for the client, so it is asked.
       {
         id: 'stationsSecured', label: 'All stations locked and secured before leaving?',
-        type: 'yesno', required: true, default: 'Yes',
+        formerDefault: { value: 'Yes', before: 14 },
+        type: 'yesno', required: true,
       },
       {
         id: 'stationsUnsecuredDetail', label: 'Which were not, and why',

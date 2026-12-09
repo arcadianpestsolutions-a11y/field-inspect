@@ -100,6 +100,24 @@
     return new Date(y, m - 1, d).getTime();
   }
 
+  // v218 (30-user test, B03): the day an invoice counts on. Invoiced goes by
+  // its issue date and paid by the day it was paid, never the day the record
+  // was made in Scope: money paid today showed under last month, and a June
+  // invoice made in July counted in the wrong financial year. Dates are read
+  // as the day here (isoToLocalMs), so 30 June and 1 July land either side
+  // of the line. An invoice with no issue date (older records) falls back to
+  // when it was made; a paid one with no paid date (Xero said PAID before
+  // v121 kept the day) to its issue date.
+  function issuedAt(inv) {
+    const d = isoToLocalMs(inv && inv.issueDate);
+    return d !== null ? d : (typeof (inv && inv.createdAt) === 'number' ? inv.createdAt : null);
+  }
+  function paidOn(inv) {
+    const p = inv && inv.paidAt;
+    const n = typeof p === 'number' ? p : (typeof p === 'string' && p ? (/^\d+$/.test(p) ? Number(p) : Date.parse(p)) : NaN);
+    return Number.isFinite(n) && n > 0 ? n : issuedAt(inv);
+  }
+
   // Paid is Xero's word, or "Mark as paid" for money that never went through
   // Xero (v121). Before v157 only Xero counted here, so cash marked paid by
   // hand sat in Outstanding and Overdue for ever.
@@ -138,6 +156,7 @@
       totalCents: totalCents(inv),
       state,
       paidAt: inv.paidAt || null,
+      issueDate: inv.issueDate || '',
       paidMethod: inv.paidMethod || '',
       dueDate: inv.dueDate || '',
       overdueDays: state === 'sent' && due !== null && due < startOfDay(new Date(now)).getTime()
@@ -178,12 +197,17 @@
     }
 
     // ---- money ----
-    const invoicedInPeriod = invoices.filter((i) => inRange(i.createdAt, range));
+    // v218 (B03): invoiced by issue date, paid by the day it was paid.
+    const invoicedInPeriod = invoices.filter((i) => inRange(issuedAt(i), range));
     const invoicedCents = invoicedInPeriod.reduce((sum, i) => sum + totalCents(i), 0);
     const drafts = invoicedInPeriod.filter((i) => !isSent(i) && !isPaid(i));
     const draftCents = drafts.reduce((sum, i) => sum + totalCents(i), 0);
-    const paid = invoicedInPeriod.filter(isPaid);
+    // Money received in the period: every invoice paid in it, whenever it
+    // was issued. "paid" is the same list (the tile's own key since v165).
+    const paid = invoices.filter((i) => isPaid(i) && inRange(paidOn(i), range));
     const paidCents = paid.reduce((sum, i) => sum + totalCents(i), 0);
+    // Of the invoices issued in the period, how many are paid by now.
+    const issuedPaidCount = invoicedInPeriod.filter(isPaid).length;
 
     // Outstanding and overdue are deliberately NOT restricted to the period.
     // An invoice from April that is still unpaid in October is the whole
@@ -256,6 +280,11 @@
         draftCount: drafts.length,
         paidCents,
         paidCount: paid.length,
+        // v218 (B03): the same figure by its plain name, and how many of the
+        // period's own invoices are paid so far.
+        receivedCents: paidCents,
+        receivedCount: paid.length,
+        issuedPaidCount,
         outstandingCents: outstanding.reduce((sum, i) => sum + totalCents(i), 0),
         outstandingCount: outstanding.length,
         overdueCents: overdue.reduce((sum, i) => sum + totalCents(i), 0),
@@ -266,8 +295,8 @@
         // The invoices behind each figure, newest first (v165): the tiles
         // said "2 sent, unpaid" and there was no way to see which two.
         lists: {
-          invoiced: invoicedInPeriod.map((i) => invoiceLine(i, now)).sort((a, b) => b.createdAt - a.createdAt),
-          paid: paid.map((i) => invoiceLine(i, now)).sort((a, b) => (b.paidAt || b.createdAt) - (a.paidAt || a.createdAt)),
+          invoiced: invoicedInPeriod.map((i) => invoiceLine(i, now)).sort((a, b) => (issuedAt(b) || 0) - (issuedAt(a) || 0) || b.createdAt - a.createdAt),
+          paid: paid.slice().sort((a, b) => (paidOn(b) || 0) - (paidOn(a) || 0)).map((i) => invoiceLine(i, now)),
           drafts: drafts.map((i) => invoiceLine(i, now)).sort((a, b) => b.createdAt - a.createdAt),
           outstanding: outstanding.map((i) => invoiceLine(i, now)).sort((a, b) => b.overdueDays - a.overdueDays || a.createdAt - b.createdAt),
           overdue: overdue.map((i) => invoiceLine(i, now)).sort((a, b) => b.overdueDays - a.overdueDays),
@@ -303,5 +332,5 @@
   }
 
   window.Reporting = {
-    waitingToBook, PERIODS, periodRange, periodLabel, summarise, fyStartYear };
+    waitingToBook, PERIODS, periodRange, periodLabel, summarise, fyStartYear, issuedAt, paidOn };
 })();

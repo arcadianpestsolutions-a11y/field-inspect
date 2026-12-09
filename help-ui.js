@@ -156,10 +156,15 @@
     let jobs = 0;
     try { jobs = window.DB ? (await window.DB.getJobs()).length : 0; } catch (e) { jobs = 0; }
     const details = !!(org.name && org.abn && org.licenceNumber && org.phone && org.email);
+    let mobiles = false;
+    try { mobiles = !!(window.TeamUI && window.TeamUI.mobilesDone && await window.TeamUI.mobilesDone()); } catch (e) { mobiles = false; }
     return [
       { id: 'details', label: 'Add your business details (name, ABN, licence, phone, email)', done: details, go: () => clickId('open-settings-btn') },
       { id: 'brand', label: 'Add your logo and colour, so reports and emails look like yours', done: !!(org.logoDataUrl || org.brandColour), go: () => clickId('open-settings-btn') },
-      { id: 'team', label: 'Add your team\'s mobiles, so job alerts reach them', done: !!m.team, go: () => { mark('team'); if (window.TeamUI) window.TeamUI.open(); } },
+      // v218 (30-user test, B31): ticked only when every technician has a
+      // mobile (team-ui.js mobilesDone), never just for opening Team. An
+      // older page's "opened Team" mark is no longer read.
+      { id: 'team', label: 'Add your team\'s mobiles, so job alerts reach them', done: mobiles, go: () => { if (window.TeamUI) window.TeamUI.open(); } },
       { id: 'job', label: 'Book your first job', done: jobs > 0, go: () => clickId('new-job-btn') },
       { id: 'sample', label: 'See a sample report in the demo', done: !!m.sample, go: () => { mark('sample'); window.open('./?demo=1', '_blank'); } },
     ];
@@ -212,6 +217,8 @@
       });
     }
     document.addEventListener('scope-org', () => { renderWelcome(); });
+    // v218 (B31): a mobile saved on Team ticks its step off (or not).
+    document.addEventListener('scope-team-changed', () => { renderWelcome(); });
     setTimeout(renderWelcome, 1500);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);

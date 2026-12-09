@@ -65,7 +65,15 @@
       const back = demoFrom.get(jobId);
       if (back !== undefined && back === who) { demoFrom.delete(jobId); return; }
       demoFrom.set(jobId, from);
-      if (who !== 'sam@samplepest.example') toast(`Demo: ${nameOf(who)} would now get an email (and a text, once texting is set up) about this job.`);
+      // v218 (30-user test, B33): only someone on the team (or an approved
+      // subcontractor) would be told. Live, notify-technician refuses
+      // anyone else, so the demo no longer promises an email to them.
+      if (who !== 'sam@samplepest.example') {
+        const known = typeof window.onTeamOrSub === 'function' ? window.onTeamOrSub(who) : true;
+        toast(known
+          ? `Demo: ${nameOf(who)} would now get an email (and a text, once texting is set up) about this job.`
+          : `Demo: ${who} is not on your team in Scope, so nobody would be told about this job.`);
+      }
       return;
     }
     const waiting = load().find((x) => x.jobId === jobId);

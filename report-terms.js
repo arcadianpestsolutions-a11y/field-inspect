@@ -210,9 +210,15 @@
   function snapshot(report, job) {
     const key = keyFor(report, job);
     const own = ownText(key);
+    // v218 review (P5, P6): Scope's wording as this report prints it, which
+    // follows some of its answers (report-print.js fitTermsToAnswers), so
+    // the frozen copy is what the client was shown.
+    const P = window.ReportPrint;
+    const pest = key === 'general_pest';
+    const fitted = !pest && P && typeof P.termsHtmlFor === 'function' ? plainFromHtml(P.termsHtmlFor(report)) : '';
     return own
       ? { key, source: 'business', text: own, at: Date.now() }
-      : { key, source: 'scope', text: scopeText(key), at: Date.now() };
+      : { key, source: 'scope', text: fitted || scopeText(key), at: Date.now() };
   }
 
   // How many kinds use the business's own wording.

@@ -181,7 +181,118 @@
     return (localJobs || []).filter((j) => !remoteIds.has(j.id) && hasBase(j.id)).map((j) => j.id);
   }
 
-  window.SyncSub = { pickHost, jobsNoLongerMine };
+  // ---------- What a subcontractor is not given in a report (v218, B19) ----------
+  // A subcontractor is never given the client's email (sub_my_jobs blanks it
+  // on the job). It also sits in the report: in Client Details, and in the
+  // history line of any change made to it. A report started before the job
+  // was handed over, or edited by the office before a send-back, carries it.
+  // So it is blanked here whenever a subcontractor's phone takes a report in,
+  // and never sent back up blank over the business's copy.
+  //
+  // Migration 066 does the same on the server (sub_my_reports and
+  // sub_save_report). Until it is applied the table still hands the row over
+  // whole, so the phone blanks it before storing anything, and when saving
+  // puts back the business's own value from the server first: a blank from a
+  // subcontractor must never wipe the address the business holds.
+  //
+  // Blanked to '' on both sides, the same as the server does, so a history
+  // line blanked here and one blanked there are the same line.
+  const SUB_HIDDEN_FIELD = 'clientEmail';
+  function scrubEntry(e) {
+    if (!e || typeof e !== 'object' || e.fieldId !== SUB_HIDDEN_FIELD) return e;
+    return { ...e, from: '', to: '' };
+  }
+  // A report row from the server (snake_case), as a subcontractor may hold it.
+  function scrubReportRowForSub(row) {
+    if (!row || typeof row !== 'object') return row;
+    const out = { ...row };
+    const cd = out.sections && out.sections.clientDetails;
+    if (cd && typeof cd === 'object' && cd[SUB_HIDDEN_FIELD] !== undefined) {
+      out.sections = { ...out.sections, clientDetails: { ...cd, [SUB_HIDDEN_FIELD]: '' } };
+    }
+    if (Array.isArray(out.audit_log)) out.audit_log = out.audit_log.map(scrubEntry);
+    return out;
+  }
+  // The same for a report on this phone (camelCase). Returns true when it changed.
+  function scrubLocalReportForSub(report) {
+    if (!report || typeof report !== 'object') return false;
+    let changed = false;
+    const cd = report.sections && report.sections.clientDetails;
+    if (cd && typeof cd === 'object' && cd[SUB_HIDDEN_FIELD]) {
+      report.sections.clientDetails = { ...cd, [SUB_HIDDEN_FIELD]: '' };
+      changed = true;
+    }
+    if (Array.isArray(report.auditLog)) {
+      report.auditLog = report.auditLog.map((e) => {
+        const s = scrubEntry(e);
+        if (s !== e && (e.from || e.to)) changed = true;
+        return s;
+      });
+    }
+    return changed;
+  }
+  // The row a subcontractor's phone sends, before migration 066: the
+  // business's client email (read from the server's copy) put back, and the
+  // blanked history lines left out. The server keeps every history line it
+  // already has (migration 050 merges them back), so the business's own
+  // lines, with the address, stay exactly as they were.
+  function subPushRow(row, storedEmail) {
+    const out = { ...row };
+    if (storedEmail && out.sections && typeof out.sections === 'object') {
+      const cd = (out.sections.clientDetails && typeof out.sections.clientDetails === 'object') ? out.sections.clientDetails : {};
+      out.sections = { ...out.sections, clientDetails: { ...cd, [SUB_HIDDEN_FIELD]: storedEmail } };
+    }
+    if (Array.isArray(out.audit_log)) out.audit_log = out.audit_log.filter((e) => !(e && e.fieldId === SUB_HIDDEN_FIELD));
+    // Not a subcontractor's to set: when it was emailed is the business's.
+    delete out.email_provider_id;
+    delete out.emailed_at;
+    delete out.email_status;
+    return out;
+  }
+  // A database without migration 066 has neither function.
+  function isMissingFunction(error) {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '');
+    return code === 'PGRST202' || code === '42883' || /could not find the function|function .* does not exist/i.test(msg);
+  }
+  let subReportFnsMissing = false;
+  // Every report a subcontractor's phone takes in, blanked. Handed its client
+  // so the suite can drive it with a stand-in.
+  async function fetchReportsForSub(client) {
+    if (!subReportFnsMissing) {
+      try {
+        return (await fetchAllRows(client, 'reports', { rpc: 'sub_my_reports' })).map(scrubReportRowForSub);
+      } catch (e) {
+        if (!isMissingFunction(e)) throw e;
+        subReportFnsMissing = true;
+      }
+    }
+    return (await fetchAllRows(client, 'reports')).map(scrubReportRowForSub);
+  }
+  // Saves one report row from a subcontractor's phone. Answers like an
+  // upsert with .select('job_id'): { data: [{ job_id }] } when stored, an
+  // empty list when the server would not take it, or { error }.
+  async function saveReportForSub(client, row) {
+    if (!subReportFnsMissing) {
+      const { data, error } = await client.rpc('sub_save_report', { p: row });
+      if (!error) return { data: data ? [{ job_id: data }] : [], error: null };
+      if (!isMissingFunction(error)) return { data: null, error };
+      subReportFnsMissing = true;
+    }
+    const { data: stored, error: readError } = await client.from('reports')
+      .select('email:sections->clientDetails->>clientEmail').eq('job_id', row.job_id).maybeSingle();
+    if (readError) return { data: null, error: readError };
+    const storedEmail = stored && typeof stored.email === 'string' ? stored.email : '';
+    return client.from('reports').upsert(subPushRow(row, storedEmail)).select('job_id');
+  }
+
+  window.SyncSub = {
+    pickHost, jobsNoLongerMine,
+    scrubReportRowForSub, scrubLocalReportForSub, subPushRow, fetchReportsForSub, saveReportForSub,
+    // For the suite: start each test as a phone that has not yet asked.
+    resetSubReportCheck: () => { subReportFnsMissing = false; },
+  };
 
   // ---------- Reconciling a table, record by record (sync-merge.js) ----------
   // Replaces "whichever whole record was saved last wins". For every record on
@@ -274,7 +385,7 @@
   //
   // Which columns the database has (migrations 014, 035, 047): found out from
   // the first refusal and left off from then on.
-  const invoiceColumns = { extraMissing: false, paidMissing: false, paidMethodMissing: false };
+  const invoiceColumns = { extraMissing: false, paidMissing: false, paidMethodMissing: false, sentChangesMissing: false };
   const INVOICE_REFUSED_KEY = 'scope.invoice-refused.v1';
   const readRefused = () => { try { return JSON.parse(localStorage.getItem(INVOICE_REFUSED_KEY) || '{}') || {}; } catch (e) { return {}; } };
   const writeRefused = (m) => { try { localStorage.setItem(INVOICE_REFUSED_KEY, JSON.stringify(m)); } catch (e) { /* private window: asked again next sync */ } };
@@ -410,6 +521,14 @@
     if (refusedBefore(inv, d.userId, context)) return { result: 'skipped', invoice: inv };
     const send = () => client.from('invoices').upsert(d.toRow(inv, invoiceColumns)).select('id');
     let { data, error } = await send();
+    // v218 (B02): before 065 the change notes stay on this device (and come
+    // back with every pull: remoteInvoiceToLocal keeps them). First, so the
+    // general missing-column check below does not take it for 014's.
+    if (error && !invoiceColumns.sentChangesMissing && /sent_changes/.test(String(error.message || ''))) {
+      invoiceColumns.sentChangesMissing = true;
+      console.warn('[sync] invoices.sent_changes not in the database yet: run supabase-migration-065-sent-invoice-changes.sql. The notes of changes to sent invoices stay on this device until then.');
+      ({ data, error } = await send());
+    }
     if (error && !invoiceColumns.paidMethodMissing && /paid_method/.test(String(error.message || ''))) {
       invoiceColumns.paidMethodMissing = true;
       console.warn('[sync] invoices.paid_method not in the database yet — run supabase-migration-047-paid-method.sql.');
@@ -539,6 +658,16 @@
     return { emailSends: list };
   }
 
+  // v218 (B02): an invoice's change notes, from the row and this device's
+  // copy. Nothing on either side: no field at all, as before.
+  function sentChangesOf(ri, existingLocal) {
+    const remote = Array.isArray(ri && ri.sent_changes) ? ri.sent_changes : [];
+    const local = existingLocal && Array.isArray(existingLocal.sentChanges) ? existingLocal.sentChanges : [];
+    if (!remote.length && !local.length) return {};
+    const I = window.Invoicing;
+    return { sentChanges: I && I.mergeSentChanges ? I.mergeSentChanges(remote, local) : (remote.length ? remote : local) };
+  }
+
   // An invoice row from the cloud, as this device keeps it.
   // Paid (v211, button-mash H6): a null paid_at or paid_method in the row
   // means not paid. Only a database without the column at all (before
@@ -574,6 +703,9 @@
       paidMethod: has('paid_method') ? (ri.paid_method || '') : (existingLocal ? existingLocal.paidMethod || '' : ''),
       // The Square copy (v209, migration 058): read only, never pushed.
       ...squareFieldsFromRow(ri),
+      // v218 (B02, migration 065): notes of changes made after it was sent,
+      // the server's and this device's together, so none is ever dropped.
+      ...sentChangesOf(ri, existingLocal),
       createdAt: ri.created_at,
       updatedAt: ri.updated_at,
     };
@@ -1820,11 +1952,16 @@
     }
     try {
       const { sections, newPaths } = await sectionsForPush(report.jobId, report.sections);
-      let { data, error } = await supabaseClient.from('reports').upsert(localReportToRemote(report, sections)).select('job_id');
+      // v218 (B19): a subcontractor's copy goes through sub_save_report, or
+      // with the business's client email put back (saveReportForSub).
+      const send = () => (currentRole === 'subcontractor'
+        ? saveReportForSub(supabaseClient, localReportToRemote(report, sections))
+        : supabaseClient.from('reports').upsert(localReportToRemote(report, sections)).select('job_id'));
+      let { data, error } = await send();
       if (error && !reportAuditColumnsMissing && isMissingColumnError(error)) {
         reportAuditColumnsMissing = true;
         console.warn('[sync] reports.audit_log / schema_version not in the database yet — run supabase-migration-008-audit-trail.sql. Report sync continues without them.');
-        ({ data, error } = await supabaseClient.from('reports').upsert(localReportToRemote(report, sections)).select('job_id'));
+        ({ data, error } = await send());
       }
       // v213 review: refused by the server's rules is said, not retried in
       // silence for ever (see jobRefusedByServer).
@@ -1954,6 +2091,10 @@
     if (!cols.paidMissing) row.paid_at = invoice.paidAt || null;
     // Migration 047: cash, card or bank transfer.
     if (!cols.paidMethodMissing) row.paid_method = invoice.paidMethod || null;
+    // v218 (B02, migration 065): the notes of changes made after it was
+    // sent. Sent only when there are some, so an invoice never changed after
+    // sending is stored exactly as before, with or without 065.
+    if (!cols.sentChangesMissing && Array.isArray(invoice.sentChanges) && invoice.sentChanges.length) row.sent_changes = invoice.sentChanges;
     return row;
   }
 
@@ -2881,7 +3022,8 @@
       if (extras) await sendHeldExtraEmails(extras.pushIds, deadJobs);
 
       const [remoteReports, localReports] = await Promise.all([
-        fetchAllRows(supabaseClient, 'reports'),
+        // v218 (B19): blanked of the client's email for a subcontractor.
+        asSub ? fetchReportsForSub(supabaseClient) : fetchAllRows(supabaseClient, 'reports'),
         DB.getAllReports(),
       ]);
       const deadReports = asSub ? new Set() : await enforceTombstones('reports', remoteReports);

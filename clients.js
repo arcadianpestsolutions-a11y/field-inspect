@@ -84,16 +84,31 @@
     // Deduplicated loosely, because "12 Smith St" and "12 Smith Street" are
     // one place and a list that shows both looks broken.
     const seen = new Map();
+    // v218 (30-user test, B36): a booking still to come is not a visit. The
+    // client card called a job booked for next Thursday the "last" visit, so
+    // the office would tell a caller we were there on a day not yet come.
+    // Each property now counts visits (done, or booked for a time already
+    // gone) apart from bookings still to come, with the last of the one and
+    // the next of the other.
+    const now = Date.now();
     for (const job of theirs) {
       const addr = String(job.address || '').trim();
       if (!addr) continue;
       const key = addr.toLowerCase().replace(/\b(st|street|rd|road|ave|avenue|cres|crescent|pl|place|dr|drive)\b\.?/g, '')
         .replace(/[^a-z0-9]/g, '');
-      if (!seen.has(key)) seen.set(key, { address: addr, jobs: 0, lastAt: 0 });
+      if (!seen.has(key)) seen.set(key, { address: addr, jobs: 0, lastAt: 0, visits: 0, lastVisitAt: 0, bookings: 0, nextAt: 0 });
       const entry = seen.get(key);
       entry.jobs++;
       const at = job.inspectionEndedAt || job.scheduledAt || job.createdAt || 0;
       if (at > entry.lastAt) { entry.lastAt = at; entry.address = addr; }
+      const done = job.status === 'completed' || job.status === 'review' || !!job.inspectionEndedAt;
+      if (!done && job.scheduledAt && job.scheduledAt > now) {
+        entry.bookings++;
+        if (!entry.nextAt || job.scheduledAt < entry.nextAt) entry.nextAt = job.scheduledAt;
+      } else {
+        entry.visits++;
+        if (at > entry.lastVisitAt) entry.lastVisitAt = at;
+      }
     }
     const properties = Array.from(seen.values()).sort((a, b) => b.lastAt - a.lastAt);
 

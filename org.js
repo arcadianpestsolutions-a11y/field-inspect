@@ -108,7 +108,30 @@
   const DEMO_ME = /[?&]as=sub(&|$)/.test(window.location.search || '')
     ? { displayName: 'Jordan Lee', licenceNumber: 'DEMO-0002', phone: '0400 000 001', address: '' }
     : { displayName: 'Sam Rivera', licenceNumber: 'DEMO-0001', phone: '0400 000 000', address: '' };
+  // v218 (30-user test, B38): what was changed in the demo's Settings
+  // (business details, logo, colour, services, terms, office copy) is kept
+  // on this device until "Reset demo", like the demo's jobs. It used to
+  // vanish on a reload straight after "Services saved". Its own key, never
+  // the real cached profile.
+  const DEMO_KEPT_KEY = 'scope.demo.org.v1' + (window.IS_TEST ? ':test' : '');
+  function demoKept() {
+    try {
+      const v = JSON.parse(localStorage.getItem(DEMO_KEPT_KEY) || '{}');
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    } catch (e) { return {}; }
+  }
+  function keepDemo(changes) {
+    try {
+      const next = Object.assign(demoKept(), changes || {});
+      // Never what makes it the demo, or which business it is.
+      delete next.id;
+      localStorage.setItem(DEMO_KEPT_KEY, JSON.stringify(next));
+      return true;
+    } catch (e) { return false; }
+  }
   let org = window.IS_DEMO ? { ...DEMO_ORG } : read(ORG_KEY, EMPTY_ORG);
+  // v218 (B38): the demo's own saved Settings on top, never a business id.
+  if (window.IS_DEMO) org = Object.assign(org, demoKept(), { id: '' });
   let me = window.IS_DEMO ? { ...DEMO_ME } : read(ME_KEY, EMPTY_ME);
   // email -> display name, for turning a job's assignedTo into something a
   // person recognises on a job list. Cached with the rest so a shared job list
@@ -172,6 +195,26 @@
     // own login, which cannot see the list).
     subcontractors: () => subs.map((s) => ({ ...s })),
     isSubcontractorEmail: (email) => !!email && subs.some((s) => lower(s.email) === lower(email)),
+    // v218 (30-user test, B34): the demo has no server to read sub_roster
+    // from, so the Subcontractors screen hands over who is working for the
+    // business after an approval or a removal. Demo only; live reads the
+    // list from the server (refresh, below).
+    // v218 (B38): forgets the demo's kept Settings ("Reset demo").
+    clearDemoSettings() {
+      try { localStorage.removeItem(DEMO_KEPT_KEY); } catch (e) { /* nothing kept */ }
+    },
+    // The suite only: what the demo keeps, and the key it keeps it under.
+    _demoKept: () => ({ key: DEMO_KEPT_KEY, value: demoKept() }),
+    setDemoSubcontractors(list) {
+      if (!window.IS_DEMO || !Array.isArray(list)) return false;
+      subs = list.filter((r) => r && r.email).map((r) => ({
+        email: String(r.email).toLowerCase(),
+        name: r.name || r.businessName || r.email,
+        businessName: r.businessName || '',
+      }));
+      document.dispatchEvent(new Event('scope-org'));
+      return true;
+    },
 
     // The provider block every document carries. One place, so a report, an
     // invoice and an email cannot disagree about who issued them.
@@ -366,10 +409,12 @@
     // whether to bother asking.
     async save(changes) {
       if (window.IS_DEMO) {
-        // The demo keeps a change for the session, on this screen only, and
-        // never writes the real cached profile (see the read above). It used
-        // to answer "Business details are not loaded yet." to every Save.
+        // The demo keeps a change on this device until "Reset demo" (v218,
+        // B38; it was for the session only), and never writes the real
+        // cached profile (see the read above). It used to answer "Business
+        // details are not loaded yet." to every Save.
         org = { ...org, ...changes };
+        keepDemo(changes);
         document.dispatchEvent(new Event('scope-org'));
         return { ...org };
       }

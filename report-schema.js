@@ -78,9 +78,19 @@ const REPORT_SCHEMA = [
       },
       // v139, from Tal's Formitize Timber Pest Inspection form (AS 4349.3).
       { id: 'peoplePresent', label: 'People present at the time of inspection', type: 'multiselect', options: ['Client', 'Vendor', 'Purchaser', 'Real Estate Agent', 'Tenant'] },
+      // v218 (30-user test, B09): no starting answer. It decides which kind
+      // of report this is and which Standard it is written to, so it is
+      // asked. A "Specialist Visual Timber Pest Inspection" booking used to
+      // become a regular AS 3660.2 report without anyone choosing it. The
+      // Standard is out of the label too: the label cannot claim one before
+      // the answer picks it. A report signed before set 14 prints the label
+      // it was signed under (`formerLabel`).
       {
         id: 'inspectionClassification',
-        label: 'Inspection Classification (AS 3660.2-2017)',
+        label: 'Inspection Classification',
+        formerDefault: { value: 'Regular inspection (recommended at least every 12 months)', before: 14 },
+        formerLabel: { label: 'Inspection Classification (AS 3660.2-2017)', before: 14 },
+        help: 'Pre-purchase is the report for a buyer. Regular is the yearly check of a home. This decides the Standard the report is written to.',
         type: 'select',
         required: true,
         options: [
@@ -88,7 +98,6 @@ const REPORT_SCHEMA = [
           'Regular inspection (recommended at least every 12 months)',
           'Special inspection (elevated risk — up to every 6 months)',
         ],
-        default: 'Regular inspection (recommended at least every 12 months)',
       },
       // v177, AS 3660.2 cl 3.3.3. A special inspection is a follow-up — checking
       // works, a stage before the next one, or an area that was inaccessible —
@@ -222,17 +231,25 @@ const REPORT_SCHEMA = [
           'Steel Truss — Metal/Colorbond', 'Timber Frame — Tile', 'Other/Mixed'],
         default: 'Timber Truss — Cement Tile',
       },
+      // v218 (30-user test): no starting answer, and asked (one tap each).
+      // Furnished and occupied are how the house was on the day, not a
+      // description of the building: they are never carried forward
+      // (report.js CARRIED_PROPERTY_FIELDS) for the same reason, and they
+      // change what the client is told could not be seen. A report signed
+      // before set 14 is not told they are missing.
       {
         id: 'furnishingStatus', label: 'Property Furnishing Status', type: 'select', aiFillable: true,
         options: ['At the time of the inspection the property was fully furnished',
           'At the time of the inspection the property was partly furnished',
           'At the time of the inspection the property was unfurnished'],
-        default: 'At the time of the inspection the property was fully furnished',
+        required: true, requiredSince: 14,
+        formerDefault: { value: 'At the time of the inspection the property was fully furnished', before: 14 },
       },
       {
         id: 'occupancyStatus', label: 'Property Occupancy Status', type: 'select', aiFillable: true,
         options: ['At the time of inspection the property was occupied', 'At the time of inspection the property was vacant'],
-        default: 'At the time of inspection the property was occupied',
+        required: true, requiredSince: 14,
+        formerDefault: { value: 'At the time of inspection the property was occupied', before: 14 },
       },
       { id: 'propertyComments', label: 'Additional Comments', type: 'textarea' },
     ],
@@ -284,7 +301,9 @@ const REPORT_SCHEMA = [
       // v9, AS 3660.2 cl 3.3.2.2 (e)(v): invasive work damages linings, so the
       // owner's permission SHALL be obtained BEFORE it starts. Recorded here
       // because it is the first thing asked if a client disputes the damage.
-      { id: 'invasivePerformed', since: 10, label: 'Was any invasive inspection carried out (cutting, drilling, removing linings)?', type: 'yesno', required: true, default: 'No' },
+      // v218 (B05 family): no starting answer. Whether anything was cut or
+      // drilled is what was done on the day, so it is asked, not assumed.
+      { id: 'invasivePerformed', since: 10, label: 'Was any invasive inspection carried out (cutting, drilling, removing linings)?', type: 'yesno', required: true, formerDefault: { value: 'No', before: 14 } },
       { id: 'invasivePermission', label: "Owner's (or authorised representative's) permission obtained before any invasive work", type: 'select', required: true, options: ['Yes — written', 'Yes — verbal', 'No'], showIf: { field: 'invasivePerformed', equals: 'Yes' } },
       { id: 'invasivePermissionBy', label: 'Permission given by, and what was agreed about making good', type: 'textarea', required: true, showIf: { field: 'invasivePerformed', equals: 'Yes' } },
       // v9, AS 3660.2 cl 3.3.2.2 and 3.5. The Standard expects visual
@@ -426,7 +445,11 @@ const REPORT_SCHEMA = [
       { id: 'otherTimberPestsObserved', label: 'Evidence of other timber pests observed (e.g. drywood termites) — outside the scope of this Standard but noted as a duty to warn', type: 'textarea', aiFillable: true },
       // v207 (Formitize comparison): 1 and 9 months as well. The due date
       // (report.js computeNextDueAt) reads the number, so any interval works.
-      { id: 'reinspectionInterval', label: 'A full inspection and written report should be conducted at this property every', type: 'select', options: ['1 month', '3 months', '6 months', '9 months', '12 months'], default: '12 months' },
+      // v218 (30-user test): no starting answer, and required, so it is asked
+      // with the susceptibility (askWith below). It is the recommendation
+      // the client's next visit is booked from. `requiredSince`: a report
+      // signed before set 14 is not told it is missing (it held 12 months).
+      { id: 'reinspectionInterval', label: 'A full inspection and written report should be conducted at this property every', type: 'select', options: ['1 month', '3 months', '6 months', '9 months', '12 months'], required: true, requiredSince: 14, formerDefault: { value: '12 months', before: 14 } },
       { id: 'susceptibility', help: "In plain words: how likely is this property to be attacked by termites? Think about activity found nearby, moisture, timber against the ground, and gaps in protection. Termite activity found usually means not Low.", label: 'In our opinion, the susceptibility of this property to termites is considered to be', type: 'select', required: true, options: ['LOW', 'MODERATE', 'HIGH'], aiFillable: true, confirmBeforeUse: true, askWith: ['reinspectionInterval'] },
     ],
   },
@@ -644,16 +667,24 @@ const REPORT_SCHEMA = [
         options: ['No warranty offered', '12 months', '2 years', '3 years', '5 years',
           'For the service life of the system, subject to annual inspection'],
       },
+      // v218 (30-user test, B28): with no warranty offered there is nothing
+      // to keep valid, so the conditions are not asked and print nothing.
+      // `showIfSince`: a report signed before set 14 shows and prints them as
+      // it was signed.
       {
         id: 'warrantyConditions', label: 'What the client must do to keep the warranty valid',
         type: 'multiselect', required: true,
         options: ['Annual inspection by a licensed technician', 'Do not disturb the treated zone',
           'Keep stations clear of mulch and debris', 'Repair identified moisture problems',
           'Remove timber in contact with soil', 'Notify us of any building works near the treated zone'],
+        showIf: { field: 'warrantyPeriod', notEquals: 'No warranty offered' }, showIfSince: 14,
       },
+      // v218 (B12, B15): no starting answer, so it is asked; 1 and 9 months
+      // as well. The action plan takes this answer as its own interval.
       {
         id: 'reinspectionAfterWorks', label: 'First inspection after the works is due', type: 'select',
-        required: true, options: ['3 months', '6 months', '12 months'], default: '12 months',
+        formerDefault: { value: '12 months', before: 14 },
+        required: true, options: ['1 month', '3 months', '6 months', '9 months', '12 months'],
       },
       { id: 'worksNotes', label: 'Anything else the client should know', type: 'textarea', aiFillable: true },
     ],
@@ -851,7 +882,7 @@ function noPhotoReason(field, values) {
 function requiredByTicks(field, values) {
   const rule = field && field.requiredWhenTicked;
   if (!rule || !rule.field) return false;
-  if (field._rulesOff) return false;
+  if (field._rulesOff || field._requiredOff) return false;
   const ticked = (values || {})[rule.field];
   const list = Array.isArray(ticked) ? ticked : (ticked ? [ticked] : []);
   if (Array.isArray(rule.anyOf)) return list.some((v) => rule.anyOf.includes(v));
@@ -946,6 +977,28 @@ function fieldValidationErrors(field, values, ctx) {
     return errors; // no point range-checking something that isn't there
   }
   if (blank) return errors;
+
+  // v218 (30-user test, B07): `rowsCheck: { section, field, status, when }`.
+  // An answer the rows on another page say is wrong: "No termite activity in
+  // any station" while a station row says "Termite activity". It cannot be
+  // signed like that. Read from the whole report (`ctx.sections`); without
+  // it nothing is checked. Not used on a report signed before the check.
+  if (field.rowsCheck && ctx && ctx.sections && value === field.rowsCheck.when) {
+    const rc = field.rowsCheck;
+    const rows = (ctx.sections[rc.section] || {})[rc.field];
+    const hits = (Array.isArray(rows) ? rows : [])
+      .map((r, i) => (r && Array.isArray(rc.status) && rc.status.includes(String(r.status || '').trim())
+        ? (String(r.stationNumber || '').trim() || String(i + 1)) : null))
+      .filter((n) => n !== null);
+    if (hits.length) {
+      const which = hits.length === 1 ? `Station ${hits[0]} is` : `Stations ${hits.slice(0, -1).join(', ')} and ${hits[hits.length - 1]} are`;
+      errors.push({
+        fieldId: field.id, label: field.label, kind: 'contradicts',
+        message: `${which} marked "${rc.status[0]}", so this answer cannot be "${rc.when}". Change this answer, or what was found at the station.`,
+      });
+      return errors;
+    }
+  }
 
   if (field.range && (field.type === 'number' || field.type === 'text')) {
     // v212 review: `range.strict` reads only a number, with its unit after it
@@ -1170,7 +1223,22 @@ function defaultValuesForSection(section, org) {
 //       signed before 13 never shows the page (`hiddenOnOlder`) and is not
 //       told its questions changed (SCHEMA_CHANGED_WHEN). No other document
 //       changed.
-const SCHEMA_VERSION = 13;
+//  14 — every document (v218, the 30-user test). Tal's rule: starting
+//       answers are for descriptions only, never findings. Questions whose
+//       answer is a finding, a recommendation, the report type, the property
+//       type, an interval, a warranty or a "nothing left untreated"
+//       statement lost their starting answer, so they are asked (some became
+//       required for it, `requiredSince`). Intervals offer 1 and 9 months
+//       on the certificate, the plan and the inspection's works page. No
+//       warranty hides its conditions (`showIfSince`). The monitoring record
+//       checks "no activity in any station" against the station rows
+//       (`rowsCheck`) and asks the colony status when there is activity. The
+//       plan offers every warranty condition the inspection offers. All of
+//       it is gated by the signature, so a report signed before 14 opens,
+//       prints and checks as it was signed and is not told its questions
+//       changed (SCHEMA_CHANGED_DOCUMENTS[14] is empty). A test walks every schema
+//       ("Starting answers ... descriptions only").
+const SCHEMA_VERSION = 14;
 
 // v212: which documents each question set changed, from 12 on. A signed
 // report is told its questions changed only when its own document's did, so
@@ -1180,6 +1248,11 @@ const SCHEMA_VERSION = 13;
 const SCHEMA_CHANGED_DOCUMENTS = {
   12: ['termite_certificate', 'termite_monitoring', 'termite_service_record'],
   13: ['termite_action_plan'],
+  // v218: set 14 took starting answers away and added rules that are off
+  // on a report signed before it (requiredSince, showIfSince, rowsCheck.since,
+  // formerLabel), and only added choices. A signed report's questions read as
+  // they did, so for a signed report no document's questions changed.
+  14: [],
 };
 // v212 review: within a document, the records a set changed. Set 12 changed
 // the service record's Refill page only, so a station visit (bait stations,
@@ -1280,6 +1353,15 @@ function resolveSection(section, record) {
     if (f.range && f.rangeSince && signedUnder < Number(f.rangeSince)) copy().range = undefined;
     if (f.retiredIn && !isBlankAnswer(mine[f.id])) copy()._heldRetired = true;
     if (f.formerLabel && f.formerLabel.label && signedUnder < Number(f.formerLabel.before)) copy().label = f.formerLabel.label;
+    // v218 (30-user test): rules newer than the signature are not used on
+    // that report, so a report signed under v217 opens, prints and stays
+    // green exactly as it was signed. `requiredSince: N`: required from set
+    // N (a question that lost its starting answer). `showIfSince: N`: hidden
+    // by its showIf from set N (warranty conditions with no warranty).
+    // `rowsCheck.since`: the check against another page's rows began then.
+    if (f.requiredSince && signedUnder < Number(f.requiredSince)) { const c = copy(); c.required = false; c._requiredOff = true; }
+    if (f.showIfSince && f.showIf && signedUnder < Number(f.showIfSince)) copy().showIf = undefined;
+    if (f.rowsCheck && f.rowsCheck.since && signedUnder < Number(f.rowsCheck.since)) copy().rowsCheck = undefined;
     return out;
   });
   return changed ? { ...section, fields } : section;

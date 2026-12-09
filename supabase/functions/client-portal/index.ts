@@ -49,7 +49,7 @@ import { loadBusiness } from '../_shared/business.js';
 // Shared with the browser test suite, which is where the rules below are
 // actually covered — see _shared/acceptance.js.
 import {
-  checkAcceptance, MAX_NAME_CHARS, quoteFrom, signedOnSite, str,
+  billedToClient, checkAcceptance, MAX_NAME_CHARS, quoteFrom, signedOnSite, str,
 } from '../_shared/acceptance.js';
 // The inspection agreement signed before the visit (migration 034). Same
 // rules as a quote acceptance: insert only, never the report.
@@ -212,7 +212,10 @@ async function gate(req: Request): Promise<Gate> {
     // signed-in user — so an insert that leaves org_id to the default lands
     // with a null and belongs to nobody. Migration 029's backfill learned
     // this the expensive way.
-    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id')
+    //
+    // client_email likewise (v218, G03): read only to tell which invoices
+    // are billed to this client, and never returned.
+    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id, client_email')
     .eq('id', access.job_id)
     .maybeSingle();
 
@@ -256,7 +259,7 @@ async function handleGet(req: Request) {
 
   const { data: invoices, error: invoiceError } = await admin
     .from('invoices')
-    .select('id, number, status, xero_status, due_date, line_items, gst_registered, emailed_at, paid_at, created_at')
+    .select('id, number, status, xero_status, due_date, line_items, gst_registered, emailed_at, paid_at, created_at, client_name, client_email')
     .eq('job_id', access.job_id)
     .order('created_at', { ascending: false });
   if (invoiceError) console.error('[client-portal] could not read invoices:', invoiceError.message);
@@ -264,8 +267,14 @@ async function handleGet(req: Request) {
   // Totalled here rather than shipping line items, which name products and
   // quantities the client has no need for and which are the business's own
   // pricing. The newest invoice the client has been sent.
+  //
+  // v218 (G03): and billed to this client. A trade invoice to a partner
+  // business, or one to an agent, on the same job is not the homeowner's to
+  // see (billedToClient, _shared/acceptance.js). Its name and email are read
+  // for that test only and are not in the response.
   const invoice = (invoices || [])
     .filter(invoiceSent)
+    .filter((i) => billedToClient(i, job))
     .map((i) => ({
       number: i.number,
       totalCents: invoiceTotalCents(i.line_items, i.gst_registered !== false),

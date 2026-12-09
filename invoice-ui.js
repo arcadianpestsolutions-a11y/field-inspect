@@ -108,6 +108,7 @@
       removeBtn.className = 'product-card-remove';
       removeBtn.textContent = '✕ Remove';
       removeBtn.addEventListener('click', () => {
+        if (isLocked(current)) return;
         current.lineItems.splice(idx, 1);
         renderLines();
         renderTotals();
@@ -121,7 +122,7 @@
       const desc = document.createElement('input');
       desc.type = 'text';
       desc.value = line.description || '';
-      desc.addEventListener('input', () => { line.description = desc.value; });
+      desc.addEventListener('input', () => { if (!isLocked(current)) line.description = desc.value; });
       descRow.appendChild(desc);
       card.appendChild(descRow);
 
@@ -145,6 +146,7 @@
       let qtyBefore = line.quantity;
       qty.addEventListener('focus', () => { qtyBefore = line.quantity; });
       qty.addEventListener('input', () => {
+        if (isLocked(current)) return;
         const n = parseQty(qty.value);
         line.quantity = n === null ? qtyBefore : Math.min(I.MAX_QUANTITY, Math.max(0, n));
         showLineTotal();
@@ -182,6 +184,7 @@
       // Parse on input so the running total tracks typing, but don't reformat
       // the field mid-keystroke — that fights the cursor. Tidy up on blur.
       amt.addEventListener('input', () => {
+        if (isLocked(current)) return;
         line.unitAmountCents = I.centsFromInput(amt.value);
         showLineTotal();
         renderTotals();
@@ -211,7 +214,7 @@
       const exempt = document.createElement('input');
       exempt.type = 'checkbox';
       exempt.checked = !!line.taxExempt;
-      exempt.addEventListener('change', () => { line.taxExempt = exempt.checked; renderTotals(); });
+      exempt.addEventListener('change', () => { if (isLocked(current)) { exempt.checked = !!line.taxExempt; return; } line.taxExempt = exempt.checked; renderTotals(); });
       exemptLabel.appendChild(exempt);
       exemptLabel.appendChild(document.createTextNode('GST-free line'));
       card.appendChild(exemptLabel);
@@ -457,7 +460,82 @@
   // every field stayed editable after Mark as paid, so the amount on a paid
   // invoice could be changed with nothing to show it ever said otherwise.
   // Paid locks it; "Undo: not paid" unlocks it, which is a deliberate step.
-  const isLocked = (inv) => window.Invoicing.isPaid(inv);
+  // v218 (30-user test, B02): a SENT invoice is locked too. One already
+  // emailed and in Xero was changed with no warning and saved itself (a
+  // slipped zero took $489.50 to $4,251.50), so Scope, Xero and the client's
+  // copy had three amounts under one number. Changing one now takes a
+  // deliberate step ("Change a sent invoice") with a reason, and the reason
+  // and the old and new totals are kept on the invoice (sentChanges).
+  // A copy in Square the client can pay counts as sent too.
+  const inSquare = (inv) => !!inv && !!inv.squareInvoiceId && !!(window.SquareCopy && window.SquareCopy.live && window.SquareCopy.live(inv));
+  const isSentInvoice = (inv) => !!inv && (inv.status === 'sent' || !!inv.emailedAt || !!inv.xeroInvoiceId || inSquare(inv));
+  // The change being made to a sent invoice, once its reason is given:
+  // { id, reason, at, oldTotalCents, start } (start: its typed fields then).
+  let changing = null;
+  const changingThis = (inv) => !!changing && !!inv && changing.id === inv.id;
+  const sentLocked = (inv) => isSentInvoice(inv) && !window.Invoicing.isPaid(inv) && !changingThis(inv);
+  const isLocked = (inv) => window.Invoicing.isPaid(inv) || sentLocked(inv);
+  // Where a sent invoice went, in words: "the client and Xero".
+  const wentTo = (inv) => {
+    const xero = !!inv.xeroInvoiceId;
+    const square = inSquare(inv);
+    const client = !!inv.emailedAt || (!xero && !square && inv.status === 'sent');
+    const places = [client ? 'the client' : '', xero ? 'Xero' : '', square ? 'Square' : ''].filter(Boolean);
+    if (!places.length) return 'the client';
+    return places.length === 1 ? places[0] : `${places.slice(0, -1).join(', ')} and ${places[places.length - 1]}`;
+  };
+  // What will not change by itself, and what to do about it.
+  const notByItself = (inv) => {
+    const xero = !!inv.xeroInvoiceId;
+    const square = !!(window.SquareCopy && window.SquareCopy.live && window.SquareCopy.live(inv));
+    return `${xero ? 'Xero and the client\'s copy will not change by themselves: change it in Xero too, and send the client the new copy.'
+      : 'The client\'s copy will not change by itself: send the client the new copy.'}`
+      + (square ? ' The Square copy and its pay-online link are updated when you save.' : '');
+  };
+
+  // The typed fields of an invoice, as one value to compare.
+  const typedOf = (inv) => JSON.stringify(TYPED_FIELDS.map((k) => (inv ? inv[k] : undefined)));
+  const whatChanged = (before, after) => {
+    const names = { clientName: 'who it is to', clientEmail: 'email', propertyAddress: 'property', issueDate: 'issue date',
+      dueDate: 'due date', gstRegistered: 'GST', lineItems: 'lines' };
+    return TYPED_FIELDS.filter((k) => JSON.stringify(before ? before[k] : undefined) !== JSON.stringify(after ? after[k] : undefined))
+      .map((k) => names[k] || k);
+  };
+
+  function sentChangeButton() {
+    let btn = el('invoice-change-sent-btn');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'invoice-change-sent-btn';
+      btn.className = 'btn btn-outline full invoice-change-sent-btn';
+      btn.textContent = 'Change a sent invoice';
+      btn.addEventListener('click', () => { startSentChange(); });
+    }
+    return btn;
+  }
+
+  // The changes made after it was sent, newest last, on the screen only
+  // (never on the client's copy).
+  function renderSentChanges(anchor) {
+    let box = el('invoice-sent-changes');
+    if (!box && anchor && anchor.parentNode) {
+      box = document.createElement('div');
+      box.id = 'invoice-sent-changes';
+      box.className = 'invoice-sent-changes';
+      anchor.parentNode.insertBefore(box, anchor.nextSibling);
+    }
+    if (!box) return;
+    const list = current && Array.isArray(current.sentChanges) ? current.sentChanges : [];
+    box.classList.toggle('hidden', !list.length);
+    box.innerHTML = list.length
+      ? `<strong>Changed after it was sent</strong><ul>${list.map((c) => `<li>${escapeHtml(
+        `${c.at ? new Date(c.at).toLocaleString('en-AU', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''}: `
+        + `${I.formatMoney(c.oldTotalCents)} to ${I.formatMoney(c.newTotalCents)}`
+        + `${Array.isArray(c.what) && c.what.length ? ` (${c.what.join(', ')})` : ''}. Reason: ${c.reason || ''}`
+        + `${c.by ? `. By ${c.by}` : ''}.`)}</li>`).join('')}</ul>`
+      : '';
+  }
 
   function applyLock() {
     if (!current) return;
@@ -473,16 +551,90 @@
       note.className = 'invoice-locked-note';
       paidRow.parentNode.insertBefore(note, paidRow.nextSibling);
     }
+    const sentOnly = sentLocked(current);
+    const midChange = changingThis(current) && !window.Invoicing.isPaid(current);
     if (note) {
       note.textContent = locked
         ? (String(current.xeroStatus || '').toUpperCase() === 'PAID'
           ? 'Paid, so it is locked. Any change is made in Xero.'
           : squarePaid(current)
             ? 'Paid through Square, so it is locked. Any refund is made in Square.'
-            : 'Paid, so it is locked. To change it, tap "Undo: not paid" first.')
-        : '';
-      note.classList.toggle('hidden', !locked);
+            : sentOnly
+              ? `Sent to ${wentTo(current)}, so it is locked. To change it, tap "Change a sent invoice".`
+              : 'Paid, so it is locked. To change it, tap "Undo: not paid" first.')
+        : midChange
+          ? `Changing a sent invoice. It is saved, with your reason and the old and new totals, when you tap Save or Back. ${notByItself(current)}`
+          : '';
+      note.classList.toggle('hidden', !locked && !midChange);
+      note.classList.toggle('invoice-changing-note', midChange);
     }
+    const anchor = note || paidRow;
+    if (anchor && anchor.parentNode) {
+      const btn = sentChangeButton();
+      if (btn.previousSibling !== anchor) anchor.parentNode.insertBefore(btn, anchor.nextSibling);
+      btn.classList.toggle('hidden', !sentOnly);
+      renderSentChanges(btn);
+    }
+  }
+
+  // The deliberate step: a reason first, then the invoice can be changed.
+  async function startSentChange() {
+    if (!current || !sentLocked(current)) return;
+    const id = current.id;
+    const reason = await window.Common.askPrompt(
+      `This invoice has gone to ${wentTo(current)}. Say why it needs changing. Your reason, and the old and new totals, `
+      + `are noted on the invoice. ${notByItself(current)}`,
+      '', { title: 'Change a sent invoice', okLabel: 'Change it', multiline: true, placeholder: 'For example: the second visit was left off' });
+    if (!current || current.id !== id) return;
+    if (reason === null || reason === undefined) return;
+    const why = String(reason).trim();
+    if (!why) { toast('Say why it needs changing first. Nothing was unlocked.'); return; }
+    changing = {
+      id, reason: why.slice(0, 500), at: Date.now(),
+      oldTotalCents: I.computeTotals(current).totalCents,
+      start: copyOf(TYPED_FIELDS.reduce((o, k) => { o[k] = current[k]; return o; }, {})),
+    };
+    applyLock();
+    renderLines();
+    toast('You can change it now. It is saved when you tap Save or Back.');
+  }
+
+  // Before a save in the middle of a change: what changed is noted on the
+  // invoice (one note per change, kept up to date if it is saved again).
+  // Returns true when a note was written.
+  function noteSentChange() {
+    // (Marked paid in the middle of a change: the change is still noted.)
+    if (!changingThis(current)) return false;
+    // Changed back to how it was: nothing to note, unless an earlier save of
+    // this change was noted (a pause in typing), which then says so. Notes
+    // are only ever added to (DB.saveInvoice joins copies), never taken off.
+    const back = typedOf(current) === typedOf(changing.start);
+    if (back && !changing.entryId) return false;
+    const list = Array.isArray(current.sentChanges) ? current.sentChanges.slice() : [];
+    const who = I.access ? I.access() : null;
+    const entry = {
+      id: changing.entryId || DB.uid(),
+      at: Date.now(),
+      by: (who && who.email) || '',
+      reason: changing.reason,
+      oldTotalCents: changing.oldTotalCents,
+      newTotalCents: I.computeTotals(current).totalCents,
+      what: back ? ['changed back'] : whatChanged(changing.start, current),
+    };
+    changing.entryId = entry.id;
+    const at = list.findIndex((c) => c && c.id === entry.id);
+    if (at >= 0) list[at] = entry; else list.push(entry);
+    current.sentChanges = list;
+    return back ? 'back' : true;
+  }
+
+  // Back to locked once a change is saved, or the invoice is left.
+  function endSentChange() {
+    if (!changing) return false;
+    const was = changingThis(current);
+    changing = null;
+    if (was) { applyLock(); renderLines(); }
+    return was;
   }
 
   // Square took the money (v209 part B, square-webhook): paid for good. Any
@@ -518,7 +670,11 @@
       const st = String(current.squareStatus || '').toUpperCase();
       const back = st === 'REFUNDED' ? ' The money was given back in Square. If the client owes it again, tap "Undo: not paid".'
         : st === 'PARTIALLY_REFUNDED' ? ' Some money was given back in Square.' : '';
-      paidText.textContent = `✓ Paid${current.paidMethod ? ' by ' + methodWords(current.paidMethod) : ''} on ${fmtDay(current.paidAt)}${back ? `.${back}` : ''}`;
+      // v218 (30-user test, B22): marked paid here, on an invoice that is in
+      // Xero, never reaches Xero (Scope sends Xero no payments). The screen
+      // read "Paid" beside "In Xero: approved, waiting for payment".
+      const toXero = current.xeroInvoiceId ? ' Record this payment in Xero too: Scope does not send payments to Xero.' : '';
+      paidText.textContent = `✓ Paid${current.paidMethod ? ' by ' + methodWords(current.paidMethod) : ''} on ${fmtDay(current.paidAt)}${back ? `.${back}` : ''}${toXero ? `.${toXero}` : ''}`;
       paidBtn.textContent = 'Undo: not paid';
       paidBtn.classList.remove('hidden');
     } else if (String(current.squareStatus || '').toUpperCase() === 'PARTIALLY_PAID' && current.squareInvoiceId) {
@@ -563,7 +719,9 @@
       const inSquare = !!(window.SquareCopy && window.SquareCopy.live && window.SquareCopy.live(inv));
       sub.textContent = inSquare
         ? `${I.numberLabel(inv)} · ${I.formatMoney(totals.totalCents)}. Paid in the Square app or with the pay-online link? You don't need this: it shows as paid by itself. Only mark it here for cash, a bank transfer or a card taken outside Square.`
-        : `${I.numberLabel(inv)} · ${I.formatMoney(totals.totalCents)}. If it was paid through Xero, you do not need this: it shows as paid by itself.`;
+        : `${I.numberLabel(inv)} · ${I.formatMoney(totals.totalCents)}. If it was paid through Xero, you do not need this: it shows as paid by itself.`
+          // v218 (B22): one in Xero is not marked paid there by this.
+          + (inv.xeroInvoiceId ? ' Marked paid here, it is not marked paid in Xero: record the payment in Xero too.' : '');
       card.append(h, sub);
       const opener = document.activeElement;
       let answered = false;
@@ -643,7 +801,10 @@
       current.paidAt = Date.now();
       current.paidMethod = method;
     } else {
-      if (!await askConfirm('It will show as owed again, and its amounts can be changed.',
+      // v218 (B02): a sent invoice stays locked once it is owed again.
+      if (!await askConfirm(isSentInvoice(current)
+        ? 'It will show as owed again. It has been sent, so changing it still takes "Change a sent invoice".'
+        : 'It will show as owed again, and its amounts can be changed.',
         { title: 'Mark this invoice not paid?', okLabel: 'Not paid', cancelLabel: 'Keep it paid' })) return;
       if (!current || current.id !== id || !current.paidAt) return;
       current.paidAt = null;
@@ -652,6 +813,9 @@
     // The one place paid is changed on purpose (db.js keeps the stored paid
     // otherwise, when this copy is older than the stored one).
     await save({ paidChanged: true });
+    // v218 (B02): marked paid in the middle of a change to a sent invoice:
+    // the change was noted by that save, and paid locks it from here.
+    if (current.paidAt && changingThis(current)) endSentChange();
     renderPaid();
     // v199: the success tick when it is marked paid (motion.js).
     if (current.paidAt && window.Motion) window.Motion.successTick();
@@ -663,7 +827,10 @@
         return;
       }
     }
-    toast(current.paidAt ? 'Marked paid' : 'Marked not paid');
+    // v218 (B22): said again where it matters, as the toast.
+    toast(current.paidAt
+      ? (current.xeroInvoiceId && String(current.xeroStatus || '').toUpperCase() !== 'PAID' ? 'Marked paid. Record this payment in Xero too.' : 'Marked paid')
+      : 'Marked not paid');
   }
 
   // ---------- referral credit (v121) ----------
@@ -830,18 +997,45 @@
         const words = String(l.description || '').trim().toLowerCase();
         return !!words && words !== placeholder;
       });
-      const hadPriced = others.some((l) => Number(l.unitAmountCents) && !l.referralId && !l.planLineId && !l.planRounding);
+      // v218 (30-user test, B13): the service line already on the invoice
+      // (the install's own price) plus the agreed lines charged for the work
+      // twice ($2,948 + $2,920 = $5,868), with only a passing message. Asked
+      // now: Replace, Keep both, or (Esc, Back) nothing added at all.
+      const priced = others.filter((l) => Number(l.unitAmountCents) && !l.referralId && !l.planLineId && !l.planRounding);
+      let kept = others;
+      let replaced = [];
+      if (priced.length) {
+        const id = current.id;
+        const one = priced.length === 1;
+        const names = priced.map((l) => `"${String(l.description || '').trim() || 'a line with no words'}"`).join(', ');
+        const pricedTotal = I.computeTotals({ ...current, lineItems: priced }).totalCents;
+        const agreedTotal = offer.fresh.reduce((s, l) => s + l.priceCents, 0);
+        const answer = await askConfirm(
+          `This invoice already has ${one ? 'the line' : 'the lines'} ${names}, ${I.formatMoney(pricedTotal)}`
+          + `${current.gstRegistered !== false ? ' including GST' : ''}. The agreed lines from the action plan come to `
+          + `${I.formatMoney(agreedTotal)} including GST. Keeping both charges for the work twice, unless ${one ? 'that line is' : 'those lines are'} for something else.`,
+          { title: one ? 'Replace the service line with the agreed lines?' : 'Replace those lines with the agreed lines?',
+            okLabel: 'Replace', cancelLabel: 'Keep both', dismissValue: null });
+        if (answer === null || answer === undefined) return;
+        if (!current || current.id !== id || !stillDraft(current) || isLocked(current)) return;
+        if (answer === true) {
+          const gone = new Set(priced);
+          kept = others.filter((l) => !gone.has(l));
+          replaced = priced;
+        }
+      }
       // One rounding line per plan, however many times its lines are added.
       const gstOn = current.gstRegistered !== false;
       current.lineItems = window.PlanOptions.reworkPlanLines
-        ? window.PlanOptions.reworkPlanLines(others.concat(lines), gstOn, gstOn)
-        : others.concat(lines);
+        ? window.PlanOptions.reworkPlanLines(kept.concat(lines), gstOn, gstOn)
+        : kept.concat(lines);
       await save();
       renderLines();
       renderTotals();
       const added = lines.filter((l) => l.planLineId).length;
-      toast(`Added ${added} line${added === 1 ? '' : 's'} from the action plan.`
-        + (hadPriced ? ' Check the lines above them are still wanted.' : ''));
+      toast(`Added ${added} line${added === 1 ? '' : 's'} from the action plan`
+        + (replaced.length ? `, in place of ${replaced.length === 1 ? 'the service line' : `${replaced.length} lines`}.`
+          : priced.length ? '. The lines already on it are kept too: check the client is not charged twice.' : '.'));
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'invoice: add plan lines');
       toast('The lines could not be added. Try again.');
@@ -887,12 +1081,16 @@
   }
 
   // ---------- field wiring ----------
-  clientNameInput.addEventListener('input', () => { current.clientName = clientNameInput.value; });
-  clientEmailInput.addEventListener('input', () => { current.clientEmail = clientEmailInput.value; });
-  propertyInput.addEventListener('input', () => { current.propertyAddress = propertyInput.value; });
-  issueDateInput.addEventListener('input', () => { current.issueDate = issueDateInput.value; });
-  dueDateInput.addEventListener('input', () => { current.dueDate = dueDateInput.value; });
+  // v218 (B02): a locked invoice (paid, or sent and not being changed) takes
+  // nothing typed, even from a script or an input the browser let through.
+  const open = () => !!current && !isLocked(current);
+  clientNameInput.addEventListener('input', () => { if (open()) current.clientName = clientNameInput.value; });
+  clientEmailInput.addEventListener('input', () => { if (open()) current.clientEmail = clientEmailInput.value; });
+  propertyInput.addEventListener('input', () => { if (open()) current.propertyAddress = propertyInput.value; });
+  issueDateInput.addEventListener('input', () => { if (open()) current.issueDate = issueDateInput.value; });
+  dueDateInput.addEventListener('input', () => { if (open()) current.dueDate = dueDateInput.value; });
   gstCheckbox.addEventListener('change', () => {
+    if (!open()) { gstCheckbox.checked = current ? current.gstRegistered !== false : gstCheckbox.checked; return; }
     const gstBefore = current.gstRegistered !== false;
     current.gstRegistered = gstCheckbox.checked;
     // A referral credit is $50 off the bill either way, so its line is
@@ -941,6 +1139,7 @@
   }
 
   addLineBtn.addEventListener('click', () => {
+    if (!current || isLocked(current)) return;
     current.lineItems.push({ id: DB.uid(), description: '', quantity: 1, unitAmountCents: 0, taxExempt: false });
     renderLines();
     renderTotals();
@@ -949,7 +1148,9 @@
   // opts.autosave: the screen's own timed save, while typing (v209 review:
   // square.js sends a change to Square on a real save, not on every one).
   // opts.paidChanged (v211): only the paid / not paid buttons pass it.
+  let lastNoted = false; // whether the last save noted a change to a sent invoice (v218, B02)
   async function save(opts) {
+    lastNoted = noteSentChange();
     await store({ autosave: !!(opts && opts.autosave), paidChanged: !!(opts && opts.paidChanged) });
     // A credit line taken off goes back to being owed; see referrals-ui.js.
     if (window.ReferralsUI) await window.ReferralsUI.reconcileInvoice(current).catch((e) => console.warn('[invoice-ui] referral check failed:', e.message || e));
@@ -994,6 +1195,11 @@
     if (!current || view.classList.contains('hidden') || (base && sameValue(current, base))) return;
     // A sent invoice with a problem waits for Save or Back (L12).
     if (sentWithProblem()) return;
+    // v218 (30-user test, B02): nor is a sent invoice saved by itself. Only
+    // once "Change a sent invoice" has been tapped and a reason given, and
+    // then every save (this one too, so a phone that locks or a call coming
+    // in loses nothing) notes the reason and the old and new totals.
+    if (isSentInvoice(current) && !window.Invoicing.isPaid(current) && !changingThis(current)) return;
     try { await save({ autosave: true }); } catch (e) {
       console.warn('[invoice-ui] autosave failed:', e.message || e);
     }
@@ -1053,10 +1259,26 @@
   const notSaved = (problem) => `Not saved: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`;
   const sentWithProblem = () => (alreadySent(current) ? invoiceProblems(current)[0] || '' : '');
 
+  // Changed on screen though it is sent and locked (it cannot be, short of
+  // a script): never saved that way.
+  const lockedButChanged = () => sentLocked(current) && !!base && typedOf(current) !== typedOf(base);
+  const LOCKED_SENT = 'Not saved: this invoice has been sent. Tap "Change a sent invoice" first.';
+  // After a change to a sent invoice is saved: locked again, and said.
+  function sentChangeSaved() {
+    const noted = lastNoted;
+    endSentChange();
+    toast(noted === true ? `Change saved and noted on the invoice. ${notByItself(current)}`
+      : noted === 'back' ? 'Changed back to how it was sent, and noted. It is locked again.'
+        : 'Nothing was changed, so it is locked again.');
+  }
+
   saveBtn.addEventListener('click', async () => {
     const refused = sentWithProblem();
     if (refused) { toast(notSaved(refused)); return; }
+    if (lockedButChanged()) { toast(LOCKED_SENT); return; }
+    const wasChanging = changingThis(current);
     await save();
+    if (wasChanging) { sentChangeSaved(); return; }
     const problems = invoiceProblems(current);
     toast(problems.length ? `Kept as a draft. ${problems[0]}` : 'Invoice saved');
   });
@@ -1068,9 +1290,15 @@
       if (base && !sameValue(current, base) && !await askConfirm(
         `${refused} This invoice has already gone out, so it is not saved like this.`,
         { title: 'Not saved', okLabel: 'Leave without saving', cancelLabel: 'Keep editing', danger: true })) return;
+      changing = null;
+    } else if (lockedButChanged()) {
+      toast(LOCKED_SENT);
     } else {
+      const wasChanging = changingThis(current);
       await save();
+      if (wasChanging) sentChangeSaved();
     }
+    changing = null;
     stopAutosave();
     hide(view);
     const back = returnTo;
@@ -1141,6 +1369,7 @@
       current.xeroStatus = result.xeroStatus;
       current.status = 'sent';
       await store();
+      renderPaid(); // v218 (B02): sent, so it locks now
       toast(`Draft created in Xero (${result.xeroInvoiceNumber || current.number})`);
     } catch (err) {
       if (window.ErrorLog) window.ErrorLog.note(err, 'invoice: send to Xero');
@@ -1248,6 +1477,7 @@
         current.status = 'sent';
         current = await save();
         renderEmailStatus();
+        renderPaid(); // v218 (B02): sent, so it locks now
       }
       if (window.SendSheet && who.job) await window.SendSheet.rememberOnJob(who.job, who).catch(() => null);
       // The sent invoice also goes in the client's SharePoint folder
@@ -1456,6 +1686,7 @@
   });
 
   function showView() {
+    changing = null; // v218 (B02): a change to a sent invoice is for the one it was started on
     base = copyOf(current); // what was read, for takeStored (v211)
     renderAll();
     if (window.hideAllAppViews) window.hideAllAppViews();
@@ -1481,7 +1712,9 @@
       current = existing[0];
     } else {
       const report = await DB.getReport(jobId);
-      current = I.buildDraftInvoice(job, report, await DB.getAllInvoices());
+      // v218 (B23): with the numbers of deleted invoices, so none is used twice.
+      const all = await DB.getAllInvoices();
+      current = I.buildDraftInvoice(job, report, I.withRetired ? I.withRetired(all) : all);
       // Saved first, and the screen shown straight away (v209 review: it
       // waited on the business's counter, and with weak signal nothing
       // happened for as long as that took). Its number comes from the

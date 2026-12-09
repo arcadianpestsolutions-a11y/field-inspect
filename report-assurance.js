@@ -19,8 +19,9 @@
 //
 // EXPOSES: window.ReportAssurance = { limitationsNotice, aiAssisted,
 //   aiDisclosure, signOffStatement, isInspection, LIMITS_GENERAL, retention,
-//   KEEP_YEARS }   retention: how long a signed report holds its job back
-//   from deletion (3 years; see the function).
+//   KEEP_YEARS, CERTIFICATE_KEEP_YEARS }   retention: how long a signed
+//   report holds its job back from deletion (3 years, a certificate 10;
+//   see the function).
 (() => {
   'use strict';
 
@@ -123,20 +124,35 @@
   //
   // Returns null when nothing holds the report, otherwise
   //   { until, chemical, grace }   grace = deletable now, with the warning.
+  //
+  // v218 (30-user test, B17): a signed Certificate of Installation is kept
+  // for 10 years. Its own terms say a copy is kept by the provider for at
+  // least ten years, the system it records is still in the ground, and a
+  // conveyancer asks for it years later. A 2021 certificate could be deleted
+  // with its job in 2024. (`certificate: true` on what this returns.) While
+  // the system is still serviced it is kept longer than that: that check
+  // needs the other jobs at the address, so the delete question does it
+  // (app.js systemStillServiced).
   const KEEP_YEARS = 3;
+  const CERTIFICATE_KEEP_YEARS = 10;
   const GRACE_MS = 24 * 60 * 60 * 1000;
+  const isCertificate = (report) => !!report && report.documentType === 'termite_certificate';
   function retention(report, job, nowMs) {
     if (!report || !report.finalizedAt) return null;
     const now = typeof nowMs === 'number' ? nowMs : Date.now();
     const CR = window.ChemRegister;
-    if (CR && CR.isRetained(report, job, now)) {
-      return { until: CR.retainedUntil(report, job), chemical: true, grace: false };
-    }
+    const certificate = isCertificate(report);
     const d = new Date(report.finalizedAt);
-    const until = new Date(d.getFullYear() + KEEP_YEARS, d.getMonth(), d.getDate()).getTime();
+    const years = certificate ? CERTIFICATE_KEEP_YEARS : KEEP_YEARS;
+    const until = new Date(d.getFullYear() + years, d.getMonth(), d.getDate()).getTime();
+    if (CR && CR.isRetained(report, job, now)) {
+      const chemUntil = CR.retainedUntil(report, job);
+      // Whichever keeps it longer: a certificate's ten years, or the register's.
+      if (!(certificate && until > chemUntil)) return { until: chemUntil, chemical: true, grace: false };
+    }
     if (now >= until) return null;
     const grace = !report.emailedAt && now - report.finalizedAt < GRACE_MS;
-    return { until, chemical: false, grace };
+    return certificate ? { until, chemical: false, grace, certificate: true, years } : { until, chemical: false, grace };
   }
 
   // Answers that contradict each other (v198, ten-user walkthrough). A
@@ -175,6 +191,6 @@
 
   window.ReportAssurance = {
     limitationsNotice, aiAssisted, aiDisclosure, signOffStatement, isInspection, LIMITS_GENERAL,
-    retention, KEEP_YEARS, disagreements,
+    retention, KEEP_YEARS, CERTIFICATE_KEEP_YEARS, disagreements,
   };
 })();

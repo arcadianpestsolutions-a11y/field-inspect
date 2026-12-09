@@ -410,10 +410,47 @@
 
   // ---------- report builders ----------
 
-  function baseSections(schema) {
+  // v218 (30-user test, the common cause): these questions lost their
+  // starting answers so a technician is asked them. The sample reports are
+  // signed, so they answer them the way the old starting answers did (each
+  // builder below can still give its own answer).
+  const DEMO_ANSWERS = {
+    clientDetails: {
+      inspectionClassification: 'Regular inspection (recommended at least every 12 months)',
+      propertyType: 'Residential',
+    },
+    property: {
+      furnishingStatus: 'At the time of the inspection the property was fully furnished',
+      occupancyStatus: 'At the time of inspection the property was occupied',
+    },
+    access: { invasivePerformed: 'No' },
+    findings: { reinspectionInterval: '12 months', structureChecked: 'Yes' },
+    worksWarranty: { reinspectionAfterWorks: '12 months' },
+    pestIdentification: { rodentStationsInUse: 'No' },
+    rodentStations: { stationsSecured: 'Yes' },
+    basis: { standardApplied: 'AS 3660.2 — in and around existing buildings' },
+    warranty: { warrantyOffered: 'Yes', reinspectionInterval: '12 months' },
+    installation: { partialInstallation: 'No' },
+    stations: { stationsDamaged: 'No' },
+    recommendations: { warrantyStatus: 'Current — maintained by this service', monitoringInterval: 'Every 3 months (the maximum)' },
+  };
+
+  // v218 review (P3): `noAnswers` for the sample not signed yet, which
+  // leaves those questions for the person trying the demo, as a real new
+  // report does.
+  function baseSections(schema, opts) {
     const U = window.ReportSchemaUtils;
     const sections = {};
-    for (const s of schema) sections[s.id] = U.defaultValuesForSection(s);
+    for (const s of schema) {
+      const values = U.defaultValuesForSection(s);
+      const answers = (opts && opts.noAnswers) ? {} : (DEMO_ANSWERS[s.id] || {});
+      for (const f of s.fields || []) {
+        if (answers[f.id] === undefined || values[f.id] !== undefined) continue;
+        if (f.options && !f.options.includes(answers[f.id])) continue;
+        values[f.id] = answers[f.id];
+      }
+      sections[s.id] = values;
+    }
     return sections;
   }
 
@@ -429,12 +466,28 @@
     }, extra || {});
   }
 
-  function inspectorBlock(signature) {
+  // v218 (30-user test, B40): each sample report is signed by the person
+  // who did the job, with the name, email and licence the Team screen shows
+  // for them (team-ui.js demoRows) and the subcontractor's own details on
+  // the subcontractor's jobs. Every report used to be signed by "Sam Rivera"
+  // with a licence and email nobody on Team had, Alex's jobs included.
+  const DEMO_PEOPLE = {
+    sam: { name: 'Sam Rivera', email: 'sam@samplepest.example', licence: 'DEMO-0001', phone: '0400 000 000', address: 'Ingleburn NSW 2565' },
+    alex: { name: 'Alex Chen', email: 'alex@samplepest.example', licence: 'DEMO-0004', phone: '02 0000 0000', address: 'Campbelltown NSW 2560' },
+    jordan: { name: 'Jordan Lee', email: 'jordan@leepest.example', licence: 'DEMO-0002', phone: '0400 000 001', address: '' },
+  };
+  function personFor(spec) {
+    if (spec && spec.sub) return DEMO_PEOPLE.jordan;
+    return DEMO_PEOPLE[(spec && DEMO_WHO[spec.key]) || 'sam'] || DEMO_PEOPLE.sam;
+  }
+
+  function inspectorBlock(signature, spec) {
+    const who = personFor(spec);
     return {
-      inspectorName: 'Sam Rivera',
-      inspectorAddress: 'Ingleburn NSW 2565',
-      inspectorLicence: 'DEMO-0000 (sample)',
-      inspectorPhone: '0255500123',
+      inspectorName: who.name,
+      inspectorAddress: who.address,
+      inspectorLicence: who.licence,
+      inspectorPhone: who.phone,
       inspectorSignature: signature,
       signatureDate: localDate(0),
     };
@@ -517,7 +570,7 @@
         warrantyConditions: ['Annual inspection by a licensed technician', 'Do not disturb the treated zone', 'Remove timber in contact with soil'],
         reinspectionAfterWorks: '12 months',
       });
-      Object.assign(s.inspector, inspectorBlock(media.techSignature));
+      Object.assign(s.inspector, inspectorBlock(media.techSignature, spec));
       Object.assign(s.acknowledgement, {
         clientAckName: spec.name, clientSignature: media.clientSignature, clientAckDate: localDate(spec.dayOffset || 0),
       });
@@ -561,7 +614,9 @@
 
     // Same form, part-completed — lands in Review rather than Completed.
     termiteDraft(spec, media) {
-      const s = baseSections(window.REPORT_SCHEMA);
+      const s = baseSections(window.REPORT_SCHEMA, { noAnswers: true });
+      // v218 review (B09): the type line follows the type, once chosen.
+      if (s.agreement) delete s.agreement.inspectionType;
       Object.assign(s.clientDetails, clientBlock(null, spec, { weather: 'Overcast, 17°C, wind 14 km/h SW' }));
       Object.assign(s.property, {
         propertyPhotos: media.propertyPhotos,
@@ -575,7 +630,8 @@
 
     pestCommercial(spec, media) {
       const s = baseSections(window.PEST_TREATMENT_SCHEMA);
-      Object.assign(s.clientDetails, { coverPhoto: media.propertyPhotos.slice(0, 1), jobCategory: 'Full General Pest' });
+      // v218 review (P3): a commercial site says so (it printed "Residential").
+      Object.assign(s.clientDetails, { coverPhoto: media.propertyPhotos.slice(0, 1), jobCategory: 'Full General Pest', propertyType: 'Commercial' });
       Object.assign(s.clientDetails, clientBlock(null, spec, {
         applicationFinishTime: '12:05',
         weather: 'Fine, 23°C, wind 9 km/h NE',
@@ -615,7 +671,7 @@
         generalRecommendations: 'Seal the gap beneath the kitchen splashback. Empty and clean beneath the dishwasher weekly. Move cardboard stock off the floor in the rear racking to reduce harbourage.',
         additionalNotes: 'Follow-up gel bait replenishment booked for three weeks.',
       });
-      Object.assign(s.inspector, inspectorBlock(media.techSignature));
+      Object.assign(s.inspector, inspectorBlock(media.techSignature, spec));
       Object.assign(s.acknowledgement, {
         clientAckName: 'Site Foreman', clientSignature: media.clientSignature, clientAckDate: localDate(spec.dayOffset || 0),
       });
@@ -668,7 +724,7 @@
 
     pestIndustrial(spec, media) {
       const s = REPORTS.pestCommercial(spec, media);
-      Object.assign(s.clientDetails, { coverPhoto: media.propertyPhotos.slice(0, 1), jobCategory: 'Rodent Services' });
+      Object.assign(s.clientDetails, { coverPhoto: media.propertyPhotos.slice(0, 1), jobCategory: 'Rodent Services', propertyType: 'Industrial' });
       Object.assign(s.clientDetails, clientBlock(null, spec, {
         applicationFinishTime: '13:10',
         weather: 'Windy, 24°C, wind 21 km/h W',
@@ -778,7 +834,7 @@
         nextInspectionDue: localDate((spec.dayOffset || 0) + 365),
         maintenanceAdvice: 'Keep soil, mulch and paving off the strip along the slab edge. Do not dig along the walls. Tell us before any building or garden works near the house. Book the refill when it is due.',
       });
-      Object.assign(s.inspector, inspectorBlock(media.techSignature), { signatureDate: day });
+      Object.assign(s.inspector, inspectorBlock(media.techSignature, spec), { signatureDate: day });
       Object.assign(s.acknowledgement, { clientAckName: spec.name, clientSignature: media.clientSignature, clientAckDate: day });
       return s;
     },
@@ -815,7 +871,7 @@
       });
       if (SR) SR.applyWorkedOut(s.reticRefill);
       if (cert) s.fillPointsFrom = { jobId: cert.jobId, kind: 'certificate', date: installed, at: atLocal(spec.dayOffset || 0, spec.hour || 8) };
-      Object.assign(s.inspector, inspectorBlock(media.techSignature), { signatureDate: day });
+      Object.assign(s.inspector, inspectorBlock(media.techSignature, spec), { signatureDate: day });
       Object.assign(s.acknowledgement, { clientAckName: spec.name, clientSignature: media.clientSignature, clientAckDate: day });
       return s;
     },
@@ -926,7 +982,7 @@
         quotedAmount: PO ? PO.quoteFor(s.actions.priceOptions) : '$2,710.00',
         quoteValidUntil: localDate((spec.dayOffset || 0) + 30),
       });
-      Object.assign(s.inspector, inspectorBlock(media.techSignature), { signatureDate: day });
+      Object.assign(s.inspector, inspectorBlock(media.techSignature, spec), { signatureDate: day });
       Object.assign(s.acknowledgement, { clientAckName: spec.name, clientSignature: media.clientSignature, clientAckDate: day });
       return s;
     },
@@ -1042,7 +1098,8 @@
   // post-finalization amendment, because that is the case the audit trail
   // exists for and the one worth demonstrating.
   function seedAuditLog(spec, finalizedAt) {
-    const tech = 'sam.rivera@example.com';
+    // v218 (B40): the person who did the job, as Team names them.
+    const tech = personFor(spec).email;
     const start = atLocal(spec.dayOffset || 0, spec.hour || 8);
     const v = window.REPORT_SCHEMA_VERSION || null;
     const base = { userId: null, userEmail: tech, schemaVersion: v, afterFinalize: false };
@@ -1106,7 +1163,7 @@
 
     return {
       mudMap: sampleMudMap(outline, labels),
-      techSignature: sampleSignature('Sam Rivera'),
+      techSignature: sampleSignature(personFor(spec).name),
       clientSignature: sampleSignature(spec.name),
       propertyPhotos: [{ id: DB.uid(), blob: p1 }, { id: DB.uid(), blob: p2 }],
       accessPhotos: [{ id: DB.uid(), blob: a1 }],
@@ -1323,6 +1380,8 @@
         for (const j of await (DB.__allJobs ? DB.__allJobs() : DB.getJobs())) await DB.deleteJob(j.id);
         for (const inv of await DB.getAllInvoices()) await DB.deleteInvoice(inv.id);
       }
+      // v218 (B38): the demo's Settings go back to the sample business too.
+      if (window.Org && window.Org.clearDemoSettings) window.Org.clearDemoSettings();
       location.reload();
     });
     bar.appendChild(reset);

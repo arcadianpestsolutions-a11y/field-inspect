@@ -79,3 +79,25 @@ export function checkAcceptance({ name, signature }) {
   if (sig.length > MAX_SIGNATURE_CHARS) return 'signature-too-big';
   return null;
 }
+
+// v218 (G03): which of a job's invoices the client's own page may show. A
+// job can carry an invoice billed to somebody else: a trade invoice to a
+// partner business, or one to the agent or property manager. That is not the
+// homeowner's to see, and its total is somebody else's price. So an invoice
+// counts as the client's only when it says it is: the same email as the job's
+// client, or the same name (spacing, case and full stops aside). One with no
+// name and no email on it is the job's own, the way the app makes it. Used by
+// client-portal and portal-chat; the suite tests it here.
+const emailKey = (v) => str(v).toLowerCase();
+const nameKey = (v) => str(v).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+export function billedToClient(invoice, job) {
+  const i = invoice || {};
+  const j = job || {};
+  const ie = emailKey(i.client_email);
+  const je = emailKey(j.client_email);
+  const iname = nameKey(i.client_name);
+  const jname = nameKey(j.name);
+  if (ie && je && ie === je) return true;
+  if (iname && jname && iname === jname) return true;
+  return !ie && !iname;
+}

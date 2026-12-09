@@ -214,6 +214,37 @@ const JOB_STATUS_LABELS = {
   completed: 'Completed',
 };
 
+// v218 (B32): how long a new job is when nobody said: its service's usual
+// length (services.js), or an hour for a job with no service, or on a page
+// without the services list.
+function defaultLengthFor(serviceId) {
+  try {
+    const svc = serviceId && typeof window !== 'undefined' && window.Services && window.Services.get ? window.Services.get(serviceId) : null;
+    const mins = svc ? Number(svc.lengthMins) : NaN;
+    return Number.isFinite(mins) && mins > 0 ? mins : 60;
+  } catch (e) { return 60; }
+}
+
+// v218 review (R7): a report saved from the demo's subcontractor view, with
+// the client's email and its history lines as the stored copy has them
+// wherever that view blanked them.
+function keepHiddenFromSub(toSave, stored) {
+  const out = { ...toSave };
+  const was = stored.sections && stored.sections.clientDetails && stored.sections.clientDetails.clientEmail;
+  const cd = out.sections && out.sections.clientDetails;
+  if (was && cd && typeof cd === 'object' && !cd.clientEmail) {
+    out.sections = { ...out.sections, clientDetails: { ...cd, clientEmail: was } };
+  }
+  if (Array.isArray(out.auditLog) && Array.isArray(stored.auditLog)) {
+    out.auditLog = out.auditLog.map((e) => {
+      if (!e || e.fieldId !== 'clientEmail' || e.from || e.to) return e;
+      const same = stored.auditLog.find((s) => s && s.fieldId === 'clientEmail' && s.at === e.at && s.sectionId === e.sectionId);
+      return same || e;
+    });
+  }
+  return out;
+}
+
 const DB = {
   uid,
   JOB_STATUSES,
@@ -272,7 +303,11 @@ const DB = {
       // When the job is actually booked in the diary. Null is a meaningful
       // state, not missing data — it is the unscheduled backlog.
       scheduledAt: typeof scheduledAt === 'number' ? scheduledAt : null,
-      scheduledDurationMins: typeof scheduledDurationMins === 'number' ? scheduledDurationMins : 60,
+      // v218 (30-user test, B32): a job made as a service with no length
+      // given is as long as that service usually takes, not an hour. The
+      // diary now books a waiting job for its own length first, so the
+      // length has to be right from the start.
+      scheduledDurationMins: typeof scheduledDurationMins === 'number' ? scheduledDurationMins : defaultLengthFor(serviceId),
       // The job this one was raised from, so a property's inspection history
       // can be walked backwards.
       // A POINTER to the client record, not a replacement for the three
@@ -810,6 +845,8 @@ const DB = {
     await Promise.all(captures.map((c) => reqToPromise(cstore.delete(c.id))));
 
     const invoices = await this.getInvoicesForJob(id);
+    // v218 (B23): their numbers are never handed out again on this device.
+    if (window.Invoicing && window.Invoicing.retireNumbers) window.Invoicing.retireNumbers(invoices.map((i) => i.number));
     const istore = await tx('invoices', 'readwrite');
     await Promise.all(invoices.map((i) => reqToPromise(istore.delete(i.id))));
 
@@ -941,8 +978,18 @@ const DB = {
   async saveReport(report) {
     if (!hasKey(report && report.jobId)) throw new Error('A report needs a job id to be saved against.');
     await this.assertJobAlive(report && report.jobId);
+    let toSave = { ...report, updatedAt: Date.now() };
+    // v218 review (R7): the demo's subcontractor view shares this device's
+    // demo data with the business view, and is shown the report with the
+    // client's email blanked (report.js loadOrCreateReport). A save there
+    // keeps the email and its history lines as stored, the way the server
+    // does for a real subcontractor (sync.js subPushRow), so looking in the
+    // subcontractor view never blanks the business view's copy.
+    if (window.IS_DEMO && window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub()) {
+      const stored = await this.getReport(report.jobId).catch(() => null);
+      if (stored) toSave = keepHiddenFromSub(toSave, stored);
+    }
     const store = await tx('reports', 'readwrite');
-    const toSave = { ...report, updatedAt: Date.now() };
     await reqToPromise(store.put(toSave));
     if (window.Sync) window.Sync.pushReport(toSave);
     return toSave;
@@ -999,6 +1046,11 @@ const DB = {
         toSave.paidMethod = before.paidMethod || '';
       }
     }
+    // v218 (B02): the notes of changes made after it was sent are never
+    // lost to an older copy (a screen left open, another device's save).
+    if (before && (Array.isArray(before.sentChanges) || Array.isArray(toSave.sentChanges)) && window.Invoicing && window.Invoicing.mergeSentChanges) {
+      toSave.sentChanges = window.Invoicing.mergeSentChanges(before.sentChanges, toSave.sentChanges);
+    }
     const store = await tx('invoices', 'readwrite');
     await reqToPromise(store.put(toSave));
     if (window.Sync && typeof window.Sync.pushInvoice === 'function') window.Sync.pushInvoice(toSave);
@@ -1035,6 +1087,11 @@ const DB = {
   },
 
   async deleteInvoice(id) {
+    // v218 (B23): its number is never handed out again on this device.
+    try {
+      const gone = hasKey(id) ? await this.getInvoice(id) : null;
+      if (gone && gone.number && window.Invoicing && window.Invoicing.retireNumbers) window.Invoicing.retireNumbers([gone.number]);
+    } catch (e) { /* deleted all the same */ }
     const store = await tx('invoices', 'readwrite');
     await reqToPromise(store.delete(id));
     await this.recordDeletion('invoices', id);

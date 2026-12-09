@@ -25,7 +25,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 import { businessFrom } from '../_shared/business.js';
-import { quoteFrom } from '../_shared/acceptance.js';
+import { billedToClient, quoteFrom } from '../_shared/acceptance.js';
 import { needsAgreement, agreementSignedOnSite } from '../_shared/agreement.js';
 import {
   BUSY_REPLY, CHAT_MODEL, FALLBACK_REPLY, LIMIT_REPLY, LIMITS, PROMPT_VERSION, runChat,
@@ -105,10 +105,11 @@ async function gate(req: Request): Promise<Gate> {
   }
 
   // Named columns, never *. org_id and client_id are read to file rows in the
-  // right business and never go back out.
+  // right business and never go back out. client_email (v218, G03) only
+  // tells which invoices are this client's, and never goes out either.
   const { data: job } = await admin
     .from('jobs')
-    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id')
+    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id, client_email')
     .eq('id', access.job_id)
     .maybeSingle();
   if (!job) return { fail: json(REFUSAL, 404), ...empty };
@@ -159,10 +160,11 @@ async function contextFor(g: Gate) {
 
   const { data: invoices } = await admin
     .from('invoices')
-    .select('number, status, xero_status, due_date, line_items, gst_registered, emailed_at, paid_at, created_at')
+    .select('number, status, xero_status, due_date, line_items, gst_registered, emailed_at, paid_at, created_at, client_name, client_email')
     .eq('job_id', job.id)
     .order('created_at', { ascending: false });
-  const inv = (invoices || []).filter(invoiceSent)[0];
+  // v218 (G03): only an invoice billed to this client, as on the client page.
+  const inv = (invoices || []).filter(invoiceSent).filter((i) => billedToClient(i, job))[0];
   let invoice = null;
   if (inv) {
     invoice = {

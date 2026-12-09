@@ -211,7 +211,10 @@
   function reportTitleFor(jobType, report) {
     const docType = documentTypeOf(report, { jobType });
     // v153: the inspection is titled by the Standard it is written to.
+    // v218 (30-user test, B09): until the inspection type is chosen it claims
+    // no Standard: the question has no starting answer now.
     if (docType && docType.id === 'timber_pest_inspection' && window.ReportSchemaUtils && window.ReportSchemaUtils.inspectionStandard) {
+      if (!inspectionTypeChosen(report)) return 'Inspection Report';
       return window.ReportSchemaUtils.inspectionStandard(report).title;
     }
     // v210 review: the service record for a reticulation system is a refill
@@ -228,9 +231,35 @@
   // The Standard a report cites under its title.
   function standardCiteFor(docType, report) {
     if (docType && docType.id === 'timber_pest_inspection' && window.ReportSchemaUtils && window.ReportSchemaUtils.inspectionStandard) {
+      if (!inspectionTypeChosen(report)) return 'Inspection type not chosen yet';
       return window.ReportSchemaUtils.inspectionStandard(report).cite;
     }
     return docType ? docType.standard : '';
+  }
+  // v218 (B09): whether the inspection's type (and so its Standard) has been
+  // answered. A report saved before set 14 (or with no set stamped at all)
+  // keeps the title it always had: the question had a starting answer then,
+  // and a blank one read as the regular inspection (AS 3660.2).
+  function inspectionTypeChosen(report) {
+    const c = report && report.sections && report.sections.clientDetails;
+    if (c && String(c.inspectionClassification || '').trim()) return true;
+    // v218 review (P1): a draft not signed yet is asked, whatever set it
+    // was started under (an older draft's starting answer is taken off).
+    // One with no set stamped at all is from before document types, and
+    // keeps the title it always had.
+    if (report && !report.finalizedAt && report.schemaVersion != null && report.schemaVersion !== '') return false;
+    const v = report ? Number(report.schemaVersion) : NaN;
+    return !(v >= 14);
+  }
+  // v218 (B09): the header follows the answers as they are saved, so a
+  // change to the inspection type shows at once rather than on reopening.
+  function refreshReportHeader() {
+    if (!currentReport) return;
+    const jobType = currentJob && currentJob.jobType;
+    if (reportTitle) reportTitle.textContent = reportTitleFor(jobType, currentReport);
+    const docType = currentDocumentType();
+    const cite = standardCiteFor(docType, currentReport);
+    if (reportSubtitle) reportSubtitle.textContent = (currentJob ? currentJob.name : '') + (cite ? '  ·  ' + cite : '');
   }
 
   // ---------- Element refs ----------
@@ -434,27 +463,57 @@
   // hold Blobs, which never compare equal through JSON, so they're compared by
   // identity and length — enough to notice an added or removed photo without
   // reporting a spurious change every time a section is opened and saved.
+  // v218 (30-user test, B39): "not answered" in every shape a stored report
+  // can hold it: missing, null, '', an empty list or an empty row. A report
+  // saved before a list question existed has nothing for it, and opening
+  // that section gives an empty list: that is no change, so it must neither
+  // ask "Discard 1 unsaved change?" nor ask a signed report for an
+  // amendment reason.
+  function plainRow(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v)
+      && Object.prototype.toString.call(v) === '[object Object]' && v.blob === undefined;
+  }
+  function unansweredValue(v) {
+    if (v === undefined || v === null || v === '') return true;
+    if (Array.isArray(v)) return v.length === 0;
+    if (plainRow(v)) return Object.keys(v).every((k) => unansweredValue(v[k]));
+    return false;
+  }
+  // The same answer written the same way: keys in one order, and nothing
+  // kept for what is not answered (a row saved before a column existed has
+  // no key for it; the editor gives it ''). A photo is its id.
+  function canonicalValue(v) {
+    if (Array.isArray(v)) return v.map(canonicalValue);
+    if (v && typeof v === 'object' && v.blob !== undefined) return { id: v.id };
+    if (plainRow(v)) {
+      const out = {};
+      for (const k of Object.keys(v).sort()) if (!unansweredValue(v[k])) out[k] = canonicalValue(v[k]);
+      return out;
+    }
+    return v;
+  }
+
   function valuesEqual(a, b) {
     if (a === b) return true;
+    if (unansweredValue(a) && unansweredValue(b)) return true;
     if (Array.isArray(a) && Array.isArray(b)) {
       if (a.length !== b.length) return false;
       return a.every((item, i) => {
         const other = b[i];
         if (item && typeof item === 'object' && other && typeof other === 'object') {
           if (item.blob !== undefined || other.blob !== undefined) return item === other || item.id === other.id;
-          return JSON.stringify(item) === JSON.stringify(other);
+          return JSON.stringify(canonicalValue(item)) === JSON.stringify(canonicalValue(other));
         }
         return item === other;
       });
     }
     if (a && b && typeof a === 'object' && typeof b === 'object') {
-      return JSON.stringify(a) === JSON.stringify(b);
+      return JSON.stringify(canonicalValue(a)) === JSON.stringify(canonicalValue(b));
     }
-    // Treat null/undefined/'' as the same "not answered" state, so merely
-    // opening a section and saving it doesn't manufacture change events.
-    const aBlank = a === undefined || a === null || a === '';
-    const bBlank = b === undefined || b === null || b === '';
-    return aBlank && bBlank;
+    // Treat null/undefined/'' (and an empty list or row, above) as the same
+    // "not answered" state, so merely opening a section and saving it
+    // doesn't manufacture change events.
+    return false;
   }
 
   function fieldLabel(section, fieldId) {
@@ -636,6 +695,15 @@
   function auditActor() {
     const user = window.Sync && window.Sync.currentUser ? window.Sync.currentUser() : null;
     if (user) return { userId: user.id || null, userEmail: user.email || '' };
+    // v218 (30-user test, B20): the demo's subcontractor view (&as=sub)
+    // records its made-up subcontractor, as live records the real one. It
+    // recorded "demo" for everyone, so a report signed and submitted there
+    // read as signed by the business, and the review could not be tried.
+    if (window.IS_DEMO && isSubUser()) {
+      const st = window.Subcontractor && window.Subcontractor.state ? window.Subcontractor.state() : null;
+      const email = st && st.me && st.me.email ? String(st.me.email).toLowerCase() : '';
+      if (email) return { userId: null, userEmail: email };
+    }
     if (window.IS_DEMO) return { userId: null, userEmail: 'demo' };
     return { userId: null, userEmail: '' };
   }
@@ -765,6 +833,14 @@
     return out;
   }
 
+  // v218 (30-user test, B10): a report started before set 14 read every
+  // Issue in a bathroom or laundry as a leak, and keeps doing so (its saved
+  // walk never said which). A newer one asks "Leak or high moisture reading?".
+  function legacyWetFor(report) {
+    const v = report ? report.schemaVersion : null;
+    return v == null || !(Number(v) >= 14);
+  }
+
   // Mutates report.sections (audited); the caller saves. True if it changed.
   async function applyWalkRollup(job, report) {
     const items = walkItemsFor(job, report);
@@ -778,6 +854,7 @@
     const { changes, wrote } = window.WalkRollup.compute({
       items, activeIds, state: walk, sections: report.sections, defaults: walkSchemaDefaults(), wrote: walk.wrote || {},
       formerDefaults: walkFormerDefaults(report),
+      legacyWet: legacyWetFor(report),
     });
     const changed = applyWalkChanges(report, changes);
     report.sections.walkthrough = { ...report.sections.walkthrough, wrote };
@@ -924,7 +1001,19 @@
   // ---------- Report load / prefill ----------
   async function loadOrCreateReport(jobId, wantedDocumentType) {
     let report = await DB.getReport(jobId);
-    if (report) return report;
+    if (report) {
+      // v218 (B19): a subcontractor is not given the client's email, and a
+      // report started before the hand-over (or edited by the office before
+      // a send-back) still had it. Blanked on this phone the moment it is
+      // opened; the business's copy keeps it (sync.js saveReportForSub).
+      if (isSubUser() && window.SyncSub && window.SyncSub.scrubLocalReportForSub(report)) {
+        // v218 review (R7): the demo's two views share one device's data,
+        // so there only the copy shown is blanked, never the stored one.
+        if (!window.IS_DEMO) await DB.putReportRaw(report).catch(() => {});
+      }
+      await askAgainFormerDefaults(report);
+      return report;
+    }
 
     const job = await DB.getJob(jobId);
     const documentType = (wantedDocumentType && DOCUMENT_TYPES[wantedDocumentType])
@@ -939,7 +1028,8 @@
       clientName: job ? job.name : '',
       clientAddress: job ? job.address : '',
       clientPhone: job ? job.clientPhone : '',
-      clientEmail: job ? job.clientEmail : '',
+      // Never a subcontractor's (v218, B19), whatever this phone's job holds.
+      clientEmail: job && !isSubUser() ? job.clientEmail : '',
       propertyAddress: job ? job.address : '',
       inspectionDate: job && job.inspectionDate ? job.inspectionDate : todayISO(),
     };
@@ -968,11 +1058,67 @@
     await carryForwardStations(job, report);
     // v212: a refill record's fill points, from the certificate (descriptions only).
     await carryForwardFillPoints(job, report);
+    // v218 review (B09, P2): the inspection type line follows the type
+    // chosen (inspectionStandard), so it is not stored while nothing is
+    // chosen; stored, it said AS 3660.2 on a pre-purchase report.
+    if (report.sections.agreement && report.documentType === 'timber_pest_inspection') delete report.sections.agreement.inspectionType;
     appendAudit(report, { event: 'created' });
     if (systemFilled) appendAudit(report, systemFilled);
     applyServicePpe(job, report);
     await carryForwardDescriptions(job, report);
     return report;
+  }
+
+  // ---------- Starting answers nobody gave, in an older draft (v218 review, P1) ----------
+  // Before v218 a new report was filled with starting answers for questions
+  // that are findings (the inspection type, furnished, no invasive work, 12
+  // months, no stations, ...). v218 asks them instead. A draft started
+  // before then (or by a phone not yet updated) still held them, and they
+  // read as answers, so the guided step never asked them and the draft
+  // could be signed with them. Such an answer is taken off when the draft
+  // is opened, so it is asked: only on a report not signed yet, stamped
+  // before set 14, still holding exactly the old starting answer, and with
+  // nothing in its history saying a person chose it. Each one taken off is
+  // written in the history. A signed report is never touched.
+  function formerDefaultsToAsk(report, job) {
+    if (!report || report.finalizedAt || !report.sections) return [];
+    // A report with no set stamped at all is from long before; left as it is.
+    const stamped = report.schemaVersion == null || report.schemaVersion === '' ? NaN : Number(report.schemaVersion);
+    if (!(stamped < 14)) return [];
+    const log = Array.isArray(report.auditLog) ? report.auditLog : [];
+    const out = [];
+    for (const section of schemaFor(job && job.jobType, report)) {
+      const values = report.sections[section.id];
+      if (!values || typeof values !== 'object') continue;
+      for (const field of section.fields || []) {
+        const fd = field.formerDefault;
+        if (!fd || Number(fd.before) !== 14 || values[field.id] !== fd.value) continue;
+        if (log.some((e) => e && e.fieldId === field.id && (!e.sectionId || e.sectionId === section.id))) continue;
+        out.push({ section, field });
+      }
+    }
+    return out;
+  }
+  async function askAgainFormerDefaults(report) {
+    try {
+      const job = await DB.getJob(report.jobId).catch(() => null);
+      const found = formerDefaultsToAsk(report, job);
+      if (!found.length) return;
+      for (const { section, field } of found) {
+        const was = report.sections[section.id][field.id];
+        delete report.sections[section.id][field.id];
+        appendAudit(report, {
+          event: 'asked-again', sectionId: section.id, sectionTitle: section.title || section.id,
+          fieldId: field.id, label: field.label, from: was, to: '(blank)',
+        });
+      }
+      await DB.saveReport(report);
+      toast(found.length === 1
+        ? `"${found[0].field.label}" had a starting answer nobody chose. It is asked now.`
+        : `${found.length} questions had starting answers nobody chose. They are asked now.`);
+    } catch (e) {
+      console.warn('[report] could not clear old starting answers:', e.message || e);
+    }
   }
 
   // ---------- The system a retic refill is for (v210 review) ----------
@@ -1050,9 +1196,26 @@
   // somebody has looked at them.
   const CARRIED_PROPERTY_FIELDS = ['facade', 'topography', 'structureType', 'structureHeight', 'wallConstruction', 'floorType', 'roofConstruction'];
 
+  // v218 review (B06): the street type written out one visit and short the
+  // next ("22 Argyle Street" and "22 Argyle St") is the same site, and so is
+  // one with the state, postcode or country on the end. Unit and house
+  // numbers still have to match.
+  const STREET_WORDS = {
+    street: 'st', road: 'rd', avenue: 'ave', av: 'ave', drive: 'dr', place: 'pl', court: 'ct',
+    crescent: 'cres', cr: 'cres', parade: 'pde', highway: 'hwy', hwy: 'hwy', lane: 'ln', close: 'cl',
+    terrace: 'tce', boulevard: 'blvd', boulevarde: 'blvd', circuit: 'cct', grove: 'gr', square: 'sq',
+    esplanade: 'esp', parkway: 'pkwy', crossing: 'xing', mount: 'mt',
+  };
+  function addressKey(s) {
+    const words = String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean)
+      .map((w) => STREET_WORDS[w] || w);
+    // The end of a full address: country, postcode, state.
+    while (words.length > 2 && /^(australia|\d{4}|nsw|vic|qld|act|tas|sa|wa|nt|new|south|wales)$/.test(words[words.length - 1])) words.pop();
+    return words.join(' ');
+  }
   function sameAddress(a, b) {
-    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    return !!norm(a) && norm(a) === norm(b);
+    const ka = addressKey(a);
+    return !!ka && ka === addressKey(b);
   }
 
   // The last finalized inspection of this property: the visit this job was
@@ -1100,6 +1263,27 @@
       if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
       const r = await DB.getReport(other.id).catch(() => null);
       if (!r || !r.finalizedAt || !r.sections || !isMonitoringReport(r)) continue;
+      if (!best || r.finalizedAt > best.finalizedAt) best = r;
+    }
+    return best;
+  }
+
+  // v218 (B06): a report's rodent station rows, or none.
+  function rodentStationsOf(r) {
+    const rows = r && r.sections && r.sections.rodentStations ? r.sections.rodentStations.stationRecords : null;
+    return Array.isArray(rows) ? rows : [];
+  }
+  // v218 (B06): the last signed general pest report with rodent stations at
+  // this job's address (the same client where both jobs name one), or null.
+  async function previousRodentStationsFor(job) {
+    if (!job || job.jobType !== 'pest_treatment' || !job.address) return null;
+    const jobs = await DB.getJobs().catch(() => []);
+    let best = null;
+    for (const other of jobs) {
+      if (other.id === job.id || other.jobType !== 'pest_treatment' || !sameAddress(other.address, job.address)) continue;
+      if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
+      const r = await DB.getReport(other.id).catch(() => null);
+      if (!r || !r.finalizedAt || !rodentStationsOf(r).length) continue;
       if (!best || r.finalizedAt > best.finalizedAt) best = r;
     }
     return best;
@@ -1207,7 +1391,8 @@
     if (f.liveTermitesFound === 'Yes') put('termiteSpecies', String(f.termiteSpecies || '').trim(), 'Termite species');
     if (['LOW', 'MODERATE', 'HIGH'].includes(f.susceptibility)) put('riskLevel', f.susceptibility, 'Risk of further attack');
     // v207 (Formitize comparison, group C): what the inspection proposed.
-    const proposal = fillPlanProposalFromInspection(inspection, report);
+    const notCarried = [];
+    const proposal = fillPlanProposalFromInspection(inspection, report, notCarried);
     if (!filled.length && !proposal.length) return;
     if (filled.length) report.sections.basis = basis;
     report.sections.carried = {
@@ -1217,8 +1402,11 @@
       also: proposal.filter((p) => filled.length || p !== proposal[0]).map((p) => ({ sectionId: p.sectionId, fields: p.ids })),
       at: Date.now(), checkedAt: null,
     };
+    // v218 (B12): the inspection's answers the plan could not take, listed.
+    if (notCarried.length) report.sections.carried.notCarried = notCarried.slice(0, 10);
     if (filled.length) appendAudit(report, { event: 'carried-forward', sectionId: 'basis', to: filled.map(([, label]) => label).join(', '), basis: inspectionDate });
     for (const p of proposal) appendAudit(report, { event: 'carried-forward', sectionId: p.sectionId, to: p.labels.join(', '), basis: inspectionDate });
+    if (notCarried.length) appendAudit(report, { event: 'not-carried', sectionId: 'warranty', to: notCarried.join(' | '), basis: inspectionDate });
   }
 
   // ---------- The plan's proposal fills from the inspection too (v207, group C) ----------
@@ -1245,12 +1433,22 @@
     'Do not disturb the treated zone': 'Treated zone must not be disturbed or breached',
   };
 
-  function fillPlanProposalFromInspection(inspection, report) {
+  // v218 (30-user test, B12): where the plan's question has a different id
+  // from the inspection's. The plan's inspection interval is the
+  // inspection's "First inspection after the works": the plan said 12 months
+  // (its starting answer) against the inspection's 3.
+  const PLAN_FIELD_FROM = { warranty: { reinspectionInterval: 'reinspectionAfterWorks' } };
+
+  // `notCarried` (v218, B12): filled with what the inspection said that the
+  // plan's question cannot take, so the note on the report screen lists it
+  // rather than it being dropped without a word.
+  function fillPlanProposalFromInspection(inspection, report, notCarried) {
     const out = [];
     const U = window.ReportSchemaUtils;
     const inspSchema = window.REPORT_SCHEMA || [];
     const planSchema = window.TERMITE_ACTION_PLAN_SCHEMA || [];
     const blank = (v) => v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length);
+    const missed = Array.isArray(notCarried) ? notCarried : [];
     for (const { from, to } of PLAN_PROPOSAL_FROM) {
       const fromSection = inspSchema.find((s) => s.id === from);
       const toSection = planSchema.find((s) => s.id === to);
@@ -1260,15 +1458,36 @@
       const mine = { ...(report.sections[to] || {}) };
       const ids = [];
       const labels = [];
+      const aliases = PLAN_FIELD_FROM[to] || {};
       for (const field of toSection.fields) {
-        const source = fromSection.fields.find((x) => x.id === field.id);
+        const fromId = aliases[field.id] || field.id;
+        const source = fromSection.fields.find((x) => x.id === fromId);
         if (!source || !blank(mine[field.id])) continue;
         if (U && U.isFieldVisible && !U.isFieldVisible(source, theirs)) continue;
-        const value = planValueFrom(field, theirs[field.id]);
+        const value = planValueFrom(field, theirs[fromId]);
+        // v218 (B12): what the plan could not take is listed, not dropped.
+        if (field.type === 'select' && !blank(theirs[fromId]) && blank(value) && theirs[fromId] !== 'No warranty offered') {
+          missed.push(`${source.label}: ${theirs[fromId]}`);
+        }
+        if (field.type === 'multiselect' && Array.isArray(theirs[fromId])) {
+          const took = Array.isArray(value) ? value : [];
+          const left = theirs[fromId].filter((v) => v && !took.includes(PLAN_CHOICE_SAME_AS[v] || v));
+          if (left.length) missed.push(`${source.label}: ${left.join('; ')}`);
+        }
         if (blank(value)) continue;
         mine[field.id] = value;
         ids.push(field.id);
         labels.push(field.label);
+      }
+      // v218 (30-user test): "Warranty offered?" has no starting answer now.
+      // An inspection that offered a warranty period says Yes, so the period
+      // and conditions brought across above are not then thrown away as
+      // answers to a question the plan hides.
+      const offeredQ = to === 'warranty' ? toSection.fields.find((f) => f.id === 'warrantyOffered') : null;
+      if (offeredQ && blank(mine.warrantyOffered) && !blank(theirs.warrantyPeriod) && theirs.warrantyPeriod !== 'No warranty offered') {
+        mine.warrantyOffered = 'Yes';
+        ids.push(offeredQ.id);
+        labels.push(offeredQ.label);
       }
       // v207 review (group C): "No warranty offered" is not one of the
       // plan's periods, so it never came across, and the plan's "Warranty
@@ -1277,7 +1496,8 @@
       // while that answer is still the plan's untouched starting one.
       const offered = to === 'warranty' ? toSection.fields.find((f) => f.id === 'warrantyOffered') : null;
       if (offered && theirs.warrantyPeriod === 'No warranty offered'
-        && (blank(mine.warrantyOffered) || mine.warrantyOffered === offered.default) && mine.warrantyOffered !== 'No') {
+        && (blank(mine.warrantyOffered) || mine.warrantyOffered === offered.default
+          || (U && U.formerDefaultFor && mine.warrantyOffered === U.formerDefaultFor(offered, report))) && mine.warrantyOffered !== 'No') {
         mine.warrantyOffered = 'No';
         ids.push(offered.id);
         labels.push(offered.label);
@@ -1367,6 +1587,10 @@
       const titleOf = (id) => PLAN_SECTION_NAMES[id] || ((findSection(id) || {}).title) || id;
       text.textContent += ` Still to read: ${andList(unread.map(titleOf))}.`;
     }
+    // v218 (B12): what the inspection said that this plan could not take.
+    if (forPlan && Array.isArray(carried.notCarried) && carried.notCarried.length) {
+      text.textContent += ` Not brought across from the inspection (add it here if it still applies): ${carried.notCarried.join('; ')}.`;
+    }
     const row = document.createElement('div');
     row.className = 'row gap';
     const check = document.createElement('button');
@@ -1455,6 +1679,15 @@
       if (report.documentType === 'termite_monitoring' && !linkedIsMonitoring) {
         previous = await previousMonitoringFor(job);
         foundByAddress = !!previous;
+      }
+      // v218 (30-user test, B06): the same for rodent stations. A general pest
+      // visit booked any way but "Book the next visit" (New Job, the diary, a
+      // reminder) started with no stations, and the Station register showed
+      // the site twice. The last signed general pest report with stations at
+      // the same address gives them, when the visit it was booked from has none.
+      if (report.documentType === 'general_pest' && !rodentStationsOf(previous).length) {
+        const byAddress = await previousRodentStationsFor(job);
+        if (byAddress) { previous = byAddress; foundByAddress = true; }
       }
       // v212: no monitoring visit here with termite stations yet. The first
       // one starts from the register a signed bait certificate started
@@ -1794,10 +2027,84 @@
   }
 
   // ---------- Public entry point ----------
+  // ---------- A photo deleted from the job (v218, 30-user test, B11) ----------
+  // The report keeps its own copy of each photo filed into it (captureId +
+  // blob), so deleting the photo from the job left it in the report, where
+  // a wrong damage photo printed in a report that found no damage. Where a
+  // photo is in the report: [{ sectionId, sectionTitle, fieldId, label }].
+  function capturePlacesIn(job, report, captureId) {
+    const out = [];
+    if (!report || !report.sections || !captureId) return out;
+    const schema = schemaFor(job && job.jobType, report) || [];
+    for (const [sectionId, values] of Object.entries(report.sections)) {
+      if (!values || typeof values !== 'object' || Array.isArray(values)) continue;
+      const section = schema.find((s) => s.id === sectionId);
+      for (const [fieldId, value] of Object.entries(values)) {
+        if (!Array.isArray(value) || !value.some((p) => p && typeof p === 'object' && p.captureId === captureId)) continue;
+        const field = section && (section.fields || []).find((f) => f.id === fieldId);
+        out.push({ sectionId, sectionTitle: section ? section.title : sectionId, fieldId, label: field ? field.label : fieldId });
+      }
+    }
+    return out;
+  }
+  const photoCount = (n) => `${n} photo${n === 1 ? '' : 's'}`;
+
   window.ReportUI = {
+    // v218 review (R2): the question asked before a subcontractor's unchecked
+    // report is sent, read by the suite without tapping the real Send.
+    okToSendUnchecked: (job, report) => okToSendUnchecked(job, report),
+    // v218 (B20, B39): who a history line is recorded as, and whether two
+    // stored answers count as the same; read by the suite.
+    auditActor: () => auditActor(),
+    valuesEqual: (a, b) => valuesEqual(a, b),
     // The open section's draft, kept now (v211, button-mash L6): "Update now"
     // waits for it before the page reloads. Nothing when no section is open.
     saveDraftNow: () => (viewReportSection && !viewReportSection.classList.contains('hidden') ? autosaveDraftNow() : Promise.resolve()),
+    // v218 (B11): where a job's photo also is in its report, or null.
+    // `submitted`: a subcontractor's signed report, which only the business
+    // can change (they send it back first).
+    async whereCaptureIsInReport(jobId, captureId) {
+      if (!jobId || !captureId) return null;
+      const report = await DB.getReport(jobId).catch(() => null);
+      if (!report) return null;
+      const job = await DB.getJob(jobId).catch(() => null);
+      const places = capturePlacesIn(job, report, captureId);
+      if (!places.length) return null;
+      return { signed: !!report.finalizedAt, submitted: !!report.finalizedAt && isSubUser(), places };
+    },
+    // v218 (B11): takes the photo out of every place in the report, each
+    // change in the report's history like any edit. On a signed report it is
+    // an amendment: `reason` is required and recorded with it. Resolves to
+    // the number of places changed (0 when none, or refused).
+    async removeCaptureFromReport(jobId, captureId, reason) {
+      if (!jobId || !captureId) return 0;
+      const report = await DB.getReport(jobId).catch(() => null);
+      if (!report || !report.sections) return 0;
+      const why = String(reason || '').trim();
+      if (report.finalizedAt && (!why || isSubUser())) return 0;
+      const job = await DB.getJob(jobId).catch(() => null);
+      const places = capturePlacesIn(job, report, captureId);
+      for (const p of places) {
+        const values = { ...(report.sections[p.sectionId] || {}) };
+        const before = Array.isArray(values[p.fieldId]) ? values[p.fieldId] : [];
+        const after = before.filter((x) => !(x && typeof x === 'object' && x.captureId === captureId));
+        values[p.fieldId] = after;
+        report.sections[p.sectionId] = values;
+        appendAudit(report, {
+          event: 'field-changed', sectionId: p.sectionId, sectionTitle: p.sectionTitle,
+          fieldId: p.fieldId, label: p.label,
+          from: photoCount(before.length), to: photoCount(after.length),
+          reason: why || 'Photo deleted from the job.', via: 'photo deleted from the job',
+        });
+      }
+      if (!places.length) return 0;
+      await DB.saveReport(report);
+      if (currentJobId === jobId && currentReport && currentReport.jobId === jobId) {
+        currentReport = report;
+        if (viewReport && !viewReport.classList.contains('hidden')) renderSectionList();
+      }
+      return places.length;
+    },
     async openReview(jobId, documentType) {
       // No job, no report. A report built without an id could be opened and typed
       // into, and then fail at Save with an error about a key path.
@@ -1823,6 +2130,14 @@
       renderSectionList();
       renderPhotoFilingBanner();
       updateAiDraftButton();
+      // v218 (30-user test, B24): where the report's back arrow goes. Opened
+      // from Saved reports, back to Saved reports; from anywhere else, its own
+      // job. Opened again from the report itself (a section, the plan's link
+      // to its inspection), it keeps where it came from first.
+      const from = visibleViewId();
+      if (from && from !== 'view-report' && from !== 'view-report-section') {
+        reportReturn = from === 'view-archive' ? 'archive' : 'job';
+      }
       hideAllAppViews();
       show(viewReport);
       // Best-effort and deliberately not awaited: the report must open at once
@@ -2011,7 +2326,7 @@
         // v145: the photos of an Issue go where the rules demand a photo
         // (water leak photos, damage photos...), not the general field.
         const targets = window.WalkRollup
-          ? window.WalkRollup.photoTargets(item, walkResults[item.id])
+          ? window.WalkRollup.photoTargets(item, walkResults[item.id], { legacyWet: legacyWetFor(report) })
           : [{ section: item.schemaSection, field: item.schemaField }];
         // Already filed anywhere in the report: leave it where it is, so a
         // photo is not printed twice when its spot later becomes an Issue.
@@ -2344,7 +2659,7 @@
     planBasisSummary: (inspection) => planBasisSummary(inspection),
     // v207 (group C): the plan's proposal filled from an inspection, on a
     // copy of a report (read by the tests).
-    planProposalFrom: (inspection, report) => fillPlanProposalFromInspection(inspection, report),
+    planProposalFrom: (inspection, report, notCarried) => fillPlanProposalFromInspection(inspection, report, notCarried),
     finishQuestions: () => finishQuestions(),
     startFinish: () => startFinish(),
     // The subfloor and roof void questions of the photo walk. Each has three
@@ -2479,6 +2794,10 @@
   // be current the day the link was made.
   async function uploadReportPdf(jobId) {
     if (!jobId || !window.Media || !window.supabaseClient) return null;
+    // v218 (B18): not from a subcontractor's phone. Their signed report is
+    // not the client's copy until the business has checked it: the business
+    // puts it there when it marks the report reviewed or sends it.
+    if (isSubUser()) return null;
     const job = await DB.getJob(jobId);
     const report = await DB.getReport(jobId);
     if (!job || !report || !report.finalizedAt) return null;
@@ -2842,6 +3161,13 @@
     if (entry.event === 'carried-checked') {
       return `<strong>${entry.sectionId === 'basis' ? 'Basis of the plan read and confirmed' : 'Carried-forward property details checked'}</strong> — ${when} by ${who}`;
     }
+    // v218 (B12): answers of the inspection the plan's questions could not take.
+    if (entry.event === 'not-carried') {
+      const of = carriedDate(entry.basis);
+      return `<strong>Not brought across to the plan</strong>${of ? ` from the inspection of ${escapeHtml(of)}` : ''}<br>`
+        + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
+        + `<span class="audit-meta">${when}. The plan's questions do not offer these; add them if they still apply.</span>`;
+    }
     if (entry.event === 'ai-draft-prepared') {
       return `<strong>AI suggestions prepared</strong><br>`
         + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
@@ -2853,11 +3179,24 @@
         + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
         + `<span class="audit-meta">filed ${when} by ${who}</span>`;
     }
+    // v218 review (P1): a starting answer nobody chose, taken off an older draft.
+    if (entry.event === 'asked-again') {
+      const where = entry.sectionTitle ? escapeHtml(entry.sectionTitle) : escapeHtml(entry.sectionId || '');
+      return `<strong>${escapeHtml(entry.label || entry.fieldId || 'Question')}</strong> `
+        + `<span class="audit-where">(${where})</span><br>`
+        + `<span class="audit-change">Starting answer "${escapeHtml(entry.from)}" taken off. Nobody chose it, so it is asked.</span><br>`
+        + `<span class="audit-meta">${when}</span>`;
+    }
     if (entry.event === 'field-changed') {
       const where = entry.sectionTitle ? escapeHtml(entry.sectionTitle) : escapeHtml(entry.sectionId || '');
+      // v218 (B19): the client's email is blanked for a subcontractor, so
+      // the line says that rather than "→" between two blanks.
+      const hidden = entry.fieldId === 'clientEmail' && isSubUser();
       return `<strong>${escapeHtml(entry.label || entry.fieldId || 'Field')}</strong> `
         + `<span class="audit-where">(${where})</span><br>`
-        + `<span class="audit-change">${escapeHtml(entry.from)} → ${escapeHtml(entry.to)}</span><br>`
+        + (hidden
+          ? '<span class="audit-change">Changed. The client’s email is not shown to subcontractors.</span><br>'
+          : `<span class="audit-change">${escapeHtml(entry.from)} → ${escapeHtml(entry.to)}</span><br>`)
         + `<span class="audit-meta">${when} by ${who}</span>`
         + (entry.reason ? `<br><span class="audit-reason">Reason: ${escapeHtml(entry.reason)}</span>` : '');
     }
@@ -3487,6 +3826,7 @@
   }
 
   function renderSectionList() {
+    refreshReportHeader();
     renderPreflight();
     renderAuditTrail();
     renderSchemaNotice();
@@ -3610,10 +3950,39 @@
     reportSectionList.classList.toggle('hidden', !open);
   }
 
+  // v218 (30-user test, B21, W22, B24): the back arrow draws the screen it
+  // goes to afresh. It used to uncover whatever job screen was underneath as
+  // it was left: straight after a visit that said "No photos yet" and
+  // "Booking details have not been sent", and without the subcontractor's
+  // "Submitted" line; opened from Saved reports it showed another client's
+  // job, or a blank Job screen.
+  let reportReturn = 'job';
+  function visibleViewId() {
+    const open = Array.from(document.querySelectorAll('section.view')).filter((v) => !v.classList.contains('hidden'));
+    return open.length ? open[open.length - 1].id : '';
+  }
   reportBackBtn.addEventListener('click', async () => {
+    const jobId = currentJobId;
+    // The screen changes at once and is then drawn: a second Back pressed
+    // straight after must find the screen it goes back from, not the report
+    // again (nav-history.js).
+    if (reportReturn === 'archive') {
+      hideAllAppViews();
+      show(viewArchive);
+      // Its list drawn again where it stands, never shown a second time: a
+      // quick tap on its own Back meanwhile must not be undone.
+      await renderArchiveList();
+      return;
+    }
+    if (window.showJobViewById && jobId) {
+      hide(viewReport);
+      show(document.getElementById('view-job'));
+      await window.showJobViewById(jobId);
+      return;
+    }
     hide(viewReport);
     show(document.getElementById('view-job'));
-    if (window.refreshJobViewStatus) await window.refreshJobViewStatus(currentJobId);
+    if (window.refreshJobViewStatus) await window.refreshJobViewStatus(jobId);
   });
 
   // ---------- A subcontractor's report: submitted, sent back, reviewed ----------
@@ -3679,6 +4048,9 @@
           await DB.saveReport(currentReport);
           toast('Marked as reviewed');
           renderSectionList();
+          // v218 (B18): checked, so it is now the client's copy. The
+          // subcontractor's phone no longer puts one on the client page.
+          uploadReportPdf(currentJobId).catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
         });
         strip.append(back, ok);
       } else if (rs.state === 'returned') {
@@ -3687,8 +4059,29 @@
         text.textContent = `Written by ${name} (subcontractor). Reviewed ${fmtDate(rs.at)}.`;
       }
     }
-    const stripBefore = finalizeBtn.closest('.finalize-wrap') || finalizeBtn;
+    // v218 (F12): first on the screen, above the top card and its "Send the
+    // report to the client", so whose report it is and whether anyone has
+    // checked it is read before the Send. It sat at the foot, under every
+    // section, and the green Send was the first thing on the screen.
+    const progress = document.getElementById('report-progress');
+    const stripBefore = (progress && progress.parentNode) ? progress : (finalizeBtn.closest('.finalize-wrap') || finalizeBtn);
     stripBefore.parentNode.insertBefore(strip, stripBefore);
+  }
+
+  // v218 (F12): sending a subcontractor's report the business has not
+  // marked reviewed asks first. Sending still counts as reviewed, as before;
+  // this makes sure it was a choice. Not asked for one the business signed
+  // itself, or one already reviewed or sent.
+  async function okToSendUnchecked(job, report) {
+    if (!job || !report || !report.finalizedAt || !jobIsSubcontractors(job) || !window.Subcontractor) return true;
+    if (window.Subcontractor.signedByHost && window.Subcontractor.signedByHost(report, job.assignedTo)) return true;
+    if (window.Subcontractor.reviewState(report).state !== 'waiting') return true;
+    const name = window.technicianDisplayName ? window.technicianDisplayName(job.assignedTo) : job.assignedTo;
+    return !!(await askConfirm(
+      `${name} (subcontractor) wrote this report and nobody has marked it reviewed. It goes out under your business's name. Read it through first, then tap "Mark as reviewed".`,
+      // v218 review (F12): starts on Not yet, so a reflex Enter sends nothing.
+      { title: 'Not checked yet. Send anyway?', okLabel: 'Send anyway', cancelLabel: 'Not yet', startOnCancel: true }
+    ));
   }
 
   // The business hands a submitted report back for changes. That un-finalises
@@ -4091,7 +4484,23 @@
     const shown = pendingSectionValues[own.date];
     if (shown && shown !== before) return;
     const iso = dueDateAfter(base, intervalSpanOf(value));
-    if (iso) fillShown(own.date, iso);
+    if (!iso) return;
+    fillShown(own.date, iso);
+    // v218 (30-user test, B08/B15): the interval has no starting answer now,
+    // so the date is usually first worked out here rather than on opening.
+    // Its row says where it came from, the same line it gets on opening.
+    const row = sectionFieldsEl ? sectionFieldsEl.querySelector(`[data-field-row="${CSS.escape(own.date)}"]`) : null;
+    if (row && !row.querySelector('.field-from-note')) {
+      const note = document.createElement('span');
+      note.className = 'field-from-note';
+      note.textContent = 'Worked out from the interval and this report\'s date. Change it if needed.';
+      row.appendChild(note);
+      const input = row.querySelector('input');
+      if (input) {
+        input.addEventListener('input', () => note.remove(), { once: true });
+        input.addEventListener('change', () => note.remove(), { once: true });
+      }
+    }
   }
   // v207 review (group C): the report's own date (Client & Property) is what
   // the next visit date counts from. When it changes, a next date that is
@@ -4190,6 +4599,8 @@
   let reportSending = false;
   async function emailReport(jobId) {
     if (reportSending) { toast('Already sending the report…'); return; }
+    // v218 (F12): a subcontractor's report nobody has checked asks first.
+    if (!await okToSendUnchecked(await DB.getJob(jobId).catch(() => null), currentReport)) return;
     // v198: the demo shows the email the client would get, and sends nothing.
     // v212: after the same send sheet, listing everyone it would have gone to.
     if (window.IS_DEMO && window.DemoSend) {
@@ -4267,10 +4678,13 @@
         currentReport.emailSends = out.sends.map((s) => ({ ...s, status: 'sent' }));
         // Sending a subcontractor's report to the client is the business
         // having reviewed it (v166).
-        if (jobIsSubcontractors(job) && currentReport.finalizedAt) {
+        const subReviewedNow = jobIsSubcontractors(job) && !!currentReport.finalizedAt;
+        if (subReviewedNow) {
           appendAudit(currentReport, { event: 'reviewed', of: currentReport.finalizedAt, via: 'sent to the client' });
         }
         await DB.saveReport(currentReport);
+        // v218 (B18): the business's copy for the client page, now it is sent.
+        if (subReviewedNow) uploadReportPdf(jobId).catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
         renderSectionList();
       }
       // Kept on the job for the next send of it, or its invoice (v212).
@@ -4993,7 +5407,10 @@
       return;
     }
     announceSectionChanges(saved.sectionsBefore, saved.section);
-    if (errors.length) finishRun.skipped.add(`${here.sectionId}.${here.fieldId}`);
+    // v218 review (P7): Skip always counts as skipped. A screen filled by
+    // itself (the plan's 'Accepted by' name) had no errors, so it was never
+    // marked, and Skip on the last question showed it again and again.
+    if (errors.length || skip) finishRun.skipped.add(`${here.sectionId}.${here.fieldId}`);
     finishRun.history.push(here);
     await finishGo(window.FinishStep.position(currentSchema(), here.sectionId, here.fieldId));
   }
@@ -5257,6 +5674,23 @@
       const U = window.ReportSchemaUtils;
       return U && U.inspectionStandard ? U.inspectionStandard(currentReport).typeLine : undefined;
     },
+    // v218 review (B09, P2): on a timber inspection not signed yet the type
+    // line follows the type chosen, whatever an older draft stored (every
+    // report used to store the regular inspection's line when it was made),
+    // and names no Standard until a type is chosen. A report signed before
+    // set 14 shows the line it was signed with.
+    staticOverride: (field, stored) => {
+      if (field.id !== 'inspectionType' || !currentReport || !currentJob || currentJob.jobType === 'pest_treatment') return undefined;
+      if ((currentDocumentType() || {}).id !== 'timber_pest_inspection') return undefined;
+      const U = window.ReportSchemaUtils;
+      if (!U || !U.inspectionStandard) return undefined;
+      const signedBefore14 = !!currentReport.finalizedAt && (Number(currentReport.schemaVersion) || 0) < 14;
+      if (signedBefore14) return undefined;
+      if (!inspectionTypeChosen(currentReport)) return 'Not chosen yet';
+      const regular = U.INSPECTION_STANDARDS && U.INSPECTION_STANDARDS.as3660 ? U.INSPECTION_STANDARDS.as3660.typeLine : '';
+      const blank = stored === undefined || stored === null || stored === '';
+      return (blank || stored === regular) ? U.inspectionStandard(currentReport).typeLine : undefined;
+    },
 
     // The field types that are about pest control rather than about forms.
     // The shared renderer has no idea what a bait station or a mud map is,
@@ -5343,7 +5777,61 @@
   // declines for the accuracy summary, and it re-renders the section. None of
   // that belongs in a generic form renderer, so it arrives through the
   // decorateRow hook instead.
+  // v218 review (P2): the inspection's type, asked at the top of the
+  // agreement while it is not chosen. A "Specialist" booking opened the
+  // agreement at Start before the type was asked, so the client was shown
+  // the regular inspection's Standard and terms, and the report later said
+  // they agreed to the pre-purchase ones.
+  function inspectionTypeToChoose() {
+    if (!currentReport || currentReport.finalizedAt || !currentJob || currentJob.jobType === 'pest_treatment') return null;
+    if ((currentDocumentType() || {}).id !== 'timber_pest_inspection' || inspectionTypeChosen(currentReport)) return null;
+    const cd = currentSchema().find((s) => s.id === 'clientDetails');
+    const q = cd && (cd.fields || []).find((f) => f.id === 'inspectionClassification');
+    return q ? { section: cd, field: q } : null;
+  }
+  function renderInspectionTypeChoice(row) {
+    const ask = inspectionTypeToChoose();
+    if (!ask) return;
+    const box = document.createElement('div');
+    box.className = 'agreement-type-choice';
+    box.id = 'agreement-type-choice';
+    const p = document.createElement('p');
+    p.className = 'field-help';
+    p.textContent = 'Which inspection is this? The type line and the terms the client agrees to depend on it.';
+    box.appendChild(p);
+    let busy = false;
+    for (const opt of ask.field.options || []) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-outline full agreement-type-btn';
+      b.textContent = opt;
+      b.addEventListener('click', async () => {
+        if (busy || !currentReport || !inspectionTypeToChoose()) return;
+        busy = true;
+        try {
+          const cd = currentReport.sections.clientDetails || {};
+          currentReport.sections.clientDetails = { ...cd, inspectionClassification: opt };
+          appendAudit(currentReport, {
+            event: 'field-changed', sectionId: 'clientDetails', sectionTitle: ask.section.title || 'Client Details',
+            fieldId: 'inspectionClassification', label: ask.field.label, from: '(blank)', to: opt,
+          });
+          await DB.saveReport(currentReport);
+          refreshReportHeader();
+          renderCurrentSectionFields();
+        } catch (err) {
+          toast(DB.describeSaveFailure ? DB.describeSaveFailure(err, 'The inspection type') : 'Could not save. Please try again.');
+        } finally {
+          busy = false;
+        }
+      });
+      box.appendChild(b);
+    }
+    // Under the line itself, which the renderer adds after this hook.
+    queueMicrotask(() => row.appendChild(box));
+  }
+
   function decorateRowWithAi(row, field) {
+    if (field.id === 'inspectionType') renderInspectionTypeChoice(row);
     // v198: the client signs to the scope, the limitations and clause 6
     // (photos, records, software), and the screen gave them nothing to read.
     // The terms, the same text the report prints, are one tap away beside
@@ -5357,9 +5845,18 @@
       const terms = document.createElement('div');
       terms.className = 'terms-text agreement-terms hidden';
       show.addEventListener('click', () => {
-        if (!terms.innerHTML) {
+        // v218 review (P2): no terms before the type is chosen: the terms
+        // differ between a pre-purchase and a regular inspection. Built each
+        // time, so a type chosen meanwhile shows its own terms.
+        if (inspectionTypeToChoose()) {
+          terms.textContent = 'Choose the inspection type at the top of this page first. The terms depend on it.';
+        } else {
           // v214: the business's own terms when it has them (report-terms.js).
-          terms.innerHTML = window.ReportPrint.termsFor
+          // v218 (B16): the client reads this on site, so it is the client's
+          // copy, without Scope's note to the business about legal advice.
+          terms.innerHTML = window.ReportPrint.clientTermsFor
+            ? window.ReportPrint.clientTermsFor(currentReport, currentJob)
+            : window.ReportPrint.termsFor
             ? window.ReportPrint.termsFor(currentReport, currentJob)
             : ((currentJob && currentJob.jobType === 'pest_treatment')
               ? window.ReportPrint.FIXED_TERMS_HTML_PEST : window.ReportPrint.termsHtmlFor(currentReport));
@@ -6615,7 +7112,52 @@
     stopAutosave();
     DB.deleteSectionDraft(currentReport.jobId, currentSectionId).catch(() => {});
     keepSignatureIfAsked();
+    await carryContactToJob(pendingSectionValues);
     return { section, changes, reason, sectionsBefore, registerWords };
+  }
+
+  // v218 (30-user test, B27): a phone number or email typed into the report
+  // for a job that had none goes onto the job, and onto its client, so Call,
+  // Text, the booking email and reminders work. Only into a blank: a job's
+  // or client's own phone or email is never replaced from a report (a
+  // report can name a tenant or an agent on purpose). Never on a
+  // subcontractor's phone: the job and the client are the business's.
+  // Best effort: a report must never fail to save because of this.
+  async function carryContactToJob(values) {
+    try {
+      if (!values || isSubUser() || !currentReport || !currentReport.jobId) return;
+      const phone = String(values.clientPhone || '').trim();
+      const email = String(values.clientEmail || '').trim();
+      if (!phone && !email) return;
+      const job = await DB.getJob(currentReport.jobId);
+      if (!job || job.deletedAt) return;
+      const patch = {};
+      if (phone && !String(job.clientPhone || '').trim()) patch.clientPhone = phone;
+      if (email && !String(job.clientEmail || '').trim() && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) patch.clientEmail = email;
+      if (!Object.keys(patch).length) return;
+      // The client: the job's own, filled where it is blank; or the one with
+      // this phone or email; or a new one, as New Job makes.
+      let clientId = job.clientId || null;
+      const details = { phone: patch.clientPhone || job.clientPhone || '', email: patch.clientEmail || job.clientEmail || '' };
+      if (clientId) {
+        const client = await DB.getClient(clientId).catch(() => null);
+        if (client) {
+          const fill = {};
+          if (patch.clientPhone && !String(client.phone || '').trim()) fill.phone = patch.clientPhone;
+          if (patch.clientEmail && !String(client.email || '').trim()) fill.email = patch.clientEmail;
+          if (Object.keys(fill).length) await DB.saveClient(Object.assign({}, client, fill));
+        }
+      } else if (window.Clients && DB.getClients && DB.addClient) {
+        const existing = window.Clients.matchClient(await DB.getClients(), details);
+        clientId = existing ? existing.id
+          : (await DB.addClient({ name: job.name || String(values.clientName || '').trim(), phone: details.phone, email: details.email })).id;
+        patch.clientId = clientId;
+      }
+      await DB.updateJob(job.id, patch);
+      if (currentJob && currentJob.id === job.id) Object.assign(currentJob, patch);
+    } catch (e) {
+      console.warn('[report] could not copy the client\'s contact to the job:', e.message || e);
+    }
   }
 
   sectionSaveBtn.addEventListener('click', async () => {
@@ -6744,6 +7286,10 @@
   window.ReportPrint.init({ reportTitleFor, schemaFor, visibleSchema, isFieldVisible, trackUrl, fmtAuditTime });
   const generateReportPdfBlob = (job, report) => window.ReportPrint.generatePdfBlob(job, report);
   async function exportPdf() {
+    // v218 (B18): a subcontractor never makes the client's copy. It comes
+    // from the business once they have checked the report. The button is
+    // hidden for them (styles.css); this is for any other way in.
+    if (isSubUser()) { toast(window.ReportPrint.subRefusal()); return; }
     const job = await DB.getJob(currentJobId);
     window.ReportPrint.openPrintWindow(job, currentReport);
   }

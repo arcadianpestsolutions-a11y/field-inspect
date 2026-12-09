@@ -127,6 +127,12 @@
     return owns(to);
   }
 
+  // v218 (B29): a finished job with nobody on it, asked for by the person
+  // asking (never for someone else: that would name who did the work).
+  function askForFinishedOk(job, to) {
+    return !!job && isFinished(job) && !personOf(job) && !!me() && lower(to) === me();
+  }
+
   // v217: may this person ASK the owner to give this job to `to`? A
   // technician, about a job of the business, for a change they cannot make
   // themselves that puts the job on a person (never "nobody": taking a job
@@ -135,7 +141,12 @@
     const t = lower(to);
     if (!job || job.deletedAt || isSub() || amAdmin() || !t || t === personOf(job)) return false;
     // A finished job is a record of who did it (v213 review, P3).
-    if (isFinished(job)) return false;
+    // v218 (30-user test, B29): except a finished job NOBODY is on, asked
+    // for by the technician himself. It has no record of who did it to
+    // keep, and a technician set to invoice only his own jobs was told "Ask
+    // the owner to give you this job" with no way to ask (migration 067
+    // lets the server take that one request).
+    if (isFinished(job) && !askForFinishedOk(job, t)) return false;
     // Someone on the team: a subcontractor has no place on it (048), and the
     // server takes a request only for a person on the team (063).
     if (isSubEmail(t) || !window.JobRequests || !me()) return false;
@@ -358,6 +369,13 @@
     // itself never tells you about your own job). v213 review (P6): who had
     // it before goes too, so a job handed straight back tells nobody.
     if (to && to !== before && window.TechAlert) window.TechAlert.queue(jobId, to, { from: before });
+    // v218 (30-user test, B30): the owner moving a job himself settles any
+    // open request about it (job-requests.js): done when it went where it
+    // was asked, closed when it went elsewhere. Approving a request is the
+    // request's own answer (opts.fromRequest), so it is left to that.
+    if (to !== before && amAdmin() && !o.fromRequest && window.JobRequests && window.JobRequests.recheckJob) {
+      try { await window.JobRequests.recheckJob(jobId); } catch (e) { /* the next sync settles it */ }
+    }
     return true;
   }
 
@@ -366,5 +384,7 @@
     me, amAdmin, personOf, canChange, canReassign, mayMoveTo, isFinished, tellWords, refusal, assignJob, PALETTE,
     // v217
     mayTake, canGiveNew, canAsk,
+    // v218
+    askForFinishedOk,
   };
 })();

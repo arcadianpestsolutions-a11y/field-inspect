@@ -97,8 +97,43 @@
     termite_service_record: TERMS_MONITORING,
   };
 
+  // v218 review (P5, P6): Scope's own terms said things the report's own
+  // answers contradicted. A plan answered "Warranty offered? No" still said
+  // "the warranty depends on it"; an inspection that recorded invasive work,
+  // with the owner's permission, still said it was non-invasive and that
+  // nothing was cut into. The built-in wording now follows those answers,
+  // on a report not signed yet or signed from set 14. A report signed before
+  // set 14 keeps the wording it was signed with. Never the business's own terms.
+  const NOT_INVASIVE_2A = '<p><strong>2a. Non-invasive limitation.</strong>';
+  const INVASIVE_2A = '<p><strong>2a. Invasive work.</strong> Invasive work was carried out only where this Report says, with the permission it records. No other part of the building, its linings, coverings or insulation was cut into, dismantled or removed, and furniture and stored articles were not moved. Timber pest activity and damage may be concealed behind or within any of these and remain undetectable.</p>';
+  function answersShapeTerms(report) {
+    return !!report && (!report.finalizedAt || (Number(report.schemaVersion) || 0) >= 14);
+  }
+  function fitTermsToAnswers(html, report) {
+    if (!answersShapeTerms(report)) return html;
+    const answers = report.sections || {};
+    let out = html;
+    if (report.documentType === 'termite_action_plan' && (answers.warranty || {}).warrantyOffered === 'No') {
+      out = out.replace(' remains necessary, and the warranty depends on it.</p>', ' remains necessary.</p>');
+    }
+    const docType = report.documentType || 'timber_pest_inspection';
+    if (docType === 'timber_pest_inspection' && (answers.access || {}).invasivePerformed === 'Yes') {
+      out = out.replace('was a Non-Invasive, visual termite inspection of the Property', 'was a visual termite inspection of the Property, with the invasive work this Report describes,')
+        .replace('was a Non-Invasive, visual Inspection of the Property', 'was a visual Inspection of the Property, with the invasive work this Report describes,');
+      const at = out.indexOf(NOT_INVASIVE_2A);
+      if (at >= 0) {
+        const end = out.indexOf('</p>', at);
+        out = out.slice(0, at) + INVASIVE_2A + out.slice(end + 4);
+      }
+    }
+    return out;
+  }
+
   // The terms for an inspection report, in the Standard it is written to.
   function termsHtmlFor(report) {
+    return fitTermsToAnswers(standardTermsHtmlFor(report), report);
+  }
+  function standardTermsHtmlFor(report) {
     let docTerms = TERMS_BY_DOCUMENT[report && report.documentType];
     if (docTerms) {
       const answers = (report && report.sections) || {};
@@ -158,6 +193,20 @@
     return window.ReportTerms ? window.ReportTerms.termsHtml(report, job, builtin) : builtin;
   }
 
+  // v218 (30-user test, B16): the terms as the CLIENT sees them. Scope's
+  // note to the business about its own wording ("not legal advice, have a
+  // solicitor review ...", class "empty-hint") is for the business only. It
+  // printed on client action plans, certificates and records, and showed on
+  // the agreement screen the client reads on site. Taken out of the HTML,
+  // not just hidden, so no print style, PDF renderer or copy-paste can show
+  // it. The business still sees it on the Terms page of the editor.
+  function withoutBusinessNotes(html) {
+    return String(html == null ? '' : html).replace(/[ \t]*<p\b[^>]*class="[^"]*\bempty-hint\b[^"]*"[^>]*>[\s\S]*?<\/p>\s*/g, '');
+  }
+  function clientTermsFor(report, job) {
+    return withoutBusinessNotes(termsFor(report, job));
+  }
+
   // `since` (v177): the schema version a question, a section or a walk item
   // arrived in. A report signed before then never had it on screen, so it is
   // left out of that report's print instead of showing as a dash or as "Not
@@ -167,6 +216,23 @@
   function predatesFor(report) {
     const signedUnder = report && report.finalizedAt ? (Number(report.schemaVersion) || 0) : Infinity;
     return (thing) => !!(thing && thing.since) && signedUnder < thing.since;
+  }
+
+  // v218 review (B09): the inspection type line. Before v218 every new
+  // report stored the regular inspection's line when it was made, so a
+  // pre-purchase report printed "Termite Inspection in accordance with AS
+  // 3660.2-2017". That stored line now gives way to the line of the type
+  // chosen, on a report not signed yet or signed from set 14. A report
+  // signed before set 14 prints the line it was signed with.
+  function inspectionTypeLine(report, stored, std) {
+    const blank = stored === undefined || stored === null || stored === '';
+    if (!std) return blank ? undefined : stored;
+    if (blank) return std.typeLine;
+    const U = window.ReportSchemaUtils;
+    const regular = U && U.INSPECTION_STANDARDS && U.INSPECTION_STANDARDS.as3660 ? U.INSPECTION_STANDARDS.as3660.typeLine : '';
+    const signedBefore14 = !!(report && report.finalizedAt) && (Number(report.schemaVersion) || 0) < 14;
+    if (stored === regular && !signedBefore14) return std.typeLine;
+    return stored;
   }
 
   function fmtVal(v) {
@@ -254,12 +320,13 @@
           : `<p>See Findings & Observations, Areas We Were Unable to Inspect and Conducive Conditions sections for full detail.</p>`;
         html += limitationsHtml(job, report);
       } else if (section.id === 'terms') {
-        html += termsFor(report, job);
+        // v218 (B16): the client's copy, without Scope's note to the business.
+        html += clientTermsFor(report, job);
       } else if (section.fixed) {
         for (const field of section.fields) {
           let val = values[field.id] !== undefined ? values[field.id] : field.default;
           // The inspection type follows the Standard unless one was stored.
-          if (values[field.id] === undefined && field.id === 'inspectionType' && std) val = std.typeLine;
+          if (field.id === 'inspectionType' && std) val = inspectionTypeLine(report, values[field.id], std);
           if (!val) continue;
           html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div><div class="field-value">${escapeHtml(val)}</div></div>`;
         }
@@ -412,8 +479,9 @@
             let shown = val;
             // A fixed line nobody stored (v153): its wording, and for the
             // inspection type the wording of the Standard the report is to.
-            if (field.type === 'static' && !field.orgField && (shown === undefined || shown === null || shown === '')) {
-              shown = field.id === 'inspectionType' && std ? std.typeLine : field.default;
+            if (field.id === 'inspectionType' && std) shown = inspectionTypeLine(report, shown, std);
+            else if (field.type === 'static' && !field.orgField && (shown === undefined || shown === null || shown === '')) {
+              shown = field.default;
             }
             // v215: the plan's quoted amount when the client said No to every
             // option reads in words, not as a dash. v215 review: as the
@@ -618,7 +686,18 @@
   // out yet, this file prints it as it always has.
   const clientLayoutFor = (job, report) => !!(window.ReportClient && window.ReportClient.isLive && window.ReportClient.isLive(job, report));
 
+  // v218 (B18): a subcontractor never prints or saves the client's copy. It
+  // carries the business's name, logo and terms, and it is the business's to
+  // check and send. Hidden on screen (styles.css), refused here and in
+  // report-client.js for any other way in.
+  const subcontractorSignedIn = () => !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub());
+  function subRefusal() {
+    const host = (window.Subcontractor && window.Subcontractor.hostName && window.Subcontractor.hostName()) || 'The business';
+    return `${host} makes the client's PDF once they have checked your report.`;
+  }
+
   function openPrintWindow(job, report) {
+    if (subcontractorSignedIn()) { toast(subRefusal()); return; }
     if (clientLayoutFor(job, report)) return window.ReportClient.open(job, report);
     const printWin = window.open('', '_blank');
     if (!printWin) { toast('Allow pop-ups to export the PDF'); return; }
@@ -648,6 +727,7 @@
   // "Generating…" backdrop, since it's only up for well under a second) —
   // the reliable pattern for this, not a cosmetic choice.
   async function generateReportPdfBlob(job, report) {
+    if (subcontractorSignedIn()) throw new Error(subRefusal());
     if (clientLayoutFor(job, report)) return window.ReportClient.generatePdfBlob(job, report);
     await window.Common.ensureHtml2pdf();
     const trackedUrls = [];
@@ -688,6 +768,7 @@
     buildAmendmentsAppendixHtml,
     openPrintWindow,
     generatePdfBlob: generateReportPdfBlob,
+    subRefusal,
     STYLE: REPORT_PDF_STYLE,
     FIXED_TERMS_HTML,
     PHOTO_CONSENT_TEXT,
@@ -696,5 +777,8 @@
     termsHtmlFor,
     builtinTermsHtml,
     termsFor,
+    // v218 (B16)
+    clientTermsFor,
+    withoutBusinessNotes,
   };
 })();

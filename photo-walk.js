@@ -650,11 +650,14 @@
     }
 
     // "What kind of issue?" for timber (walk-rollup.js): any number of them.
+    // v218 (B10): a wet area asks "Leak or high moisture reading?" the same way.
     function kindChips(item, chosen, onChange) {
-      const kinds = window.WalkRollup ? window.WalkRollup.kindsFor(item) : [];
+      const R = window.WalkRollup;
+      const asked = R && R.askKindsFor ? R.askKindsFor(item) : { ask: 'What is it? Tick any that apply.', kinds: R ? R.kindsFor(item) : [] };
+      const kinds = asked.kinds;
       if (!kinds.length) return null;
       const row = el('div', 'walk-kinds');
-      row.appendChild(el('div', 'walk-kinds-ask', 'What is it? Tick any that apply.'));
+      row.appendChild(el('div', 'walk-kinds-ask', asked.ask));
       for (const k of kinds) {
         const b = btn(k.label, 'walk-kind' + (chosen.includes(k.id) ? ' chosen-issue' : ''), () => {
           const at = chosen.indexOf(k.id);

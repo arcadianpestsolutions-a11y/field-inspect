@@ -52,7 +52,10 @@
     if (!demoTeam) {
       demoTeam = [
         { userId: 'demo-sam', email: 'sam@samplepest.example', role: 'admin', displayName: 'Sam Rivera', phone: '0400 000 000', licenceNumber: 'DEMO-0001' },
-        { userId: 'demo-alex', email: 'alex@samplepest.example', role: 'technician', displayName: 'Alex Chen', phone: '', licenceNumber: '', permissions: {} },
+        // v218 (B40): Alex's licence is the one on the sample reports he
+        // signed (demo.js DEMO_PEOPLE). Still no mobile, so the job alert
+        // line and the welcome card's mobiles step can be seen.
+        { userId: 'demo-alex', email: 'alex@samplepest.example', role: 'technician', displayName: 'Alex Chen', phone: '', licenceNumber: 'DEMO-0004', permissions: {} },
       ];
     }
     return demoTeam;
@@ -328,6 +331,8 @@
         try {
           const saved = await save(row, { displayName: nameIn.value, phone: phoneIn.value, licenceNumber: licIn.value });
           toast(me ? 'Your details are saved.' : `Saved ${shownName(saved)}'s details.`);
+          // v218 (B31): the welcome card's mobiles step looks again.
+          try { document.dispatchEvent(new CustomEvent('scope-team-changed')); } catch (e) { /* nothing listening */ }
           if (window.Org && window.Org.refresh && !offline()) window.Org.refresh().catch(() => {});
           redraw();
         } catch (e) {
@@ -406,8 +411,20 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
   else wire();
 
+  // v218 (30-user test, B31): has every technician got a mobile a job alert
+  // can be texted to? The welcome card's "Add your team's mobiles" step
+  // ticks itself off on this, not on Team being opened. A team that could
+  // not be read (no signal) is not done; nor is one with a landline only.
+  async function mobilesDone() {
+    if (isSub()) return false;
+    let rows;
+    try { rows = await load(); } catch (e) { return false; }
+    const techs = (rows || []).filter((r) => r && r.role === 'technician');
+    return techs.every((r) => isMobile(r.phone));
+  }
+
   window.TeamUI = {
-    open, check, isMobile, refreshMenu, setPermission,
+    open, check, isMobile, refreshMenu, setPermission, mobilesDone,
     _demoReset: () => { demoTeam = null; },
     // The suite only: a stand-in client (null puts the made-up team back).
     _useClient: (c) => { testClient = c || null; },

@@ -473,9 +473,14 @@
         // that is not a cosmetic bug.
         const stored = values[field.id];
         const fallback = (o.staticDefault && o.staticDefault(field)) || field.default || '';
-        val.textContent = (stored !== undefined && stored !== null && stored !== '')
-          ? stored
-          : fallback;
+        // v218 review (B09): a line that follows another answer whatever was
+        // stored (the inspection type on a report not signed yet), when the
+        // page says so. Undefined leaves the stored value as above.
+        const over = o.staticOverride ? o.staticOverride(field, stored) : undefined;
+        val.textContent = over !== undefined ? over
+          : (stored !== undefined && stored !== null && stored !== '')
+            ? stored
+            : fallback;
         row.appendChild(val);
       } else if (field.type === 'text') {
         const input = document.createElement('input');

@@ -340,11 +340,20 @@
     const card = el('div', { class: 'business-card subs-card' });
     const panel = el('section', { id: 'subs-panel', class: 'modal' }, [card]);
     const redraw = async () => {
+      let fresh = null;
       try {
         const res = await c.rpc('sub_settings');
         if (res.error) throw res.error;
-        draw(res.data, await loadRows());
+        fresh = await loadRows();
+        draw(res.data, fresh);
       } catch (e) { toast(e.message || 'Could not refresh the list.'); }
+      // v218 (30-user test, B34): in the demo, someone just approved can be
+      // given a job straight away, as the approval says ("Assign them a job
+      // from the job screen"). The demo has no server for Org to read.
+      if (window.IS_DEMO && fresh && window.Org && window.Org.setDemoSubcontractors) {
+        window.Org.setDemoSubcontractors(fresh.filter((r) => r.status === 'active')
+          .map((r) => ({ email: r.email, name: r.full_name || r.business_name || r.email, businessName: r.business_name || '' })));
+      }
       if (window.Org && window.Org.refresh) window.Org.refresh().catch(() => {});
       refreshNotice();
     };

@@ -190,15 +190,14 @@ input:focus, textarea:focus {
   position: relative;
 }
 
+/* v218 (30-user test, B01): part of the form, not laid over it. Drawn over
+   the Phone and Email boxes, the list took the tap meant for them. Now they
+   move down below it while it is open. */
 .address-suggestions {
   list-style: none;
   margin: 4px 0 0;
   padding: 4px;
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  z-index: 20;
+  position: static;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -220,6 +219,12 @@ input:focus, textarea:focus {
 }
 
 .address-suggestions.is-empty {
+  pointer-events: none;
+}
+
+/* Only a suggestion takes a tap: the demo's note and "No matches found"
+   let it through (v218, B01). */
+.address-suggestion-empty {
   pointer-events: none;
 }
 
@@ -3582,6 +3587,12 @@ body.undo-open:not(.has-tabbar) .toast { bottom: var(--undo-clear, calc(76px + v
 .invoice-plan-double { margin: 10px 0; padding: 8px 10px; border-left: 3px solid var(--danger); font-size: .9rem; line-height: 1.45; }
 .invoice-plan-double.hidden { display: none; }
 .invoice-locked-note { margin: -4px 0 10px; font-size: .85rem; color: var(--text-dim); }
+/* v218 (B02): a sent invoice is locked; changing one takes a reason, and
+   what changed after it was sent is listed under it (on screen only). */
+.invoice-locked-note.invoice-changing-note { color: var(--text); border-left: 3px solid var(--accent); padding-left: 10px; margin-top: 4px; line-height: 1.45; }
+.invoice-change-sent-btn { margin: 0 0 12px; }
+.invoice-sent-changes { margin: 0 0 12px; padding: 8px 10px; border-left: 3px solid var(--text-dim); font-size: .85rem; line-height: 1.45; }
+.invoice-sent-changes ul { margin: 4px 0 0; padding-left: 18px; }
 .invoice-paid-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0; font-size: .9rem; }
 .invoice-paid-text { color: var(--text-dim); }
 /* v209: a long Paid line (refunded in Square) squeezed "Undo: not paid"
@@ -3842,7 +3853,13 @@ body.is-sub .reminder-nudge,
 body.is-sub #today-open-scheduler,
 body.is-sub #today-tomorrow-diary,
 body.is-sub #today-unbooked,
-body.is-sub #subs-notice { display: none !important; }
+body.is-sub #subs-notice,
+/* v218 (B18): the client's PDF is the business's to make once it has checked
+   the report. (B19): nor is the client's email in the report theirs. */
+body.is-sub #report-export-btn,
+body.is-sub #client-preview-btn,
+body.is-sub #client-preview-pdf-btn,
+body.is-sub .field-row[data-field-row="clientEmail"] { display: none !important; }
 
 /* Shown instead of the app while an application is waiting, or after access
    has ended. Above every screen, below the in-app dialogs. */

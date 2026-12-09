@@ -51,12 +51,51 @@
     return item && item.rollup && item.rollup.timber ? KINDS : [];
   }
 
+  // v218 (30-user test, B10): a wet area (bathroom, laundry) is checked for
+  // leaks AND with the moisture meter. An Issue there asks which it is. It
+  // used to be filed as a leak whatever it was, so a high reading noted in a
+  // bathroom printed as "water leak: Yes" and "high moisture: No".
+  const WET_KINDS = [
+    { id: 'leak', label: 'A leak' },
+    { id: 'moisture', label: 'High moisture reading' },
+  ];
+  const WET_ASK = 'Leak or high moisture reading? Tick any that apply.';
+  const MOISTURE_ROLLUP = { set: ['conducive', 'highMoistureFound'], ok: 'No', issue: 'Yes', details: 'moistureDetails', photos: 'moisturePhotos' };
+  const isWet = (item) => !!(item && item.rollup && item.rollup.leak && item.rollup.moisture);
+  // What the walk asks about an Issue on this spot, and how it asks: timber
+  // (what kind of pest) or a wet area (leak or moisture). kindsFor stays
+  // timber only: it is what the AI is asked about.
+  function askKindsFor(item) {
+    if (isWet(item)) return { ask: WET_ASK, kinds: WET_KINDS };
+    const kinds = kindsFor(item);
+    return { ask: 'What is it? Tick any that apply.', kinds };
+  }
+  // A wet area's Issue as a leak / as a moisture reading: 'issue', 'open'
+  // (not said which, so neither question is answered from it) or null (it
+  // says nothing about that question). `legacyWet`: a report started before
+  // set 14, whose wet-area Issues were all leaks; it keeps reading them so.
+  function wetVerdictFor(item, result, what, legacyWet) {
+    const kinds = (result && Array.isArray(result.kinds)) ? result.kinds : [];
+    if (kinds.includes(what)) return 'issue';
+    if (kinds.includes('leak') || kinds.includes('moisture')) return null;
+    if (legacyWet) return what === 'leak' ? 'issue' : null;
+    return 'open';
+  }
+
   // Where an Issue's photos belong, instead of the spot's general photo field:
   // the field whose photo the rules make mandatory.
-  function photoTargets(item, result) {
+  // `opts.legacyWet` (v218): see wetVerdictFor.
+  function photoTargets(item, result, opts) {
     const fallback = item.schemaField ? [{ section: item.schemaSection, field: item.schemaField }] : [];
     const r = item.rollup;
     if (!r || !result || result.r !== 'issue') return fallback;
+    if (isWet(item)) {
+      const legacy = !!(opts && opts.legacyWet);
+      const out = [];
+      if (wetVerdictFor(item, result, 'leak', legacy) === 'issue') out.push({ section: 'conducive', field: 'waterLeakPhotos' });
+      if (wetVerdictFor(item, result, 'moisture', legacy) === 'issue') out.push({ section: 'conducive', field: 'moisturePhotos' });
+      return out.length ? out : fallback;
+    }
     if (r.leak) return [{ section: 'conducive', field: 'waterLeakPhotos' }];
     if (r.photos) return [{ section: r.set[0], field: r.photos }];
     if (r.timber) {
@@ -76,7 +115,8 @@
   // whether or not anyone looked, so the walk may still replace it, as it
   // could the default; it is never put back.
   // Returns { changes: [{sectionId, fieldId, to}], wrote }.
-  function compute({ items, activeIds, state, sections, defaults, wrote, formerDefaults }) {
+  // legacyWet (v218): see wetVerdictFor.
+  function compute({ items, activeIds, state, sections, defaults, wrote, formerDefaults, legacyWet }) {
     const results = (state && state.results) || {};
     const skipped = new Set((state && state.skipped) || []);
     const answers = (state && state.answers) || {};
@@ -153,9 +193,23 @@
       if (!groups.has(key)) groups.set(key, { rollup: r, items: [] });
       groups.get(key).items.push(item);
     }
+    // v218 (B10): a wet area's Issue marked as a high moisture reading
+    // answers the moisture question too (with its note and its photo).
+    const wetSpots = items.filter(isWet);
+    if (wetSpots.length) {
+      const key = MOISTURE_ROLLUP.set.join('.');
+      if (!groups.has(key)) groups.set(key, { rollup: MOISTURE_ROLLUP, items: [] });
+      groups.get(key).items.push(...wetSpots);
+    }
+    // As the moisture question sees a spot: a wet area only through an Issue.
+    const groupVerdict = (i) => {
+      if (!isWet(i)) return verdict(i);
+      const v = verdict(i);
+      return v === 'issue' ? wetVerdictFor(i, results[i.id], 'moisture', legacyWet) : null;
+    };
     for (const { rollup, items: spots } of groups.values()) {
       const [s, f] = rollup.set;
-      const verdicts = spots.map((i) => [i, verdict(i)]).filter(([, v]) => v !== null);
+      const verdicts = spots.map((i) => [i, groupVerdict(i)]).filter(([, v]) => v !== null);
       const issues = verdicts.filter(([, v]) => v === 'issue').map(([i]) => i);
       // `notHereIsOk` (v177): where the question is whether something is
       // there at all (garden beds against the walls), Not here answers it the
@@ -197,7 +251,13 @@
     }
 
     // ---- water leaks: several spots, one question, a list of where ----
-    const leakSpots = items.filter((i) => i.rollup && i.rollup.leak).map((i) => [i, verdict(i)]).filter(([, v]) => v !== null);
+    // v218 (B10): a wet area's Issue is a leak only when it says so (or, on a
+    // report started before set 14, as it always was).
+    const leakVerdict = (i) => {
+      const v = verdict(i);
+      return isWet(i) && v === 'issue' ? wetVerdictFor(i, results[i.id], 'leak', legacyWet) : v;
+    };
+    const leakSpots = items.filter((i) => i.rollup && i.rollup.leak).map((i) => [i, leakVerdict(i)]).filter(([, v]) => v !== null);
     if (leakSpots.length) {
       const leaking = leakSpots.filter(([, v]) => v === 'issue').map(([i]) => i);
       const anyOk = leakSpots.some(([, v]) => v === 'ok');
@@ -226,5 +286,5 @@
     return { changes, wrote: nextWrote };
   }
 
-  window.WalkRollup = { KINDS, AREA_NAMES, compute, photoTargets, kindsFor };
+  window.WalkRollup = { KINDS, AREA_NAMES, compute, photoTargets, kindsFor, WET_KINDS, askKindsFor, isWet };
 })();

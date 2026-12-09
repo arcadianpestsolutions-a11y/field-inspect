@@ -362,7 +362,11 @@
   }
 
   // ---------- View routing ----------
+  // v218 (B21): a job screen still being drawn when the job list is asked
+  // for (Back pressed twice quickly, from the report) is not shown after it.
+  let jobViewTicket = 0;
   function showJobListView() {
+    jobViewTicket += 1;
     // Hides every view rather than a hardcoded list. The list version was the
     // same trap report.js fell into: the scheduler and invoice screens were
     // added later and never appeared here, so returning to the job list from
@@ -637,10 +641,14 @@
     // The PC home screen (v208).
     'view-home': () => window.HomeUI && window.HomeUI.open(),
   };
-  function noteJobReturn() {
+  function noteJobReturn(jobId) {
     const open = Array.from(document.querySelectorAll('section.view')).filter((v) => !v.classList.contains('hidden'));
     const from = open.length ? open[open.length - 1].id : '';
     if (from === 'view-joblist') { jobReturn = null; return; }
+    // v218 (B21): back from this same job's report (report.js shows the job
+    // screen at once, then draws it afresh), or the same job drawn again: the
+    // job's own Back still goes where it went before.
+    if ((from === 'view-report' || from === 'view-job') && jobId && jobId === currentJobId) return;
     if (from === 'view-client' && window.ClientsUI && window.ClientsUI.currentId) {
       const id = window.ClientsUI.currentId();
       jobReturn = id ? () => window.ClientsUI.openClient(id) : null;
@@ -667,7 +675,8 @@
   }
 
   async function showJobView(jobId) {
-    noteJobReturn();
+    const ticket = jobViewTicket;
+    noteJobReturn(jobId);
     currentJobId = jobId;
     // Booking, repeat plan and messages start folded away on each job (v173).
     if (window.JobLayout && window.JobLayout.fold) window.JobLayout.fold(jobId);
@@ -730,6 +739,7 @@
     // scheduler's day view and from invoice-ui.js's "back to job", neither of
     // which is the job list, and leaving either showing underneath was the
     // same trap showJobListView's own comment already describes fixing once.
+    if (ticket !== jobViewTicket) return;
     document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
     show(viewJob);
     renderInspectionControls(job);
@@ -917,6 +927,22 @@
     }
     return people;
   }
+  // v218 (B33): is this address someone a job alert can reach: a person on
+  // the team (user_roles, read by Org.refresh) or an approved subcontractor?
+  // With no team list on this device yet (never signed in with signal) it
+  // cannot be told, so nothing is said rather than a warning about everyone.
+  function onTeamOrSub(email) {
+    const e = String(email || '').trim().toLowerCase();
+    if (!e) return true;
+    const O = window.Org;
+    if (!O) return true;
+    if (O.isSubcontractorEmail && O.isSubcontractorEmail(e)) return true;
+    const team = O.team ? O.team() : [];
+    if (!team.length) return true;
+    return team.some((t) => String(t.email || '').toLowerCase() === e);
+  }
+  window.onTeamOrSub = onTeamOrSub;
+
   function personLabel(email) {
     const name = window.technicianDisplayName ? window.technicianDisplayName(email) : email;
     const isSub = window.Org && window.Org.isSubcontractorEmail && window.Org.isSubcontractorEmail(email);
@@ -962,6 +988,15 @@
           .filter((e) => !direct.includes(e) && T.canAsk(job, e));
       }
       if (!direct.length && !askFor.length && !T.canReassign(job, '')) { toast(T.refusal(job, '')); return; }
+      // v218 (30-user test, B29): never a picker with nobody in it and only
+      // Cancel. With nobody to choose and nobody on the job to take off,
+      // there is nothing to pick: say why instead.
+      if (!direct.length && !askFor.length && !String(job.assignedTo || '').trim()) {
+        toast(T.isFinished && T.isFinished(job)
+          ? 'This job is finished, so only the business owner can put a name on it.'
+          : T.refusal(job, mine || ''));
+        return;
+      }
       technicians = direct;
     }
     // v200: a list to tap instead of a number to type, saying who is blocked
@@ -1031,9 +1066,11 @@
       // v217: people marked "Ask the owner" are asked for, not given the job.
       const askFor = (opts && Array.isArray(opts.ask)) ? opts.ask.map((e) => String(e).toLowerCase()) : [];
       const askLine = askFor.length ? ' Anyone marked "Ask the owner" needs the owner\'s OK first.' : '';
+      // v218 (B33): only people on the team in Scope are told; an address
+      // typed below that is not on it is asked about before it is used.
       hint.textContent = start
-        ? `${job.name}.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up) about it.' : askLine}`
-        : `${job.name}. It is not booked yet.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up).' : askLine}`;
+        ? `${job.name}.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up) about it, if they are on your team in Scope.' : askLine}`
+        : `${job.name}. It is not booked yet.${tells ? ' Anyone else you choose is sent an email (and a text, once texting is set up), if they are on your team in Scope.' : askLine}`;
       card.append(h, hint);
       const list = document.createElement('div');
       list.className = 'assign-list';
@@ -1081,9 +1118,26 @@
       otherBtn.id = 'assign-other-btn';
       otherBtn.className = 'btn btn-secondary';
       otherBtn.textContent = 'Assign';
-      otherBtn.addEventListener('click', () => {
+      otherBtn.addEventListener('click', async () => {
         const v = other.value.trim().toLowerCase();
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) { toast('Type their email address.'); return; }
+        // v218 (30-user test, B33): an address that is not on the team (a
+        // partner business's office, say) is asked about BEFORE the job is
+        // given to it: nobody there is told, and nobody there can see the
+        // job in Scope. Live used to say so only after saving, once online,
+        // and the demo claimed an email would go.
+        if (!onTeamOrSub(v)) {
+          otherBtn.disabled = true;
+          let go = false;
+          try {
+            go = await askConfirm(
+              `${v} is not on your team in Scope. Nobody will be told about this job, and nobody at that address can see it in Scope. `
+              + 'The job will show as theirs, so check someone is really going.',
+              { title: 'Not on your team', okLabel: 'Give it to them anyway', cancelLabel: 'Go back', startOnCancel: true },
+            );
+          } finally { otherBtn.disabled = false; }
+          if (!go) { other.focus(); return; }
+        }
         finish(v);
       });
       const row = document.createElement('div');
@@ -1656,6 +1710,37 @@
     try { kept = (await DB.getInvoicesForJob(job.id)).length > 0; } catch (e) { kept = false; }
     if (ticket !== unassignedNoteTicket || job.id !== currentJobId) return;
     note.textContent = kept ? `${words} The invoice already made for it is kept on this phone.` : words;
+    // v218 (30-user test, B29): the note says to ask the owner, so the way
+    // to ask is right under it (job-requests.js), while no request of
+    // theirs is already waiting on this job.
+    const T = window.Team;
+    const R = window.JobRequests;
+    const mine = T && T.me ? T.me() : '';
+    if (T && R && T.canAsk && mine && T.canAsk(job, mine) && !(R.mineFor && R.mineFor(job.id))) {
+      const ask = document.createElement('button');
+      ask.type = 'button';
+      ask.id = 'invoice-ask-owner';
+      ask.className = 'btn btn-secondary invoice-ask-owner';
+      ask.textContent = 'Ask the owner for this job';
+      ask.addEventListener('click', async () => {
+        ask.disabled = true;
+        try {
+          const fresh = await DB.getJob(job.id);
+          if (fresh) await R.ask(fresh, mine);
+        } finally {
+          ask.disabled = false;
+          if (currentJobId === job.id) {
+            const now = await DB.getJob(job.id);
+            if (now) {
+              if (R.renderJobLine) R.renderJobLine(now);
+              await renderUnassignedInvoiceNote(now, false);
+            }
+          }
+        }
+      });
+      note.appendChild(document.createTextNode(' '));
+      note.appendChild(ask);
+    }
     note.classList.remove('hidden');
   }
 
@@ -2152,6 +2237,21 @@
   // For the suite: what the chips would give the job.
   window.newJobWho = () => newJobWho;
 
+  // v218 (G38): once the business has subcontractors, the notes box says
+  // that one given this job reads them word for word (job-details.js).
+  function renderNewJobNotesHint() {
+    let hint = document.getElementById('job-notes-sub-hint');
+    const text = window.JobDetails && window.JobDetails.subNotesLine ? window.JobDetails.subNotesLine(null) : '';
+    if (!text) { if (hint) hint.remove(); return; }
+    if (!hint) {
+      hint = document.createElement('p');
+      hint.id = 'job-notes-sub-hint';
+      hint.className = 'calendar-feed-hint job-notes-sub-note';
+      jobNotesInput.insertAdjacentElement('afterend', hint);
+    }
+    hint.textContent = text;
+  }
+
   function openNewJobForm(prefill) {
     newJobFrom = prefill && prefill.scheduledAt ? { ...prefill } : null;
     newJobClientId = null;
@@ -2171,6 +2271,7 @@
       if (schedTime) schedTime.value = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
     }
     renderNewJobWho();
+    renderNewJobNotesHint();
     showNewJobFor();
     showNewJobFrom();
     selectedAddressCoords = null;
@@ -2193,18 +2294,59 @@
     syncAgreementRow();
     hideAddressSuggestions();
     show(jobForm);
+    markNewJobFormStart();
     jobNameInput.focus();
   }
   newJobBtn.addEventListener('click', () => openNewJobForm(null));
+
+  // v218 (30-user test, B04): what the form held when it opened, so Cancel,
+  // Esc and the phone's Back can tell whether anything was typed since. A
+  // half-typed booking was thrown away without a word, with a caller waiting.
+  let newJobFormStart = null;
+  function newJobFormValues() {
+    const d = document.getElementById('job-scheduled-date');
+    const t = document.getElementById('job-scheduled-time');
+    return [jobNameInput, jobAddressInput, jobPhoneInput, jobEmailInput, jobNotesInput, d, t]
+      .map((el) => (el ? String(el.value || '').trim() : '')).join('\u0001');
+  }
+  function markNewJobFormStart() { newJobFormStart = newJobFormValues(); }
+  function newJobFormTyped() {
+    return !jobForm.classList.contains('hidden') && newJobFormStart !== null && newJobFormValues() !== newJobFormStart;
+  }
+  // The client's details: what "+ New job here" keeps (F02).
+  function newJobFormHasClient() {
+    return [jobNameInput, jobAddressInput, jobPhoneInput, jobEmailInput, jobNotesInput]
+      .some((el) => el && String(el.value || '').trim());
+  }
+  window.newJobFormTyped = newJobFormTyped;
 
   // v213 (D6): "+ New job here" from a free slot in the diary. The form is
   // on the job list, so it opens there with the day, the time and (with a
   // team) whose column it was filled in. Cancel, or the phone's Back,
   // returns to the diary with nothing made.
+  // F02: the diary slot's day, time and person on the form as it stands.
+  function useNewJobSlot(prefill) {
+    newJobFrom = { ...prefill };
+    const d = new Date(newJobFrom.scheduledAt);
+    const schedDate = document.getElementById('job-scheduled-date');
+    const schedTime = document.getElementById('job-scheduled-time');
+    if (schedDate) schedDate.value = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    if (schedTime) schedTime.value = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    renderNewJobWho();
+    showNewJobFor();
+    showNewJobFrom();
+    syncAgreementRow();
+    show(jobForm);
+  }
   window.openNewJobAt = function openNewJobAt(prefill) {
     if (!prefill || !prefill.scheduledAt) return;
+    // v218 (30-user test, F02): a booking already half typed (the caller's
+    // name, phone, address) keeps it all: the slot changes only the day, the
+    // time and the person. It used to empty the form.
+    const keep = !jobForm.classList.contains('hidden') && newJobFormHasClient();
     showJobListView();
-    openNewJobForm({ ...prefill, from: prefill.from || 'diary' });
+    if (keep) useNewJobSlot({ ...prefill, from: prefill.from || 'diary' });
+    else openNewJobForm({ ...prefill, from: prefill.from || 'diary' });
     // The form itself at the top of the screen, not the list's reminders.
     if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
     // The form opens where the finger was: the second tap of a double tap
@@ -2233,6 +2375,8 @@
     jobPhoneInput.value = client.phone || '';
     jobEmailInput.value = client.email || '';
     if (!client.contactType || client.contactType === 'owner') jobAddressInput.value = client.address || '';
+    // Filled in for them, not typed: Cancel asks only about what is typed next.
+    markNewJobFormStart();
     if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
   };
@@ -2240,15 +2384,38 @@
   // What New Job was opened from, for the suite and the team chips.
   window.newJobPrefill = () => (newJobFrom ? { ...newJobFrom } : null);
 
-  jobFormCancel.addEventListener('click', () => {
+  function closeNewJobForm() {
     hide(jobForm);
     hideAddressSuggestions();
+    newJobFormStart = null;
     const from = newJobFrom;
     newJobFrom = null;
     newJobClientId = null;
     showNewJobFor();
     showNewJobFrom();
+    // For desk.js: back to the PC screen New Job was opened from.
+    document.dispatchEvent(new CustomEvent('scope:newjob-cancelled'));
     if (from && from.from === 'diary' && window.Scheduler && window.Scheduler.reopen) window.Scheduler.reopen();
+  }
+  // v218 (30-user test, B04): Cancel, Esc and the phone's Back (both press
+  // this button, nav-history.js) ask before throwing a half-typed booking
+  // away, starting on "Keep editing". Nothing typed: it just closes.
+  let newJobDiscardAsking = false;
+  jobFormCancel.addEventListener('click', async () => {
+    if (newJobFormTyped()) {
+      if (newJobDiscardAsking) return;
+      newJobDiscardAsking = true;
+      let discard = false;
+      try {
+        discard = await window.Dialog.confirm('What you have typed for this booking will be lost.', {
+          title: 'Discard this booking?', okLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+        });
+      } finally {
+        newJobDiscardAsking = false;
+      }
+      if (!discard || jobForm.classList.contains('hidden')) return;
+    }
+    closeNewJobForm();
   });
 
   // Recognising a returning customer without a client database: match the
@@ -2564,11 +2731,36 @@
     addressActiveIndex = -1;
   }
 
+  // v218 (30-user test, B01): an address typed in full that is one of the
+  // suggestions needs no list. The list stayed open over Phone and Email, and
+  // the next tap picked a different address or lost the phone number.
+  const sameAddress = (a, b) => {
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    return !!norm(a) && norm(a) === norm(b);
+  };
+  function useAddressSuggestion(item) {
+    jobAddressInput.value = item.display_name;
+    const lat = parseFloat(item.lat);
+    const lng = parseFloat(item.lon);
+    selectedAddressCoords = (Number.isFinite(lat) && Number.isFinite(lng)) ? { lat, lng } : null;
+    hideAddressSuggestions();
+  }
+
   function renderAddressSuggestions(items) {
     // Answers that arrive after the technician has moved on to the next box
     // are dropped (v163): the late list covered the phone field and ate the
     // number being typed into it.
     if (document.activeElement !== jobAddressInput) { hideAddressSuggestions(); return; }
+    const typed = jobAddressInput.value;
+    const same = (items || []).find((item) => sameAddress(item.display_name, typed));
+    if (same) {
+      // Its map position is kept, the typed words are not changed.
+      const lat = parseFloat(same.lat);
+      const lng = parseFloat(same.lon);
+      selectedAddressCoords = (Number.isFinite(lat) && Number.isFinite(lng)) ? { lat, lng } : null;
+      hideAddressSuggestions();
+      return;
+    }
     addressSuggestionItems = items;
     addressActiveIndex = -1;
     jobAddressSuggestions.innerHTML = '';
@@ -2599,14 +2791,13 @@
       const li = document.createElement('li');
       li.className = 'address-suggestion-item';
       li.textContent = item.display_name;
-      li.addEventListener('mousedown', (e) => {
-        // mousedown (not click) so this fires before the input's blur handler
+      // v218 (B01): picked by a whole tap (click), not on the press. A press
+      // that was the start of a scroll, or a finger aimed at the box below,
+      // picked an address. The list's own mousedown keeps the cursor in the
+      // address box while the tap finishes (below).
+      li.addEventListener('click', (e) => {
         e.preventDefault();
-        jobAddressInput.value = item.display_name;
-        const lat = parseFloat(item.lat);
-        const lng = parseFloat(item.lon);
-        selectedAddressCoords = (Number.isFinite(lat) && Number.isFinite(lng)) ? { lat, lng } : null;
-        hideAddressSuggestions();
+        useAddressSuggestion(item);
       });
       jobAddressSuggestions.appendChild(li);
     });
@@ -2649,12 +2840,7 @@
       addressActiveIndex = Math.max(addressActiveIndex - 1, 0);
     } else if (e.key === 'Enter' && addressActiveIndex >= 0) {
       e.preventDefault();
-      const chosen = addressSuggestionItems[addressActiveIndex];
-      jobAddressInput.value = chosen.display_name;
-      const lat = parseFloat(chosen.lat);
-      const lng = parseFloat(chosen.lon);
-      selectedAddressCoords = (Number.isFinite(lat) && Number.isFinite(lng)) ? { lat, lng } : null;
-      hideAddressSuggestions();
+      useAddressSuggestion(addressSuggestionItems[addressActiveIndex]);
       return;
     } else if (e.key === 'Escape') {
       // Handled: the same Esc must not also close the New Job form (v202,
@@ -2669,12 +2855,77 @@
     items.forEach((el, i) => el.classList.toggle('active', i === addressActiveIndex));
   });
 
+  // v218 (B01): a press on the list (a suggestion, the demo's note, the gap
+  // between rows) keeps the cursor in the address box, so the box does not
+  // lose focus and close the list before the tap finishes and picks.
+  jobAddressSuggestions.addEventListener('mousedown', (e) => e.preventDefault());
+
+  // v218 (B01): the list is part of the form now (styles.css), so Phone and
+  // Email sit below it, never under it. It closes once the tap that took the
+  // cursor somewhere else is over: closed on the press, everything under the
+  // finger moved up before the tap landed.
+  let addressPointerDown = false;
+  document.addEventListener('pointerdown', () => { addressPointerDown = true; }, true);
+  const addressPointerUp = () => { addressPointerDown = false; };
+  document.addEventListener('pointerup', addressPointerUp, true);
+  document.addEventListener('pointercancel', addressPointerUp, true);
+  function hideAddressSuggestionsAfterTap() {
+    if (!addressPointerDown) { setTimeout(hideAddressSuggestions, 0); return; }
+    const done = () => {
+      document.removeEventListener('pointerup', done, true);
+      document.removeEventListener('pointercancel', done, true);
+      clearTimeout(fallback);
+      setTimeout(hideAddressSuggestions, 0);
+    };
+    // A pointer that never comes up (the window lost it): closed anyway.
+    const fallback = setTimeout(done, 1500);
+    document.addEventListener('pointerup', done, true);
+    document.addEventListener('pointercancel', done, true);
+  }
   jobAddressInput.addEventListener('blur', () => {
-    // slight delay so a suggestion's mousedown can still register first
-    setTimeout(hideAddressSuggestions, 150);
+    if (jobAddressSuggestions.classList.contains('hidden')) return;
+    hideAddressSuggestionsAfterTap();
   });
+  // Any tap outside the list and the address box closes it without picking,
+  // even one on something that takes no cursor (a phone does not always move
+  // the cursor off the box for that).
+  document.addEventListener('click', (e) => {
+    if (jobAddressSuggestions.classList.contains('hidden')) return;
+    const t = e.target;
+    if (t && (jobAddressSuggestions.contains(t) || t === jobAddressInput)) return;
+    setTimeout(hideAddressSuggestions, 0);
+  }, true);
 
   backBtn.addEventListener('click', leaveJob);
+
+  // v218 (30-user test, B17): whether the termite system a certificate
+  // records is still serviced: another termite job at the same address that
+  // is a monitoring or refill visit, and is still to happen or has its next
+  // visit due. Returns a short line saying which, or null.
+  async function systemStillServiced(certJob) {
+    if (!certJob || !certJob.address) return null;
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const here = norm(certJob.address);
+    if (!here) return null;
+    const now = Date.now();
+    // The document the job was booked for, or failing that the one its
+    // report was started as.
+    const docOf = async (j) => {
+      if (j.preferredDocumentType) return j.preferredDocumentType;
+      const r = await DB.getReport(j.id).catch(() => null);
+      return (r && r.documentType) || '';
+    };
+    const fmt = (ms) => new Date(ms).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
+    for (const j of await DB.getJobs()) {
+      if (!j || j.id === certJob.id || j.jobType !== 'termite' || norm(j.address) !== here) continue;
+      const doc = await docOf(j);
+      if (doc !== 'termite_monitoring' && doc !== 'termite_service_record') continue;
+      if (j.status !== 'completed') return `a service visit is booked${j.scheduledAt ? ` (${fmt(j.scheduledAt)})` : ''}`;
+      if (j.nextDueAt && j.nextDueAt > now) return `the next service visit is due ${fmt(j.nextDueAt)}`;
+      if (j.recurrenceMonths) return 'the property is on a repeat service plan';
+    }
+    return null;
+  }
 
   deleteJobBtn.addEventListener('click', async () => {
     // Read ONCE, before the question. It used to be read again after, by which
@@ -2687,33 +2938,96 @@
     // says to keep (ReportAssurance.retention, chem-register.js). Deleting
     // the job would delete it, here and in the cloud.
     let keep = null;
+    let held = null;
+    let heldJob = null;
     if (window.ReportAssurance && window.ReportAssurance.retention) {
-      const [held, heldJob] = await Promise.all([DB.getReport(jobId), DB.getJob(jobId)]);
+      [held, heldJob] = await Promise.all([DB.getReport(jobId), DB.getJob(jobId)]);
       keep = window.ReportAssurance.retention(held, heldJob);
     }
-    if (keep && !keep.grace) {
-      const until = new Date(keep.until).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
-      const msg = keep.chemical
-        ? `This job can't be deleted until ${until}. Its signed report records chemicals applied, and NSW law says that record must be kept for ${window.ChemRegister.RETENTION_YEARS} years.`
-        : `This job can't be deleted until ${until}. Its report is signed, and signed reports are kept for ${window.ReportAssurance.KEEP_YEARS} years: the terms on every report and the agreement clients sign both say so.`;
-      const title = keep.chemical ? 'Kept for the chemical register' : 'Signed reports are kept';
+    const alertKept = async (msg, title) => {
       if (window.Dialog && window.Dialog.alert) await window.Dialog.alert(msg, { title });
       else toast(msg);
+    };
+    if (keep && !keep.grace) {
+      const until = new Date(keep.until).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
+      // v218 (30-user test, B17): a certificate says so in its own words.
+      const msg = keep.certificate
+        ? `This job can't be deleted until ${until}. Its Certificate of Installation is signed, and its terms promise a copy is kept for ${keep.years} years. The system it records is still at the property.`
+        : keep.chemical
+          ? `This job can't be deleted until ${until}. Its signed report records chemicals applied, and NSW law says that record must be kept for ${window.ChemRegister.RETENTION_YEARS} years.`
+          : `This job can't be deleted until ${until}. Its report is signed, and signed reports are kept for ${window.ReportAssurance.KEEP_YEARS} years: the terms on every report and the agreement clients sign both say so.`;
+      const title = keep.certificate ? 'Certificates are kept' : (keep.chemical ? 'Kept for the chemical register' : 'Signed reports are kept');
+      await alertKept(msg, title);
       return;
     }
-    // A paid invoice goes with the job (break-it run, 28 Nov 2026: the
-    // question only mentioned photos and voice memos).
-    let paidNote = '';
+    // v218 (B17): a signed certificate is kept while the system it records
+    // is still serviced (a refill or monitoring visit booked or due at the
+    // property), however old it is.
+    const certificateSigned = !!(held && held.finalizedAt && held.documentType === 'termite_certificate');
+    if (certificateSigned && !(keep && keep.grace)) {
+      const serviced = await systemStillServiced(heldJob).catch(() => null);
+      if (serviced) {
+        await alertKept(`This job can't be deleted. Its signed Certificate of Installation is kept while the system is still serviced: ${serviced}.`, 'Certificates are kept');
+        return;
+      }
+    }
+    // v218 (30-user test, B17): a paid invoice is never deleted with a job.
+    // It is money received, and the books need it whatever happens to the job
+    // (break-it run, 28 Nov 2026, only named it in the question).
     try {
       const invs = DB.getInvoicesForJob ? await DB.getInvoicesForJob(jobId) : [];
       const paid = invs.filter((i) => window.Invoicing.isPaid(i));
       if (paid.length) {
-        paidNote = ` It has ${paid.length === 1 ? 'a paid invoice' : `${paid.length} paid invoices`} (${paid.map((i) => i.number).filter(Boolean).join(', ') || 'no number'}), which will be deleted too.`;
+        const which = paid.map((i) => i.number).filter(Boolean).join(', ');
+        await alertKept(`This job can't be deleted. It has ${paid.length === 1 ? 'a paid invoice' : `${paid.length} paid invoices`}${which ? ` (${which})` : ''}, and paid invoices are kept for your records.`, 'Paid invoices are kept');
+        return;
       }
     } catch (e) { /* the question still goes ahead without it */ }
+    // v218 (30-user test, B23): deleting a job deleted its numbered unpaid
+    // invoice without a word, and on the device's own count the next invoice
+    // took the same number. Now:
+    //  - an invoice that has gone out (emailed, or in Xero) and is not paid
+    //    is kept, so the job is not deleted: the client holds that number,
+    //    and the server deletes a job's invoices with it (invoices.job_id
+    //    cascades), so keeping the invoice means keeping the job. One Xero
+    //    has cancelled (voided or deleted) is Xero's record and may go;
+    //  - every other numbered invoice is named in the question, with its
+    //    amount, and its number is never handed out again (DB.deleteJob,
+    //    Invoicing.retireNumbers).
+    let invoiceWords = '';
+    try {
+      const invs = DB.getInvoicesForJob ? await DB.getInvoicesForJob(jobId) : [];
+      const I = window.Invoicing;
+      const xeroGone = (i) => /^(VOIDED|DELETED)$/.test(String(i.xeroStatus || '').toUpperCase());
+      const wentOut = (i) => i.status === 'sent' || !!i.emailedAt || !!i.xeroInvoiceId;
+      const amount = (i) => { try { return I.formatMoney(I.computeTotals(i).totalCents); } catch (e) { return ''; } };
+      const sentKept = invs.filter((i) => !I.isPaid(i) && wentOut(i) && !xeroGone(i));
+      if (sentKept.length) {
+        const which = sentKept.map((i) => `${i.number || 'an invoice not numbered yet'}${amount(i) ? ` (${amount(i)})` : ''}`).join(', ');
+        const inXero = sentKept.some((i) => i.xeroInvoiceId);
+        await alertKept(`This job can't be deleted. ${sentKept.length === 1 ? 'Its invoice' : 'Its invoices'} ${which} ${sentKept.length === 1 ? 'has' : 'have'} gone to `
+          + `${inXero ? 'Xero or the client' : 'the client'} and ${sentKept.length === 1 ? 'is' : 'are'} not paid. A sent invoice is kept with its job, so your invoice numbers have no gaps. `
+          + `${inXero ? 'If it is not owed, cancel it in Xero and tell the client; once Xero has cancelled it, the job can be deleted.' : 'If it is not owed, tell the client, and keep the job as the record.'}`,
+        'Sent invoices are kept');
+        return;
+      }
+      const named = invs.filter((i) => i.number);
+      const unnumbered = invs.length - named.length;
+      const parts = named.map((i) => `${i.number}${amount(i) ? ` (${amount(i)}${xeroGone(i) ? ', cancelled in Xero' : ', never sent'})` : ''}`);
+      if (named.length) {
+        invoiceWords = ` ${named.length === 1 ? 'Its invoice' : 'Its invoices'} ${parts.join(', ')} ${named.length === 1 ? 'is' : 'are'} deleted too, and `
+          + `${named.length === 1 ? 'that number is' : 'those numbers are'} never used again, so ${named.length === 1 ? 'it' : 'they'} will be missing from your run of invoice numbers.`;
+      }
+      if (unnumbered) invoiceWords += ` ${unnumbered === 1 ? 'A draft invoice not numbered yet is' : `${unnumbered} draft invoices not numbered yet are`} deleted too.`;
+    } catch (e) { /* the question still goes ahead without it */ }
+    // v218 (B17): the question names what goes with the job.
+    const signedName = held && held.finalizedAt
+      ? (held.documentType === 'termite_certificate' ? 'its signed Certificate of Installation' : 'its signed report')
+      : '';
     const question = (keep && keep.grace
-      ? 'This job has a report signed in the last day that has not been sent. Delete it only if it was signed by mistake: after a day, or once it is sent, a signed report is kept for 3 years.'
-      : 'Delete this job and all its photos and voice memos?') + paidNote;
+      ? `This job has ${held && held.documentType === 'termite_certificate' ? 'a Certificate of Installation' : 'a report'} signed in the last day that has not been sent. Delete it only if it was signed by mistake: after a day, or once it is sent, a signed ${held && held.documentType === 'termite_certificate' ? `certificate is kept for ${window.ReportAssurance.CERTIFICATE_KEEP_YEARS} years` : 'report is kept for 3 years'}.`
+      : (signedName ? `Delete this job, ${signedName}, and all its photos and voice memos?` : 'Delete this job and all its photos and voice memos?'))
+      + invoiceWords;
     if (!await askConfirm(question,
       { title: keep && keep.grace ? 'Delete a signed report?' : 'Delete job', okLabel: 'Delete', danger: true })) return;
     const doomed = await DB.getJob(jobId);
@@ -3003,16 +3317,47 @@
   selectionDeleteBtn.addEventListener('click', async () => {
     const n = selectedCaptureIds.size;
     if (!n) return;
-    if (!await askConfirm(`Delete ${n} selected capture${n === 1 ? '' : 's'}?`,
-      { title: 'Delete captures', okLabel: 'Delete', danger: true })) return;
     const ids = Array.from(selectedCaptureIds);
     const jobAtDelete = currentJobId;
+    // v218 (30-user test, B11): as for one photo (detailDeleteBtn below), a
+    // photo that is also in the report comes out of the report too.
+    const inReport = [];
+    if (window.ReportUI && window.ReportUI.whereCaptureIsInReport) {
+      for (const id of ids) {
+        const at = await window.ReportUI.whereCaptureIsInReport(jobAtDelete, id).catch(() => null);
+        if (at) inReport.push({ id, at });
+      }
+    }
+    const signed = inReport.length && inReport[0].at.signed;
+    const submitted = inReport.length && inReport[0].at.submitted;
+    let reason = '';
+    if (submitted) {
+      const msg = `${inReport.length === 1 ? 'One of these photos is' : `${inReport.length} of these photos are`} in the report you submitted. Ask ${window.Subcontractor && window.Subcontractor.hostName ? window.Subcontractor.hostName() : 'the business'} to send the report back before deleting ${inReport.length === 1 ? 'it' : 'them'}.`;
+      if (window.Dialog && window.Dialog.alert) await window.Dialog.alert(msg, { title: 'Photos are in a submitted report' });
+      else toast(msg);
+      return;
+    }
+    const inReportLine = inReport.length
+      ? ` ${inReport.length === 1 ? 'One of them is' : `${inReport.length} of them are`} also in the ${signed ? 'signed ' : ''}report and will be taken out of it too.`
+      : '';
+    if (signed) {
+      reason = (await askPrompt(
+        `Delete ${n} selected capture${n === 1 ? '' : 's'}?${inReportLine} The report's history will show it.\n\nGive a reason (recorded with the change):`,
+        '',
+        { title: 'Delete photos from a signed report', okLabel: 'Delete', multiline: true, placeholder: 'e.g. Wrong photos: taken at the house next door' },
+      ) || '').trim();
+      if (!reason) { toast('Not deleted. A reason is needed to change a signed report.'); return; }
+    } else if (!await askConfirm(`Delete ${n} selected capture${n === 1 ? '' : 's'}?${inReportLine}`,
+      { title: 'Delete captures', okLabel: 'Delete', danger: true })) return;
     exitSelectMode();
     await window.UndoDelete.start({
       kind: 'capture',
       ids,
       message: `${n} capture${n === 1 ? '' : 's'} deleted`,
-      commit: async () => { for (const id of ids) await DB.deleteCapture(id); },
+      commit: async () => {
+        for (const { id } of inReport) await window.ReportUI.removeCaptureFromReport(jobAtDelete, id, reason);
+        for (const id of ids) await DB.deleteCapture(id);
+      },
       refresh: async () => { if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
     });
   });
@@ -4490,15 +4835,48 @@
   detailDeleteBtn.addEventListener('click', async () => {
     const captureId = currentDetailCaptureId; // read once, before the question
     if (!captureId) return;
-    if (!await askConfirm('Delete this capture?', { title: 'Delete capture', okLabel: 'Delete', danger: true })) return;
+    const jobAtDelete = currentJobId;
+    // v218 (30-user test, B11): the report keeps its own copy of a photo
+    // filed into it, so deleting it here left it in the report (a wrong
+    // damage photo printed in a report that found none). It now comes out of
+    // the report too, and the question says where it is. A signed report
+    // asks for a reason, as any amendment does.
+    let inReport = null;
+    try {
+      if (window.ReportUI && window.ReportUI.whereCaptureIsInReport) inReport = await window.ReportUI.whereCaptureIsInReport(jobAtDelete, captureId);
+    } catch (e) { inReport = null; }
+    const where = inReport ? inReport.places.map((p) => `${p.label} (${p.sectionTitle})`).join(', ') : '';
+    let reason = '';
+    if (inReport && inReport.submitted) {
+      const msg = `This photo is in the report you submitted, under ${where}. Ask ${window.Subcontractor && window.Subcontractor.hostName ? window.Subcontractor.hostName() : 'the business'} to send the report back before deleting it.`;
+      if (window.Dialog && window.Dialog.alert) await window.Dialog.alert(msg, { title: 'Photo is in a submitted report' });
+      else toast(msg);
+      return;
+    }
+    if (inReport && inReport.signed) {
+      reason = (await askPrompt(
+        `This photo is also in the signed report, under ${where}. Deleting it takes it out of the report too, and the report's history will show it.\n\nGive a reason (recorded with the change):`,
+        '',
+        { title: 'Delete a photo from a signed report', okLabel: 'Delete', multiline: true, placeholder: 'e.g. Wrong photo: taken at the house next door' },
+      ) || '').trim();
+      if (!reason) { toast('Not deleted. A reason is needed to change a signed report.'); return; }
+    } else {
+      const question = inReport
+        ? `Delete this photo? It is also in the report, under ${where}, and will be taken out of the report too.`
+        : 'Delete this capture?';
+      if (!await askConfirm(question, { title: inReport ? 'Delete photo' : 'Delete capture', okLabel: 'Delete', danger: true })) return;
+    }
     hide(detailModal);
     currentDetailCaptureId = null;
-    const jobAtDelete = currentJobId;
     await window.UndoDelete.start({
       kind: 'capture',
       ids: [captureId],
-      message: 'Capture deleted',
-      commit: () => DB.deleteCapture(captureId),
+      message: inReport ? 'Photo deleted, and taken out of the report' : 'Capture deleted',
+      // Out of the report first: if that fails, the photo is still on the job.
+      commit: async () => {
+        if (inReport && window.ReportUI && window.ReportUI.removeCaptureFromReport) await window.ReportUI.removeCaptureFromReport(jobAtDelete, captureId, reason);
+        await DB.deleteCapture(captureId);
+      },
       refresh: async () => { if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
     });
   });

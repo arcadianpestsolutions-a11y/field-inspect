@@ -54,8 +54,9 @@
   }
 
   const LIST_TITLES = {
-    invoiced: 'Invoiced in this period',
-    paid: 'Paid in this period',
+    invoiced: 'Issued in this period',
+    // v218 (B03): by the day the money came in, whenever it was invoiced.
+    paid: 'Money received in this period',
     drafts: 'Drafts, not sent yet',
     outstanding: 'Sent, not paid yet',
     overdue: 'Past the due date',
@@ -118,9 +119,11 @@
     const key = box && box.dataset.list;
     const lines = (key && lastSummary && lastSummary.money.lists[key]) || [];
     if (!lines.length) return;
-    const rows = [['Invoice', 'Client', 'Total incl GST', 'Status', 'Due date', 'Days overdue', 'Paid on', 'Paid by']]
+    // v218 (B03): the issue date too, which "Invoiced" now goes by, beside
+    // "Paid on", which "Money received" goes by.
+    const rows = [['Invoice', 'Client', 'Issue date', 'Total incl GST', 'Status', 'Due date', 'Days overdue', 'Paid on', 'Paid by']]
       .concat(lines.map((l) => [
-        l.number, l.name, (l.totalCents / 100).toFixed(2),
+        l.number, l.name, l.issueDate || '', (l.totalCents / 100).toFixed(2),
         l.state === 'paid' ? 'Paid' : l.state === 'sent' ? 'Sent, unpaid' : 'Draft',
         l.dueDate, l.overdueDays || '', l.paidAt ? localDay(new Date(l.paidAt)) : '', l.paidMethod,
       ]));
@@ -215,8 +218,8 @@
     parts.push(`
       <h2 class="business-heading">Money</h2>
       <div class="stat-grid">
-        ${tile('Invoiced', money(m.invoicedCents), `${m.invoicedCount} ${plural(m.invoicedCount, 'invoice')}, incl GST`, null, 'invoiced')}
-        ${tile('Paid', money(m.paidCents || 0), `${m.paidCount || 0} of those paid`, null, 'paid')}
+        ${tile('Invoiced', money(m.invoicedCents), `${m.invoicedCount} ${plural(m.invoicedCount, 'invoice')} by issue date, incl GST${m.invoicedCount ? `, ${m.issuedPaidCount || 0} paid so far` : ''}`, null, 'invoiced')}
+        ${tile('Money received', money(m.paidCents || 0), `${m.paidCount || 0} ${plural(m.paidCount || 0, 'invoice')} paid in this period`, null, 'paid')}
         ${tile('Still drafts', money(m.draftCents), `${m.draftCount} not sent yet`, m.draftCount ? 'warn' : null, 'drafts')}
         ${tile('Outstanding', money(m.outstandingCents), `${m.outstandingCount} sent, unpaid (any date)`, null, 'outstanding')}
         ${tile('Overdue', money(m.overdueCents), `${m.overdueCount} past the due date`, m.overdueCount ? 'bad' : null, 'overdue')}
@@ -224,7 +227,8 @@
       <div id="business-invoice-list" class="card business-invoice-list hidden"></div>
       <p class="business-note">${tapWord(true)} a figure to see the invoices behind it.</p>
       <p class="business-note">
-        Invoiced and drafts come from Scope. <strong>Paid comes from Xero</strong>, or from
+        Invoiced and drafts come from Scope, by each invoice's issue date. Money received goes by the day
+        each was paid. <strong>Paid comes from Xero</strong>, or from
         "Mark as paid" on the invoice for money taken outside Xero. Xero's figures are only as fresh as
         the last time each invoice was synced, so one paid this morning can still read as outstanding.
       </p>`);

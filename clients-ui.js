@@ -359,6 +359,22 @@
     }
   }
 
+  // v218 (30-user test, B36): a property's line on the client card. Visits
+  // that have happened say "last"; a booking still to come says "next", and
+  // is never called a visit: "1 visit · last 3 Nov 2026 · next 10 Dec 2026",
+  // or "1 booking · next 10 Dec 2026" for a property not yet visited.
+  function propertyLine(p) {
+    const visits = typeof p.visits === 'number' ? p.visits : p.jobs;
+    const lastAt = typeof p.visits === 'number' ? p.lastVisitAt : p.lastAt;
+    const parts = [];
+    if (visits) parts.push(`${visits} ${visits === 1 ? 'visit' : 'visits'}`, `last ${fmtDate(lastAt)}`);
+    if (p.bookings) {
+      if (!visits) parts.push(`${p.bookings} ${p.bookings === 1 ? 'booking' : 'bookings'}`);
+      parts.push(`next ${fmtDate(p.nextAt)}`);
+    }
+    return parts.length ? parts.join(' · ') : 'No visits yet';
+  }
+
   // ---------- one client ----------
   // v214: a search still waiting for typing to pause is dropped.
   async function openClient(id) {
@@ -395,7 +411,7 @@
             <span class="section-icon" style="background:#7c3aed">🏠</span>
             <span class="section-info">
               <span class="section-name">${escapeHtml(p.address)}</span>
-              <span class="section-sub">${p.jobs} ${p.jobs === 1 ? 'visit' : 'visits'} · last ${escapeHtml(fmtDate(p.lastAt))}</span>
+              <span class="section-sub">${escapeHtml(propertyLine(p))}</span>
             </span>
           </li>`).join('')
       : '<p class="empty-hint">No addresses yet — they appear as jobs are booked.</p>';

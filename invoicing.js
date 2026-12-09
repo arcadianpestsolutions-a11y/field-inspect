@@ -195,6 +195,49 @@
     return prefix + String(highest + 1).padStart(4, '0');
   }
 
+  // ---------- Numbers never used twice (v218, 30-user test, B23) ----------
+  // Deleting a job deleted its numbered invoice, and on the device's own
+  // count (the demo, a phone not signed in, a database before 057) the next
+  // invoice took the same number again. The highest number each year that
+  // this device has seen deleted is kept, and the device count starts above
+  // it. (The business's counter, migration 057, never goes back anyway.)
+  const RETIRED_KEY = 'scope.invoice-numbers-retired.v1';
+  const readRetired = () => {
+    try { const m = JSON.parse(localStorage.getItem(RETIRED_KEY) || '{}'); return m && typeof m === 'object' ? m : {}; } catch (e) { return {}; }
+  };
+  function retireNumbers(numbers) {
+    const m = readRetired();
+    let changed = false;
+    for (const n of numbers || []) {
+      const hit = /^INV-(\d{4})-(\d+)$/.exec(String(n || ''));
+      if (!hit) continue;
+      const v = parseInt(hit[2], 10);
+      if (Number.isFinite(v) && v > (Number(m[hit[1]]) || 0)) { m[hit[1]] = v; changed = true; }
+    }
+    if (changed) { try { localStorage.setItem(RETIRED_KEY, JSON.stringify(m)); } catch (e) { /* private window: not kept */ } }
+  }
+  // A list of invoices, with the retired numbers added as stand-ins, for
+  // the device count to step over. The pure nextInvoiceNumber is unchanged.
+  function withRetired(list) {
+    const m = readRetired();
+    const extra = Object.keys(m).filter((y) => /^\d{4}$/.test(y) && Number(m[y]) > 0)
+      .map((y) => ({ number: `INV-${y}-${String(m[y]).padStart(4, '0')}` }));
+    return (list || []).concat(extra);
+  }
+
+  // ---------- Changes to a sent invoice (v218, 30-user test, B02) ----------
+  // Two copies of an invoice's change notes, as one list: every note kept
+  // (by its id), oldest first. A note is never dropped by an older copy.
+  function mergeSentChanges(a, b) {
+    const byId = new Map();
+    for (const c of [].concat(Array.isArray(a) ? a : [], Array.isArray(b) ? b : [])) {
+      if (!c || typeof c !== 'object' || !c.id) continue;
+      const had = byId.get(c.id);
+      if (!had || (Number(c.at) || 0) >= (Number(had.at) || 0)) byId.set(c.id, c);
+    }
+    return Array.from(byId.values()).sort((x, y) => (Number(x.at) || 0) - (Number(y.at) || 0));
+  }
+
   // ---------- Invoice numbers from the business's counter (v209) ----------
   // sync.js plugs in the counter (public.next_invoice_number, migration 057)
   // when Scope's cloud is set up. The source answers one of:
@@ -291,7 +334,7 @@
       const read = async () => (db && db.getInvoice ? db.getInvoice(invoice.id).catch(() => null) : null);
       const stored = await read();
       if (stored && stored.number) return { ...invoice, number: stored.number };
-      const all = db && db.getAllInvoices ? await db.getAllInvoices().catch(() => []) : [];
+      const all = withRetired(db && db.getAllInvoices ? await db.getAllInvoices().catch(() => []) : []);
       const got = await assignNumber(invoice, all);
       if (!got.number) return invoice;
       let out = { ...invoice, number: got.number };
@@ -539,6 +582,10 @@
     computeTotals,
     buildDraftInvoice,
     nextInvoiceNumber,
+    retireNumbers,
+    withRetired,
+    RETIRED_KEY,
+    mergeSentChanges,
     rememberRates,
     recallRates,
     rateKeyFor,

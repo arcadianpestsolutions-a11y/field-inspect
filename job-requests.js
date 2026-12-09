@@ -155,8 +155,12 @@
     if (to === me()) return `${who} asks to give this job to you.`;
     return `${who} asks to give this job to ${nameOf(to)}.`;
   }
-  function nowWords(r) {
-    const from = lower(r.fromAssignee);
+  // v218 (B30): who has the job NOW (the job as this phone holds it), not
+  // who had it when the request was made: the card named Alex after the
+  // owner had dragged the job to Sam.
+  function nowWords(r, job) {
+    const Tm = T();
+    const from = job && Tm ? Tm.personOf(job) : lower(r.fromAssignee);
     if (!from) return 'Nobody has it now.';
     if (from === me()) return 'You have it now.';
     return `${nameOf(from)} has it now.`;
@@ -170,7 +174,21 @@
     if (r.status === 'declined') return toMe ? `${owner} said no to giving you ${theJob(job)}.` : `${owner} said no to moving ${theJob(job)} to ${to}.`;
     if (r.status === 'closed') {
       const j = theJob(job);
-      return `${j.charAt(0).toUpperCase()}${j.slice(1)} changed before the owner decided, so your request was closed.`;
+      const J = `${j.charAt(0).toUpperCase()}${j.slice(1)}`;
+      // v218 (30-user test, B30): what happened to the job, in words. A
+      // request closed because the job went just where it was asked (an
+      // older phone of the owner's closes those) is good news, not a refusal.
+      const Tm = T();
+      if (job && !job.deletedAt && Tm) {
+        const holder = Tm.personOf(job);
+        if (holder && holder === lower(r.toAssignee)) {
+          return toMe ? `You have ${theJob(job)} now, as you asked.` : `${to} has ${theJob(job)} now, as you asked.`;
+        }
+        if (Tm.isFinished(job)) return `${J} was finished before the owner decided, so your request was closed.`;
+        if (holder && holder !== lower(r.fromAssignee)) return `${J} is with ${holder === lower(r.requestedByEmail) ? 'you' : shortOf(holder)} now, so your request was closed.`;
+        if (!holder && lower(r.fromAssignee)) return `${J} was taken off ${lower(r.fromAssignee) === lower(r.requestedByEmail) ? 'you' : shortOf(r.fromAssignee)} and nobody has it now, so your request was closed.`;
+      }
+      return `${J} changed before the owner decided, so your request was closed.`;
     }
     return '';
   }
@@ -315,6 +333,11 @@
         } else if (kind === 'taken') {
           r.status = 'closed';
           say(`Someone else has already asked about ${theJob(job)}. The owner will answer that first.`);
+        } else if (job && T() && T().isFinished(job) && !T().personOf(job) && /finished/i.test(String(error.message || ''))) {
+          // v218 (B29): a server without migration 067 takes no request
+          // about a finished job. Said plainly, with what to do instead.
+          r.status = 'closed';
+          say(`Your request about ${theJob(job)} was not sent: the server needs one more update before it takes requests for finished jobs. Ring the owner and ask them to give you the job.`);
         } else {
           r.status = 'closed';
           say(`Your request about ${theJob(job)} was not sent: ${error.message || 'the server said no.'}`);
@@ -430,9 +453,21 @@
   function stillApplies(r, job) {
     const Tm = T();
     if (!r || !job || job.deletedAt || !Tm) return false;
-    if (Tm.isFinished(job)) return false;
+    // v218 (B29): a finished job nobody is on, asked for by the person who
+    // asked, still applies (migration 067): nobody did it on record.
+    if (Tm.isFinished(job) && !(lower(r.toAssignee) === lower(r.requestedByEmail) && !Tm.personOf(job) && !lower(r.fromAssignee))) return false;
     const now = Tm.personOf(job);
     return now === lower(r.fromAssignee) && now !== lower(r.toAssignee);
+  }
+
+  // v218 (30-user test, B30): a request that no longer applies because the
+  // job is now with the very person asked for (the owner moved it himself,
+  // by a drag or the job's own picker) was done, not refused: it is
+  // recorded as approved, and the person who asked is told they got it.
+  function doneAlready(r, job) {
+    const Tm = T();
+    if (!r || !job || job.deletedAt || !Tm) return false;
+    return Tm.personOf(job) === lower(r.toAssignee);
   }
 
   // v217 review (S217 / R217 P3-G): may this phone simply be behind the
@@ -451,18 +486,36 @@
     return (Number(job.updatedAt) || 0) < (Number(r.createdAt) || 0);
   }
 
-  async function closeStale() {
+  // v218 (B30): closed as done (approved) when the job is now with the
+  // person asked for, otherwise closed as no longer needed. jobId: only the
+  // requests about that job (a job the owner just moved).
+  async function closeStale(jobId) {
     if (!isOwner() || !window.DB) return 0;
     let n = 0;
     for (const r of list()) {
       if (r.status !== 'open' || r.pending) continue;
+      if (jobId && r.jobId !== jobId) continue;
       const job = await window.DB.getJob(r.jobId).catch(() => null);
       if (stillApplies(r, job)) continue;
       if (await behind(r, job)) continue;
-      r.status = 'closed'; r.pending = 'closed'; r.decidedAt = Date.now(); r.decidedByEmail = me(); r.updatedAt = Date.now();
+      const status = doneAlready(r, job) ? 'approved' : 'closed';
+      r.status = status; r.pending = status; r.decidedAt = Date.now(); r.decidedByEmail = me(); r.updatedAt = Date.now();
       n++;
     }
     if (n) touch();
+    return n;
+  }
+
+  // v218 (30-user test, B30): the owner just changed who has a job himself
+  // (Team.assignJob: a drag in the diary, the job's own picker, New Job).
+  // Its open request is settled at once, in the demo too: done when the job
+  // went where it was asked, closed when it went somewhere else. Before,
+  // the Requests card stayed open naming the wrong person, and Approve then
+  // told the technician his request was "closed" though he got the job.
+  async function recheckJob(jobId) {
+    if (!jobId || !isOwner()) return 0;
+    const n = await closeStale(jobId);
+    if (n) await flush();
     return n;
   }
 
@@ -645,9 +698,29 @@
     if (!r || r.status !== 'open' || !isOwner() || !Tm) return false;
     const job = window.DB ? await window.DB.getJob(r.jobId).catch(() => null) : null;
     const askedBy = shortOf(r.requestedByEmail);
-    const changedWords = (j) => `${cap(theJob(j))} has changed since ${askedBy} asked, so nothing was moved. The request is closed.`;
+    // v218 (B30): who has it now, in the words.
+    const changedWords = (j) => {
+      const Tj = T();
+      const holder = j && !j.deletedAt && Tj ? Tj.personOf(j) : '';
+      const where = !j || j.deletedAt ? ''
+        : (Tj && Tj.isFinished(j)) ? ' It is finished now.'
+          : holder ? ` ${holder === me() ? 'You have' : `${shortOf(holder)} has`} it now.` : ' Nobody has it now.';
+      return `${cap(theJob(j))} has changed since ${askedBy} asked, so nothing was moved.${where} The request is closed.`;
+    };
+    const doneWords = (j) => {
+      const to = lower(r.toAssignee);
+      return `${to === me() ? 'You already have' : `${shortOf(to)} already has`} ${theJob(j)}, as ${askedBy} asked, so nothing needed moving. The request is marked done.`;
+    };
     if (!stillApplies(r, job)) {
       if (await behind(r, job)) { say(behindWords(job)); sayLines(); return false; }
+      // v218 (B30): already where it was asked for: done, not closed, so
+      // the technician is told he got what he asked for.
+      if (doneAlready(r, job)) {
+        await decide(id, 'approved');
+        say(doneWords(job));
+        sayLines();
+        return true;
+      }
       await decide(id, 'closed');
       say(changedWords(job));
       sayLines();
@@ -661,6 +734,8 @@
     let claimed = false;
     const ok = await Tm.assignJob(r.jobId, r.toAssignee, {
       quiet: true,
+      // v218 (B30): this request is answered here, not settled by the move.
+      fromRequest: id,
       beforeSave: async () => {
         const cur = find(id);
         if (!cur) return false;
@@ -668,6 +743,11 @@
         const now = window.DB ? await window.DB.getJob(cur.jobId).catch(() => null) : null;
         if (!stillApplies(cur, now)) {
           if (await behind(cur, now)) { say(behindWords(now)); return false; }
+          if (doneAlready(cur, now)) {
+            await decide(id, 'approved');
+            say(doneWords(now));
+            return false;
+          }
           await decide(id, 'closed');
           say(changedWords(now));
           return false;
@@ -738,7 +818,7 @@
     } else {
       item.appendChild(el('p', { class: 'requests-job', text: jobLine(job) }));
     }
-    item.appendChild(el('p', { class: 'requests-now', text: nowWords(r) }));
+    item.appendChild(el('p', { class: 'requests-now', text: nowWords(r, job) }));
     if (r.note) item.appendChild(el('p', { class: 'requests-note', text: `“${r.note}”` }));
     const yes = el('button', { type: 'button', class: 'btn btn-primary requests-approve', 'data-approve': r.id, text: 'Approve' });
     const no = el('button', { type: 'button', class: 'btn btn-secondary requests-decline', 'data-decline': r.id, text: 'Say no' });
@@ -881,7 +961,7 @@
   }
 
   window.JobRequests = {
-    all, openList, openFor, mineFor, ask, cancel, approve, decline, sync, flush, stillApplies,
+    all, openList, openFor, mineFor, ask, cancel, approve, decline, sync, flush, stillApplies, recheckJob,
     card, renderHome, renderJobLine, diaryMark, outcomeLine, MAX_NOTE, TABLE,
     // The suite only.
     _reset: () => { save([]); memo = { key: null, list: [] }; try { localStorage.removeItem(storeKey()); } catch (e) { /* none */ } lines = []; saidMissing = false; missingUntil = 0; },

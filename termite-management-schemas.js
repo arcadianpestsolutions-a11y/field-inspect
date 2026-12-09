@@ -108,11 +108,13 @@
           id: 'riskLevel', label: 'Risk of further attack', type: 'select', required: true,
           options: ['LOW', 'MODERATE', 'HIGH'], aiFillable: true,
         },
+        // v218 (30-user test): no starting answer. It decides the Standard
+        // the plan and its terms are written to, so it is asked (one tap).
         {
           id: 'standardApplied', label: 'Part of AS 3660 this plan is written under',
+          formerDefault: { value: 'AS 3660.2 — in and around existing buildings', before: 14 },
           type: 'select', required: true,
           options: ['AS 3660.2 — in and around existing buildings', 'AS 3660.1 — new building work'],
-          default: 'AS 3660.2 — in and around existing buildings',
         },
       ],
     },
@@ -298,12 +300,19 @@
         + 'Separate from the expected service life of the system itself.',
       icon: '📜', color: '#166534',
       fields: [
-        { id: 'warrantyOffered', label: 'Warranty offered?', type: 'yesno', required: true, default: 'Yes' },
+        // v218 (30-user test): no starting answer. Whether a warranty is
+        // offered is the business's promise on this job, so it is asked (or
+        // taken from the inspection the plan follows, report.js). A plan
+        // started before set 14 holds the old starting Yes (formerDefault).
+        { id: 'warrantyOffered', label: 'Warranty offered?', type: 'yesno', required: true, formerDefault: { value: 'Yes', before: 14 } },
         {
           id: 'warrantyPeriod', label: 'Warranty period', type: 'select',
           options: ['12 months', '2 years', '3 years', '5 years', '8 years'],
           required: true, showIf: { field: 'warrantyOffered', equals: 'Yes' },
         },
+        // v218 (B12): the inspection's own conditions are offered too (added
+        // at the end; nothing renamed), so every condition chosen on the
+        // inspection carries across to the plan.
         {
           id: 'warrantyConditions', label: 'Conditions the client must meet',
           type: 'multiselect', required: true, showIf: { field: 'warrantyOffered', equals: 'Yes' },
@@ -311,11 +320,21 @@
             'Six-monthly inspection where risk is high',
             'Treated zone must not be disturbed or breached',
             'Conducive conditions listed in the report to be rectified',
-            'Notify us immediately of any suspected activity'],
+            'Notify us immediately of any suspected activity',
+            'Annual inspection by a licensed technician',
+            'Keep stations clear of mulch and debris',
+            'Repair identified moisture problems',
+            'Remove timber in contact with soil',
+            'Notify us of any building works near the treated zone'],
         },
+        // v218 (B12, B15): no starting answer. It is asked, or taken from the
+        // inspection's "First inspection after the works" (report.js), so the
+        // two documents cannot disagree without anyone choosing it. 1 and 9
+        // months as well.
         {
           id: 'reinspectionInterval', label: 'Required inspection interval', type: 'select', required: true,
-          options: ['3 months', '6 months', '12 months'], default: '12 months',
+          formerDefault: { value: '12 months', before: 14 },
+          options: ['1 month', '3 months', '6 months', '9 months', '12 months'],
         },
         // v214: `quoteFromOptions`: with lines under Options and Prices this
         // is worked out from them and shown read-only (plan-options.js); with
@@ -491,9 +510,13 @@
         // question; a bait install alone has no perimeter to treat. Where its
         // stations went is the counts and the diagram; anything it could not
         // cover is under the limitations below.
+        // v218 (30-user test, B14): no starting answer. A certificate said no
+        // part of the perimeter was left untreated though the client had
+        // declined drilling, because "No" was assumed and never asked.
         {
           id: 'partialInstallation', label: 'Any part of the perimeter left untreated?', type: 'yesno',
-          required: true, default: 'No', systems: NOT_BAITING(),
+          formerDefault: { value: 'No', before: 14 },
+          required: true, systems: NOT_BAITING(),
         },
         {
           id: 'partialDetail', label: 'Which parts, and why', type: 'textarea', required: true,
@@ -619,9 +642,12 @@
         { id: 'warrantyPeriod', label: 'Warranty period', type: 'select', required: true,
           options: ['12 months', '2 years', '3 years', '5 years', '8 years'] },
         { id: 'warrantyStart', label: 'Warranty commences', type: 'date', required: true },
+        // v218 (30-user test, B15): no starting answer, so it is asked; 1 and
+        // 9 months as well. 12 months and its next date were set quietly.
         {
           id: 'reinspectionInterval', label: 'Inspection interval required to maintain the warranty',
-          type: 'select', required: true, options: ['3 months', '6 months', '12 months'], default: '12 months',
+          formerDefault: { value: '12 months', before: 14 },
+          type: 'select', required: true, options: ['1 month', '3 months', '6 months', '9 months', '12 months'],
         },
         // `future: true` (v192): a date that is ahead by nature gets no "Today" chip.
         { id: 'nextInspectionDue', label: 'Next inspection due', type: 'date', required: true, future: true },
@@ -754,9 +780,11 @@
           options: ['Intact and functioning', 'Minor damage — repaired this visit',
             'Damage requiring follow-up', 'Partially compromised — see notes'],
         },
+        // v218 (30-user test): no starting answer. It is a finding of the visit.
         {
           id: 'stationsDamaged', label: 'Any stations damaged, buried or missing?', type: 'yesno',
-          required: true, default: 'No',
+          formerDefault: { value: 'No', before: 14 },
+          required: true,
         },
         {
           id: 'damageDetail', label: 'Which stations, and what was done', type: 'textarea',
@@ -771,9 +799,12 @@
       showIf: { section: 'systemServiced', field: 'systemType', unless: 'Reticulation system' },
       fields: [
         { id: 'servicePhotos', label: 'Photos from this visit', type: 'photos', triggersAiFill: true },
+        // v218 (30-user test, B07): "No" cannot be signed while a station row
+        // on The Stations says "Termite activity" (report-schema.js rowsCheck).
         {
           id: 'activityFound', label: 'Termite activity found in any station?', type: 'yesno',
           required: true, aiFillable: true,
+          rowsCheck: { section: 'stations', field: 'stationRecords', status: ['Termite activity'], when: 'No', since: 14 },
         },
         {
           id: 'activityDetail', label: 'Which stations, and what was observed', type: 'textarea',
@@ -789,14 +820,18 @@
           options: ['Not baiting — monitoring only', 'Feeding on bait', 'Signs of impending collapse (soldier overabundance, sluggish, white deposits)',
             'Presumed collapsed — follow-up inspection due in about 3 months', 'Activity moved away — colony status unknown'],
           aiFillable: true,
+          // v218 (B07): asked whenever activity was found (it was skipped).
+          requiredWhenTicked: { field: 'activityFound', anyOf: ['Yes'] }, requiredSince: 14,
         },
         {
           id: 'baitReplenished', label: 'Bait replenished or replaced?', type: 'yesno', required: true,
         },
         { id: 'productsUsed', label: 'Product used this visit', type: 'productList' },
+        // v218: no starting answer. Whether it was done is the technician's to say.
         {
           id: 'structureChecked', label: 'Structure visually checked for new activity?', type: 'yesno',
-          required: true, default: 'Yes',
+          formerDefault: { value: 'Yes', before: 14 },
+          required: true,
         },
         {
           id: 'structureFindings', label: 'Anything found on the structure', type: 'textarea',
@@ -817,20 +852,29 @@
             'Remove timber in contact with soil', 'Trim vegetation clear of the building',
             'Arrange full inspection — activity found'],
         },
+        // v218 (30-user test): no starting answer. The warranty's state is a
+        // finding of the visit, so it is asked.
         {
           id: 'warrantyStatus', label: 'Warranty status', type: 'select', required: true,
+          formerDefault: { value: 'Current — maintained by this service', before: 14 },
           options: ['Current — maintained by this service', 'At risk — client actions outstanding',
             'Lapsed — monitoring overdue'],
-          default: 'Current — maintained by this service',
         },
         // v9, AS 3660.2 cl 5.2.2 and 5.5.1.3.3: baits and lures SHALL be
         // inspected at intervals not exceeding three months; monthly is
         // recommended while termites are feeding.
+        // v218 (30-user test, B08): no starting answer, so it is asked. It
+        // stayed "every 3 months" while termites were feeding, under a label
+        // that said monthly while feeding. The label prints, so it now says
+        // only what it is; the advice is a hint on screen. A record signed
+        // before set 14 prints the label it was signed under.
         {
-          id: 'monitoringInterval', since: 10, label: 'Station inspection interval (AS 3660.2: no more than 3 months; monthly while feeding)',
+          id: 'monitoringInterval', since: 10, label: 'Station inspection interval',
+          formerDefault: { value: 'Every 3 months (the maximum)', before: 14 },
+          formerLabel: { label: 'Station inspection interval (AS 3660.2: no more than 3 months; monthly while feeding)', before: 14 },
+          help: 'No more than 3 months apart. Monthly suits termites feeding on the bait.',
           type: 'select', required: true,
           options: ['Monthly — termites feeding', 'Every 6 weeks', 'Every 2 months', 'Every 3 months (the maximum)'],
-          default: 'Every 3 months (the maximum)',
         },
         { id: 'nextServiceDue', label: 'Next monitoring visit due', type: 'date', required: true, future: true },
         { id: 'serviceNotes', label: 'Notes', type: 'textarea', aiFillable: true },

@@ -170,9 +170,10 @@
       press('new-job-btn');
     }, true);
   }
-  document.addEventListener('click', (e) => {
-    const cancel = e.target && e.target.closest ? e.target.closest('#job-form-cancel') : null;
-    if (!cancel || !on) return;
+  // v218 (B04): once the form has actually closed. Cancel on a half-typed
+  // booking asks first now, and "Keep editing" must leave you on the form.
+  document.addEventListener('scope:newjob-cancelled', () => {
+    if (!on) return;
     const from = newJobFrom;
     newJobFrom = '';
     if (!from || from === 'today' || from === 'jobs') return;
