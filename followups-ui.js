@@ -310,6 +310,12 @@
       : 'Not contacted yet';
     c.appendChild(el('div', 'followup-chase', chase));
     if (item.reminderEmailed) c.appendChild(el('div', 'followup-tag', 'Reminder email already sent'));
+    // v220: beside it, once the 11-month email has gone as well.
+    if (item.reminder2Emailed) {
+      const second = el('div', 'followup-tag followup-tag-second', '2nd reminder sent');
+      second.style.marginLeft = '6px';
+      c.appendChild(second);
+    }
 
     const row1 = el('div', 'followup-actions');
     const phone = phoneOf(item);

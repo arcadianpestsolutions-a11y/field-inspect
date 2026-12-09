@@ -60,6 +60,11 @@
     // report-terms.js): { v, texts: { kind: text } }, null for Scope's
     // wording everywhere. termsSupported: whether the server has the column.
     termsSupported: false, reportTerms: null,
+    // Reminder emails 9 and 11 months after a general pest service or a
+    // termite inspection (v220, migration 069, comms.js ReminderEmails). Off
+    // until the owner turns it on. remindersSupported: whether the server
+    // has the column, as above. remindersSince: when it was last turned on.
+    remindersSupported: false, remindersOn: false, remindersSince: null,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -190,6 +195,10 @@
     brandVars: () => (window.Brand ? window.Brand.cssVars(org.brandColour) : ''),
     // The referral reward in cents (v198): $50 until the business sets one.
     referralCreditCents: () => (Number.isInteger(org.referralCreditCents) && org.referralCreditCents >= 0 ? org.referralCreditCents : 5000),
+    // v220: whether the owner has the reminder emails on (Settings > Reminder
+    // emails), on a server that has the switch. The job screen's plan line
+    // reads it. The server checks the switch itself before anything is sent.
+    remindersOn: () => !!(org.remindersSupported && org.remindersOn === true),
 
     // Approved subcontractors of this business (empty for a subcontractor's
     // own login, which cannot see the list).
@@ -318,6 +327,9 @@
             officeCopyEmail: typeof orgRow.office_copy_email === 'string' ? orgRow.office_copy_email : '',
             termsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'report_terms'),
             reportTerms: termsValue(orgRow.report_terms),
+            remindersSupported: Object.prototype.hasOwnProperty.call(orgRow, 'due_reminders_on'),
+            remindersOn: orgRow.due_reminders_on === true,
+            remindersSince: Number.isFinite(Number(orgRow.due_reminders_since)) && orgRow.due_reminders_since != null ? Number(orgRow.due_reminders_since) : null,
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -459,6 +471,15 @@
       // v214 (migration 061): the terms, or null for Scope's wording.
       if (org.termsSupported && 'reportTerms' in changes) {
         row.report_terms = termsValue(changes.reportTerms);
+      }
+      // v220 (migration 069): the reminder emails switch. Turning it on
+      // records when; turning it off clears that.
+      if (org.remindersSupported && 'remindersOn' in changes) {
+        const on = changes.remindersOn === true;
+        row.due_reminders_on = on;
+        if (on && !org.remindersOn) row.due_reminders_since = Date.now();
+        if (!on) row.due_reminders_since = null;
+        changes = { ...changes, remindersOn: on, remindersSince: on ? (org.remindersOn ? org.remindersSince : row.due_reminders_since) : null };
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');

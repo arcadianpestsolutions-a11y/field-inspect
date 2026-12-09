@@ -1295,21 +1295,83 @@
     });
   }
 
-  // Shows the rebooking prompt on a completed job once its property is due
-  // (or nearly due) again — turning "this job is finished" into "this client
-  // needs booking", which is the whole point of tracking a due date.
-  function renderDueCallout(job) {
+  // ---------- "Book the next visit": ongoing termite baiting only (v220) ----------
+  // Tal: "the book next visit is only for ongoing termite baiting jobs that
+  // require 2-3 weekly visits". Every other job (general pest, inspections,
+  // retic refills, 6-weekly to 3-monthly station checks) is still rebooked
+  // from Follow-ups and the diary; only the job screen's prompt is limited.
+  // The document type lives on the report (the job screen's picker never
+  // changes job.preferredDocumentType), so the report is read first.
+  function jobDocumentId(job, report) {
+    if (report && window.ReportUI && window.ReportUI.documentTypeOf) return window.ReportUI.documentTypeOf(report, job).id;
+    if (job && job.preferredDocumentType === 'termite_service_record') return 'termite_monitoring';
+    return formOfJob(job);
+  }
+  // A baiting visit while termites are feeding is 2, 3 or 4 weeks on; a
+  // routine station check is 6 weeks to 3 months. 35 days sits between.
+  const BAITING_GAP_MS = 35 * 24 * 60 * 60 * 1000;
+  // A certificate for a bait install is followed by the first station check
+  // (the same test as DB.nextVisitDocumentType), offered for 60 days.
+  const BAIT_INSTALL_OFFER_MS = 60 * 24 * 60 * 60 * 1000;
+  function baitedCertificate(report) {
+    const sections = (report && report.sections) || {};
+    const ticked = (sections.installation || {}).systemType;
+    const register = sections.stationRegister;
+    return (Array.isArray(ticked) && ticked.includes('Termite baiting system'))
+      || !!(register && Array.isArray(register.stationRecords) && register.stationRecords.length);
+  }
+  // The visit's own date: the report's date, else when it was done or booked.
+  function visitDateOf(job, report) {
+    const iso = report && report.sections && report.sections.clientDetails ? report.sections.clientDetails.inspectionDate : '';
+    const fromReport = iso ? Date.parse(`${iso}T09:00:00`) : NaN;
+    return Number.isFinite(fromReport) ? fromReport : (job.inspectionEndedAt || job.scheduledAt || 0);
+  }
+  // 'visit' for a baiting visit due within 35 days of the last one, 'install'
+  // for a bait install's certificate, '' for everything else.
+  function activeBaitingKind(job, report) {
+    if (!job || job.jobType === 'pest_treatment') return '';
+    const doc = jobDocumentId(job, report);
+    if (doc === 'termite_certificate') return report && baitedCertificate(report) ? 'install' : '';
+    if (doc !== 'termite_monitoring') return '';
+    const system = report && report.sections && report.sections.systemServiced ? report.sections.systemServiced.systemType : '';
+    if (system === 'Reticulation system') return '';
+    if (!report && job.serviceId === 'retic-refill') return '';
+    const visit = visitDateOf(job, report);
+    if (!job.nextDueAt || !visit) return '';
+    return job.nextDueAt - visit <= BAITING_GAP_MS ? 'visit' : '';
+  }
+  function isActiveBaiting(job, report) { return !!activeBaitingKind(job, report); }
+  window.isActiveBaiting = isActiveBaiting;
+
+  // Shows the rebooking prompt on a finished baiting job — turning "this job
+  // is finished" into "this client needs booking". Async (it reads the
+  // report), so it checks the same job is still on screen before drawing.
+  async function renderDueCallout(job) {
     const el = document.getElementById('due-callout');
-    if (!el) return;
-    const due = dueInfo(job);
-    if (!due || due.level === 'later') { el.classList.add('hidden'); return; }
-    // v207 review (Formitize comparison, group C): monitoring visits come
-    // back in Follow-ups now, and a monitoring client is due a visit, not a
-    // re-inspection. The button under it says "Book the next visit" for
-    // every job (index.html).
-    const monitoring = job.preferredDocumentType === 'termite_monitoring' || job.preferredDocumentType === 'termite_service_record';
-    document.getElementById('due-callout-title').textContent =
-      `${monitoring ? 'Next visit' : 'Re-inspection'} ${due.label.toLowerCase()}`;
+    if (!el || !job) return;
+    // Drawn for another job: away at once, not after the report is read.
+    if (el.dataset.jobId !== job.id) el.classList.add('hidden');
+    el.dataset.jobId = job.id;
+    // Set once this job's answer is drawn (shown or hidden), for the suite.
+    delete el.dataset.drawnFor;
+    const report = await DB.getReport(job.id).catch(() => null);
+    const kind = activeBaitingKind(job, report);
+    let title = '';
+    if (kind === 'visit') {
+      const due = dueInfo(job);
+      if (due) {
+        const when = due.level === 'later' ? `due in ${due.days}d` : due.label.toLowerCase();
+        title = `Next baiting visit ${when}`;
+      }
+    } else if (kind === 'install' && job.status === 'completed' && !(job.followUp && job.followUp.stoppedAt)) {
+      const visit = visitDateOf(job, report);
+      const followed = (await DB.getJobs()).some((j) => j.recurringFromId === job.id);
+      if (!followed && visit && Date.now() - visit <= BAIT_INSTALL_OFFER_MS) title = 'First baiting visit not booked yet';
+    }
+    if (currentJobId !== job.id || el.dataset.jobId !== job.id) return;
+    el.dataset.drawnFor = job.id;
+    if (!title) { el.classList.add('hidden'); return; }
+    document.getElementById('due-callout-title').textContent = title;
     document.getElementById('due-callout-sub').textContent =
       `${job.name}${job.address ? ' · ' + job.address : ''} was last done ${fmtDate(job.inspectionEndedAt || job.scheduledAt || job.createdAt)}.`;
     el.classList.remove('hidden');
@@ -1472,11 +1534,46 @@
     } else {
       // Says what the due date (if any) will do, so it does not read as the
       // opposite of "Re-inspection due in 11d" just above it (v165).
-      planText.textContent = job.nextDueAt
+      const base = job.nextDueAt
         ? 'No repeat plan. It is due again from its report, so it will show in Follow-ups when due.'
         : 'No repeat plan. This property comes back only if someone books it again.';
+      planText.textContent = base;
       planBtn.textContent = 'Set up a plan';
+      // v220: general pest and termite inspection clients are emailed instead
+      // of offered "Book the next visit". Read after the report, so only if
+      // this job's text is still the one just drawn.
+      reminderLineFor(job).then((line) => {
+        if (line && currentJobId === job.id && planText.textContent === base) planText.textContent = `${base} ${line}`;
+      }).catch(() => { /* the line is a note; the plan row stands without it */ });
     }
+  }
+
+  // v220: the reminder emails 9 and 11 months after a general pest service or
+  // a termite inspection (Tal). The office's switch is Org.remindersOn (when
+  // this build has it); off or missing, the line says so.
+  const REMINDER_LINE = 'Reminder emails go to the client 9 and 11 months after this visit, unless it\'s rebooked.';
+  // v220 review: only where an email can actually come, by the server's own
+  // rule: a yearly (12-month) due date, a client who has not asked not to be
+  // emailed, and an email to send to. A follow-up treatment date, a 3- or
+  // 6-month inspection, or a pest job signed before v220 (no due date) keep
+  // today's words.
+  async function reminderLineFor(job) {
+    if (!job || !job.nextDueAt || Number(job.reinspectionIntervalMonths) !== 12) return '';
+    if (job.recurrenceMonths || job.commsOptOut) return '';
+    if (!String(job.clientEmail || '').trim() && !job.clientId) return '';
+    let doc = 'general_pest';
+    if (job.jobType !== 'pest_treatment') doc = jobDocumentId(job, await DB.getReport(job.id).catch(() => null));
+    if (doc !== 'general_pest' && doc !== 'timber_pest_inspection') return '';
+    let on = false;
+    try { on = !!(window.Org && typeof window.Org.remindersOn === 'function' && await window.Org.remindersOn()); } catch (e) { on = false; }
+    if (on) return REMINDER_LINE;
+    // Only the owner can turn them on, and never in the demo.
+    let owner = false;
+    try {
+      owner = !window.IS_DEMO && !!(window.Sync && typeof window.Sync.isAdmin === 'function' && window.Sync.isAdmin())
+        && !(window.Subcontractor && typeof window.Subcontractor.isSub === 'function' && window.Subcontractor.isSub());
+    } catch (e) { owner = false; }
+    return `${REMINDER_LINE} ${owner ? 'Reminder emails are off (Settings).' : 'Reminder emails are off just now.'}`;
   }
 
   // One plan question at a time (v211): a second tap while the first was
@@ -1696,7 +1793,7 @@
   }
 
   function renderInspectionControls(job) {
-    renderDueCallout(job);
+    renderDueCallout(job).catch((err) => console.warn('[app] next visit prompt:', err && err.message ? err.message : err));
     jobStatusBadge.textContent = DB.JOB_STATUS_LABELS[job.status] || 'New';
     jobStatusBadge.className = 'status-badge status-' + (job.status || 'new');
 
@@ -4574,6 +4671,15 @@
       card.appendChild(squareSection.node);
     }
 
+    // Reminder emails (v220, migration 069, comms.js ReminderEmails): the
+    // 9 and 11 month emails. The owner's switch, off until they turn it on,
+    // and "Check who would get one". Not in the demo, which sends nothing.
+    let remindersSection = null;
+    if (window.ReminderEmails && isAdminUser() && !isSubUser() && !window.IS_DEMO) {
+      remindersSection = window.ReminderEmails.settingsSection(current);
+      card.appendChild(remindersSection.node);
+    }
+
     // SharePoint copies (sharepoint.js). Says plainly whether it is set up,
     // and offers one button to copy every finalised job's files.
     if (window.SharePoint && window.supabaseClient && !window.IS_DEMO && !window.IS_TEST) {
@@ -4662,6 +4768,7 @@
       }
       if (partsSection) changes.partsOff = partsSection.value();
       if (squareSection && current.squareSupported) changes.squareOn = squareSection.value();
+      if (remindersSection && current.remindersSupported) changes.remindersOn = remindersSection.value();
       if (officeSection) {
         const officeProblem = officeSection.problem();
         if (officeProblem) { toast(officeProblem); save.disabled = false; return; }
@@ -5097,6 +5204,8 @@
       // job. Not awaited: a cached profile is already on hand, and the app
       // must not wait on the network to show the diary.
       if (window.Org) window.Org.refresh().then(() => {
+        // v220: the reminder emails' once-a-day send, once the switch is known.
+        runReminderEmails();
         // A business on trial gets its feedback button and first-day note.
         if (window.Tester) window.Tester.check();
         // The business's own notices: applications and reports waiting (v166).
@@ -5130,6 +5239,21 @@
   // Test mode has no Sync to call it (sync.js stops first), so the suite
   // calls it directly, as it does showLoginView.
   window.authSessionChanged = authSessionChanged;
+
+  // ---------- Reminder emails: the once-a-day send (v220) ----------
+  // The 9 and 11 month emails go when an owner (not a technician, not a
+  // subcontractor, never the demo) has Scope open and online, at most once
+  // a day per business. comms.js ReminderEmails.runDaily keeps the day on
+  // this device and only asks the server; the server checks the switch and
+  // claims the day itself, so several devices open at once run it once.
+  // Called after the business details load, on coming back online, and on
+  // coming back to the app (a phone left open overnight).
+  function runReminderEmails() {
+    if (!window.ReminderEmails || window.IS_DEMO || window.IS_TEST || !isAdminUser() || isSubUser()) return;
+    window.ReminderEmails.runDaily().catch((e) => { if (window.ErrorLog) window.ErrorLog.note(e, 'reminder emails: daily send'); });
+  }
+  window.addEventListener('online', runReminderEmails);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') runReminderEmails(); });
 
   // ---------- Init ----------
   async function initAuth() {
@@ -5168,6 +5292,8 @@
       if (window.Org) window.Org.refresh().then(() => {
         if (window.Subcontractor) window.Subcontractor.apply();
         if (window.SubcontractorsUI) window.SubcontractorsUI.refreshNotice(); if (window.PartnersUI) window.PartnersUI.refreshMenu();
+        // v220: the reminder emails' once-a-day send, once the switch is known.
+        runReminderEmails();
       });
       Sync.pullAll().then(() => {
         renderJobList();

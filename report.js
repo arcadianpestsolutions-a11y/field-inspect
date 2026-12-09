@@ -4262,7 +4262,9 @@
     // needs seeing again every N months whether or not anyone remembers to
     // rebook it. Adopting it here means the series continues by itself from
     // now on, without changing anything for a job that already has a plan.
-    const planUpdate = (!currentJob.recurrenceMonths && intervalMonths)
+    // v220: not a general pest service's yearly date. It is there for the
+    // reminder emails, not to book the client every year by themselves.
+    const planUpdate = (!currentJob.recurrenceMonths && intervalMonths && currentJob.jobType !== 'pest_treatment')
       ? { recurrenceMonths: intervalMonths }
       : {};
     await DB.updateJob(currentJobId, {
@@ -4335,9 +4337,25 @@
     const sections = (report && report.sections) || {};
     if (job && job.jobType === 'pest_treatment') {
       const recs = sections.recommendations || {};
-      if (recs.followUpRequired !== 'Yes' || !recs.followUpDate) return { dueAt: null, intervalMonths: null };
-      const due = Date.parse(recs.followUpDate + 'T09:00:00');
-      return { dueAt: Number.isFinite(due) ? due : null, intervalMonths: null };
+      // A follow-up treatment, when one is set, is the next visit.
+      if (recs.followUpRequired === 'Yes' && recs.followUpDate) {
+        const due = Date.parse(recs.followUpDate + 'T09:00:00');
+        return { dueAt: Number.isFinite(due) ? due : null, intervalMonths: null };
+      }
+      // v220 (Tal): otherwise the yearly treatment, 12 calendar months after
+      // the service date, on a 12-month cycle, so the client gets the
+      // reminder emails at 9 and 11 months (send-client-message). It starts
+      // no repeat plan (see planUpdate at sign-off): a spray client is not
+      // booked every year by themselves.
+      // v220 review: a job already on a repeat plan (a monthly or quarterly
+      // contract) keeps the plan in charge, as before: a due date here would
+      // stop the plan raising its next visit, and email the client about a
+      // yearly treatment they are not on.
+      if (Number(job.recurrenceMonths) > 0) return { dueAt: null, intervalMonths: null };
+      const client = sections.clientDetails || {};
+      const base = client.inspectionDate ? new Date(client.inspectionDate + 'T09:00:00') : new Date();
+      if (!Number.isFinite(base.getTime())) return { dueAt: null, intervalMonths: null };
+      return { dueAt: addMonthsKeepingDay(base, 12).getTime(), intervalMonths: 12 };
     }
 
     // v207 (Formitize comparison, group C): a monitoring visit, a certificate
@@ -4401,8 +4419,12 @@
   // Which documents share one cycle: a monitoring visit follows the last
   // monitoring visit; an inspection, a plan and a certificate all lead to the
   // next inspection.
+  // v220: a general pest service follows the last general pest service at
+  // the same property, now that it carries a yearly due date (and the
+  // reminder emails that come with it).
   function dueFamilyOf(documentType) {
     const doc = documentType || 'timber_pest_inspection';
+    if (doc === 'general_pest') return 'pest';
     if (doc === 'termite_monitoring' || doc === 'termite_service_record') return 'monitoring';
     if (doc === 'timber_pest_inspection' || doc === 'termite_certificate' || doc === 'termite_action_plan') return 'inspection';
     return '';
@@ -4412,16 +4434,20 @@
   // date is still standing. Newest signed first.
   async function olderDueVisits(jobId, report) {
     const job = await DB.getJob(jobId);
-    const family = dueFamilyOf(report && report.documentType);
-    if (!job || job.jobType !== 'termite' || !job.address || !family) return [];
+    // v220: a general pest job's report is read as general pest even when it
+    // is old enough to carry no documentType.
+    const familyOf = (r, j) => dueFamilyOf((r && r.documentType) || (j && j.jobType === 'pest_treatment' ? 'general_pest' : ''));
+    const family = familyOf(report, job);
+    const kind = family === 'pest' ? 'pest_treatment' : 'termite';
+    if (!job || job.jobType !== kind || !job.address || !family) return [];
     const myDate = String(((report.sections || {}).clientDetails || {}).inspectionDate || '');
     const out = [];
     for (const other of await DB.getJobs()) {
-      if (other.id === job.id || other.jobType !== 'termite' || other.status !== 'completed' || !other.nextDueAt) continue;
+      if (other.id === job.id || other.jobType !== kind || other.status !== 'completed' || !other.nextDueAt) continue;
       if (!sameAddress(other.address, job.address)) continue;
       if (job.clientId && other.clientId && job.clientId !== other.clientId) continue;
       const r = await DB.getReport(other.id).catch(() => null);
-      if (!r || !r.finalizedAt || dueFamilyOf(r.documentType) !== family) continue;
+      if (!r || !r.finalizedAt || familyOf(r, other) !== family) continue;
       // A later visit signed before this one keeps its own date.
       const theirDate = String(((r.sections || {}).clientDetails || {}).inspectionDate || '');
       if (myDate && theirDate && theirDate > myDate) continue;
@@ -6344,6 +6370,99 @@
   // v207 (group C): the picker's "Other product (type it in)" choice.
   const OTHER_PRODUCT = '__other__';
 
+  // ---------- Label dilution rates (v220) ----------
+  // Tal: read the label of every product, "default is the maximum mix rate",
+  // the technician can change it, and the concentrate is worked out from the
+  // total mix. The rate is still saved as the same text (dilutionRate), so
+  // print, the chemical register and older reports are unchanged. Only a
+  // technician's own pick or typing fills anything: opening a saved report
+  // changes nothing.
+  const OTHER_RATE = '__other_rate__';
+  // Rows where "Other rate (type it in)" was chosen, so the box stays open
+  // across redraws even while what is typed happens to match a label rate.
+  // Kept off the row itself so nothing new is saved.
+  const rateTypedRows = new WeakSet();
+  // Rows whose concentrate the technician typed this session (until they
+  // clear it). A saved row reopened is judged by its figures instead.
+  const concentrateTypedRows = new WeakSet();
+
+  // 'termite' on a termite document, 'pest' otherwise: which of the label's
+  // uses the default comes from.
+  function productRateKind() {
+    const docType = documentTypeOf(currentReport, currentJob);
+    return docType && String(docType.id).startsWith('termite') ? 'termite' : 'pest';
+  }
+
+  // v220 review: the retic refill's "Product used" never defaults to a
+  // reduced-water soil strength (pest-products.js `reducedWater`).
+  function productRateOpts(field) {
+    return { retic: !!field && field.id === 'refillProducts' };
+  }
+
+  function sameRateText(a, b) {
+    const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
+    return !!norm(a) && norm(a) === norm(b);
+  }
+
+  // mL per litre for a row's saved rate text: a label rate of its product,
+  // else whatever the typed text says ("8 mL / L"), else null.
+  function rowRateMlPerL(productName, rateText) {
+    const P = window.PestProducts;
+    if (!P || !P.ratesFor) return null;
+    const hit = P.ratesFor(productName).find((r) => sameRateText(r.label, rateText));
+    return hit ? hit.mlPerL : P.mlPerLFrom(rateText);
+  }
+
+  // What the concentrate box would say for this mix and rate, or ''.
+  function autoConcentrate(productName, mixText, rateText) {
+    const P = window.PestProducts;
+    const ml = rowRateMlPerL(productName, rateText);
+    return ml && P ? P.concentrateFor(mixText, ml) : '';
+  }
+
+  // The concentrate is the app's to change only while it is blank or still
+  // says what the app worked out; once typed over, it is the technician's.
+  function concentrateIsAuto(product, expected) {
+    const typed = String(product.concentrateUsed || '').trim();
+    if (!typed) return true;
+    return !concentrateTypedRows.has(product) && !!expected && typed === expected;
+  }
+
+  // A product was just picked: start it on the label's highest rate for the
+  // job, and work out the concentrate if the total mix is already there.
+  function applyLabelRateOnPick(product, previousName, field) {
+    const P = window.PestProducts;
+    if (!P || !P.ratesFor) return;
+    const before = autoConcentrate(previousName, product.totalMixApplied, product.dilutionRate);
+    const concentrateOurs = concentrateIsAuto(product, before);
+    rateTypedRows.delete(product);
+    const rate = P.defaultRate(product.productName, productRateKind(), productRateOpts(field));
+    if (rate) {
+      product.dilutionRate = rate.label;
+      const worked = P.concentrateFor(product.totalMixApplied, rate.mlPerL);
+      if (concentrateOurs && worked) product.concentrateUsed = worked;
+    } else {
+      takeBackLabelRate(product, previousName);
+    }
+  }
+
+  // Moving away from a product with label rates, to one with none on file, a
+  // ready-to-use product or "Other product": take back only what the app
+  // filled for the last one (its label rate, and the concentrate worked out
+  // from it). Otherwise a gel or a typed-in product would keep a hidden rate
+  // that prints in the chemical register. A rate the technician typed stays.
+  function takeBackLabelRate(product, previousName) {
+    const P = window.PestProducts;
+    if (!P || !P.ratesFor || !previousName) return;
+    const oldRates = P.ratesFor(previousName);
+    if (!oldRates.length) return;
+    const before = autoConcentrate(previousName, product.totalMixApplied, product.dilutionRate);
+    const concentrateOurs = concentrateIsAuto(product, before);
+    if (oldRates.some((r) => sameRateText(r.label, product.dilutionRate))) delete product.dilutionRate;
+    if (before && concentrateOurs && String(product.concentrateUsed || '').trim()) product.concentrateUsed = '';
+    rateTypedRows.delete(product);
+  }
+
   function renderProductListField(field) {
     const wrap = document.createElement('div');
     wrap.className = 'product-list-field';
@@ -6407,6 +6526,8 @@
         select.appendChild(otherOpt);
         select.addEventListener('change', () => {
           if (select.value === OTHER_PRODUCT) {
+            // v220 review: the last product's label rate does not come along.
+            if (!product.otherProduct) takeBackLabelRate(product, product.productName);
             // Typed in below, name and active constituent both.
             product.otherProduct = true;
             product.productName = '';
@@ -6414,11 +6535,18 @@
             redraw();
             return;
           }
+          const previousName = product.otherProduct ? '' : product.productName;
           delete product.otherProduct;
           product.productName = select.value;
           // The chemistry travels with the product — never typed.
           product.activeConstituent = window.PestProducts.activeFor(select.value);
-          if (window.PestProducts.isReadyToUse(select.value)) delete product.concentrateUsed;
+          if (window.PestProducts.isReadyToUse(select.value)) {
+            // v220 review: nor does a label rate the app filled for the last one.
+            takeBackLabelRate(product, previousName);
+            delete product.concentrateUsed;
+          }
+          // v220: the label's rate comes with it too (still changeable).
+          else if (!field.proposed) applyLabelRateOnPick(product, previousName, field);
           redraw();
         });
         pickRow.appendChild(select);
@@ -6480,15 +6608,98 @@
           input.addEventListener('input', () => { product[key] = input.value; });
           row.appendChild(input);
           card.appendChild(row);
+          return input;
+        }
+
+        // v220: the label's rates as a pick, the job's default marked, plus
+        // "Other rate (type it in)" with the old text box. A saved rate that
+        // matches none of them opens as Other with its own text. A change to
+        // the total mix or the rate works the concentrate out again, in
+        // place (no redraw, so the keyboard stays where it is), unless the
+        // technician has typed their own figure over it.
+        function labelRateRow(rates, concentrateInput, mixInput) {
+          const kind = productRateKind();
+          const best = P.defaultRate(product.productName, kind, productRateOpts(field));
+          const row = document.createElement('div');
+          row.className = 'product-card-field';
+          row.appendChild(Object.assign(document.createElement('label'), { textContent: 'Dilution rate' }));
+          const pick = document.createElement('select');
+          pick.className = 'product-rate-select';
+          pick.appendChild(Object.assign(document.createElement('option'), { value: '', textContent: 'Choose a rate…' }));
+          // This job's kind of work first, strongest first; the label's
+          // other uses after.
+          const ordered = rates.map((r, i) => ({ r, i }))
+            .sort((a, b) => ((b.r.use === kind) - (a.r.use === kind)) || (b.r.mlPerL - a.r.mlPerL) || (a.i - b.i));
+          for (const { r, i } of ordered) {
+            pick.appendChild(Object.assign(document.createElement('option'), {
+              value: String(i),
+              // The mark goes straight after the strength, where a phone's
+              // closed pick still shows it.
+              textContent: `${r.label}${r === best ? ' (label maximum)' : ''} - ${r.what}`,
+            }));
+          }
+          pick.appendChild(Object.assign(document.createElement('option'), { value: OTHER_RATE, textContent: 'Other rate (type it in)' }));
+          const typedBox = document.createElement('input');
+          typedBox.type = 'text';
+          typedBox.className = 'product-rate-other';
+          typedBox.placeholder = 'e.g. 8 mL / L';
+          typedBox.value = product.dilutionRate || '';
+
+          const saved = product.dilutionRate;
+          const match = rateTypedRows.has(product) ? null
+            : (ordered.find(({ r }) => r.use === kind && sameRateText(r.label, saved))
+              || ordered.find(({ r }) => sameRateText(r.label, saved)));
+          const typedMode = rateTypedRows.has(product) || (!match && !!String(saved || '').trim());
+          pick.value = match ? String(match.i) : (typedMode ? OTHER_RATE : '');
+          typedBox.classList.toggle('hidden', !typedMode);
+
+          // What the mix and rate were when the concentrate was last worked
+          // out, to tell the app's figure from one the technician typed.
+          let shown = { mix: product.totalMixApplied, rate: product.dilutionRate };
+          function refill() {
+            const before = autoConcentrate(product.productName, shown.mix, shown.rate);
+            shown = { mix: product.totalMixApplied, rate: product.dilutionRate };
+            if (!concentrateIsAuto(product, before)) return;
+            const worked = autoConcentrate(product.productName, product.totalMixApplied, product.dilutionRate);
+            if (worked === String(product.concentrateUsed || '').trim()) return;
+            if (!worked && !before) return;
+            product.concentrateUsed = worked;
+            concentrateInput.value = worked;
+          }
+          mixInput.addEventListener('input', refill);
+          concentrateInput.addEventListener('input', () => {
+            if (concentrateInput.value.trim()) concentrateTypedRows.add(product);
+            else concentrateTypedRows.delete(product);
+          });
+          pick.addEventListener('change', () => {
+            if (pick.value === OTHER_RATE) {
+              rateTypedRows.add(product);
+              product.dilutionRate = '';
+              typedBox.value = '';
+              typedBox.classList.remove('hidden');
+              typedBox.focus();
+            } else {
+              rateTypedRows.delete(product);
+              product.dilutionRate = pick.value === '' ? '' : rates[Number(pick.value)].label;
+              typedBox.classList.add('hidden');
+            }
+            refill();
+          });
+          typedBox.addEventListener('input', () => { product.dilutionRate = typedBox.value; refill(); });
+          row.appendChild(pick);
+          row.appendChild(typedBox);
+          card.appendChild(row);
         }
 
         // v207 (group C): a product typed in, or one whose formulation is not
         // known, gives an amount, and its concentrate only if it was diluted.
         const diluted = P && P.needsConcentrate ? P.needsConcentrate(product.productName) : !readyToUse;
         if (diluted || (!readyToUse && !other && !product.productName)) {
-          textRow('Concentrate used *', 'concentrateUsed', 'e.g. 60 mL');
-          textRow('Total mix applied *', 'totalMixApplied', 'e.g. 8 L');
-          textRow('Dilution rate', 'dilutionRate', 'e.g. 8 mL / L');
+          const concentrateInput = textRow('Concentrate used *', 'concentrateUsed', 'e.g. 60 mL');
+          const mixInput = textRow('Total mix applied *', 'totalMixApplied', 'e.g. 8 L');
+          const labelRates = !other && P && P.ratesFor ? P.ratesFor(product.productName) : [];
+          if (labelRates.length) labelRateRow(labelRates, concentrateInput, mixInput);
+          else textRow('Dilution rate', 'dilutionRate', 'e.g. 8 mL / L');
         } else if (readyToUse) {
           textRow('Amount applied *', 'totalMixApplied', 'e.g. 35 g, 14 stations');
         } else {

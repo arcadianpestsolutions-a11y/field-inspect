@@ -872,9 +872,13 @@
           id: 'monitoringInterval', since: 10, label: 'Station inspection interval',
           formerDefault: { value: 'Every 3 months (the maximum)', before: 14 },
           formerLabel: { label: 'Station inspection interval (AS 3660.2: no more than 3 months; monthly while feeding)', before: 14 },
-          help: 'No more than 3 months apart. Monthly suits termites feeding on the bait.',
+          // v220: Tal's ongoing baiting jobs are visited every 2 or 3 weeks
+          // while termites are feeding. Only these short choices (and monthly)
+          // offer "Book the next visit" on the job screen (app.js
+          // isActiveBaiting); each one gives a due date 14 or 21 days on.
+          help: 'No more than 3 months apart. Every 2 to 4 weeks suits termites feeding on the bait.',
           type: 'select', required: true,
-          options: ['Monthly — termites feeding', 'Every 6 weeks', 'Every 2 months', 'Every 3 months (the maximum)'],
+          options: ['Every 2 weeks — termites feeding', 'Every 3 weeks — termites feeding', 'Monthly — termites feeding', 'Every 6 weeks', 'Every 2 months', 'Every 3 months (the maximum)'],
         },
         { id: 'nextServiceDue', label: 'Next monitoring visit due', type: 'date', required: true, future: true },
         { id: 'serviceNotes', label: 'Notes', type: 'textarea', aiFillable: true },

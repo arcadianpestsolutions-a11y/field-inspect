@@ -104,6 +104,8 @@
         last,
         snoozedUntil: snoozed ? f.snoozedUntil : null,
         reminderEmailed: job.reminderSentForDueAt === job.nextDueAt,
+        // v220: the second reminder email (11 months) went too.
+        reminder2Emailed: job.reminderSentForDueAt === job.nextDueAt && job.reminder2SentForDueAt === job.nextDueAt,
         kind: 'due',
       });
     }

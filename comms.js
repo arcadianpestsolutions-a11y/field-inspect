@@ -102,6 +102,224 @@
 
   window.CommsMessages = { refusalText, failureText, REFUSALS };
 
+  // ---------- Reminder emails, 9 and 11 months (v220) ----------
+  // Tal, 9 Dec 2026: "general pests and termite inspections should be
+  // automatically sent client reminder emails 9 months after service and
+  // then again at 11 months after service if not rebooked."
+  //
+  // The app's part is small on purpose. The owner's switch and a preview in
+  // Settings, and the once-a-day nudge that asks the server to send. WHO gets
+  // an email, and whether one may go at all, is decided by send-client-message
+  // (its reminder sweep): the switch, the 9 and 11 month windows, general pest
+  // and termite inspections only, not rebooked, not opted out, never past due,
+  // claimed before sending, once a day per business. A stale build cannot
+  // send anything the server would not.
+  //
+  // Above the test/demo guard below so the suite can draw the section and
+  // drive the daily nudge with a stand-in for CommsService. It looks for
+  // window.CommsService when it is used, never before.
+  const REMINDER_WORDS = {
+    head: 'Reminder emails',
+    about: 'Scope emails the client 9 months after a general pest service or a termite inspection, and again at 11 months '
+      + 'if they haven\'t rebooked. They go once a day while the owner has Scope open. Nobody past their due date is '
+      + 'emailed (they show in Follow-ups to phone), nor anyone with no email or who asked not to be emailed. '
+      + 'General pest services signed before this update have no yearly due date, so they are not counted or emailed.',
+    toggle: 'Email clients 9 and 11 months after a general pest service or termite inspection, unless they\'ve rebooked',
+    needsServer: 'Needs a Scope server update first. Ask whoever looks after Scope\'s server.',
+    check: 'Check who would get one',
+    checking: 'Checking…',
+    noCloud: 'Needs Scope\'s cloud. Sign in first.',
+    failed: 'Could not check who would get one just now. Try again in a minute.',
+    saveToTurnOn: 'Tap or click Save to turn them on.',
+  };
+
+  // v220 review: the reminder emails' sweep goes by a name only the v220
+  // send-client-message knows (it runs its due_reminder sweep). An older
+  // function answers "Unknown kind" and sends nothing, so a failed or rolled
+  // back deploy can never turn the daily send into its old sweep, which had
+  // no switch and no end date.
+  const REMINDER_SWEEP = 'reminder_emails';
+
+  const countOf = (x) => (Number.isFinite(Number(x)) && Number(x) > 0 ? Math.floor(Number(x)) : 0);
+  // "3 would get one now. 2 have no email or opted out. 1 already rebooked."
+  function remindersCountText(counts) {
+    const c = counts || {};
+    const m = countOf(c.noEmailOrOptedOut);
+    let text = `${countOf(c.wouldSend)} would get one now. ${m} ${m === 1 ? 'has' : 'have'} no email or opted out. `
+      + `${countOf(c.rebooked)} already rebooked.`;
+    const t = countOf(c.notOnTestList);
+    if (t) text += ` ${t} not on the test list (test mode is on).`;
+    return text;
+  }
+
+  const confirmText = (n) => `${n} client${n === 1 ? '' : 's'} would get a reminder email now, and more each day as `
+    + 'others reach 9 or 11 months since their visit. Emails go once a day while you have Scope open.';
+
+  const askYes = (msg, opts) => (window.Common && window.Common.askConfirm
+    ? window.Common.askConfirm(msg, opts)
+    : Promise.resolve(window.confirm(msg)));
+
+  // Settings > Reminder emails. The owner's alone (app.js decides who sees
+  // it). Returns { node, value } like the Square part: value() is whether
+  // the switch is on, saved with the rest of Settings.
+  function remindersSettingsSection(current) {
+    const cur = current || {};
+    const supported = !!cur.remindersSupported;
+    const node = document.createElement('div');
+    node.id = 'business-reminders';
+    const head = document.createElement('h3');
+    head.className = 'business-subhead';
+    head.textContent = REMINDER_WORDS.head;
+    const about = document.createElement('p');
+    about.className = 'business-hint';
+    about.textContent = REMINDER_WORDS.about;
+    const toggleWrap = document.createElement('label');
+    toggleWrap.className = 'business-toggle';
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.id = 'business-remindersOn';
+    toggle.checked = supported && cur.remindersOn === true;
+    toggle.disabled = !supported;
+    toggleWrap.append(toggle, document.createTextNode(` ${REMINDER_WORDS.toggle}`));
+    const state = document.createElement('p');
+    state.className = 'business-hint';
+    state.id = 'business-reminders-state';
+    state.textContent = supported ? '' : REMINDER_WORDS.needsServer;
+    const checkBtn = document.createElement('button');
+    checkBtn.type = 'button';
+    checkBtn.className = 'btn btn-outline full';
+    checkBtn.id = 'business-reminders-check';
+    checkBtn.textContent = REMINDER_WORDS.check;
+    checkBtn.disabled = !supported;
+    const count = document.createElement('p');
+    count.className = 'business-hint';
+    count.id = 'business-reminders-count';
+    count.setAttribute('aria-live', 'polite');
+
+    let busy = false;
+    // The dry run for this business: nothing is sent. Resolves the counts,
+    // or null when it could not be asked (and says so on screen).
+    async function check() {
+      const svc = window.CommsService;
+      if (!svc || typeof svc.previewSweep !== 'function') { count.textContent = REMINDER_WORDS.noCloud; return null; }
+      checkBtn.disabled = true;
+      count.textContent = REMINDER_WORDS.checking;
+      try {
+        const r = await svc.previewSweep(REMINDER_SWEEP);
+        // v220 review: an older send-client-message does not know this
+        // sweep (it says "Unknown kind") and never gives counts. Its own
+        // reminder run had no switch and no end date, so the switch must not
+        // be turned on against it.
+        if (r && !r.ok && /unknown kind/i.test(String(r.message || ''))) { count.textContent = REMINDER_WORDS.needsServer; return null; }
+        if (!r || !r.ok) { count.textContent = REMINDER_WORDS.failed; return null; }
+        const counts = r.counts && typeof r.counts === 'object' ? r.counts : null;
+        if (!counts) { count.textContent = REMINDER_WORDS.needsServer; return null; }
+        count.textContent = remindersCountText(counts);
+        return counts;
+      } catch (e) {
+        if (window.ErrorLog) window.ErrorLog.note(e, 'reminder emails: check who would get one');
+        count.textContent = REMINDER_WORDS.failed;
+        return null;
+      } finally {
+        checkBtn.disabled = !supported;
+      }
+    }
+    checkBtn.addEventListener('click', async () => {
+      if (busy) return;
+      busy = true;
+      try { await check(); } finally { busy = false; }
+    });
+    // Turning it on asks first, naming how many would get one now. Off is
+    // never asked about.
+    toggle.addEventListener('change', async () => {
+      if (!toggle.checked) { state.textContent = ''; return; }
+      if (cur.remindersOn === true) { state.textContent = ''; return; }
+      toggle.checked = false;
+      if (busy) return;
+      busy = true;
+      try {
+        const counts = await check();
+        if (!counts) return;
+        const n = countOf(counts.wouldSend);
+        const yes = await askYes(confirmText(n), { title: 'Turn on reminder emails?', okLabel: 'Turn on', cancelLabel: 'Not now' });
+        toggle.checked = !!yes;
+        state.textContent = yes ? REMINDER_WORDS.saveToTurnOn : '';
+      } finally { busy = false; }
+    });
+
+    node.append(head, about, toggleWrap, state, checkBtn, count);
+    return { node, value: () => supported && toggle.checked };
+  }
+
+  // The once-a-day send. app.js calls it when an owner has Scope open
+  // (after the business details load, coming back online, and coming back
+  // to the app). It only ASKS the server to run the reminder sweep; the
+  // server checks the switch again and claims the day, so several devices
+  // open at once still run it once. Quiet: a toast only when something
+  // went out, and problems go to the error log, never a dialog.
+  //
+  // deps (the suite only): { demo, test, org, admin, sub, online, comms,
+  // now, storage, toast }. Each defaults to the real thing.
+  const REMINDER_DAY_KEY = 'scope.reminder-emails.day.v1';
+  let dailyBusy = false;
+  const localDay = (t) => {
+    const d = new Date(t);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  };
+  async function runDaily(deps) {
+    const d = deps || {};
+    const has = (k) => Object.prototype.hasOwnProperty.call(d, k);
+    if ((has('demo') ? d.demo : !!window.IS_DEMO) || (has('test') ? d.test : !!window.IS_TEST)) return { ran: false, why: 'demo' };
+    const org = has('org') ? d.org : (window.Org && typeof window.Org.get === 'function' ? window.Org.get() : null);
+    if (!org || !org.id || !org.remindersSupported || org.remindersOn !== true) return { ran: false, why: 'off' };
+    const admin = has('admin') ? d.admin : !!(window.Sync && typeof window.Sync.isAdmin === 'function' && window.Sync.isAdmin());
+    const sub = has('sub') ? d.sub : !!(window.Subcontractor && typeof window.Subcontractor.isSub === 'function' && window.Subcontractor.isSub());
+    if (!admin || sub) return { ran: false, why: 'not-owner' };
+    const online = has('online') ? d.online : !(typeof navigator !== 'undefined' && navigator.onLine === false);
+    if (!online) return { ran: false, why: 'offline' };
+    const comms = has('comms') ? d.comms : window.CommsService;
+    if (!comms || typeof comms.sendSweep !== 'function') return { ran: false, why: 'no-service' };
+    const now = typeof d.now === 'number' ? d.now : Date.now();
+    const store = has('storage') ? d.storage : window.localStorage;
+    const key = `${REMINDER_DAY_KEY}:${org.id}`;
+    const today = localDay(now);
+    let last = '';
+    try { last = (store && store.getItem(key)) || ''; } catch (e) { last = ''; }
+    if (last === today) return { ran: false, why: 'already-today' };
+    if (dailyBusy) return { ran: false, why: 'busy' };
+    dailyBusy = true;
+    // Marked before asking: a reload half-way through does not ask again
+    // today. (The server would refuse a second run today anyway.)
+    try { if (store) store.setItem(key, today); } catch (e) { /* the server still guards the day */ }
+    const note = (msg, where) => { if (window.ErrorLog) window.ErrorLog.note(new Error(msg), where); };
+    try {
+      const r = await comms.sendSweep(REMINDER_SWEEP);
+      if (!r || !r.ok) {
+        note((r && r.message) || 'no answer from the server', 'reminder emails: daily send');
+        return { ran: true, ok: false };
+      }
+      if (r.halted) note(r.halted, 'reminder emails: daily send stopped');
+      const errors = (r.failed || []).filter((f) => f && f.error);
+      if (errors.length) note(`${errors.length} reminder email${errors.length === 1 ? '' : 's'} did not go: ${String(errors[0].error).slice(0, 300)}`, 'reminder emails: daily send');
+      const sent = countOf(r.sent);
+      if (sent) {
+        const say = has('toast') ? d.toast : (window.Common && window.Common.toast);
+        if (typeof say === 'function') say(`${sent} reminder email${sent === 1 ? '' : 's'} sent`);
+      }
+      return { ran: true, ok: true, sent, skipped: r.skipped || null };
+    } catch (e) {
+      if (window.ErrorLog) window.ErrorLog.note(e, 'reminder emails: daily send');
+      return { ran: true, ok: false };
+    } finally {
+      dailyBusy = false;
+    }
+  }
+
+  window.ReminderEmails = {
+    settingsSection: remindersSettingsSection, runDaily, countText: remindersCountText, WORDS: REMINDER_WORDS, DAY_KEY: REMINDER_DAY_KEY, SWEEP: REMINDER_SWEEP,
+  };
+
   // ---------- Guards ----------
 
   if (window.IS_TEST || window.IS_DEMO) {
@@ -162,6 +380,9 @@
         // the response — it is half the answer.
         needsAPhoneCall: (data && data.needsAPhoneCall) || [],
         checked: (data && data.checked) || 0,
+        // v220: the reminder emails' preview counts ({ wouldSend,
+        // noEmailOrOptedOut, rebooked, pastDue, notOnTestList }).
+        counts: (data && data.counts) || null,
       };
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'messages: preview reminders');
@@ -194,6 +415,9 @@
         // message as sent (it would have been sent again tomorrow). Passed on
         // untouched: it is written for the person reading it.
         halted: (data && data.halted) || null,
+        // v220: why a reminder-email run sent nothing ('switched-off',
+        // 'already-ran-today'), when it did not run at all.
+        skipped: (data && data.skipped) || null,
       };
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'messages: send reminders');

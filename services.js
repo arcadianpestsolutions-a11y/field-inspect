@@ -754,7 +754,7 @@
     }
     if (!s.remindMonths) none.selected = true;
     card.appendChild(field('Remind the client', remind));
-    card.appendChild(el('p', 'business-hint', 'Scope asks before any reminder is sent. Nothing goes by itself. '
+    card.appendChild(el('p', 'business-hint', 'Scope asks before this reminder is sent. (The 9 and 11 month emails, once turned on in Settings, go by themselves.) '
       + 'When the report already sets the next visit for about the same time (a yearly inspection does), that visit is the reminder, and no second one is added.'));
 
     // PPE: only the general pest report has a list to tick.

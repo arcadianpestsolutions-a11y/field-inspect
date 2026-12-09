@@ -75,7 +75,12 @@ import { isNumberOptedOut } from '../_shared/sms-inbound.js';
 import { loadBusiness } from '../_shared/business.js';
 // The frame every client email shares (v196): colour bar, name, contact line.
 import { emailShell } from '../_shared/email-shell.js';
-import { dueReminderTiming, needsAPhoneCall as stillNotRebooked } from '../_shared/due-reminder.js';
+// v220: two emails, at 9 and 11 months, for general pest and termite
+// inspection clients who have not rebooked. dueReminderStep says which one
+// (if any) is due; remindedDocument and rebookedBy say who gets them at all.
+import {
+  dueReminderStep, needsAPhoneCall as stillNotRebooked, remindedDocument, rebookedBy, sydneyDayStart, clientOptedOut,
+} from '../_shared/due-reminder.js';
 // Which jobs start with the inspection agreement (migration 034).
 import { needsAgreement } from '../_shared/agreement.js';
 // Test mode: the only numbers and addresses messages may go to, when set
@@ -92,6 +97,13 @@ const NOT_WORTH_CHASING = new Set([
   'already-sent', 'too-early', 'not-an-annual-cycle', 'no-due-date',
   // Somebody who has asked us to stop is the opposite of a client to ring.
   'opted-out',
+  // v220 reminder emails. Past due: the stillDue list is the call list for
+  // them. Rebooked, not a pest service or inspection, or waiting for the
+  // second email's time: nothing to chase.
+  'past-due', 'rebooked', 'not-general-pest-or-inspection', 'too-early-for-second', 'too-soon-after-first',
+  'follow-up-stopped',
+  // v220 review: on a repeat plan, which books the next visit itself.
+  'on-a-plan',
   // Test mode is on and this client is not on the list: nothing to chase.
   'not-on-test-list',
 ]);
@@ -247,13 +259,69 @@ type JobRow = {
   // Migration 046: the chase on this property. Only stoppedAt is read here:
   // a customer offboarded in the app is not reminded that they are due.
   follow_up: { stoppedAt?: number } | null;
+  // v220 (migration 069), read only by the reminder-email sweep
+  // (DUE_JOB_COLUMNS): the second email's stamp and when the last one went.
+  reminder2_sent_for_due_at?: number | null;
+  reminder_last_sent_at?: number | null;
+  client_id?: string | null;
+  status?: string | null;
+  created_at?: number | null;
+  inspection_ended_at?: number | null;
+  recurrence_months?: number | null;
 };
+
+// v220: which reminder email, and for which kind of visit. Only the
+// due_reminder kind has one.
+type DueEmail = { step: 1 | 2; document: string };
 
 function serviceLabel(jobType: string | null): string {
   return jobType === 'pest_treatment' ? 'pest treatment' : 'termite inspection';
 }
 
-function compose(kind: string, job: JobRow, biz: Biz): { subject: string; body: string } {
+// v220: the 9 and 11 month reminder emails, worded for the visit they follow.
+// A general pest client is due for a yearly treatment; a termite inspection
+// client for the yearly inspection the Australian Standard recommends for
+// most homes. No warranty sentence for pest: a spray has no termite warranty.
+// The second email is short: a quick reminder, nothing new to say.
+function composeDueReminder(job: JobRow, biz: Biz, due: DueEmail): { subject: string; body: string } {
+  const greeting = job.name ? `Hi ${esc(job.name)},` : 'Hi,';
+  const where = job.address ? ` at ${esc(job.address)}` : '';
+  const when = `<strong>${esc(dateText(job.next_due_at))}</strong>`;
+  const pest = due.document === 'general_pest';
+  const what = pest ? 'yearly pest treatment' : 'yearly termite inspection';
+  const book = 'Reply to this email or give us a call and we\'ll book a time that suits you.';
+  if (due.step === 2) {
+    return {
+      subject: `A quick reminder: your ${what} — ${biz.name}`,
+      body: `<p>${greeting}</p>
+          <p>A quick reminder that your ${what}${where} is due around ${when}.</p>
+          <p>${book}</p>`,
+    };
+  }
+  if (pest) {
+    return {
+      subject: `Your yearly pest treatment is coming up — ${biz.name}`,
+      body: `<p>${greeting}</p>
+          <p>Your yearly pest treatment${where} is due around ${when}.</p>
+          <p>Treating once a year keeps cockroaches, spiders and ants from settling back in.
+          ${book}</p>`,
+    };
+  }
+  return {
+    subject: `Your yearly termite inspection is coming up — ${biz.name}`,
+    body: `<p>${greeting}</p>
+          <p>Your next termite inspection${where} is due around ${when}.</p>
+          <p>The Australian Standard for termite management (AS 3660.2) recommends an
+          inspection at least once a year for most homes, and more often where the risk
+          is higher. Regular inspections find termite activity early, while it's easier
+          and cheaper to deal with. If your home has a termite barrier or bait system,
+          its warranty usually depends on these inspections too.</p>
+          <p>${book}</p>`,
+  };
+}
+
+function compose(kind: string, job: JobRow, biz: Biz, due: DueEmail | null = null): { subject: string; body: string } {
+  if (kind === 'due_reminder' && due) return composeDueReminder(job, biz, due);
   const greeting = job.name ? `Hi ${esc(job.name)},` : 'Hi,';
   const where = job.address ? ` at ${esc(job.address)}` : '';
   const service = serviceLabel(job.job_type);
@@ -292,15 +360,11 @@ function compose(kind: string, job: JobRow, biz: Biz): { subject: string; body: 
       };
 
     case 'due_reminder':
-      return {
-        subject: `Your ${service} is coming up — ${biz.name}`,
-        body: `<p>${greeting}</p>
-          <p>Your next ${service}${where} is due around
-          <strong>${esc(dateText(job.next_due_at))}</strong>.</p>
-          <p>Staying on schedule is what keeps a termite warranty valid, and it
-          catches activity while it's still cheap to deal with. Reply to this
-          email or give us a call and we'll find a time.</p>`,
-      };
+      // Always handed which email it is (above). Without that, the first
+      // email for the job's own kind.
+      return composeDueReminder(job, biz, {
+        step: 1, document: job.job_type === 'pest_treatment' ? 'general_pest' : 'timber_pest_inspection',
+      });
 
     default:
       throw new Error(`Unknown message kind: ${kind}`);
@@ -315,7 +379,9 @@ function compose(kind: string, job: JobRow, biz: Biz): { subject: string; body: 
 function alreadySentColumn(kind: string): string | null {
   if (kind === 'booking_confirmation') return 'confirmation_sent_for_at';
   if (kind === 'day_before') return 'day_before_sent_for_at';
-  if (kind === 'due_reminder') return 'reminder_sent_for_due_at';
+  // v220: due_reminder has two stamps (reminder_sent_for_due_at for the
+  // first email, reminder2_sent_for_due_at for the second), and both are
+  // CLAIMED before the email goes (claimReminder), not stamped after it.
   return null; // report_ready is sent once per finalize, guarded by the caller
 }
 
@@ -363,16 +429,10 @@ function refuse(kind: string, job: JobRow, now: number, biz: Biz, optedOut: Set<
   // The same person on a different job, or on one the flag never reached.
   if (isNumberOptedOut(job.client_phone, optedOut)) return 'opted-out';
 
-  // The annual re-inspection reminder is the only kind that is not triggered
-  // by something a technician just did — it goes out unprompted, months after
-  // the last visit, so WHEN is as much a part of whether to send it as who.
-  // Without this the sweep below selected every job with a due date set and
-  // would have emailed somebody eleven months early.
-  if (kind === 'due_reminder') {
-    if (job.follow_up && job.follow_up.stoppedAt) return 'follow-up-stopped';
-    const early = dueReminderTiming(job as unknown as Record<string, unknown>, now);
-    if (early) return early;
-  }
+  // The reminder emails are the only kind that nothing a technician just did
+  // sets off. They go only through their own sweep (sweepDueReminders), which
+  // has the timing, the kind of visit, the rebooked check and the claim.
+  if (kind === 'due_reminder') return 'sweep-only';
 
   if (isSmsKind(kind)) {
     // A mobile, not an email address, is what has to be on file. The refusal
@@ -560,6 +620,8 @@ async function sweepOneOrg(
   triggeredBy: string | null,
   now: number,
 ) {
+  // v220: the reminder emails have a sweep of their own (below).
+  if (kind === 'due_reminder') return sweepDueReminders(orgId, dryRun, triggeredBy, now);
   // Once per business per sweep, not once per client. Every message in this
   // sweep is sent on behalf of the same business.
   const biz = await loadBusiness(admin, orgId, BUSINESS_ENV) as Biz;
@@ -678,6 +740,295 @@ async function sweepOneOrg(
   };
 }
 
+// ------------------------------------------- reminder emails (v220) ---
+//
+// Tal, 9 Dec 2026: "general pests and termite inspections should be
+// automatically sent client reminder emails 9 months after service and then
+// again at 11 months after service if not rebooked."
+//
+// WHAT MUST BE TRUE FOR ONE TO GO (all of it, checked here, never in the app):
+//   - a live run only for a business whose owner switched them on
+//     (organisations.due_reminders_on, migration 069), whoever calls, and at
+//     most once a day per business (due_reminders_last_run, claimed below);
+//   - the job's visit was a general pest service or a termite inspection
+//     (its own report's document_type, else the job), on a 12-month cycle;
+//   - 9 months (first email) or 11 months (second) since the visit, and the
+//     due date not yet come: past due is a phone call (stillDue), never an
+//     email, which is also what stops a first run reaching years back;
+//   - the client has not rebooked (rebookedBy: a later job for the same client
+//     or place, or one that follows this one);
+//   - not offboarded, not opted out (the job's tick or the STOP list), an
+//     email that looks like one, and on the test list when test mode is on;
+//   - CLAIMED first: the stamp is written by a conditional update that only
+//     one run can win, before the email goes. Two runs at once (two devices
+//     open, or the app and a schedule) can never both send it.
+// Anything that cannot be read (the opt-out list, the reports, the jobs)
+// stops the run with nothing sent.
+
+// The reminder sweep's columns: the usual ones, plus what migration 069 adds
+// and what the rebooked check needs. Kept apart from JOB_COLUMNS so the other
+// kinds of message keep working on a database without 069.
+const DUE_EXTRA_COLUMNS = 'reminder2_sent_for_due_at, reminder_last_sent_at, client_id, status, created_at, inspection_ended_at, recurrence_months';
+// v220 review: also what says a client asked not to be emailed on ANY of
+// their jobs (clientOptedOut), not only the one being reminded about.
+const REBOOK_COLUMNS = 'id, client_id, address, status, scheduled_at, created_at, inspection_ended_at, recurring_from_id, '
+  + 'comms_opt_out, client_email, client_phone, follow_up';
+// The name the app's Settings preview and daily send use (comms.js).
+const REMINDER_SWEEP = 'reminder_emails';
+const EARLY_REASONS = new Set(['no-due-date', 'not-an-annual-cycle', 'too-early']);
+const NO_EMAIL_REASONS = new Set(['no-email-on-file', 'email-not-valid', 'opted-out', 'follow-up-stopped']);
+
+// Every row, page after page. PostgREST stops at max_rows without saying so,
+// and a list of jobs cut short would hide a rebooking. Each page starts where
+// the rows received so far end, so a smaller cap than asked for still reads
+// everything.
+// deno-lint-ignore no-explicit-any
+async function allRows(page: (from: number, to: number) => PromiseLike<{ data: any[] | null; error: { message: string } | null }>) {
+  const out: Record<string, unknown>[] = [];
+  for (let guard = 0; guard < 500; guard++) {
+    const { data, error } = await page(out.length, out.length + 999);
+    if (error) throw new Error(`Could not read the jobs, so nothing was sent: ${error.message}`);
+    const rows = data || [];
+    if (!rows.length) return out;
+    out.push(...rows);
+  }
+  throw new Error('Too many jobs to check safely, so nothing was sent.');
+}
+
+// The document each job's own report is (document_type), by job id. Fails
+// closed: without it a certificate could be taken for an inspection.
+async function reportTypesFor(ids: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data, error } = await admin.from('reports').select('job_id, document_type').in('job_id', ids.slice(i, i + 100));
+    if (error) throw new Error(`Could not read the reports, so nothing was sent: ${error.message}`);
+    for (const r of (data || []) as Array<{ job_id: string; document_type: string | null }>) {
+      out.set(String(r.job_id), String(r.document_type || ''));
+    }
+  }
+  return out;
+}
+
+// jobEmails: the email typed on each in-window job, kept when the client
+// record's current email replaced it for sending (see sweepDueReminders).
+type DueContext = { reportTypes: Map<string, string>; everyJob: Record<string, unknown>[]; jobEmails: Map<string, string> };
+
+// v220 review: the client's CURRENT email (the client record wins, as the app
+// does for a rebooking and for service reminders), by client id. Only valid
+// addresses. Fails closed like the other reads: an unreadable client list
+// stops the run with nothing sent.
+async function clientEmailsFor(orgId: string, clientIds: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const ids = [...new Set(clientIds.filter(Boolean))];
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data, error } = await admin.from('clients').select('id, email').eq('org_id', orgId).in('id', ids.slice(i, i + 100));
+    if (error) throw new Error(`Could not read the clients, so nothing was sent: ${error.message}`);
+    for (const c of (data || []) as Array<{ id: string; email: string | null }>) {
+      const email = String(c.email || '').trim();
+      if (email && EMAIL_PATTERN.test(email)) out.set(String(c.id), email);
+    }
+  }
+  return out;
+}
+
+// A reason the reminder must not go to this job now, or null when it may.
+// The order matters for the counts the preview shows: a client is counted
+// as rebooked or past due before anything about their email is looked at,
+// and only clients whose email is due now are counted as "no email".
+function refuseDue(job: JobRow, now: number, optedOut: Set<string>, ctx: DueContext): string | null {
+  const row = job as unknown as Record<string, unknown>;
+  const timing = dueReminderStep(row, now);
+  if (timing.reason && EARLY_REASONS.has(timing.reason)) return timing.reason;
+  if (!remindedDocument(row, ctx.reportTypes.get(job.id))) return 'not-general-pest-or-inspection';
+  // v220 review: a job on a repeat plan (a monthly or quarterly contract) is
+  // booked by its plan, not reminded about a yearly visit.
+  if (Number(job.recurrence_months) > 0) return 'on-a-plan';
+  if (rebookedBy(row, ctx.everyJob)) return 'rebooked';
+  if (timing.reason) return timing.reason;
+  if (job.follow_up && job.follow_up.stoppedAt) return 'follow-up-stopped';
+  if (job.comms_opt_out) return 'opted-out';
+  if (isNumberOptedOut(job.client_phone, optedOut)) return 'opted-out';
+  // v220 review: comms_opt_out is kept per job and a job made through New
+  // Job starts false, so a client turned off on an earlier job counts as
+  // turned off here too (same client, email or mobile; the app's rule in
+  // service-reminders.js optedOut), and so does the address the email would
+  // now go to (the client record's, ctx.clientEmails).
+  if (clientOptedOut(row, ctx.everyJob, [ctx.jobEmails.get(job.id)])) return 'opted-out';
+  const to = (job.client_email || '').trim();
+  if (!to) return 'no-email-on-file';
+  if (!EMAIL_PATTERN.test(to)) return 'email-not-valid';
+  if (!emailAllowed(to, EMAIL_ALLOWED)) return 'not-on-test-list';
+  return null;
+}
+
+// The switch, and today's run. Returns null when this run may send, or why
+// not: 'switched-off' (off, or a database without migration 069) or
+// 'already-ran-today'. The day is claimed by a conditional update, so of
+// several runs at once exactly one gets it.
+async function claimTodaysRun(orgId: string, now: number): Promise<string | null> {
+  const { data: org, error } = await admin.from('organisations').select('due_reminders_on').eq('id', orgId).maybeSingle();
+  if (error) {
+    console.warn('[send-client-message] reminder emails: could not read the switch, so nothing was sent:', error.message);
+    return 'switched-off';
+  }
+  if (!org || (org as { due_reminders_on?: boolean }).due_reminders_on !== true) return 'switched-off';
+  const { data, error: claimError } = await admin.from('organisations')
+    .update({ due_reminders_last_run: now })
+    .eq('id', orgId)
+    .eq('due_reminders_on', true)
+    .or(`due_reminders_last_run.is.null,due_reminders_last_run.lt.${sydneyDayStart(now)}`)
+    .select('id');
+  if (claimError) throw new Error(`Could not record today's run, so nothing was sent: ${claimError.message}`);
+  return data && data.length ? null : 'already-ran-today';
+}
+
+// Claims one email BEFORE it is sent: writes its stamp (the due date it is
+// for) and reminder_last_sent_at, only if nobody has since. The update
+// matches only while the stamp is not yet this due date AND
+// reminder_last_sent_at is still what this run read, so a second run that
+// read the same row matches nothing. 'claimed' means this run sends it;
+// 'taken' means another run did (or the job changed); 'error' stops the run.
+async function claimReminder(job: JobRow, step: 1 | 2, now: number): Promise<'claimed' | 'taken' | 'error'> {
+  const due = job.next_due_at as number;
+  const stamp = step === 1 ? 'reminder_sent_for_due_at' : 'reminder2_sent_for_due_at';
+  let q = admin.from('jobs')
+    .update({ [stamp]: due, reminder_last_sent_at: now })
+    .eq('id', job.id)
+    .eq('org_id', job.org_id as string)
+    .eq('next_due_at', due)
+    .not('comms_opt_out', 'is', true)
+    .or(`${stamp}.is.null,${stamp}.neq.${due}`);
+  q = job.reminder_last_sent_at == null
+    ? q.is('reminder_last_sent_at', null)
+    : q.eq('reminder_last_sent_at', job.reminder_last_sent_at);
+  if (step === 2) q = q.eq('reminder_sent_for_due_at', due);
+  const { data, error } = await q.select('id');
+  if (error) {
+    console.error('[send-client-message] could not claim a reminder email, so it was not sent:', job.id, error.code, error.message);
+    return 'error';
+  }
+  return data && data.length ? 'claimed' : 'taken';
+}
+
+// Gives a claim back when the email certainly did not go (the mail service
+// said no, or the test list refused it at the last moment), so tomorrow's
+// run tries again. Only while the claim is still this run's.
+async function releaseClaim(job: JobRow, step: 1 | 2, now: number) {
+  const stamp = step === 1 ? 'reminder_sent_for_due_at' : 'reminder2_sent_for_due_at';
+  const before = step === 1 ? job.reminder_sent_for_due_at : job.reminder2_sent_for_due_at;
+  const { error } = await admin.from('jobs')
+    .update({ [stamp]: before ?? null, reminder_last_sent_at: job.reminder_last_sent_at ?? null })
+    .eq('id', job.id)
+    .eq(stamp, job.next_due_at as number)
+    .eq('reminder_last_sent_at', now);
+  if (error) console.error('[send-client-message] a reminder did not go and its claim could not be given back:', job.id, error.message);
+}
+
+async function sweepDueReminders(orgId: string, dryRun: boolean, triggeredBy: string | null, now: number) {
+  const kind = 'due_reminder';
+  // A live run: the switch, and once a day. A dry run (the preview in
+  // Settings) works with the switch off: that is how the owner sees who
+  // would get one before turning it on.
+  if (!dryRun) {
+    const skipped = await claimTodaysRun(orgId, now);
+    if (skipped) return { sweep: kind, dryRun: false, channel: 'email', skipped, checked: 0, results: [], needsAPhoneCall: [], stillDue: [] };
+  }
+  const biz = await loadBusiness(admin, orgId, BUSINESS_ENV) as Biz;
+  const optedOut = await optedOutNumbers(orgId);
+
+  // Every job of this business with a due date, and every job at all for
+  // the rebooked check. Both scoped to this one business.
+  const jobs = await allRows((from, to) => admin.from('jobs').select(`${JOB_COLUMNS}, ${DUE_EXTRA_COLUMNS}`)
+    .eq('org_id', orgId).not('next_due_at', 'is', null).order('id').range(from, to)) as unknown as JobRow[];
+  const inWindow = jobs.filter((j) => {
+    const t = dueReminderStep(j as unknown as Record<string, unknown>, now);
+    return !(t.reason && EARLY_REASONS.has(t.reason));
+  });
+  const everyJob = inWindow.length
+    ? await allRows((from, to) => admin.from('jobs').select(REBOOK_COLUMNS).eq('org_id', orgId).order('id').range(from, to))
+    : [];
+  const reportTypes = await reportTypesFor(inWindow.map((j) => j.id));
+  // v220 review: send to the client record's current email when it has a
+  // valid one (a client who changed address, or a rental whose agent
+  // changed). The job's own email is kept for the opt-out match. Every check
+  // below (valid, test list) is on the address actually used.
+  const currentEmails = await clientEmailsFor(orgId, inWindow.map((j) => String(j.client_id || '')));
+  const jobEmails = new Map<string, string>();
+  for (const j of inWindow) {
+    jobEmails.set(j.id, String(j.client_email || ''));
+    const current = j.client_id ? currentEmails.get(String(j.client_id)) : undefined;
+    if (current) j.client_email = current;
+  }
+  const ctx: DueContext = { reportTypes, everyJob, jobEmails };
+
+  const verdicts = inWindow.map((j) => ({ job: j, reason: refuseDue(j, now, optedOut, ctx) }));
+  // What the owner reads before turning it on: "N would get one now. M have
+  // no email or opted out. K already rebooked."
+  const counts = { wouldSend: 0, noEmailOrOptedOut: 0, rebooked: 0, pastDue: 0, notOnTestList: 0 };
+  for (const v of verdicts) {
+    if (!v.reason) counts.wouldSend++;
+    else if (NO_EMAIL_REASONS.has(v.reason)) counts.noEmailOrOptedOut++;
+    else if (v.reason === 'rebooked') counts.rebooked++;
+    else if (v.reason === 'past-due') counts.pastDue++;
+    else if (v.reason === 'not-on-test-list') counts.notOnTestList++;
+  }
+  // A missing or broken email is something a person can fix: the call list.
+  const needsAPhoneCall = verdicts
+    .filter((v) => v.reason !== null && !NOT_WORTH_CHASING.has(v.reason))
+    .map((v) => ({ jobId: v.job.id, name: v.job.name, phone: v.job.client_phone || null, reason: v.reason }));
+  // Emailed about this due date, now past it, and not rebooked: ring them.
+  const stillDue = verdicts
+    .filter((v) => v.reason === 'past-due' && stillNotRebooked(v.job as unknown as Record<string, unknown>, now))
+    .map((v) => ({ jobId: v.job.id, name: v.job.name, phone: v.job.client_phone || null, dueDate: v.job.next_due_at }));
+  const dueEmailOf = (j: JobRow): DueEmail => ({
+    step: dueReminderStep(j as unknown as Record<string, unknown>, now).step as 1 | 2,
+    document: remindedDocument(j as unknown as Record<string, unknown>, reportTypes.get(j.id)),
+  });
+
+  if (dryRun) {
+    const wouldSend = verdicts.filter((v) => !v.reason).map((v) => {
+      const due = dueEmailOf(v.job);
+      return {
+        jobId: v.job.id, name: v.job.name, when: whenText(v.job.next_due_at),
+        channel: 'email', to: v.job.client_email, step: due.step, document: due.document,
+        subject: composeDueReminder(v.job, biz, due).subject,
+      };
+    });
+    return { sweep: kind, dryRun: true, channel: 'email', checked: jobs.length, wouldSend, needsAPhoneCall, stillDue, counts };
+  }
+
+  const results = [];
+  let halted: string | null = null;
+  for (const v of verdicts) {
+    if (v.reason) continue;
+    const j = v.job;
+    const due = dueEmailOf(j);
+    const claim = await claimReminder(j, due.step, now);
+    if (claim === 'error') {
+      halted = 'A reminder email could not be recorded before sending, so none of the rest were sent. '
+        + 'Nothing was sent twice. Fix the database permissions (migration 069) before the next run.';
+      break;
+    }
+    if (claim === 'taken') { results.push({ jobId: j.id, kind, sent: false, reason: 'claimed-elsewhere' }); continue; }
+    try {
+      const r = await sendOne(kind, j, triggeredBy, biz, '', due) as { sent?: boolean };
+      if (!r.sent) await releaseClaim(j, due.step, now);
+      results.push({ ...r, step: due.step });
+    } catch (err) {
+      // The mail service said no: certainly not sent, so the claim is given
+      // back. Anything else (the connection dropped mid-send) may have gone,
+      // so the claim stays: a missed email is better than a doubled one.
+      if (err && (err as { notSent?: boolean }).notSent) await releaseClaim(j, due.step, now);
+      console.error(`[send-client-message] ${kind} ${j.id}:`, err);
+      results.push({ jobId: j.id, kind, sent: false, step: due.step, error: String(err) });
+    }
+  }
+  return {
+    sweep: kind, dryRun: false, channel: 'email', checked: jobs.length, results, needsAPhoneCall, stillDue, counts,
+    ...(halted ? { halted } : {}),
+  };
+}
+
 // ------------------------------------------------- inspection agreement ---
 //
 // When the app booked a timber pest inspection it also made the client's link
@@ -742,12 +1093,12 @@ function agreementBlock(url: string): string {
       text-decoration:none;font-weight:600;padding:10px 18px;border-radius:8px">Read and sign the agreement</a></p>`;
 }
 
-async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, biz: Biz, portalUrl = '') {
+async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, biz: Biz, portalUrl = '', due: DueEmail | null = null) {
   if (isSmsKind(kind)) return sendSmsOne(kind, job, triggeredBy, biz);
 
   const to = (job.client_email || '').trim();
   if (!emailAllowed(to, EMAIL_ALLOWED)) return { jobId: job.id, kind, sent: false, reason: 'not-on-test-list' };
-  const composed = compose(kind, job, biz);
+  const composed = compose(kind, job, biz, due);
   const subject = composed.subject;
   let body = composed.body;
   if (AGREEMENT_KINDS.has(kind)) {
@@ -771,8 +1122,11 @@ async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, bi
     // is somewhere nobody reads — which is why this used to be worth setting.
     const target = biz.replyTo || bareAddress(RESEND_FROM_ADDRESS);
     if (!target) {
-      throw new Error('Refusing to send a commercial message with no unsubscribe '
+      const noUnsub = new Error('Refusing to send a commercial message with no unsubscribe '
         + 'address. Put an email on the business record, or set a valid RESEND_FROM_ADDRESS.');
+      // Nothing went (v220): the reminder sweep gives its claim back.
+      (noUnsub as Error & { notSent?: boolean }).notSent = true;
+      throw noUnsub;
     }
     unsubMailto = `mailto:${target}?subject=${encodeURIComponent('Unsubscribe')}`;
   }
@@ -806,7 +1160,13 @@ async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, bi
     },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`Resend API error (${res.status}): ${await res.text()}`);
+  if (!res.ok) {
+    const refused = new Error(`Resend API error (${res.status}): ${await res.text()}`);
+    // The mail service answered no: this email certainly did not go (v220:
+    // the reminder sweep gives its claim back so tomorrow tries again).
+    (refused as Error & { notSent?: boolean }).notSent = true;
+    throw refused;
+  }
   const result = await res.json();
 
   // Mark sent only after a confirmed send. An interrupted run should retry
@@ -879,7 +1239,12 @@ Deno.serve(async (req) => {
     // should be something you did on purpose, having first read what it
     // would do.
     if (body.sweep) {
-      const kind = String(body.sweep);
+      // v220 review: the app asks for the reminder emails by a name only this
+      // version knows (REMINDER_SWEEP). An older copy of this function answers
+      // "Unknown kind" to it and sends nothing, so a failed or rolled-back
+      // deploy can never turn the app's daily send into the old due_reminder
+      // sweep, which had no switch and no end date.
+      const kind = String(body.sweep) === REMINDER_SWEEP ? 'due_reminder' : String(body.sweep);
       if (!ALL_KINDS.has(kind)) return json({ error: `Unknown kind: ${kind}` }, 400);
       if (kind !== 'day_before' && kind !== 'due_reminder') {
         return json({ error: `${kind} is not a sweepable kind` }, 400);
@@ -920,6 +1285,10 @@ Deno.serve(async (req) => {
     const kind = String(body.kind || '');
     const jobId = String(body.jobId || '');
     if (!ALL_KINDS.has(kind)) return json({ error: `Unknown kind: ${kind}` }, 400);
+    // v220: a reminder email goes only through its sweep, which checks the
+    // switch, the timing, the kind of visit and rebooking, and claims it
+    // before it goes. Never one at a time on request.
+    if (kind === 'due_reminder') return json({ error: 'Reminder emails go out only through the daily send.', sent: false }, 400);
     if (!jobId) return json({ error: 'jobId is required' }, 400);
 
     const { data, error } = await admin
@@ -953,6 +1322,20 @@ Deno.serve(async (req) => {
 });
 
 // ---------------------------------------------------------------------------
+// THE 9 AND 11 MONTH REMINDER EMAILS (v220), once this is deployed:
+//
+//   1. Run supabase-migration-069-reminder-emails.sql FIRST. Until it is
+//      run, the preview fails and a live run sends nothing ('switched-off').
+//   2. Nothing is sent until the owner turns "Reminder emails" on in the
+//      app's Settings. The switch starts off. "Check who would get one"
+//      there is the dry run ({ "sweep": "due_reminder" }) for that business.
+//   3. Once it is on, the app sends once a day while an owner has Scope open
+//      and online ({ "sweep": "due_reminder", "dryRun": false }). The day is
+//      claimed here (due_reminders_last_run), so several devices open at
+//      once, or a schedule as well, still run it once a day per business.
+//   4. Test mode first, if wanted: set EMAIL_ALLOWED_ADDRESSES to your own
+//      address and only that address gets one.
+//
 // TO TURN ON THE DAY-BEFORE REMINDER, once this is deployed:
 //
 //   1. Run supabase-migration-024-sms-reminders.sql.

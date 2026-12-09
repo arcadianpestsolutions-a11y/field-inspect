@@ -1246,7 +1246,13 @@
       // see pushJob's retry-without-these fallback, same pattern pushReport
       // already uses for audit_log/schema_version/document_type.
       row.reinspection_interval_months = job.reinspectionIntervalMonths || null;
-      row.reminder_sent_for_due_at = job.reminderSentForDueAt || null;
+      // v220: the reminder email stamps (reminder_sent_for_due_at,
+      // reminder2_sent_for_due_at, reminder_last_sent_at) are written only by
+      // send-client-message and are never pushed from here, only pulled
+      // (remoteJobFields). This one used to be pushed: a phone holding an old
+      // blank cleared it, and once the emails go by themselves the same
+      // email would have gone again the next day. Migration 069 also keeps
+      // them as they were whatever an older build sends.
       row.assigned_to = job.assignedTo || '';
       row.recurrence_months = job.recurrenceMonths || null;
       // Migration 019. Pushed because a technician ticks it in the app; the
@@ -1385,6 +1391,12 @@
       // whether an overdue job in the backlog has already had its email
       // and should now read as "needs a call" rather than plain overdue.
       reminderSentForDueAt: rj.reminder_sent_for_due_at || null,
+      // v220 (migration 069): the second reminder email (11 months), and when
+      // the last one went. Server-only too, pulled for Follow-ups. Only when
+      // set, so a job never emailed compares the same as before v220 and the
+      // first sync after the update does not re-read every job.
+      ...(rj.reminder2_sent_for_due_at ? { reminder2SentForDueAt: rj.reminder2_sent_for_due_at } : {}),
+      ...(rj.reminder_last_sent_at ? { reminderLastSentAt: rj.reminder_last_sent_at } : {}),
       // Also written only server-side, by send-client-message, and pulled
       // down read-only for the same kind of reason: they are the closest
       // thing the app has to proof that a client was actually told a time.
