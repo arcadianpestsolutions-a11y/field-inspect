@@ -15,7 +15,14 @@
 //           hides that part's way in. Nothing else in the app has to know.
 //           A business that exists already has nothing switched off. A new
 //           one starts with all of these off: that is the column's default.
-// EXPOSES   window.Parts = { PARTS, off, isOn, apply, settingsSection }
+// v225:     "Help improve Scope's AI" (Data Agreement clause 8.3) is offered
+//           here too, but kept in its own column (organisations.
+//           ai_learning_off, migration 071), never in this list: an older
+//           app saving this list could otherwise switch it back on. Anything
+//           that ever gathers photos or findings to teach Scope's AI must
+//           skip a business that has it off.
+// EXPOSES   window.Parts = { PARTS, off, isOn, apply, settingsSection,
+//           aiLearningOn, aiLearningSection }
 // DEPENDS   Org (org.js) for the list; styles.css for the hiding.
 // TESTS     tests/run-tests.js - "Quiet mode" group.
 // ---------------------------------------------------------------------------
@@ -87,7 +94,56 @@
       node.appendChild(row);
       boxes.push([p.id, box]);
     }
-    return { node, value: () => boxes.filter(([, box]) => !box.checked).map(([id]) => id) };
+    // v225: ids this section does not show (the AI choice below, or a part
+    // a newer app knows) are kept as they were, not dropped on save.
+    const others = rawList().filter((id) => !KNOWN.has(id));
+    return { node, value: () => others.concat(boxes.filter(([, box]) => !box.checked).map(([id]) => id)) };
+  }
+
+  function rawList() {
+    const org = window.Org && window.Org.get ? window.Org.get() : null;
+    return org && Array.isArray(org.partsOff) ? org.partsOff.filter((id) => typeof id === 'string') : [];
+  }
+
+  // ---------- "Help improve Scope's AI" (v225) ----------
+  // An opt-out, never asked up front: on until the owner switches it off.
+  function aiLearningOn(org) {
+    const o = org || (window.Org && window.Org.get ? window.Org.get() : null);
+    return !(o && o.aiLearningOff === true);
+  }
+  function aiLearningSection() {
+    const node = document.createElement('div');
+    node.className = 'ai-learning-settings';
+    const head = document.createElement('h3');
+    head.className = 'business-subhead';
+    head.textContent = 'Help improve Scope\'s AI';
+    const row = document.createElement('label');
+    row.className = 'parts-row';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.id = 'ai-learning-on';
+    box.checked = aiLearningOn();
+    const org = window.Org && window.Org.get ? window.Org.get() : null;
+    const words = document.createElement('span');
+    words.className = 'parts-words';
+    const name = document.createElement('strong');
+    name.textContent = 'Use our jobs to make Scope\'s AI better';
+    const blurb = document.createElement('span');
+    blurb.className = 'parts-blurb';
+    blurb.textContent = 'Photos, findings and report wording from your jobs help teach Scope to spot termites, moisture and other findings, '
+      + 'with names, addresses, phone numbers, signatures and photo locations removed first, and photos of people left out. '
+      + 'They are never sold or shown to another business. Switch this off at any time: from then on none of your jobs are used. '
+      + 'Your price and features stay the same either way.';
+    words.append(name, blurb);
+    if (org && org.aiLearningChangedAt) {
+      const when = document.createElement('span');
+      when.className = 'parts-blurb ai-learning-when';
+      when.textContent = `Last changed ${new Date(org.aiLearningChangedAt).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' })}.`;
+      words.appendChild(when);
+    }
+    row.append(box, words);
+    node.append(head, row);
+    return { node, value: () => box.checked };
   }
 
   // The profile is read from this phone at once, then from the server when
@@ -96,5 +152,5 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply);
   else apply();
 
-  window.Parts = { PARTS, off, isOn, apply, settingsSection };
+  window.Parts = { PARTS, off, isOn, apply, settingsSection, aiLearningOn, aiLearningSection };
 })();

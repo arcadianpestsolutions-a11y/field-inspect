@@ -22917,6 +22917,117 @@
     }
   });
 
+  test('Help improve Scope\'s AI (v225): an opt-out in Settings, on unless the owner switches it off, in its own column', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.Parts;
+    assert(P.aiLearningOn({}) && P.aiLearningOn({ aiLearningOff: false }), 'on unless switched off: never asked up front');
+    assert(!P.aiLearningOn({ aiLearningOff: true }), 'off once the owner says so');
+    assert(!P.PARTS.some((p) => /ai-learning/.test(p.id)), 'not one of the parts list, which older apps save as a whole');
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { name: 'AI Co Pty Ltd', tradingName: 'AI Co', abn: '', licenceNumber: '', phone: '', email: '', address: '', website: '',
+      partsSupported: true, partsOff: ['figures', 'some-newer-part'], aiLearningSupported: true, aiLearningOff: false, aiLearningChangedAt: null };
+    let saved = null;
+    try {
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (changes) => { saved = changes; return changes; };
+      await win.openBusinessDetails();
+      const panel = doc.getElementById('business-panel');
+      const box = doc.getElementById('ai-learning-on');
+      assert(box && box.checked, 'the switch is in Settings, on');
+      const words = panel.querySelector('.ai-learning-settings').textContent;
+      assert(/Help improve Scope's AI/.test(words) && /names, addresses/.test(words) && /never sold or shown to another business/.test(words) && /price and features stay the same/.test(words), 'it says what is used, what is removed, and that nothing else changes');
+      assertEqual(panel.querySelectorAll('.parts-settings input[type=checkbox]').length, P.PARTS.length, 'not counted as a part');
+      box.click();
+      Array.from(panel.querySelectorAll('button')).find((b) => b.textContent === 'Save').click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.aiLearningOff, true, 'switched off is saved, on its own');
+      assertEqual(saved.partsOff.join(), 'some-newer-part,figures', 'the parts list is untouched, and an id this app does not know is kept');
+      await waitFor(() => !doc.getElementById('business-panel'), 'the screen closes');
+      // Switched back on, with the date it was last changed.
+      Object.assign(profile, { aiLearningOff: true, aiLearningChangedAt: Date.UTC(2026, 11, 12, 1) });
+      saved = null;
+      await win.openBusinessDetails();
+      assert(!doc.getElementById('ai-learning-on').checked, 'shown off when off');
+      assert(/Last changed 12 December 2026/.test(doc.getElementById('business-panel').querySelector('.ai-learning-settings').textContent), 'with when it was last changed');
+      doc.getElementById('ai-learning-on').click();
+      Array.from(doc.getElementById('business-panel').querySelectorAll('button')).find((b) => b.textContent === 'Save').click();
+      await waitFor(() => saved, 'saved again');
+      assertEqual(saved.aiLearningOff, false, 'back on');
+      await waitFor(() => !doc.getElementById('business-panel'), 'closes again');
+      // A server without the column: no switch, nothing sent for it.
+      profile.aiLearningSupported = false;
+      saved = null;
+      await win.openBusinessDetails();
+      assert(!doc.getElementById('ai-learning-on'), 'no switch until the server can keep it');
+      Array.from(doc.getElementById('business-panel').querySelectorAll('button')).find((b) => b.textContent === 'Save').click();
+      await waitFor(() => saved, 'saved without it');
+      assert(!('aiLearningOff' in saved), 'and nothing about it is sent');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+      win.Parts.apply();
+    }
+    const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+    assert(org.includes("aiLearningSupported: Object.prototype.hasOwnProperty.call(orgRow, 'ai_learning_off')") && org.includes("if (org.aiLearningSupported && 'aiLearningOff' in changes) {") && org.includes('row.ai_learning_off = changes.aiLearningOff === true;'), 'org.js reads and writes the column only when the server has it');
+    const mig = await (await fetch('../supabase-migration-071-ai-learning-opt-out.sql', { cache: 'reload' })).text();
+    assert(/add column if not exists ai_learning_off boolean not null default false/.test(mig), 'migration 071: on for everyone until switched off');
+    assert(/new\.ai_learning_changed_at := \(extract\(epoch from clock_timestamp\(\)\) \* 1000\)::bigint;/.test(mig) && /new\.ai_learning_changed_at := old\.ai_learning_changed_at;/.test(mig), 'when it changed is stamped by the server, and cannot be faked');
+    assert(/grant select \(ai_learning_off, ai_learning_changed_at, ai_learning_changed_by\),\s+update \(ai_learning_off\)\s+on public\.organisations to authenticated;/.test(mig), 'granted by name');
+    assert(!/\b(drop table|delete from|truncate)\b/i.test(mig.replace(/--.*$/gm, '')), 'and it only adds');
+  });
+
+  test('Portal copy (v225): a signed report changed after signing gets a fresh copy on the client\'s page; nothing else does', async () => {
+    const R = frame.contentWindow.ReportUI;
+    assert(typeof R.portalCopyDecision === 'function' && typeof R.portalPdfSig === 'function', 'the decision is reachable');
+    const now = 1000 * 86400000;
+    const base = { jobId: 'j1', finalizedAt: now - 3600000, documentType: 'general_pest', sections: { a: { x: 'one', photos: [{ id: 'p1', path: 'j1/report/a-photos-p1.jpg', blob: 'BYTES' }] } }, auditLog: [] };
+    const sig = R.portalPdfSig(base);
+    const ask = (o) => R.portalCopyDecision({ report: base, lastSig: '', admin: true, now, online: true, ...o });
+    assertEqual(ask({ lastSig: sig }), 'none', 'already there: no new copy');
+    assertEqual(ask({}), 'make', 'never made on this device: made');
+    const amended = { ...base, sections: { a: { ...base.sections.a, x: 'two' } }, auditLog: [{ at: now, event: 'field-changed', fieldId: 'x', afterFinalize: true }] };
+    assertEqual(ask({ report: amended, lastSig: sig }), 'make', 'an amendment after signing: a fresh copy');
+    assertEqual(R.portalPdfSig({ ...base, sections: { a: { ...base.sections.a, photos: [{ id: 'p1', path: 'j1/report/a-photos-p1.jpg', blob: 'OTHER' }] } } }), sig, 'the photo bytes on this phone do not count, only which photos');
+    assertEqual(R.portalPdfSig({ ...base, emailedAt: 5, emailStatus: 'delivered', updatedAt: 9, auditLog: [{ at: 300, event: 'reviewed' }] }), sig, 'sending, delivery and review do not change what the PDF shows');
+    assert(R.portalPdfSig({ ...base, finalizedAt: 101 }) !== sig, 'signing again does');
+    assertEqual(ask({ report: { ...base, finalizedAt: null } }), 'none', 'not signed: never');
+    assertEqual(ask({ subPhone: true }), 'none', 'never from a subcontractor\'s phone');
+    assertEqual(ask({ subsJob: true, reviewed: false }), 'none', 'a subcontractor\'s report not checked yet: not the client\'s copy');
+    assertEqual(ask({ subsJob: true, reviewed: true }), 'make', 'checked (or signed by the business): it is');
+    assertEqual(ask({ photosMissing: true }), 'wait', 'photos not on this device yet: waits, never a copy without them');
+    assertEqual(ask({ online: false }), 'wait', 'no signal: waits');
+    assertEqual(ask({ admin: false }), 'make', 'a technician may replace it while the report is not kept');
+    assertEqual(ask({ admin: false, report: { ...base, emailedAt: now } }), 'none', 'not once it is sent: the server refuses a technician (070)');
+    assertEqual(ask({ admin: false, report: { ...base, finalizedAt: now - 86400000 } }), 'none', 'nor a day after signing');
+    assertEqual(ask({ admin: true, report: { ...base, emailedAt: now } }), 'make', 'the office may');
+    const db = await (await fetch('../db.js', { cache: 'reload' })).text();
+    const save = db.slice(db.indexOf('async saveReport(report) {'), db.indexOf('async putReportRaw(report) {'));
+    assert(save.includes("new CustomEvent('scope:report-saved', { detail: { jobId: toSave.jobId, finalized: !!toSave.finalizedAt } })"), 'every save of a report says so');
+    assert(!db.slice(db.indexOf('async putReportRaw(report) {'), db.indexOf('async deleteReport(jobId) {')).includes('scope:report-saved'), 'not a sync\'s own write');
+    const src = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(/window\.addEventListener\('scope:report-saved', \(e\) => \{\s+const d = \(e && e\.detail\) \|\| \{\};\s+if \(d\.finalized\) portalCopySoon\(d\.jobId\);/.test(src), 'a signed report saved here is followed by a fresh copy');
+    assert(/const PORTAL_PDF_WAIT_MS = 8000;/.test(src) && src.includes('clearTimeout(portalTimers.get(jobId));'), 'once, a few seconds after the last save');
+    assert(src.includes('const path = await uploadReportPdf(jobId, { quiet: true });'), 'drawn quietly, never over what someone is doing');
+    assert(src.includes("photosMissing: photosNotHere(job, report).length > 0, online: navigator.onLine,"), 'asks about missing photos and signal');
+    assert(src.includes('|| (S.signedByHost && S.signedByHost(report, job.assignedTo))));'), 'a subcontractor\'s job the business signed itself counts as checked');
+    assert(src.includes("if (path) notePortalCopy(jobId, portalPdfSig(report));"), 'a copy made is remembered, so it is not made again');
+    assert(src.includes("const PORTAL_DUE_KEY = 'scope-portal-due-v1';") && /onStatusChange\(\(status\) => \{ if \(status && status\.state === 'synced'\) runPortalDue\(\); \}\)/.test(src), 'a copy still due is kept on the device and tried after each sync');
+    assert(/window\.addEventListener\('scope:report-pulled', \(e\) => \{[\s\S]{0,200}portalPdfSig\(d\.before\) !== portalPdfSig\(d\.after\)\) portalCopySoon\(d\.after\.jobId\);/.test(src), 'a signed report changed on another device: the office makes the copy');
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(sync.includes("if (!asSub && isAdmin() && before && before.finalizedAt && rec.finalizedAt) {") && sync.includes("new CustomEvent('scope:report-pulled', { detail: { before, after: rec } })") && sync.includes('putRaw: putPulledReport, push: pushReport,'), 'sync says so, on an office device, only for a report it already had signed');
+    const sendAt = src.indexOf('const subReviewedNow = jobIsSubcontractors(job)');
+    const send = src.slice(sendAt, src.indexOf('if (window.SendSheet) await window.SendSheet.rememberOnJob(job, who)', sendAt));
+    assert(send.includes('refreshPortalCopy(jobId)') && !send.includes('if (subReviewedNow) uploadReportPdf'), 'sending any report puts the version sent on the client\'s page');
+    assert(src.includes('if (window.SharePoint && window.SharePoint.copyJobQuietly) window.SharePoint.copyJobQuietly(jobId);'), 'and in their SharePoint folder');
+    // The quiet sheet: drawn, but invisible and click-through.
+    const sheet = frame.contentWindow.Common.pdfSheet({ quiet: true });
+    assert(sheet.style.opacity === '0' && sheet.style.pointerEvents === 'none' && sheet.getAttribute('aria-hidden') === 'true' && !sheet.querySelector('.pdf-sheet-banner'), 'the quiet sheet cannot be seen, tapped or read out');
+    assert(frame.contentWindow.Common.pdfSheet().querySelector('.pdf-sheet-banner'), 'the ordinary one still says it is making the PDF');
+  });
+
   test('Quiet mode: registered, and the database change only adds', async () => {
     const win = frame.contentWindow;
     const idx = await (await fetch('../index.html', { cache: 'reload' })).text();

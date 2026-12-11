@@ -2056,6 +2056,9 @@
     // v218 (B20, B39): who a history line is recorded as, and whether two
     // stored answers count as the same; read by the suite.
     auditActor: () => auditActor(),
+    // v225: whether a fresh portal copy is due, and what it is compared by.
+    portalCopyDecision: (o) => portalCopyDecision(o),
+    portalPdfSig: (r) => portalPdfSig(r),
     valuesEqual: (a, b) => valuesEqual(a, b),
     // The open section's draft, kept now (v211, button-mash L6): "Update now"
     // waits for it before the page reloads. Nothing when no section is open.
@@ -2857,7 +2860,7 @@
   // portal serves, which is the right answer: a client following their link
   // should see the document as it stands, not the version that happened to
   // be current the day the link was made.
-  async function uploadReportPdf(jobId) {
+  async function uploadReportPdf(jobId, opts) {
     if (!jobId || !window.Media || !window.supabaseClient) return null;
     // v218 (B18): not from a subcontractor's phone. Their signed report is
     // not the client's copy until the business has checked it: the business
@@ -2866,10 +2869,161 @@
     const job = await DB.getJob(jobId);
     const report = await DB.getReport(jobId);
     if (!job || !report || !report.finalizedAt) return null;
-    const blob = await generateReportPdfBlob(job, report);
-    if (!blob) return null;
-    return window.Media.uploadBlob(`${jobId}/report/report.pdf`, blob);
+    portalUploading.add(jobId);
+    try {
+      const blob = await generateReportPdfBlob(job, report, opts);
+      if (!blob) return null;
+      const path = await window.Media.uploadBlob(`${jobId}/report/report.pdf`, blob);
+      if (path) notePortalCopy(jobId, portalPdfSig(report));
+      return path;
+    } finally {
+      portalUploading.delete(jobId);
+    }
   }
+
+  // ---------- v225: the portal copy follows the report ----------
+  // Before, the copy on the client portal was made when the report was
+  // signed (and when a subcontractor's was checked), and never again: a
+  // report the office amended afterwards, and emailed, still showed the
+  // client the old version on their link. Now a save of a signed report on
+  // this device (DB.saveReport says so with 'scope:report-saved') is
+  // followed, a few seconds after the last one, by a fresh copy, when what
+  // the PDF shows has changed since this device last put one there: its
+  // answers, photos, signing and printed amendments. Sending the report
+  // does the same at once.
+  //   - Made quietly: drawn on an invisible, click-through sheet, so it never
+  //     covers what anyone is doing (Common.pdfSheet quiet).
+  //   - Never with photos missing: a copy without them would replace the
+  //     client's complete one. It waits until they are on this device.
+  //   - Not from a phone the server will refuse: since migration 070 only
+  //     the office replaces the copy of a report that is kept (sent, or
+  //     signed a day ago). A technician's change to a kept report reaches
+  //     the office by sync, and the office device makes the copy then.
+  //   - Remembered: a copy still due (no signal, photos still coming, the
+  //     app closed) is kept on this device and made at the next sync.
+  const PORTAL_PDF_KEY = 'scope-portal-pdf-v1';
+  const PORTAL_DUE_KEY = 'scope-portal-due-v1';
+  // Jobs whose copy is being made now (a slow phone takes seconds): a
+  // check that comes meanwhile waits for it, then compares again.
+  const portalUploading = new Set();
+  const PORTAL_PDF_WAIT_MS = 8000;
+  const DAY_MS = 86400000;
+  function sigHash(text) {
+    let h = 5381;
+    for (let i = 0; i < text.length; i += 1) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+    return `${text.length}:${h.toString(36)}`;
+  }
+  // What the client's PDF shows that can change after signing.
+  function portalPdfSig(report) {
+    const r = report || {};
+    const sections = JSON.stringify(r.sections || {}, (k, v) => (k === 'blob' ? undefined : v));
+    const amendments = (Array.isArray(r.auditLog) ? r.auditLog : [])
+      .filter((e) => e && e.afterFinalize && e.event === 'field-changed')
+      .map((e) => `${e.at}|${e.fieldId || ''}`).join(',');
+    return sigHash(`${r.finalizedAt || ''}|${r.documentType || ''}|${sections}|${amendments}`);
+  }
+  function readMap(key) {
+    try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function writeMap(key, all) {
+    // Only the last 500 jobs: one short line each.
+    const keys = Object.keys(all);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 500))) delete all[k];
+    try { localStorage.setItem(key, JSON.stringify(all)); } catch (e) { /* asked again at the next save */ }
+  }
+  function portalCopies() { return readMap(PORTAL_PDF_KEY); }
+  function notePortalCopy(jobId, sig) {
+    const all = portalCopies();
+    all[jobId] = sig;
+    writeMap(PORTAL_PDF_KEY, all);
+  }
+  function markPortalDue(jobId, due) {
+    const all = readMap(PORTAL_DUE_KEY);
+    if (due) all[jobId] = Date.now(); else delete all[jobId];
+    writeMap(PORTAL_DUE_KEY, all);
+  }
+  // The server's rule (migration 050 report_is_kept_row): signed, and sent
+  // or signed a day ago.
+  function reportKept(report, now) {
+    return !!(report && report.finalizedAt && (report.emailedAt || (now - report.finalizedAt) >= DAY_MS));
+  }
+  // Pure, so the suite reads the decision: 'make' a fresh copy of this
+  // report for the client's page now, 'wait' and try again later, or
+  // 'none' (nothing to do from this device).
+  function portalCopyDecision({ report, subPhone, subsJob, reviewed, lastSig, admin, now, photosMissing, online }) {
+    if (subPhone || !report || !report.finalizedAt) return 'none';
+    // A subcontractor's report is the client's copy once the business has
+    // checked it (v218, B18), or signed it itself; not before.
+    if (subsJob && !reviewed) return 'none';
+    if (portalPdfSig(report) === (lastSig || '')) return 'none';
+    if (!admin && reportKept(report, now || Date.now())) return 'none';
+    if (photosMissing) return 'wait';
+    if (online === false) return 'wait';
+    return 'make';
+  }
+  async function refreshPortalCopy(jobId) {
+    if (!jobId || !window.Media || !window.supabaseClient) return null;
+    if (portalUploading.has(jobId)) { portalCopySoon(jobId); return null; }
+    const [job, report] = await Promise.all([DB.getJob(jobId), DB.getReport(jobId)]);
+    if (!job || !report) { markPortalDue(jobId, false); return null; }
+    const S = window.Subcontractor;
+    const subsJob = jobIsSubcontractors(job);
+    const reviewed = !subsJob || !!(S && ((S.reviewState && S.reviewState(report).state === 'reviewed')
+      || (S.signedByHost && S.signedByHost(report, job.assignedTo))));
+    const admin = !window.Sync || typeof window.Sync.isAdmin !== 'function' || window.Sync.isAdmin();
+    const decision = portalCopyDecision({
+      report, subPhone: isSubUser(), subsJob, reviewed, lastSig: portalCopies()[jobId], admin,
+      now: Date.now(), photosMissing: photosNotHere(job, report).length > 0, online: navigator.onLine,
+    });
+    if (decision !== 'make') { markPortalDue(jobId, decision === 'wait'); return null; }
+    markPortalDue(jobId, true);
+    const path = await uploadReportPdf(jobId, { quiet: true });
+    if (!path) return null;
+    markPortalDue(jobId, false);
+    // The client's SharePoint folder reads that same file (sharepoint.js).
+    if (window.SharePoint && window.SharePoint.copyJobQuietly) window.SharePoint.copyJobQuietly(jobId);
+    return path;
+  }
+  const portalTimers = new Map();
+  function portalCopySoon(jobId) {
+    if (!jobId) return;
+    markPortalDue(jobId, true);
+    clearTimeout(portalTimers.get(jobId));
+    portalTimers.set(jobId, setTimeout(() => {
+      portalTimers.delete(jobId);
+      refreshPortalCopy(jobId).catch((err) => console.warn('[report] could not refresh the portal copy:', err.message || err));
+    }, PORTAL_PDF_WAIT_MS));
+  }
+  window.addEventListener('scope:report-saved', (e) => {
+    const d = (e && e.detail) || {};
+    if (d.finalized) portalCopySoon(d.jobId);
+  });
+  // A signed report changed on another device and brought here by sync
+  // (sync.js says so with 'scope:report-pulled', only on an office device):
+  // a technician cannot replace the copy of a kept report, so the office does.
+  window.addEventListener('scope:report-pulled', (e) => {
+    const d = (e && e.detail) || {};
+    if (d.before && d.after && d.after.finalizedAt && portalPdfSig(d.before) !== portalPdfSig(d.after)) portalCopySoon(d.after.jobId);
+  });
+  // Copies still due, tried again after each sync (photos may have come
+  // down, signal may be back) and when signal returns.
+  let portalDueRunning = false;
+  async function runPortalDue() {
+    if (portalDueRunning || window.IS_TEST || window.IS_DEMO) return;
+    portalDueRunning = true;
+    try {
+      for (const jobId of Object.keys(readMap(PORTAL_DUE_KEY))) {
+        if (portalTimers.has(jobId)) continue;
+        await refreshPortalCopy(jobId).catch((err) => console.warn('[report] could not refresh the portal copy:', err.message || err));
+      }
+    } finally {
+      portalDueRunning = false;
+    }
+  }
+  if (window.Sync && typeof window.Sync.onStatusChange === 'function') {
+    window.Sync.onStatusChange((status) => { if (status && status.state === 'synced') runPortalDue(); });
+  }
+  window.addEventListener('online', () => { setTimeout(runPortalDue, 5000); });
 
   // Matches untagged captures to a frameNotes time range (relative seconds
   // into the inspection recording) and persists a suggestedZone onto the
@@ -4932,8 +5086,10 @@
           appendAudit(currentReport, { event: 'reviewed', of: currentReport.finalizedAt, via: 'sent to the client' });
         }
         await DB.saveReport(currentReport);
-        // v218 (B18): the business's copy for the client page, now it is sent.
-        if (subReviewedNow) uploadReportPdf(jobId).catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
+        // v218 (B18): the business's copy for the client page, now it is
+        // sent. v225: for every job, not only a subcontractor's: the client
+        // just received this version, so their link shows it too.
+        refreshPortalCopy(jobId).catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
         renderSectionList();
       }
       // Kept on the job for the next send of it, or its invoice (v212).
@@ -7718,7 +7874,7 @@
   // things from here. The fixed terms text moved with it (the section editor
   // shows the same words; see renderFixedTerms).
   window.ReportPrint.init({ reportTitleFor, schemaFor, visibleSchema, isFieldVisible, trackUrl, fmtAuditTime });
-  const generateReportPdfBlob = (job, report) => window.ReportPrint.generatePdfBlob(job, report);
+  const generateReportPdfBlob = (job, report, opts) => window.ReportPrint.generatePdfBlob(job, report, opts);
   async function exportPdf() {
     // v218 (B18): a subcontractor never makes the client's copy. It comes
     // from the business once they have checked the report. The button is

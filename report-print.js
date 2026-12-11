@@ -806,12 +806,12 @@
   // 1095 px: no drift on any page. A test reads both from html2pdf.
   const PDF_MARGIN_PT = [10.23, 10.395, 10.23, 10.395];
   const PDF_WIDTH = 760;
-  async function generateReportPdfBlob(job, report) {
+  async function generateReportPdfBlob(job, report, opts) {
     if (subcontractorSignedIn()) throw new Error(subRefusal());
-    if (clientLayoutFor(job, report)) return window.ReportClient.generatePdfBlob(job, report);
+    if (clientLayoutFor(job, report)) return window.ReportClient.generatePdfBlob(job, report, opts);
     await window.Common.ensureHtml2pdf();
     const trackedUrls = [];
-    const overlay = window.Common.pdfSheet();
+    const overlay = window.Common.pdfSheet(opts);
     const container = document.createElement('div');
     container.style.width = PDF_WIDTH + 'px';
     container.style.margin = '0 auto';

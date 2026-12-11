@@ -3734,10 +3734,21 @@
       const deadReports = asSub ? new Set() : await enforceTombstones('reports', remoteReports);
       const jobNames = new Map((await DB.getJobs()).map((j) => [j.id, j.name || j.address || 'A job']));
 
+      // v225: on an office device, a signed report that changed elsewhere
+      // (a technician's amendment to a kept report, whose portal copy only
+      // the office may replace) is announced, and report.js makes the copy.
+      const reportsHere = new Map(localReports.map((l) => [l.jobId, l]));
+      const putPulledReport = async (rec) => {
+        await DB.putReportRaw(rec);
+        const before = rec && reportsHere.get(rec.jobId);
+        if (!asSub && isAdmin() && before && before.finalizedAt && rec.finalizedAt) {
+          try { window.dispatchEvent(new CustomEvent('scope:report-pulled', { detail: { before, after: rec } })); } catch (e) { /* nothing listening */ }
+        }
+      };
       await reconcileTable({
         table: 'reports', remoteRows: remoteReports, localRows: localReports,
         remoteId: (r) => r.job_id, localId: (l) => l.jobId,
-        toLocal: (r, local) => remoteReportToLocal(r, local), putRaw: (rec) => DB.putReportRaw(rec), push: pushReport,
+        toLocal: (r, local) => remoteReportToLocal(r, local), putRaw: putPulledReport, push: pushReport,
         dead: deadReports, label: (rep) => `Report for ${jobNames.get(rep.jobId) || 'a job'}`,
       });
 

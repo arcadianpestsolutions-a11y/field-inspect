@@ -4664,6 +4664,15 @@
       partsSection = window.Parts.settingsSection();
       card.appendChild(partsSection.node);
     }
+    // v225: "Help improve Scope's AI", an opt-out with its own column
+    // (migration 071, parts.js). The owner's choice for the business: shown
+    // to an admin (the database lets only admins write the business row),
+    // and only once the server has the column. The demo keeps it here.
+    let aiLearningSection = null;
+    if ((current.aiLearningSupported || window.IS_DEMO) && window.Parts && window.Parts.aiLearningSection && isAdminUser() && !isSubUser()) {
+      aiLearningSection = window.Parts.aiLearningSection();
+      card.appendChild(aiLearningSection.node);
+    }
 
     // Square (v209 part B, square.js): copy issued invoices into Square. The
     // owner's alone: the switch, whether the keys are in, and the webhook
@@ -4770,6 +4779,7 @@
         changes.referralCreditCents = Math.round(dollars * 100);
       }
       if (partsSection) changes.partsOff = partsSection.value();
+      if (aiLearningSection) changes.aiLearningOff = !aiLearningSection.value();
       if (squareSection && current.squareSupported) changes.squareOn = squareSection.value();
       if (remindersSection && current.remindersSupported) changes.remindersOn = remindersSection.value();
       if (officeSection) {

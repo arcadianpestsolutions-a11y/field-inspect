@@ -65,6 +65,11 @@
     // until the owner turns it on. remindersSupported: whether the server
     // has the column, as above. remindersSince: when it was last turned on.
     remindersSupported: false, remindersOn: false, remindersSince: null,
+    // "Help improve Scope's AI" (v225, migration 071): on unless the owner
+    // switches it off in Settings. Its own column, so an older app saving
+    // the rest of the business details can never switch it back on.
+    // aiLearningChangedAt: when it was last switched, stamped by the server.
+    aiLearningSupported: false, aiLearningOff: false, aiLearningChangedAt: null,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -328,6 +333,9 @@
             termsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'report_terms'),
             reportTerms: termsValue(orgRow.report_terms),
             remindersSupported: Object.prototype.hasOwnProperty.call(orgRow, 'due_reminders_on'),
+            aiLearningSupported: Object.prototype.hasOwnProperty.call(orgRow, 'ai_learning_off'),
+            aiLearningOff: orgRow.ai_learning_off === true,
+            aiLearningChangedAt: Number.isFinite(Number(orgRow.ai_learning_changed_at)) && orgRow.ai_learning_changed_at != null ? Number(orgRow.ai_learning_changed_at) : null,
             remindersOn: orgRow.due_reminders_on === true,
             remindersSince: Number.isFinite(Number(orgRow.due_reminders_since)) && orgRow.due_reminders_since != null ? Number(orgRow.due_reminders_since) : null,
           };
@@ -480,6 +488,12 @@
         if (on && !org.remindersOn) row.due_reminders_since = Date.now();
         if (!on) row.due_reminders_since = null;
         changes = { ...changes, remindersOn: on, remindersSince: on ? (org.remindersOn ? org.remindersSince : row.due_reminders_since) : null };
+      }
+      // v225 (migration 071): the AI choice, only when the owner changed it
+      // on this screen. The server stamps when.
+      if (org.aiLearningSupported && 'aiLearningOff' in changes) {
+        row.ai_learning_off = changes.aiLearningOff === true;
+        if (row.ai_learning_off !== (org.aiLearningOff === true)) changes = { ...changes, aiLearningChangedAt: Date.now() };
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');

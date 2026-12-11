@@ -1059,6 +1059,12 @@ const DB = {
     const store = await tx('reports', 'readwrite');
     await reqToPromise(store.put(toSave));
     if (window.Sync) window.Sync.pushReport(toSave);
+    // v225: a signed report saved here may need a fresh copy on the client
+    // portal (report.js portalCopySoon). Sync's own writes (putReportRaw)
+    // do not say this: the device that made the change makes the copy.
+    try {
+      window.dispatchEvent(new CustomEvent('scope:report-saved', { detail: { jobId: toSave.jobId, finalized: !!toSave.finalizedAt } }));
+    } catch (e) { /* nothing listening */ }
     return toSave;
   },
 

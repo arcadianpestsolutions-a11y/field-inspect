@@ -98,9 +98,19 @@
   // so for a few seconds the raw report covers the app and every tap lands on
   // it (overnight run, 28 Nov 2026: the tapper hit it nine times in a row).
   // The banner says why. It sits outside the part that is drawn.
-  function pdfSheet() {
+  // opts.quiet (v225): a copy made in the background (the client portal's),
+  // drawn the same way but invisible and click-through, so it never covers
+  // what someone is doing. html2canvas draws the report itself, not the
+  // sheet it sits on, so the sheet's opacity does not reach the PDF.
+  function pdfSheet(opts) {
     const overlay = document.createElement('div');
     overlay.className = 'pdf-sheet';
+    if (opts && opts.quiet) {
+      overlay.classList.add('pdf-sheet-quiet');
+      overlay.setAttribute('aria-hidden', 'true');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:#fff;overflow:hidden;opacity:0;pointer-events:none;';
+      return overlay;
+    }
     overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:#fff;overflow:auto;';
     const banner = document.createElement('div');
     banner.className = 'pdf-sheet-banner';

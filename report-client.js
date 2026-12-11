@@ -791,12 +791,12 @@
     }
   }
 
-  async function generatePdfBlob(job, report) {
+  async function generatePdfBlob(job, report, opts) {
     if (subSignedIn()) throw new Error(subNo());
     await window.Common.ensureHtml2pdf();
     const trackedUrls = [];
     const captions = await captionsFor(job.id);
-    const overlay = window.Common.pdfSheet();
+    const overlay = window.Common.pdfSheet(opts);
     const style = document.createElement('style');
     style.textContent = STYLE;
     const root = document.createElement('div');

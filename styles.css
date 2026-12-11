@@ -4214,7 +4214,7 @@ body.part-off-figures #open-business-btn,
 body.part-off-assistant #agent-open { display: none !important; }
 
 /* The switches, in Settings. */
-.parts-settings { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 14px; }
+.parts-settings, .ai-learning-settings { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 14px; }
 .parts-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .parts-row input { width: 22px; height: 22px; flex: 0 0 22px; margin-top: 2px; accent-color: var(--accent); }
 .parts-words { display: flex; flex-direction: column; gap: 2px; }
