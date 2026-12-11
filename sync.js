@@ -902,6 +902,329 @@
   }
   window.SyncCaptureDelete = { deleteCaptureOnServer, deleteCaptureRemoteWith, flushCaptureDeletesWith };
 
+  // ---------- Photos whose upload failed (v223) ----------
+  // A photo taken on weak signal can fail to upload while its record still
+  // reaches the server: pushCapture and sectionsForPush carry on without a
+  // path, so the words of a report are not held back by one photo. Nothing
+  // used to send that photo again. The record was in step with the server,
+  // so later syncs had no reason to push it, and the photo stayed on the one
+  // phone while the sync bar said "still to upload".
+  // Every full sync now looks for them after the records are in step,
+  // uploads them, and sends the record again with the new path, stamped
+  // later than any copy so every other device takes it and downloads the
+  // photo. The path is kept on this phone only once the server has taken the
+  // record, so a refused record leaves the photo counted as not uploaded.
+  // Each file has its own wait, kept across app opens (v223 review): a
+  // failure waits longer each time (1 minute doubling to an hour); a file
+  // the bucket refuses outright (too big, a type it does not take) or a
+  // record the server's rules refuse waits a day, so a phone does not spend
+  // its data on it every sync. The waits are this pass's alone: a normal
+  // save (pushCapture, sectionsForPush) still tries every photo, as before,
+  // and its failure starts the wait, so one sync makes one try per file.
+  // The signal coming back (the 'online' event, Sync now, or any upload in
+  // the pass going through) ends every wait but a refusal's. Three network
+  // failures in a row end the pass, so a sync on one bar still finishes.
+  const UPLOAD_RETRY_FIRST_MS = 60 * 1000;
+  const UPLOAD_RETRY_MAX_MS = 60 * 60 * 1000;
+  const UPLOAD_REFUSED_MS = 24 * 60 * 60 * 1000;
+  const UPLOAD_NOTE_AFTER = 3;
+  const UPLOAD_STOP_IN_A_ROW = 3;
+  const UPLOAD_RETRY_KEY = 'scope-upload-retry-v1';
+  const UPLOAD_RETRY_FORGET_MS = 30 * 24 * 60 * 60 * 1000;
+
+  // Too big, or a type the bucket does not take (055). No signal, a timeout
+  // or a server hiccup is not.
+  // A storage-rules refusal (403) is not one: it is also the answer for a
+  // job that has not reached the server yet (042 checks the jobs table), and
+  // that clears as soon as the job is sent (v223 review).
+  function uploadRefused(err) {
+    if (!err) return false;
+    const codes = [err.status, err.statusCode].map((c) => Number(c) || 0);
+    if (codes.some((c) => c === 413 || c === 415)) return true;
+    return /exceeded the maximum|too large|payload too|mime type|invalid_mime/i.test(String(err.message || ''));
+  }
+
+  // A 4xx answer (but a timeout or "slow down") came from the server, so the
+  // phone has signal. No status at all, or a 5xx, may be the signal.
+  function serverAnswered(err) {
+    if (!err) return false;
+    return [err.status, err.statusCode].map((c) => Number(c) || 0).some((c) => c >= 400 && c < 500 && c !== 408 && c !== 429);
+  }
+
+  function loadUploadRetryState() {
+    const m = new Map();
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(UPLOAD_RETRY_KEY) || '{}') || {};
+      const cutoff = Date.now() - UPLOAD_RETRY_FORGET_MS;
+      for (const [k, v] of Object.entries(raw)) {
+        if (!v || (Number(v.at) || 0) < cutoff) continue;
+        m.set(k, { fails: Number(v.fails) || 0, next: Number(v.next) || 0, at: Number(v.at) || 0, refused: !!v.refused });
+      }
+    } catch (e) { /* storage blocked: waits last for this page only */ }
+    return m;
+  }
+  function saveUploadRetryState(m) {
+    try { window.localStorage.setItem(UPLOAD_RETRY_KEY, JSON.stringify(Object.fromEntries(m))); } catch (e) { /* storage blocked */ }
+  }
+
+  // { due, failed, done, wake } over one wait table.
+  function uploadWaits({ state, now, note, save }) {
+    const said = (s, what, err, refused) => {
+      if (!note) return;
+      if ((refused && s.fails === 1) || (!refused && s.fails === UPLOAD_NOTE_AFTER)) {
+        note(new Error(`${what} has not uploaded after ${s.fails} ${s.fails === 1 ? 'try' : 'tries'}: ${(err && err.message) || 'no answer from the server'}`), 'sync: photo upload');
+      }
+    };
+    return {
+      // live: the signal is back, so only a refusal still waits.
+      due(key, live) {
+        const s = state.get(key);
+        if (!s || s.next <= now()) return true;
+        return !!live && !s.refused;
+      },
+      // Resolves whether it now waits as refused. force: refused whatever the error.
+      failed(key, what, err, force) {
+        const refused = !!force || uploadRefused(err);
+        const s = state.get(key) || { fails: 0, next: 0, at: 0, refused: false };
+        s.fails += 1;
+        s.at = now();
+        s.refused = refused;
+        s.next = now() + (refused ? UPLOAD_REFUSED_MS : Math.min(UPLOAD_RETRY_MAX_MS, UPLOAD_RETRY_FIRST_MS * (2 ** (s.fails - 1))));
+        state.set(key, s);
+        said(s, what, err, refused);
+        if (save) save(state);
+        return refused;
+      },
+      done(key) { if (state.delete(key) && save) save(state); },
+      // Signal back: every wait but a refusal's ends now.
+      wake() {
+        let changed = false;
+        for (const s of state.values()) if (!s.refused && s.next > now()) { s.next = now(); changed = true; }
+        if (changed && save) save(state);
+      },
+    };
+  }
+
+  // The photos in a report's (or a safety statement's) sections that have
+  // bytes on this device and no stored path.
+  function pendingSectionPhotos(sections) {
+    const out = [];
+    for (const sectionId of Object.keys(sections || {})) {
+      const values = sections[sectionId] || {};
+      for (const fieldId of Object.keys(values)) {
+        const val = values[fieldId];
+        if (!Array.isArray(val)) continue;
+        for (const entry of val) {
+          if (entry && typeof entry === 'object' && entry.id && entry.blob && !entry.path) out.push({ sectionId, fieldId, entry });
+        }
+      }
+    }
+    return out;
+  }
+
+  // d: { now, state, save, getAllCaptures, getCaptures, putCaptureRaw, pushCapture,
+  //      getAllReports, getReport, putReportRaw, pushReport, reportClosed, actor,
+  //      getAllSwms, getSwms, putSwmsRaw, pushSwms (the three optional),
+  //      isDeleted, upload (-> { path, error }), pathFor, note }
+  // The push functions must send the record as given without uploading
+  // anything (the wrapper passes noUpload); the optional *Again ones are the
+  // normal pushes, for a copy edited while the first push ran, so photos
+  // added meanwhile go too. They resolve 'ok', 'refused',
+  // 'failed' or anything else for "not sent, nothing to say".
+  // Resolves { uploaded, failed, records, stopped }.
+  async function retryPendingUploadsWith(d) {
+    const now = typeof d.now === 'function' ? d.now : () => Date.now();
+    const state = d.state || new Map();
+    const waits = uploadWaits({ state, now, note: d.note, save: d.save });
+    const out = { uploaded: 0, failed: 0, records: 0, stopped: false };
+    let inARow = 0;
+    let live = false;
+    const dead = async (table, id, jobId) => (await d.isDeleted(table, id)) || (!!jobId && await d.isDeleted('jobs', jobId));
+    const later = (rec) => Math.max(now(), (Number(rec && rec.updatedAt) || 0) + 1);
+    // One file. Resolves its path, or null.
+    const send = async (key, path, blob, what) => {
+      if (out.stopped || !waits.due(key, live)) return null;
+      const r = (await d.upload(path, blob)) || {};
+      if (r.path) { inARow = 0; live = true; return r.path; }
+      out.failed += 1;
+      waits.failed(key, what, r.error);
+      // The server answered (a 4xx such as a rules refusal): the signal is
+      // fine, so this neither ends the pass nor holds the others back.
+      if (serverAnswered(r.error)) { inARow = 0; live = true; return null; }
+      inARow += 1;
+      if (inARow >= UPLOAD_STOP_IN_A_ROW) out.stopped = true;
+      return null;
+    };
+    // The record was not taken: the files wait as a refused (or failed) file would.
+    // The file is stored either way; a later normal save sends it again
+    // (upsert) with its path.
+    const notTaken = (keys, answer, what) => {
+      if (answer === 'refused') keys.forEach((k) => waits.failed(k, what, { message: 'the record was refused by the server' }, true));
+      else if (answer === 'failed') keys.forEach((k) => waits.failed(k, what, null));
+    };
+
+    // Photos and voice notes.
+    for (const c of await d.getAllCaptures()) {
+      if (out.stopped) break;
+      const needPhoto = !!(c && c.photoBlob && !c.photoPath);
+      const needAudio = !!(c && c.audioBlob && !c.audioPath);
+      if (!needPhoto && !needAudio) continue;
+      const kPhoto = `captures:${c.id}:photo`;
+      const kAudio = `captures:${c.id}:audio`;
+      if (!(needPhoto && waits.due(kPhoto, live)) && !(needAudio && waits.due(kAudio, live))) continue;
+      if (await dead('captures', c.id, c.jobId)) continue;
+      const photoPath = needPhoto ? await send(kPhoto, d.pathFor(c.jobId, 'capture', c.id, c.photoBlob), c.photoBlob, 'A photo') : null;
+      const audioPath = needAudio ? await send(kAudio, d.pathFor(c.jobId, 'memo', c.id, c.audioBlob), c.audioBlob, 'A voice note') : null;
+      if (!photoPath && !audioPath) continue;
+      // Read again: it may have been edited, or deleted, while uploading.
+      const fresh = ((await d.getCaptures(c.jobId)) || []).find((x) => x && x.id === c.id);
+      if (!fresh || await dead('captures', c.id, c.jobId)) continue;
+      const next = {
+        ...fresh,
+        photoPath: fresh.photoPath || photoPath || null,
+        audioPath: fresh.audioPath || audioPath || null,
+        updatedAt: later(fresh),
+      };
+      const keys = [photoPath ? kPhoto : null, audioPath ? kAudio : null].filter(Boolean);
+      const answer = await d.pushCapture(next);
+      if (answer !== 'ok') { notTaken(keys, answer, 'A photo'); continue; }
+      // Taken. The paths go onto this phone's copy as it is now, never the
+      // snapshot sent: it may have been edited while the push ran. Edited
+      // meanwhile, it is sent again, later still, so the server holds both.
+      const now2 = ((await d.getCaptures(c.jobId)) || []).find((x) => x && x.id === c.id);
+      if (now2 && !(await d.isDeleted('captures', c.id))) {
+        const moved = (Number(now2.updatedAt) || 0) !== (Number(fresh.updatedAt) || 0);
+        const kept = {
+          ...now2,
+          photoPath: now2.photoPath || next.photoPath,
+          audioPath: now2.audioPath || next.audioPath,
+          updatedAt: moved ? later({ updatedAt: Math.max(Number(now2.updatedAt) || 0, next.updatedAt) }) : next.updatedAt,
+        };
+        await d.putCaptureRaw(kept);
+        if (moved) await (d.pushCaptureAgain || d.pushCapture)(kept);
+      }
+      keys.forEach((k) => waits.done(k));
+      out.uploaded += keys.length;
+      out.records += 1;
+    }
+
+    // Photos inside a report or a safety statement. The same storage paths
+    // sectionsForPush uses, so a later push finds them already there.
+    const sectioned = async ({ table, all, idOf, folderOf, get, putRaw, push, pushAgain, closed, onApplied }) => {
+      for (const rec of await all()) {
+        if (out.stopped) break;
+        const pending = pendingSectionPhotos(rec && rec.sections);
+        if (!pending.length) continue;
+        const id = idOf(rec);
+        const folder = folderOf(rec);
+        if (!folder) continue;
+        const keyOf = (e) => `${table}:${id}:${e.id}`;
+        if (!pending.some((p) => waits.due(keyOf(p.entry), live))) continue;
+        if (await dead(table, id, rec.jobId)) continue;
+        if (closed && await closed(rec)) {
+          // Said once: the photos are on this phone only until the business
+          // sends the report back (migration 048 takes nothing more before).
+          const k = `noted:${table}:${id}`;
+          if (!state.has(k)) {
+            state.set(k, { fails: 0, next: 0, at: now() });
+            if (d.save) d.save(state);
+            if (d.note) d.note(new Error(`${pending.length} photo(s) of a submitted report are still only on this phone; the business must send the report back for them to upload`), 'sync: photo upload');
+          }
+          continue;
+        }
+        const got = [];
+        for (const { sectionId, fieldId, entry } of pending) {
+          const path = await send(keyOf(entry), d.pathFor(folder, 'report', `${sectionId}-${fieldId}-${entry.id}`, entry.blob), entry.blob, 'A report photo');
+          if (path) got.push({ sectionId, fieldId, photoId: entry.id, path });
+        }
+        if (!got.length) continue;
+        const fresh = await get(id);
+        if (!fresh || await dead(table, id, rec.jobId)) continue;
+        const applied = [];
+        for (const g of got) {
+          const arr = fresh.sections && fresh.sections[g.sectionId] && fresh.sections[g.sectionId][g.fieldId];
+          const entry = Array.isArray(arr) ? arr.find((p) => p && p.id === g.photoId) : null;
+          // Removed while uploading: the file is left for the server's tidy-up.
+          if (!entry || entry.path) continue;
+          entry.path = g.path;
+          applied.push(g);
+        }
+        if (!applied.length) continue;
+        let next = { ...fresh, updatedAt: later(fresh) };
+        if (onApplied) next = onApplied(next, applied);
+        const keys = applied.map((g) => `${table}:${id}:${g.photoId}`);
+        const answer = await push(next);
+        if (answer !== 'ok') { notTaken(keys, answer, 'A report photo'); continue; }
+        // As for a photo above: the paths (and the history line) go onto the
+        // copy as it is now, and a copy edited meanwhile is sent again.
+        const now2 = await get(id);
+        if (now2 && !(await dead(table, id, rec.jobId))) {
+          const moved = (Number(now2.updatedAt) || 0) !== (Number(fresh.updatedAt) || 0);
+          for (const g of applied) {
+            const arr = now2.sections && now2.sections[g.sectionId] && now2.sections[g.sectionId][g.fieldId];
+            const entry = Array.isArray(arr) ? arr.find((p) => p && p.id === g.photoId) : null;
+            if (entry && !entry.path) entry.path = g.path;
+          }
+          let kept = { ...now2, updatedAt: moved ? later({ updatedAt: Math.max(Number(now2.updatedAt) || 0, next.updatedAt) }) : next.updatedAt };
+          if (Array.isArray(next.auditLog) && next.auditLog.length > (Array.isArray(fresh.auditLog) ? fresh.auditLog.length : 0)) {
+            const added = next.auditLog.slice(Array.isArray(fresh.auditLog) ? fresh.auditLog.length : 0);
+            kept = { ...kept, auditLog: (Array.isArray(now2.auditLog) ? now2.auditLog : []).concat(added) };
+          }
+          await putRaw(kept);
+          if (moved) await (pushAgain || push)(kept);
+        }
+        keys.forEach((k) => waits.done(k));
+        out.uploaded += applied.length;
+        out.records += 1;
+      }
+    };
+    await sectioned({
+      table: 'reports', all: d.getAllReports, idOf: (r) => r.jobId, folderOf: (r) => r.jobId,
+      get: d.getReport, putRaw: d.putReportRaw, push: d.pushReport, pushAgain: d.pushReportAgain, closed: d.reportClosed,
+      // A signed report says why it changed (v223 review): the server's kept
+      // record logs "changed after signing" for the new path, and this entry
+      // is the reason next to it. Not an amendment: the photo was taken and
+      // signed for before; only its copy in the cloud is new.
+      onApplied: (next, applied) => {
+        if (!next.finalizedAt) return next;
+        const log = Array.isArray(next.auditLog) ? next.auditLog.slice() : [];
+        log.push({
+          at: now(),
+          ...((d.actor && d.actor()) || { userId: null, userEmail: '' }),
+          afterFinalize: false,
+          schemaVersion: (typeof window !== 'undefined' && window.REPORT_SCHEMA_VERSION) || null,
+          event: 'photo-backed-up',
+          of: next.finalizedAt,
+          count: applied.length,
+        });
+        return { ...next, auditLog: log };
+      },
+    });
+    if (d.getAllSwms) {
+      await sectioned({
+        // A statement with no job has nowhere the storage rules (042) take
+        // its photos, so it is not tried (and not counted as waiting).
+        table: 'swms', all: d.getAllSwms, idOf: (s) => s.id, folderOf: (s) => s.jobId || null,
+        get: d.getSwms, putRaw: d.putSwmsRaw, push: d.pushSwms, pushAgain: d.pushSwmsAgain,
+      });
+    }
+    return out;
+  }
+  const uploadRetryState = loadUploadRetryState();
+  // For pushCapture and sectionsForPush below the guard: the same waits.
+  const pushUploadWaits = uploadWaits({
+    state: uploadRetryState,
+    now: () => Date.now(),
+    note: (err, where) => { if (window.ErrorLog) window.ErrorLog.note(err, where); },
+    save: saveUploadRetryState,
+  });
+  // The signal back (v223 review): every wait but a refusal's ends, so the
+  // sync it starts sends the photos instead of leaving them for an hour.
+  try { window.addEventListener('online', () => pushUploadWaits.wake()); } catch (e) { /* no window events */ }
+  // Hoisted from below the guard, so the suite tests the real ones.
+  window.SyncSections = { isMediaArray, mergeRemoteSections };
+  window.SyncUploadRetry = { retryPendingUploadsWith, pendingSectionPhotos, uploadRefused, serverAnswered, uploadWaits, wake: () => pushUploadWaits.wake(), state: uploadRetryState };
+
   // Test and demo modes never touch the cloud. Syncing from a browser that
   // holds a real session would pull production records into the sandbox and
   // push every fixture back up to the live database.
@@ -1419,16 +1742,42 @@
   // JSONB column, so each one is uploaded to storage and the record keeps
   // {id, path} instead. Product-list entries are also arrays of objects, so
   // the test is the presence of a blob/path key rather than "is an array".
+  // v223 review: any entry, not just the first. A photo whose upload failed
+  // is stored as {id} (no blob, no path), and when it was the first photo
+  // of a field the whole field stopped counting as photos: the next pull
+  // wrote the server's copy over this phone's without carrying the blobs
+  // across, losing the only copy of that photo, and the photos after it
+  // were never downloaded on other devices.
   function isMediaArray(val) {
-    return Array.isArray(val) && val.length && val[0] && typeof val[0] === 'object'
-      && ('blob' in val[0] || 'path' in val[0]);
+    return Array.isArray(val) && val.some((e) => e && typeof e === 'object' && ('blob' in e || 'path' in e));
   }
 
   // Uploads any not-yet-uploaded photo and returns the sections object with
   // {id, path} in place of {id, blob}. Also reports back which entries gained
   // a path, so the caller can record them locally and skip re-uploading the
   // same bytes on every single save.
-  async function sectionsForPush(jobId, sections) {
+  // One file for a normal push (v223): always tried, as before; a success
+  // ends its wait in the retry pass and a failure starts (or lengthens) it,
+  // so the pass does not send the same file again in the same sync. The
+  // path is null when it did not go.
+  async function uploadOne(key, what, path, blob) {
+    if (window.Media.uploadWithReason) {
+      const r = await window.Media.uploadWithReason(path, blob);
+      // A record the rules refused keeps its day's wait (v223 review): its
+      // file going up again says nothing about the record being taken.
+      if (key) {
+        const w = uploadRetryState.get(key);
+        if (r.path) { if (!(w && w.refused)) pushUploadWaits.done(key); } else pushUploadWaits.failed(key, what, r.error);
+      }
+      return r.path || null;
+    }
+    return window.Media.uploadBlob(path, blob);
+  }
+
+  // keyBase (v223): 'reports:<jobId>' or 'swms:<id>', for the retry pass's
+  // waits (SyncUploadRetry). noUpload: send what has a path and nothing
+  // else (the retry pass has done the uploading).
+  async function sectionsForPush(jobId, sections, keyBase, noUpload) {
     const out = {};
     const newPaths = []; // {sectionId, fieldId, photoId, path}
     for (const sectionId of Object.keys(sections || {})) {
@@ -1441,7 +1790,9 @@
         for (const entry of val) {
           if (entry.path) { cleanVals[fieldId].push({ id: entry.id, path: entry.path }); continue; }
           if (!entry.blob || !window.Media) { cleanVals[fieldId].push({ id: entry.id }); continue; }
-          const path = await window.Media.uploadBlob(
+          if (noUpload) { cleanVals[fieldId].push({ id: entry.id }); continue; }
+          const key = keyBase ? `${keyBase}:${entry.id}` : null;
+          const path = await uploadOne(key, 'A report photo',
             window.Media.pathFor(jobId, 'report', `${sectionId}-${fieldId}-${entry.id}`, entry.blob),
             entry.blob
           );
@@ -1472,10 +1823,12 @@
           mergedVals[fieldId] = localVals[fieldId] !== undefined ? localVals[fieldId] : [];
           continue;
         }
-        if (!isMediaArray(val)) continue;
-        const localById = new Map((localVals[fieldId] || []).map((p) => [p.id, p]));
+        // The server's copy may be all {id} (every upload failed); this
+        // phone's copy, with the blobs, still says it is photos.
+        if (!isMediaArray(val) && !(Array.isArray(val) && isMediaArray(localVals[fieldId]))) continue;
+        const localById = new Map((localVals[fieldId] || []).filter((p) => p && typeof p === 'object').map((p) => [p.id, p]));
         mergedVals[fieldId] = val.map((remoteEntry) => {
-          const local = localById.get(remoteEntry.id);
+          const local = remoteEntry && typeof remoteEntry === 'object' ? localById.get(remoteEntry.id) : null;
           return local && local.blob
             ? { ...remoteEntry, blob: local.blob }
             : { ...remoteEntry };
@@ -2052,17 +2405,20 @@
     }
   }
 
-  async function pushReport(report) {
-    if (!isReady()) return;
+  // Resolves 'ok' when the server took it, 'refused' by its rules, 'failed'
+  // (no signal, an error) or 'closed'/'offline' when nothing was sent (v223:
+  // the photo retry keeps a path only once its record is taken).
+  async function pushReport(report, opts) {
+    if (!isReady()) return 'offline';
     if (currentRole === 'subcontractor') {
       // Signed and submitted: the server takes no further copy from a
       // subcontractor until the host sends the report back (migration 048),
       // so there is no point uploading for a save that will be refused.
       const base = await DB.getSyncBase('reports', report.jobId).catch(() => null);
-      if (base && base.finalizedAt) return;
+      if (base && base.finalizedAt) return 'closed';
     }
     try {
-      const { sections, newPaths } = await sectionsForPush(report.jobId, report.sections);
+      const { sections, newPaths } = await sectionsForPush(report.jobId, report.sections, `reports:${report.jobId}`, !!(opts && opts.noUpload));
       // v218 (B19): a subcontractor's copy goes through sub_save_report, or
       // with the business's client email put back (saveReportForSub).
       const send = () => (currentRole === 'subcontractor'
@@ -2076,9 +2432,11 @@
       }
       // v213 review: refused by the server's rules is said, not retried in
       // silence for ever (see jobRefusedByServer).
-      if (error && isPolicyRefusal(error)) { reportPolicyRefusal('report', report.jobId, report.updatedAt); return; }
+      if (error && isPolicyRefusal(error)) { reportPolicyRefusal('report', report.jobId, report.updatedAt); return 'refused'; }
       if (error) throw error;
-      if (refusedByPolicy(data)) reportPolicyRefusal('report', report.jobId);
+      // v223: a copy the rules took no row of is not "backed up", so the
+      // photo paths are not kept here either.
+      if (refusedByPolicy(data)) { reportPolicyRefusal('report', report.jobId); return 'refused'; }
       // Record the storage paths locally so the next save doesn't re-upload
       // bytes that are already backed up. putReportRaw deliberately does NOT
       // re-trigger a push, which would otherwise loop forever.
@@ -2094,26 +2452,32 @@
           await DB.putReportRaw(local);
         }
       }
+      return 'ok';
     } catch (e) {
       console.warn('[sync] push report failed, will retry on next sync:', e.message || e);
+      return 'failed';
     }
   }
 
   // ---------- Captures ----------
   // Metadata goes to Postgres, bytes go to storage. The upload happens first
   // so the row is never written claiming a path that doesn't exist yet.
-  async function pushCapture(capture) {
-    if (!isReady()) return;
+  // Resolves 'ok', 'refused', 'failed', 'deleted' or 'offline' (see pushReport).
+  async function pushCapture(capture, opts) {
+    if (!isReady()) return 'offline';
     try {
       let photoPath = capture.photoPath || null;
       let audioPath = capture.audioPath || null;
-      if (window.Media) {
+      if (window.Media && !(opts && opts.noUpload)) {
+        // v223: the retry pass's waits are told how this went.
+        const kPhoto = `captures:${capture.id}:photo`;
+        const kAudio = `captures:${capture.id}:audio`;
         if (!photoPath && capture.photoBlob) {
-          photoPath = await window.Media.uploadBlob(
+          photoPath = await uploadOne(kPhoto, 'A photo',
             window.Media.pathFor(capture.jobId, 'capture', capture.id, capture.photoBlob), capture.photoBlob);
         }
         if (!audioPath && capture.audioBlob) {
-          audioPath = await window.Media.uploadBlob(
+          audioPath = await uploadOne(kAudio, 'A voice note',
             window.Media.pathFor(capture.jobId, 'memo', capture.id, capture.audioBlob), capture.audioBlob);
         }
       }
@@ -2130,7 +2494,7 @@
         updated_at: capture.updatedAt || capture.createdAt,
         created_by: currentUserId(),
       });
-      if (error && isPolicyRefusal(error)) { reportPolicyRefusal('photo', capture.jobId, capture.updatedAt || capture.createdAt); return; }
+      if (error && isPolicyRefusal(error)) { reportPolicyRefusal('photo', capture.jobId, capture.updatedAt || capture.createdAt); return 'refused'; }
       if (error) throw error;
       // v219 review: deleted on this phone while it was uploading (a wrong
       // photo deleted straight away, on weak signal). The delete may have
@@ -2139,14 +2503,16 @@
       if (await DB.isDeleted('captures', capture.id).catch(() => false)) {
         const r = await deleteCaptureRemote(capture.id, { jobId: capture.jobId });
         if (r && r.status === 'refused') await DB.undoRefusedCaptureDelete(capture.id, { ...capture, photoPath, audioPath });
-        return;
+        return 'deleted';
       }
       // Remember the paths so the next edit doesn't re-upload the same bytes.
       if (photoPath !== (capture.photoPath || null) || audioPath !== (capture.audioPath || null)) {
         await DB.putCaptureRaw({ ...capture, photoPath, audioPath });
       }
+      return 'ok';
     } catch (e) {
       console.warn('[sync] push capture failed, will retry on next sync:', e.message || e);
+      return 'failed';
     }
   }
 
@@ -2965,18 +3331,21 @@
     };
   }
 
-  async function pushSwms(swms) {
-    if (!isReady() || hostOnly()) return;
+  // Resolves 'ok', 'refused', 'failed' or 'offline' (see pushReport).
+  async function pushSwms(swms, opts) {
+    if (!isReady() || hostOnly()) return 'offline';
     try {
       // Photos go through the same path a report's do, so a hazard photo is
       // backed up exactly like an inspection photo. A SWMS with no job on it
       // uses its own id as the storage folder, since there is no job to
       // file it under.
-      const { sections, newPaths } = await sectionsForPush(swms.jobId || swms.id, swms.sections);
+      // v223: keyed for the retry pass. (A statement with no job is refused
+      // by the storage rules (042), as before; the pass does not try it.)
+      const { sections, newPaths } = await sectionsForPush(swms.jobId || swms.id, swms.sections, `swms:${swms.id}`, !!(opts && opts.noUpload));
       const { data, error } = await supabaseClient
         .from('swms').upsert(localSwmsToRemote(swms, sections)).select('id');
       if (error) throw error;
-      if (refusedByPolicy(data)) reportPolicyRefusal('safe work method statement', swms.id);
+      if (refusedByPolicy(data)) { reportPolicyRefusal('safe work method statement', swms.id); return 'refused'; }
       if (newPaths.length) {
         const local = await DB.getSwms(swms.id);
         if (local) {
@@ -2989,14 +3358,16 @@
           await DB.putSwmsRaw(local);
         }
       }
+      return 'ok';
     } catch (e) {
       // 42P01 until migration 025 has been run. Said once, plainly, rather
       // than as a recurring error nobody can act on.
       if (isMissingTableError(e)) {
         console.warn('[sync] the swms table is not in the database yet — run supabase-migration-025-swms.sql. Safety statements stay on this device until then.');
-        return;
+        return 'failed';
       }
       console.warn('[sync] push SWMS failed, will retry on next sync:', e.message || e);
+      return 'failed';
     }
   }
 
@@ -3066,6 +3437,57 @@
       if (!r || (l.updatedAt || 0) > (r.updated_at || 0)) {
         await push(l);
       }
+    }
+  }
+
+  async function retryPendingUploads(asSub) {
+    if (!isReady() || !window.Media || !window.Media.uploadBlob) return null;
+    try {
+      const res = await retryPendingUploadsWith({
+        state: uploadRetryState,
+        save: saveUploadRetryState,
+        getAllCaptures: () => DB.getAllCaptures(),
+        getCaptures: (jobId) => DB.getCaptures(jobId),
+        putCaptureRaw: (rec) => DB.putCaptureRaw(rec),
+        pushCapture: (rec) => pushCapture(rec, { noUpload: true }),
+        pushCaptureAgain: (rec) => pushCapture(rec),
+        getAllReports: () => DB.getAllReports(),
+        getReport: (jobId) => DB.getReport(jobId),
+        putReportRaw: (rec) => DB.putReportRaw(rec),
+        pushReport: (rec) => pushReport(rec, { noUpload: true }),
+        pushReportAgain: (rec) => pushReport(rec),
+        // A subcontractor's submitted report takes nothing more from them
+        // until the host sends it back (048): submitted here (it is pushed
+        // before this runs), or known to the server as submitted.
+        reportClosed: asSub
+          ? async (r) => {
+            if (r && r.finalizedAt) return true;
+            const base = await DB.getSyncBase('reports', r.jobId).catch(() => null);
+            return !!(base && base.finalizedAt);
+          }
+          : null,
+        actor: () => ({ userId: currentUserId(), userEmail: String((currentSession && currentSession.user && currentSession.user.email) || '') }),
+        // Safety statements are the host's alone (hostOnly in pushSwms).
+        getAllSwms: asSub || hostOnly() ? null : () => DB.getAllSwms(),
+        getSwms: (id) => DB.getSwms(id),
+        putSwmsRaw: (rec) => DB.putSwmsRaw(rec),
+        pushSwms: (rec) => pushSwms(rec, { noUpload: true }),
+        pushSwmsAgain: (rec) => pushSwms(rec),
+        isDeleted: (table, id) => DB.isDeleted(table, id).catch(() => false),
+        upload: (path, blob) => (window.Media.uploadWithReason
+          ? window.Media.uploadWithReason(path, blob)
+          : window.Media.uploadBlob(path, blob).then((p) => ({ path: p, error: null }))),
+        pathFor: (...a) => window.Media.pathFor(...a),
+        note: (err, where) => { if (window.ErrorLog) window.ErrorLog.note(err, where); },
+      });
+      if (res && res.uploaded) {
+        console.info(`[sync] ${res.uploaded} photo(s) that had not uploaded are now backed up.`);
+        if (window.SyncState && window.SyncState.refreshPending) window.SyncState.refreshPending();
+      }
+      return res;
+    } catch (e) {
+      console.warn('[sync] photos still to upload were not tried again:', e.message || e);
+      return null;
     }
   }
 
@@ -3293,6 +3715,10 @@
       if (!asSub && window.JobRequests && typeof window.JobRequests.sync === 'function') {
         try { await window.JobRequests.sync(); } catch (e) { console.warn('[sync] job requests did not sync:', e.message || e); }
       }
+
+      // v223: photos whose upload failed before are sent now the records are
+      // in step, so the push carries this phone's latest copy.
+      await retryPendingUploads(asSub);
 
       // Records are cheap and now consistent; bytes are expensive, so they're
       // fetched last and failures here don't fail the sync.

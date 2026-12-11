@@ -3183,6 +3183,13 @@
         + (entry.note ? `<br><span class="audit-reason">Reason: ${escapeHtml(entry.note)}</span>` : '');
     }
     if (entry.event === 'reviewed') return `<strong>Reviewed by the business</strong> — ${when} by ${who}`;
+    // v223: a photo taken before signing whose upload had failed, sent later
+    // by sync. Not an amendment: only the cloud copy of the picture is new.
+    if (entry.event === 'photo-backed-up') {
+      const n = Number(entry.count) || 1;
+      return `<strong>${n === 1 ? 'Photo' : `${n} photos`} backed up after signing</strong> — ${when}, from the phone of ${who}<br>`
+        + `<span class="audit-meta">Taken before the report was signed. The upload had failed on weak signal; only the cloud copy is new.</span>`;
+    }
     // v212: a certificate's fill points or station register, brought to a
     // service record (descriptions only), and the register a bait
     // certificate started, or left alone, when it was signed.

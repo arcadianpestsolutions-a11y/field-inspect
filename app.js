@@ -697,6 +697,9 @@
 
   syncNowBtn.addEventListener('click', async () => {
     if (!window.Sync) return;
+    // v223: tapping Sync now means "try now": photos waiting after a failed
+    // upload are sent in this sync, not after their wait.
+    if (window.SyncUploadRetry && window.SyncUploadRetry.wake) window.SyncUploadRetry.wake();
     const result = await Sync.pullAll();
     await renderJobList();
     if (currentJobId) await renderGallery();

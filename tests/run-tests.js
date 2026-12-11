@@ -44399,6 +44399,415 @@
     assert(c.own > 2.5, `the cover is the banner's middle strip, cut from the photo (${c.own.toFixed(2)})`);
   });
 
+  // ---------- v223: photos whose upload failed are sent again ----------
+  // A stand-in for the phone's records and the server, handed to
+  // SyncUploadRetry.retryPendingUploadsWith. Nothing touches the real DB.
+  // answer(path) -> true (stored) or an error object; pushAnswer(table, rec)
+  // -> 'ok' | 'refused' | 'failed'. Storage refuses a first folder that is
+  // not a job, as the 042 rules do.
+  function v223Rig(win, opts = {}) {
+    const clock = { t: opts.now || 1000000 };
+    const captures = new Map((opts.captures || []).map((c) => [c.id, { ...c }]));
+    const reports = new Map((opts.reports || []).map((r) => [r.jobId, r]));
+    const swms = new Map((opts.swms || []).map((s) => [s.id, s]));
+    const jobs = new Set(opts.jobs || ['j1', 'j2', 'j9', 'j-dead', 'j-sub']);
+    const deleted = new Set(opts.deleted || []);
+    const uploads = []; const pushed = []; const notes = []; const saved = [];
+    let answer = opts.answer || (() => true);
+    let pushAnswer = opts.pushAnswer || (() => 'ok');
+    const rig = {
+      clock, captures, reports, swms, deleted, uploads, pushed, notes, saved,
+      setAnswer: (fn) => { answer = fn; },
+      setPushAnswer: (fn) => { pushAnswer = fn; },
+      state: new Map(),
+    };
+    const pushOf = (table) => async (rec) => { pushed.push({ table, id: rec.id || rec.jobId, rec: JSON.parse(JSON.stringify(rec, (k, v) => (k === 'blob' || k === 'photoBlob' || k === 'audioBlob' ? undefined : v))) }); return pushAnswer(table, rec); };
+    rig.deps = {
+      now: () => clock.t,
+      state: rig.state,
+      save: (m) => saved.push(m.size),
+      getAllCaptures: async () => [...captures.values()].map((c) => ({ ...c })),
+      getCaptures: async (jobId) => [...captures.values()].filter((c) => c.jobId === jobId).map((c) => ({ ...c })),
+      putCaptureRaw: async (c) => { captures.set(c.id, { ...c }); },
+      pushCapture: pushOf('captures'),
+      getAllReports: async () => [...reports.values()],
+      // A copy, as IndexedDB gives, keeping the blobs.
+      getReport: async (id) => {
+        const r = reports.get(id);
+        if (!r) return null;
+        const copy = JSON.parse(JSON.stringify(r, (k, v) => (k === 'blob' ? undefined : v)));
+        for (const [sid, vals] of Object.entries(r.sections || {})) for (const [fid, arr] of Object.entries(vals || {})) if (Array.isArray(arr)) arr.forEach((p, i) => { if (p && p.blob) copy.sections[sid][fid][i].blob = p.blob; });
+        return copy;
+      },
+      putReportRaw: async (r) => { reports.set(r.jobId, r); },
+      pushReport: pushOf('reports'),
+      reportClosed: opts.reportClosed || null,
+      actor: () => ({ userId: 'u-tech', userEmail: 'tech@example.com' }),
+      getAllSwms: opts.swms ? async () => [...swms.values()] : null,
+      getSwms: async (id) => swms.get(id) || null,
+      putSwmsRaw: async (s) => { swms.set(s.id, s); },
+      pushSwms: pushOf('swms'),
+      isDeleted: async (table, id) => deleted.has(`${table}:${id}`),
+      upload: async (path) => {
+        uploads.push(path);
+        if (!jobs.has(path.split('/')[0])) return { path: null, error: { statusCode: '403', status: 400, message: 'new row violates row-level security policy' } };
+        const a = answer(path);
+        if (a === true) return { path, error: null };
+        return { path: null, error: a || { message: 'Failed to fetch' } };
+      },
+      pathFor: (jobId, kind, id) => `${jobId}/${kind}/${id}.jpg`,
+      note: (err, where) => notes.push(`${where}: ${err.message}`),
+    };
+    rig.run = () => win.SyncUploadRetry.retryPendingUploadsWith(rig.deps);
+    return rig;
+  }
+  const v223Blob = (win, s) => new win.Blob([s || 'jpeg'], { type: 'image/jpeg' });
+  const v223Photo = (win, id, more) => ({ id, jobId: 'j1', type: 'photo', photoBlob: v223Blob(win), photoPath: null, updatedAt: 500, ...more });
+
+  test('Upload retry (v223): a photo whose upload failed is uploaded at the next sync and sent again, stamped later, so other phones take it', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, {
+      captures: [
+        v223Photo(win, 'c-fail'),
+        v223Photo(win, 'c-done', { photoPath: 'j1/capture/c-done.jpg' }),
+        { id: 'c-memo', jobId: 'j1', type: 'memo', audioBlob: v223Blob(win), audioPath: null, updatedAt: 500 },
+      ],
+    });
+    const res = await rig.run();
+    assertEqual(rig.uploads.sort().join(' '), 'j1/capture/c-fail.jpg j1/memo/c-memo.jpg', 'only the two that never reached the server are uploaded');
+    assertEqual(res.uploaded, 2, 'both counted');
+    assertEqual(rig.captures.get('c-fail').photoPath, 'j1/capture/c-fail.jpg', 'the path is kept on this phone');
+    assertEqual(rig.captures.get('c-memo').audioPath, 'j1/memo/c-memo.jpg', 'a voice note too');
+    assert(rig.captures.get('c-fail').photoBlob, 'and the photo itself stays on the phone');
+    assertEqual(rig.pushed.map((p) => p.id).sort().join(' '), 'c-fail c-memo', 'each record is sent again with its path');
+    assert(rig.pushed.every((p) => p.rec.updatedAt > 500), 'stamped later than before, or a phone already in step would never take the path');
+    assert(rig.pushed.find((p) => p.id === 'c-fail').rec.photoPath, 'the record sent carries the path');
+    assertEqual(rig.captures.get('c-done').updatedAt, 500, 'an uploaded photo is left alone');
+    rig.uploads.length = 0;
+    await rig.run();
+    assertEqual(rig.uploads.length, 0, 'and nothing is uploaded twice');
+  });
+
+  test('Upload retry (v223): a record the server refuses keeps its photo counted as not uploaded, and waits a day rather than looping every sync', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, { captures: [v223Photo(win, 'c1')], pushAnswer: () => 'refused' });
+    await rig.run();
+    assertEqual(rig.uploads.length, 1, 'the file went up');
+    assertEqual(rig.pushed.length, 1, 'the record was offered');
+    assertEqual(rig.captures.get('c1').photoPath, null, 'refused: the path is not kept, so the photo still counts as on this phone only');
+    assertEqual(rig.captures.get('c1').updatedAt, 500, 'and the record is not restamped, so the next sync does not push it again');
+    rig.clock.t += 23 * 3600 * 1000;
+    await rig.run();
+    assertEqual(rig.pushed.length, 1, 'not offered again within the day');
+    rig.clock.t += 2 * 3600 * 1000;
+    rig.setPushAnswer(() => 'ok');
+    await rig.run();
+    assertEqual(rig.pushed.length, 2, 'tried the next day');
+    assertEqual(rig.captures.get('c1').photoPath, 'j1/capture/c1.jpg', 'and kept once taken');
+
+    const sig = v223Rig(win, { captures: [v223Photo(win, 'c2')], pushAnswer: () => 'failed' });
+    await sig.run();
+    assertEqual(sig.captures.get('c2').photoPath, null, 'no signal for the record: not kept either');
+    sig.clock.t += 61 * 1000;
+    sig.setPushAnswer(() => 'ok');
+    await sig.run();
+    assertEqual(sig.captures.get('c2').photoPath, 'j1/capture/c2.jpg', 'and tried again a minute later, like a failed upload');
+  });
+
+  test('Upload retry (v223): no signal again sends nothing and waits longer each time; a file the server will never take waits a day', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, { captures: [v223Photo(win, 'c1')], answer: () => ({ message: 'Failed to fetch' }) });
+    await rig.run();
+    assertEqual(rig.uploads.length, 1, 'tried once');
+    assertEqual(rig.pushed.length, 0, 'nothing is sent without a path');
+    assertEqual(rig.captures.get('c1').updatedAt, 500, 'and the record is not touched');
+    assert(rig.saved.length >= 1, 'the wait is saved, so opening the app again does not start it over');
+    await rig.run();
+    assertEqual(rig.uploads.length, 1, 'not tried again straight away');
+    rig.clock.t += 61 * 1000;
+    await rig.run();
+    assertEqual(rig.uploads.length, 2, 'tried again after a minute');
+    rig.clock.t += 61 * 1000;
+    await rig.run();
+    assertEqual(rig.uploads.length, 2, 'the second wait is longer than a minute');
+    rig.clock.t += 60 * 1000;
+    await rig.run();
+    assertEqual(rig.uploads.length, 3, 'two minutes the second time');
+    assertEqual(rig.notes.length, 1, `the third failure is put on the error record, once (${rig.notes.join(' | ')})`);
+    assert(/photo/i.test(rig.notes[0]) && /Failed to fetch/.test(rig.notes[0]), 'saying what and why');
+    for (let i = 0; i < 12; i += 1) { rig.clock.t += 61 * 60 * 1000; await rig.run(); }
+    assertEqual(rig.notes.length, 1, 'and not again every hour');
+    assert(rig.state.get('captures:c1:photo').next - rig.clock.t <= 60 * 60 * 1000, 'the wait never grows past an hour');
+
+    const big = v223Rig(win, {
+      captures: [v223Photo(win, 'c2')],
+      // The shape supabase-js gives: status 400 with the real code as a string.
+      answer: () => ({ status: 400, statusCode: '413', message: 'The object exceeded the maximum allowed size' }),
+    });
+    await big.run();
+    assertEqual(big.notes.length, 1, 'a refused file is on the error record at once');
+    big.clock.t += 23 * 60 * 60 * 1000;
+    await big.run();
+    assertEqual(big.uploads.length, 1, 'a file the bucket refuses is not sent again within the day');
+    big.clock.t += 2 * 60 * 60 * 1000;
+    big.setAnswer(() => true);
+    await big.run();
+    assertEqual(big.uploads.length, 2, 'it is tried again the next day');
+    assertEqual(big.pushed.length, 1, 'and sent once it goes');
+  });
+
+  test('Upload retry (v223): each file has its own wait, and three network failures in a row end the pass so the sync finishes', async () => {
+    const win = frame.contentWindow;
+    const blob = v223Blob(win);
+    const rig = v223Rig(win, {
+      reports: [{ jobId: 'j2', updatedAt: 10, sections: { s: { f: [{ id: 'bad', blob }, { id: 'good', blob }] } } }],
+      answer: (p) => (/bad/.test(p) ? { status: 400, statusCode: '415', message: 'mime type application/octet-stream is not supported' } : true),
+    });
+    await rig.run();
+    assertEqual(rig.pushed.length, 1, 'the photo that went is sent');
+    assertEqual(rig.reports.get('j2').sections.s.f[1].path, 'j2/report/s-f-good.jpg', 'and kept');
+    rig.uploads.length = 0;
+    rig.clock.t += 61 * 1000;
+    await rig.run();
+    assertEqual(rig.uploads.length, 0, 'the refused one waits its day without holding the other');
+
+    const many = v223Rig(win, {
+      captures: Array.from({ length: 10 }, (_, i) => v223Photo(win, `m${i}`)),
+      answer: () => ({ message: 'Failed to fetch' }),
+    });
+    const res = await many.run();
+    assertEqual(many.uploads.length, 3, 'three tries on no signal, then it stops');
+    assert(res.stopped, 'and says it stopped');
+    many.clock.t += 61 * 1000;
+    many.setAnswer(() => true);
+    await many.run();
+    assertEqual(many.captures.size, 10, 'nothing lost');
+    assert([...many.captures.values()].every((c) => c.photoPath), 'the rest go when the signal comes back');
+  });
+
+  test('Upload retry (v223): a report photo that failed is uploaded, put in the latest copy of the report and sent; one removed meanwhile is not put back', async () => {
+    const win = frame.contentWindow;
+    const blob = v223Blob(win);
+    const rig = v223Rig(win, {
+      reports: [{
+        jobId: 'j2', updatedAt: 700,
+        sections: {
+          property: { propertyPhotos: [{ id: 'p1', path: 'j2/report/property-propertyPhotos-p1.jpg', blob }, { id: 'p2', blob }], notes: 'kept' },
+          termite: { photos: [{ id: 'p3', blob }] },
+        },
+      }],
+    });
+    // While p3 uploads, the technician removes it on this phone.
+    const realUpload = rig.deps.upload;
+    rig.deps.upload = async (path, b) => {
+      const r = await realUpload(path, b);
+      if (/p3/.test(path)) { const rep = rig.reports.get('j2'); rep.sections.termite.photos = []; rep.updatedAt = 750; }
+      return r;
+    };
+    const res = await rig.run();
+    assertEqual(rig.uploads.sort().join(' '), 'j2/report/property-propertyPhotos-p2.jpg j2/report/termite-photos-p3.jpg', 'the same paths a normal push uses, so it is never uploaded twice');
+    assertEqual(rig.pushed.length, 1, 'the report is sent once');
+    const sent = rig.pushed[0].rec;
+    assertEqual(sent.sections.property.propertyPhotos[1].path, 'j2/report/property-propertyPhotos-p2.jpg', 'with the new path');
+    assertEqual(sent.sections.termite.photos.length, 0, 'the photo removed while uploading stays removed');
+    assertEqual(sent.sections.property.notes, 'kept', 'the rest of the report is the latest copy, untouched');
+    assert(sent.updatedAt > 750, 'stamped later than the latest copy');
+    assert(!(sent.auditLog || []).length, 'a draft gets no history line');
+    assertEqual(res.uploaded, 1, 'one photo put in');
+    assert(rig.reports.get('j2').sections.property.propertyPhotos[1].blob, 'the photo stays on this phone');
+  });
+
+  test('Upload retry (v223): on a signed report the late photo says why the report changed, and is not marked as an amendment', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, { reports: [{ jobId: 'j2', updatedAt: 700, finalizedAt: 690, auditLog: [{ at: 690, event: 'finalized' }], sections: { s: { f: [{ id: 'a', blob: v223Blob(win) }, { id: 'b', blob: v223Blob(win) }] } } }] });
+    await rig.run();
+    const log = rig.pushed[0].rec.auditLog;
+    assertEqual(log.length, 2, 'one line added');
+    const e = log[1];
+    assertEqual(e.event, 'photo-backed-up', 'saying photos were backed up');
+    assertEqual(e.of, 690, 'for this signature');
+    assertEqual(e.count, 2, 'and how many');
+    assertEqual(e.afterFinalize, false, 'not flagged AMENDED: the photo was signed for, only its cloud copy is new');
+    assertEqual(e.userEmail, 'tech@example.com', 'from whose phone');
+    const src = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(/entry\.event === 'photo-backed-up'/.test(src) && /backed up after signing/.test(src), 'the history shows it in words');
+  });
+
+  test('Upload retry (v223): deleted jobs and photos, and a subcontractor\'s submitted report, are left alone; the stuck photos are said once', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, {
+      captures: [v223Photo(win, 'gone'), v223Photo(win, 'in-dead-job', { jobId: 'j-dead' })],
+      reports: [
+        { jobId: 'j-dead', updatedAt: 1, sections: { s: { f: [{ id: 'x', blob: v223Blob(win) }] } } },
+        { jobId: 'j-sub', updatedAt: 1, finalizedAt: 1, sections: { s: { f: [{ id: 'y', blob: v223Blob(win) }] } } },
+      ],
+      deleted: ['captures:gone', 'jobs:j-dead'],
+      reportClosed: async (r) => r.jobId === 'j-sub',
+    });
+    await rig.run();
+    assertEqual(rig.uploads.length, 0, `nothing is uploaded (${rig.uploads.join(' ')})`);
+    assertEqual(rig.pushed.length, 0, 'and nothing is sent');
+    assertEqual(rig.notes.length, 1, 'the submitted report\'s photo on this phone only is put on the record');
+    assert(/send the report back/.test(rig.notes[0]), 'saying what will free it');
+    rig.clock.t += 3 * 24 * 3600 * 1000;
+    await rig.run();
+    assertEqual(rig.notes.length, 1, 'once');
+  });
+
+  test('Upload retry (v223): safety statement photos are sent again under their job; a statement with no job is not tried (storage would refuse it)', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, {
+      swms: [
+        { id: 'sw1', jobId: 'j9', updatedAt: 10, sections: { hazards: { photos: [{ id: 'h1', blob: v223Blob(win) }] } } },
+        { id: 'sw2', jobId: null, updatedAt: 10, sections: { hazards: { photos: [{ id: 'h2', blob: v223Blob(win) }] } } },
+      ],
+    });
+    await rig.run();
+    assertEqual(rig.uploads.join(' '), 'j9/report/hazards-photos-h1.jpg', 'only the one under a job');
+    assertEqual(rig.pushed.map((p) => `${p.table}:${p.id}`).join(' '), 'swms:sw1', 'and only it is sent');
+    const { uploadRefused } = win.SyncUploadRetry;
+    assert(!uploadRefused({ status: 400, statusCode: '403', message: 'new row violates row-level security policy' }), 'a storage-rules refusal is not a day\'s wait: it is also what a job not on the server yet gets, and that clears when the job is sent');
+  });
+
+  test('Upload retry (v223): runs in every full sync after the records are in step and before photos are fetched; normal saves still try every photo', async () => {
+    const src = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const retry = src.indexOf('await retryPendingUploads(asSub);');
+    const pull = src.indexOf('await pullMissingMedia();');
+    const collections = src.indexOf('await syncCollection({ ...c, localAll: await c.localAll() });');
+    assert(retry > 0 && pull > retry && retry > collections, 'after every table is reconciled, before missing photos are fetched');
+    assert(src.indexOf('window.SyncUploadRetry') < src.indexOf('if (window.IS_TEST || window.IS_DEMO) {'), 'the logic sits above the test guard, so this suite tests the real code');
+    assert(!/pushUploadWaits\.due\(/.test(src), 'no normal save waits: a photo saved, or a report submitted, always tries its photos (v223 review)');
+    assert(/sectionsForPush\(report\.jobId, report\.sections, `reports:\$\{report\.jobId\}`, !!\(opts && opts\.noUpload\)\)/.test(src), 'a report push tells the waits how each photo went');
+    assert(/sectionsForPush\(swms\.jobId \|\| swms\.id, swms\.sections, `swms:\$\{swms\.id\}`, !!\(opts && opts\.noUpload\)\)/.test(src), 'so does a safety statement');
+    assert(/if \(!photoPath && capture\.photoBlob\) \{\s*photoPath = await uploadOne\(kPhoto/.test(src) && /if \(!audioPath && capture\.audioBlob\) \{\s*audioPath = await uploadOne\(kAudio/.test(src), 'and a photo or voice note push');
+    assert(/pushReport: \(rec\) => pushReport\(rec, \{ noUpload: true \}\)/.test(src) && /pushCapture: \(rec\) => pushCapture\(rec, \{ noUpload: true \}\)/.test(src) && /pushSwms: \(rec\) => pushSwms\(rec, \{ noUpload: true \}\)/.test(src), 'the pass\'s own push uploads nothing more, so its three-failures stop holds');
+    assert(/'online', \(\) => pushUploadWaits\.wake\(\)/.test(src), 'the signal coming back ends the waits');
+    const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+    assert(/SyncUploadRetry\.wake\(\);\s*const result = await Sync\.pullAll\(\);/.test(app), 'and so does Sync now');
+    // media.js stops early with no cloud client (test mode), so it is read, not run.
+    const media = await (await fetch('../media.js', { cache: 'reload' })).text();
+    assert(/async function uploadWithReason/.test(media) && /window\.Media = \{[^}]*uploadWithReason/.test(media), 'media.js says why an upload failed');
+  });
+
+  test('Upload retry (v223): the sync bar counts report photos on this phone only, and leaves out a statement with no job', async () => {
+    const win = frame.contentWindow;
+    const job = await win.DB.addJob({ name: 'v223 pending report photos' });
+    try {
+      const before = await win.SyncState.countPending();
+      await win.DB.putReportRaw({ jobId: job.id, updatedAt: Date.now(), sections: { property: { propertyPhotos: [{ id: 'a', blob: v223Blob(win) }, { id: 'b', blob: v223Blob(win), path: `${job.id}/report/b.jpg` }, { id: 'c' }] } } });
+      assertEqual((await win.SyncState.countPending()) - before, 1, 'the report photo on this phone only counts; uploaded or not-here ones do not');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
+    const src = await (await fetch('../sync-state.js', { cache: 'reload' })).text();
+    assert(/if \(s && s\.jobId\) n \+= sectionPhotosWaiting/.test(src), 'a safety statement counts only when it has a job');
+    const { uploadRefused } = win.SyncUploadRetry;
+    assert(uploadRefused({ status: 413, message: 'x' }) && uploadRefused({ message: 'mime type image/heic is not supported' }) && uploadRefused({ statusCode: '415' }), 'too big or the wrong type is refused');
+    assert(!uploadRefused({ message: 'Failed to fetch' }) && !uploadRefused(null) && !uploadRefused({ status: 500, message: 'Internal' }) && !uploadRefused({ status: 401, message: 'jwt expired' }), 'no signal, a server hiccup or an expired sign-in is not');
+  });
+
+  test('Upload retry (v223): the signal coming back ends every wait but a refusal\'s, and one upload going through lets the rest go in the same pass', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, {
+      captures: [v223Photo(win, 'n1'), v223Photo(win, 'n2'), v223Photo(win, 'big')],
+      answer: (p) => (/big/.test(p) ? { statusCode: '413', message: 'The object exceeded the maximum allowed size' } : { message: 'Failed to fetch' }),
+    });
+    await rig.run();
+    for (let i = 0; i < 5; i += 1) { rig.clock.t += 61 * 60 * 1000; await rig.run(); }
+    rig.uploads.length = 0;
+    rig.setAnswer(() => true);
+    await rig.run();
+    assertEqual(rig.uploads.length, 0, 'still waiting');
+    win.SyncUploadRetry.uploadWaits({ state: rig.state, now: () => rig.clock.t }).wake();
+    await rig.run();
+    assertEqual(rig.uploads.sort().join(' '), 'j1/capture/n1.jpg j1/capture/n2.jpg', 'woken: the two waiting on signal go, the refused one keeps its day');
+
+    // One goes through: the others waiting on signal go in the same pass.
+    const pass = v223Rig(win, { captures: [v223Photo(win, 'a'), v223Photo(win, 'b'), v223Photo(win, 'fresh')] });
+    pass.state.set('captures:a:photo', { fails: 4, next: pass.clock.t + 30 * 60 * 1000, at: pass.clock.t, refused: false });
+    pass.state.set('captures:b:photo', { fails: 1, next: pass.clock.t + 24 * 3600 * 1000, at: pass.clock.t, refused: true });
+    // 'fresh' has no wait, so it is tried first in this run only if listed first: list it first.
+    pass.captures.clear();
+    [v223Photo(win, 'fresh'), v223Photo(win, 'a'), v223Photo(win, 'b')].forEach((c) => pass.captures.set(c.id, c));
+    await pass.run();
+    assertEqual(pass.uploads.join(' '), 'j1/capture/fresh.jpg j1/capture/a.jpg', 'the signal is back, so the waiting one goes too; a refused one does not');
+  });
+
+  test('Upload retry (v223): a field whose first photo never uploaded is still photos, so a pull keeps the phone\'s only copy', async () => {
+    const win = frame.contentWindow;
+    const { isMediaArray, mergeRemoteSections } = win.SyncSections;
+    const blob = v223Blob(win);
+    assert(isMediaArray([{ id: 'a' }, { id: 'b', path: 'j/report/b.jpg' }]), 'a field is photos if any entry is, not just the first');
+    assert(!isMediaArray([{ id: 'x', product: 'Termidor', amount: 2 }]) && !isMediaArray([]) && !isMediaArray('text'), 'a product list or plain answer is not');
+    // Every upload failed: the server holds only ids; this phone holds the bytes.
+    const merged = mergeRemoteSections(
+      { property: { propertyPhotos: [{ id: 'p1' }, { id: 'p2' }], notes: 'from the office' } },
+      { property: { propertyPhotos: [{ id: 'p1', blob }, { id: 'p2', blob }], notes: 'old' } },
+    );
+    assert(merged.property.propertyPhotos.every((p) => p.blob === blob), 'the photos keep their bytes through the pull');
+    assertEqual(merged.property.notes, 'from the office', 'and the rest is the server\'s');
+    const mixed = mergeRemoteSections({ s: { f: [{ id: 'p1' }, { id: 'p2', path: 'j/report/p2.jpg' }] } }, { s: { f: [{ id: 'p1', blob }, { id: 'p2' }] } });
+    assert(mixed.s.f[0].blob === blob && mixed.s.f[1].path === 'j/report/p2.jpg' && !mixed.s.f[1].blob, 'first not uploaded, second uploaded elsewhere: each kept as it is');
+    const removed = mergeRemoteSections({ s: { f: [] } }, { s: { f: [{ id: 'p1', blob }] } });
+    assertEqual(removed.s.f.length, 0, 'a photo removed on another device stays removed');
+  });
+
+  test('Upload retry (v223): a refusal from the server (a 4xx) does not end the pass; only no answer does', async () => {
+    const win = frame.contentWindow;
+    // Three photos under a job the storage rules refuse, then three that go.
+    const rig = v223Rig(win, {
+      captures: ['r1', 'r2', 'r3', 'g1', 'g2', 'g3'].map((id) => v223Photo(win, id, { jobId: /^r/.test(id) ? 'j-not-on-server' : 'j1' })),
+    });
+    const res = await rig.run();
+    assert(!res.stopped, 'the server answered each time, so the signal is fine');
+    assertEqual(rig.pushed.map((p) => p.id).join(' '), 'g1 g2 g3', 'and the ones that can go, went');
+    const { serverAnswered } = win.SyncUploadRetry;
+    assert(serverAnswered({ status: 400, statusCode: '403' }) && !serverAnswered({ message: 'Failed to fetch' }) && !serverAnswered({ status: 503 }) && !serverAnswered({ status: 408 }), 'a 4xx is an answer; no status, a 5xx or a timeout is not');
+    const src = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(/if \(r\.path\) \{ if \(!\(w && w\.refused\)\) pushUploadWaits\.done\(key\); \}/.test(src), 'a normal push uploading the file again does not end a refused record\'s day');
+  });
+
+  test('Upload retry (v223): a record edited while its push ran keeps the edit, gets the path, and is sent again with a normal push', async () => {
+    const win = frame.contentWindow;
+    const rig = v223Rig(win, { captures: [v223Photo(win, 'e1', { note: 'old' })] });
+    const again = [];
+    rig.deps.pushCapture = async (rec) => {
+      rig.pushed.push({ id: rec.id, rec: { ...rec, photoBlob: undefined } });
+      // The technician changes the note while this push is on the air.
+      const cur = rig.captures.get('e1');
+      rig.captures.set('e1', { ...cur, note: 'new', updatedAt: rec.updatedAt + 5 });
+      return 'ok';
+    };
+    rig.deps.pushCaptureAgain = async (rec) => { again.push(rec); return 'ok'; };
+    await rig.run();
+    const kept = rig.captures.get('e1');
+    assertEqual(kept.note, 'new', 'the edit made meanwhile is kept, not the snapshot that was sent');
+    assertEqual(kept.photoPath, 'j1/capture/e1.jpg', 'and the path is put on it');
+    assertEqual(again.length, 1, 'it is sent again');
+    assert(again[0].note === 'new' && again[0].photoPath && again[0].updatedAt > rig.pushed[0].rec.updatedAt, 'with the edit and the path, stamped later');
+
+    const blob = v223Blob(win);
+    const rep = v223Rig(win, { reports: [{ jobId: 'j2', updatedAt: 10, finalizedAt: 9, auditLog: [], sections: { s: { f: [{ id: 'old', blob }] }, notes: { text: 'a' } } }] });
+    const repAgain = [];
+    rep.deps.pushReport = async (r) => {
+      rep.pushed.push({ id: r.jobId });
+      const cur = rep.reports.get('j2');
+      cur.sections.s.f.push({ id: 'added', blob });
+      cur.sections.notes.text = 'b';
+      cur.updatedAt = 99999999;
+      return 'ok';
+    };
+    rep.deps.pushReportAgain = async (r) => { repAgain.push(JSON.parse(JSON.stringify(r, (k, v) => (k === 'blob' ? undefined : v)))); return 'ok'; };
+    await rep.run();
+    const stored = rep.reports.get('j2');
+    assertEqual(stored.sections.notes.text, 'b', 'a report edited meanwhile keeps the edit');
+    assertEqual(stored.sections.s.f.length, 2, 'and the photo added meanwhile');
+    assertEqual(stored.sections.s.f[0].path, 'j2/report/s-f-old.jpg', 'the late photo gets its path');
+    assertEqual((stored.auditLog || []).filter((e) => e.event === 'photo-backed-up').length, 1, 'and the history line, once');
+    assertEqual(repAgain.length, 1, 'sent again with a normal push, which uploads the photo added meanwhile');
+  });
+
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

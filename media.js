@@ -59,21 +59,33 @@
     return base || 'application/octet-stream';
   }
 
-  // Returns the stored path, or null if the upload didn't happen. upsert is on
-  // so a retry after a partial failure overwrites rather than erroring.
-  async function uploadBlob(path, blob) {
-    if (!blob || !path) return null;
+  // v223: an upload that says why it failed, so sync.js can tell a file the
+  // bucket will never take (too big, a type it refuses, a folder its rules
+  // refuse) from no signal, and try the first much less often. Resolves
+  // { path } or { path: null, error }. The error holds the storage answer
+  // (status and message) only, never anything personal.
+  let lastError = null;
+  async function uploadWithReason(path, blob) {
+    if (!blob || !path) return { path: null, error: null };
     try {
       const { error } = await supabaseClient.storage
         .from(BUCKET)
         .upload(path, blob, { upsert: true, contentType: contentTypeFor(blob) });
       if (error) throw error;
-      return path;
+      return { path, error: null };
     } catch (e) {
-      console.warn('[media] upload failed for', path, '-', e.message || e);
-      return null;
+      const err = { message: String((e && e.message) || e), status: (e && e.status) || null, statusCode: (e && e.statusCode) || null };
+      lastError = { path, ...err };
+      console.warn('[media] upload failed for', path, '-', err.message);
+      return { path: null, error: err };
     }
   }
+  // Returns the stored path, or null if the upload didn't happen. upsert is on
+  // so a retry after a partial failure overwrites rather than erroring.
+  async function uploadBlob(path, blob) {
+    return (await uploadWithReason(path, blob)).path;
+  }
+  const lastUploadError = () => lastError;
 
   async function downloadBlob(path) {
     if (!path) return null;
@@ -114,5 +126,5 @@
     return found;
   }
 
-  window.Media = { BUCKET, pathFor, contentTypeFor, uploadBlob, downloadBlob, removeBlobs, listJobPaths };
+  window.Media = { BUCKET, pathFor, contentTypeFor, uploadBlob, uploadWithReason, lastUploadError, downloadBlob, removeBlobs, listJobPaths };
 })();

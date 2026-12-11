@@ -90,13 +90,34 @@
   // A capture whose bytes are held locally but has no storage path has not been
   // uploaded. Voice notes count the same way.
   let pendingCount = 0;
+  // v223: photos inside a report or a safety statement count too. They are
+  // the same evidence, and before this a failed one was left out of "still to
+  // upload", so the bar said "All backed up" while it sat on one phone.
+  function sectionPhotosWaiting(sections) {
+    let n = 0;
+    for (const values of Object.values(sections || {})) {
+      for (const val of Object.values(values || {})) {
+        if (!Array.isArray(val)) continue;
+        for (const p of val) if (p && typeof p === 'object' && p.blob && !p.path) n += 1;
+      }
+    }
+    return n;
+  }
   async function countPending() {
+    let n = 0;
     try {
       const all = await window.DB.getAllCaptures();
-      return all.filter((c) => (c.photoBlob && !c.photoPath) || (c.audioBlob && !c.audioPath)).length;
-    } catch (e) {
-      return 0;
-    }
+      n += all.filter((c) => (c.photoBlob && !c.photoPath) || (c.audioBlob && !c.audioPath)).length;
+    } catch (e) { /* counted as none */ }
+    try {
+      if (window.DB.getAllReports) for (const r of await window.DB.getAllReports()) n += sectionPhotosWaiting(r && r.sections);
+    } catch (e) { /* counted as none */ }
+    try {
+      // A statement with no job is left out: the storage rules (042) take its
+      // photos nowhere, so "to upload" would never clear (v223 review).
+      if (window.DB.getAllSwms) for (const s of await window.DB.getAllSwms()) if (s && s.jobId) n += sectionPhotosWaiting(s.sections);
+    } catch (e) { /* counted as none */ }
+    return n;
   }
   const pending = () => pendingCount;
 
@@ -163,9 +184,27 @@
     return view;
   }
 
-  async function refreshPending() {
-    pendingCount = await countPending();
-    update();
+  // v223 review: now that the count reads every report too, a burst of
+  // photo saves (a first sync writes thousands) is counted once at the end,
+  // not once per photo: one count at a time, and one more after it if
+  // anything changed meanwhile.
+  let pendingRun = null;
+  let pendingAgain = false;
+  function refreshPending() {
+    if (pendingRun) { pendingAgain = true; return pendingRun; }
+    pendingRun = (async () => {
+      try {
+        do {
+          pendingAgain = false;
+          await new Promise((r) => setTimeout(r, 250));
+          pendingCount = await countPending();
+        } while (pendingAgain);
+        update();
+      } finally {
+        pendingRun = null;
+      }
+    })();
+    return pendingRun;
   }
 
   // ---------- Placeholder cards ----------
