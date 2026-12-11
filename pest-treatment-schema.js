@@ -78,6 +78,9 @@ const PEST_TREATMENT_SCHEMA = [
       {
         id: 'coverPhoto',
         label: 'Front of property — this becomes the report cover',
+        // v221: what the client's copy calls it. The label above tells the
+        // technician what the photo is for; it printed on the client's PDF.
+        printLabel: 'Front of property',
         type: 'photos', required: true, aiFillable: true,
       },
       {

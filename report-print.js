@@ -241,18 +241,34 @@
     return String(v);
   }
 
+  // v221: the section bars' text is the bar's own colour (white on a schema
+  // colour, or the brand's ink on the brand colour); an h2 outside a bar (the
+  // amendments appendix) is no longer white on white. Photos keep their own
+  // shape: html2canvas does not draw object-fit, so a fixed 140 x 100 box
+  // squashed every portrait photo. Both sides are left free (max-height,
+  // max-width), so a very wide photo (a panorama) shrinks evenly too rather
+  // than being squeezed sideways. The products table carries its own rules,
+  // so the print window (no styles.css) draws it as the PDF does, and a long
+  // name or batch number wraps inside its cell instead of widening the table.
   const REPORT_PDF_STYLE = `
     body{font-family:Arial,Helvetica,sans-serif;color:#222;margin:0;padding:24px;}
-    h1{color:var(--brand-text,#c0552a);} h2{margin:0;color:#fff;}
+    h1{color:var(--brand-text,#c0552a);} h2{margin:0;}
     .brand{font-weight:bold;font-size:20px;color:var(--brand-text,#c0552a);margin-bottom:4px;}
     .brand-logo{display:block;max-height:72px;max-width:260px;margin-bottom:8px;}
     .section{margin-bottom:28px;page-break-inside:avoid;}
-    .section-head{padding:8px 14px;border-radius:4px;margin-bottom:8px;}
+    .section-head{padding:8px 14px;border-radius:4px;margin-bottom:8px;color:#fff;}
+    .section-head h2{color:inherit;}
     .field{padding:6px 0;border-bottom:1px dotted #ccc;}
     .field-label{color:#555;font-size:13px;}
     .field-value{font-size:15px;}
-    .photos{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;}
-    .photos img{width:140px;height:100px;object-fit:cover;border-radius:4px;}
+    .photos{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin-top:6px;}
+    .photos img{width:auto;height:auto;max-height:100px;max-width:100%;border-radius:4px;}
+    .product-pdf-table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px;}
+    .product-pdf-table th,.product-pdf-table td{border:1px solid #ccc;padding:5px 6px;text-align:left;vertical-align:top;}
+    .product-pdf-table th{background:#f2f2f2;}
+    .product-pdf-table td{overflow-wrap:break-word;}
+    .product-pdf-table td.keep{white-space:nowrap;}
+    .product-pdf-table td.long{word-break:break-all;}
     img.sig{max-width:280px;border:1px solid #ddd;}
     .sketch-page{page-break-before:always;}
     .amendments-page{page-break-before:always;}
@@ -275,6 +291,34 @@
     .print-list{margin:4px 0 2px 18px;padding:0;font-size:14px;}
     @media print { .no-print{display:none;} }
   `;
+
+  // v221 review: a products-table cell. A word too long for any column (a
+  // 40-letter batch number with no spaces) may break between any letters
+  // (word-break:break-all, which html2canvas draws where the browser put it;
+  // overflow-wrap:anywhere it draws on one line, past the page edge), so the
+  // table can always shrink to the page. A batch number of ordinary length
+  // ("TP-2026-0418") stays on one line instead of breaking at a hyphen.
+  function productCell(text, isBatch) {
+    const t = String(text == null ? '' : text).trim();
+    let cls = '';
+    if (/[^\s\-\/,]{21,}/.test(t)) cls = 'long';
+    else if (isBatch && t && t.length <= 16 && !/\s/.test(t)) cls = 'keep';
+    return `<td${cls ? ` class="${cls}"` : ''}>${escapeHtml(t)}</td>`;
+  }
+
+  // v221: the section bars of the printed and emailed document. A business
+  // that has chosen a brand colour gets every bar in it, with the ink that
+  // reads on it (Brand.inkOn: dark on a light colour, white on a dark one).
+  // One that has not keeps each section's own colour from the schema, with
+  // white text, exactly as before. Returns a function of the schema colour.
+  function sectionHeadStyle() {
+    const brand = window.Org && window.Org.brand ? window.Org.brand() : null;
+    const B = window.Brand;
+    const colour = brand && brand.chosen && B ? B.normalise(brand.colour) : '';
+    if (!colour) return (schemaColour) => `background:${schemaColour}`;
+    const ink = B.normalise(brand.ink) || B.inkOn(colour);
+    return () => `background:${colour};color:${ink}`;
+  }
 
   // Builds the report's HTML body content (no <html>/<head> wrapper) — the
   // single source of truth for both the print-preview export and the
@@ -299,7 +343,8 @@
     // same style sheet draws every business in its own colour. Closed at the
     // end of this function.
     const brandVars = window.Org && window.Org.brandVars ? window.Org.brandVars() : '';
-    let html = `<div class="report-body" style="${brandVars}">${logo ? `<img class="brand-logo" src="${logo}" alt="">` : ''}<div class="brand">${escapeHtml((window.Org && window.Org.businessName()) || "")}</div>
+    const head = sectionHeadStyle();
+    let html =`<div class="report-body" style="${brandVars}">${logo ? `<img class="brand-logo" src="${logo}" alt="">` : ''}<div class="brand">${escapeHtml((window.Org && window.Org.businessName()) || "")}</div>
       <h1>${escapeHtml(reportTitleFor(job && job.jobType, report))}</h1>
       <p>${standardLine}<br>${escapeHtml(job ? job.address : '')}</p>`;
 
@@ -312,7 +357,7 @@
       // A whole section newer than the signature, with nothing in it.
       if (predates(section) && !Object.keys(values).some((k) => !isBlank(values[k]))) continue;
       printNumber++;
-      html += `<div class="section"><div class="section-head" style="background:${section.color}"><h2>${printNumber}. ${escapeHtml(section.title)}</h2></div>`;
+      html += `<div class="section"><div class="section-head" style="${head(section.color)}"><h2>${printNumber}. ${escapeHtml(section.title)}</h2></div>`;
 
       if (section.id === 'summary') {
         html += isPestTreatment
@@ -341,16 +386,25 @@
           if (field.type === 'sketchData') continue; // marker data, not printable
           if (predates(field) && isBlank(val)) continue; // never asked on this report
           if (field.type === 'photos') {
-            const photos = val || [];
+            const photos = Array.isArray(val) ? val : [];
+            // A client-facing label where the editor's is an instruction to
+            // the technician ("this becomes the report cover").
+            const label = field.printLabel || field.label;
             if (!photos.length) {
               // A mandatory photo that could not be taken: say so, and why.
               const utils = window.ReportSchemaUtils;
               const why = utils && utils.photoRequiredNow && utils.photoRequiredNow(field, values) ? utils.noPhotoReason(field, values) : '';
-              if (why) html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div><div class="field-value">No photograph was taken: ${escapeHtml(why)}</div></div>`;
+              if (why) html += `<div class="field"><div class="field-label">${escapeHtml(label)}</div><div class="field-value">No photograph was taken: ${escapeHtml(why)}</div></div>`;
               continue;
             }
-            html += `<div class="field"><div class="field-label">${escapeHtml(field.label)}</div><div class="photos">`;
-            for (const p of photos) {
+            // v221: only photos this device holds. One synced from another
+            // device whose picture has not come down yet has no blob, and
+            // URL.createObjectURL(undefined) threw, so no PDF could be made.
+            // With none to show, nothing prints: no label over an empty gap.
+            const usable = photos.filter((p) => p && p.blob);
+            if (!usable.length) continue;
+            html += `<div class="field"><div class="field-label">${escapeHtml(label)}</div><div class="photos">`;
+            for (const p of usable) {
               const url = URL.createObjectURL(p.blob);
               if (trackedUrls) trackedUrls.push(url); else trackUrl(url);
               html += `<img src="${url}">`;
@@ -386,27 +440,30 @@
                   labelled('Dilution rate', p.dilutionRate), labelled('Total mix', p.totalMixApplied), labelled('Batch', p.batchNumber)]
                   .filter(Boolean).join('; ');
                 html += `<tr>`
-                  + `<td>${escapeHtml(p.productName || '')}</td>`
-                  + `<td>${escapeHtml(p.activeConstituent || '')}</td>`
-                  + `<td>${escapeHtml(note)}</td>`
+                  + productCell(p.productName || '')
+                  + productCell(p.activeConstituent || '')
+                  + productCell(note)
                   + `</tr>`;
               }
               html += `</tbody></table></div>`;
               continue;
             }
+            // v221: the dilution rate, which v220 fills in from the label
+            // (pest-products.js), between the concentrate and the total.
             html += `<table class="product-pdf-table"><thead><tr>`
               + `<th>Product</th><th>Active constituent</th><th>Applied to</th>`
-              + `<th>Concentrate</th><th>Total applied</th><th>Batch</th>`
+              + `<th>Concentrate</th><th>Dilution rate</th><th>Total applied</th><th>Batch</th>`
               + `</tr></thead><tbody>`;
             for (const p of products) {
               const areas = Array.isArray(p.areaApplied) ? p.areaApplied.join(', ') : (p.areaApplied || '');
               html += `<tr>`
-                + `<td>${escapeHtml(p.productName || '')}</td>`
-                + `<td>${escapeHtml(p.activeConstituent || '')}</td>`
-                + `<td>${escapeHtml(areas)}</td>`
-                + `<td>${escapeHtml(p.concentrateUsed || '—')}</td>`
-                + `<td>${escapeHtml(p.totalMixApplied || '')}</td>`
-                + `<td>${escapeHtml(p.batchNumber || '')}</td>`
+                + productCell(p.productName || '')
+                + productCell(p.activeConstituent || '')
+                + productCell(areas)
+                + productCell(p.concentrateUsed || '—')
+                + productCell(String(p.dilutionRate || '').trim() || '—')
+                + productCell(p.totalMixApplied || '')
+                + productCell(p.batchNumber || '', true)
                 + `</tr>`;
             }
             html += `</tbody></table></div>`;
@@ -601,7 +658,7 @@
       return 'Not recorded.';
     }
 
-    let html = `<div class="section"><div class="section-head" style="background:#0f766e"><h2>What We Inspected</h2></div>`;
+    let html = `<div class="section"><div class="section-head" style="${sectionHeadStyle()('#0f766e')}"><h2>What We Inspected</h2></div>`;
     html += `<p>Each area of the property, with every item checked and what was seen. Issues are photographed; the photographs are in the sections that follow.</p>`;
     for (const area of window.PhotoWalk.AREAS) {
       const mine = items.filter((i) => i.area === area.id && !i.hidden && onThisWalk(i));
@@ -726,6 +783,25 @@
   // blank. So this renders as a genuine full-screen overlay instead (with a
   // "Generating…" backdrop, since it's only up for well under a second) —
   // the reliable pattern for this, not a cosmetic choice.
+  //
+  // v221: html2pdf copies the document into a box as wide as A4 inside the
+  // margins (with v220's 10 pt margins, 575.28 pt = 767 px) and cuts off
+  // anything wider. The document was drawn 800 px wide, so the right
+  // edge of every line, bar and table was missing from every PDF a client
+  // received ("in accordance" printed "in accorda"). It is drawn narrower
+  // than that box now, as report-client.js does (PDF_WIDTH there).
+  //
+  // The margins (top, left, bottom, right, in points) are not round numbers
+  // on purpose. html2pdf decides where each page ends twice: once to keep a
+  // section whole (page-break-inside: avoid), at a page height it rounds
+  // down, and once to cut the picture into pages, from the box's width as
+  // html2canvas rounds it up. With 10 pt all round the two disagreed by 2 px
+  // a page, so a section moved to the top of page 6 had its coloured bar
+  // split, 10 px of it left at the foot of page 5. These leave a box just
+  // under 766 px wide and a page 1095.24 px tall, where both come out at
+  // 1095 px: no drift on any page. A test reads both from html2pdf.
+  const PDF_MARGIN_PT = [10.23, 10.395, 10.23, 10.395];
+  const PDF_WIDTH = 760;
   async function generateReportPdfBlob(job, report) {
     if (subcontractorSignedIn()) throw new Error(subRefusal());
     if (clientLayoutFor(job, report)) return window.ReportClient.generatePdfBlob(job, report);
@@ -733,7 +809,7 @@
     const trackedUrls = [];
     const overlay = window.Common.pdfSheet();
     const container = document.createElement('div');
-    container.style.width = '800px';
+    container.style.width = PDF_WIDTH + 'px';
     container.style.margin = '0 auto';
     const style = document.createElement('style');
     style.textContent = REPORT_PDF_STYLE;
@@ -750,8 +826,12 @@
       // instant, so a still-loading image would come out blank.
       await window.Common.settled(container);
 
+      // useCORS (v221): this html2canvas skips any picture it thinks is from
+      // another site unless asked to fetch it the CORS way, and it counts a
+      // blob: address (every photo) as another site. Every photo in this
+      // document printed as an empty gap. report-client.js already asks.
       const blob = await window.html2pdf()
-        .set({ margin: 10, filename: 'report.pdf', html2canvas: { scale: 2 }, jsPDF: { unit: 'pt', format: 'a4' } })
+        .set({ margin: PDF_MARGIN_PT, filename: 'report.pdf', html2canvas: { scale: 2, useCORS: true }, jsPDF: { unit: 'pt', format: 'a4' } })
         .from(container)
         .outputPdf('blob');
       return blob;

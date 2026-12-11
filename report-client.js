@@ -370,7 +370,10 @@
     .cr-root .terms .empty-hint{display:none;}
     .cr-root .break{page-break-before:always;}
     /* Sections that come from report-print.js (the walk, the amendments). */
-    .cr-root .section{margin:0 0 12px;} .cr-root .section-head{background:none !important;padding:0;}
+    /* v221: the older layout's bars carry the brand ink inline now (white on a
+       dark brand colour). Here the bar has no background, so the heading
+       keeps the page's own text colour, or it printed white on white. */
+    .cr-root .section{margin:0 0 12px;} .cr-root .section-head{background:none !important;padding:0;color:inherit !important;}
     .cr-root .section-head h2{color:inherit;}
     .cr-root .field{padding:6px 0;} .cr-root .field-label{font-weight:600;font-size:13px;color:#5d6d63;} .cr-root .field-value{font-size:13.5px;}
     .cr-root .product-pdf-table,.cr-root .amendments-table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:6px;}

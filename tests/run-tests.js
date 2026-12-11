@@ -27156,6 +27156,429 @@
     assert(!win.document.querySelector('.cr-root'), 'and nothing is left on the app screen afterwards');
   });
 
+  // ---------- The printed report's PDF (report-print.js), v221 ----------
+  // Every document except the termite inspection is emailed in this layout.
+  // On 10 Dec 2026 its PDFs came out with the right edge of every line cut
+  // off and every photo an empty gap. These tests read what html2pdf
+  // actually drew: the page box it copies the document into, measured while
+  // it is up, and the picture (canvas) it turns into the PDF's pages.
+  async function v221PestReport(win) {
+    const photo = await fakePhoto(win, 400, 300, '#ff00ff');
+    const long = 'Live German cockroach activity in the staff kitchen and behind the dishwasher, treated in accordance with the label directions, in accordance with the label directions, in accordance with the label directions.';
+    return {
+      sections: {
+        clientDetails: { clientName: 'Fit Pty Ltd', coverPhoto: [{ id: 'v221-cover', blob: photo }] },
+        pestIdentification: { pestPhotos: [{ id: 'v221-pest', blob: photo }], pestEvidence: long },
+        chemicals: {
+          products: [
+            { id: 'v221a', productName: 'Termidor HE Residual Termiticide and Insecticide Concentrate', activeConstituent: 'Bifenthrin 100 g/L, Imidacloprid 50 g/L, Fipronil 0.3 g/kg',
+              areaApplied: ['Internal', 'External', 'Garden / Landscape', 'Roof Void'], concentrateUsed: '48 mL', dilutionRate: '8 mL / L', totalMixApplied: '6 L', batchNumber: 'TP-2026-0418-000123' },
+            { id: 'v221b', productName: 'Maxforce Gold Cockroach Gel', activeConstituent: 'Fipronil 0.3 g/kg', areaApplied: ['Internal'], totalMixApplied: '35 g', batchNumber: 'MF-2026-1130' },
+          ],
+        },
+      },
+    };
+  }
+  // Everything in html2pdf's page box that reaches past its right edge: an
+  // element, or a line of text (html2canvas draws the box and nothing outside it).
+  function v221PastTheEdge(win, container) {
+    const edge = container.getBoundingClientRect().right + 0.5;
+    const past = [];
+    for (const el of container.querySelectorAll('*')) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.right > edge) past.push(`${el.tagName.toLowerCase()}.${String(el.className || '').split(' ')[0]} by ${Math.round(r.right - edge)} px`);
+    }
+    const walk = win.document.createTreeWalker(container, win.NodeFilter.SHOW_TEXT);
+    const range = win.document.createRange();
+    for (let t = walk.nextNode(); t; t = walk.nextNode()) {
+      if (!t.textContent.trim()) continue;
+      range.selectNodeContents(t);
+      if ([...range.getClientRects()].some((r) => r.right > edge)) past.push(`text "${t.textContent.trim().slice(0, 30)}"`);
+    }
+    return past;
+  }
+  async function v221DrawPdf(win, job, report) {
+    await win.Common.ensureHtml2pdf();
+    const real = win.html2pdf;
+    let worker = null;
+    let past = null;
+    let boxWidth = 0;
+    // Where each section and its bar sit once html2pdf has pushed sections
+    // down to keep them whole (it inserts spacers into the box to do that).
+    let sections = [];
+    let inner = null;
+    const measureSections = (box) => {
+      if (!box.isConnected) return;
+      const top = box.getBoundingClientRect().top;
+      sections = [...box.querySelectorAll('.section')].map((s) => {
+        const r = s.getBoundingClientRect();
+        const h = s.querySelector('.section-head');
+        const hr = h ? h.getBoundingClientRect() : null;
+        return { title: (h ? h.textContent : s.textContent).trim().slice(0, 40), top: r.top - top, bottom: r.bottom - top, head: hr ? [hr.top - top, hr.bottom - top] : null };
+      });
+    };
+    const watch = new win.MutationObserver((list) => {
+      for (const m of list) for (const n of m.addedNodes) {
+        if (past || n.nodeType !== 1 || !n.classList.contains('html2pdf__overlay')) continue;
+        const box = n.querySelector('.html2pdf__container');
+        boxWidth = box.getBoundingClientRect().width;
+        past = v221PastTheEdge(win, box);
+        measureSections(box);
+        inner = new win.MutationObserver(() => measureSections(box));
+        inner.observe(box, { childList: true, subtree: true });
+      }
+    });
+    win.html2pdf = function (...args) { worker = real.apply(this, args); return worker; };
+    watch.observe(win.document.body, { childList: true });
+    try {
+      const blob = await win.ReportPrint.generatePdfBlob(job, report);
+      const prop = worker && worker.prop ? worker.prop : {};
+      return { blob, past, boxWidth, sections, canvas: prop.canvas || null, pageSize: prop.pageSize || null };
+    } finally {
+      win.html2pdf = real;
+      watch.disconnect();
+      if (inner) inner.disconnect();
+    }
+  }
+
+  test('Printed report v221: the emailed PDF fits the page: no line, bar or products-table column is cut off at the right', async () => {
+    const win = frame.contentWindow;
+    const job = { id: 'v221-fit', jobType: 'pest_treatment', name: 'Fit Pty Ltd', address: '12 Long Street, Campbelltown NSW 2560' };
+    const drawn = await v221DrawPdf(win, job, await v221PestReport(win));
+    assertEqual(await drawn.blob.slice(0, 5).text(), '%PDF-', 'a PDF is made');
+    assert(drawn.past && drawn.boxWidth > 700, `html2pdf's page box was measured (${Math.round(drawn.boxWidth)} px)`);
+    assertEqual(drawn.past.slice(0, 6).join('; '), '', `nothing reaches past the ${Math.round(drawn.boxWidth)} px page box html2pdf draws`);
+    // And in the picture itself: the last few pixels on the right of every
+    // page are paper. Before v221 the section bars ran off the edge.
+    const c = drawn.canvas;
+    assert(c && c.width > 1000 && c.height > 1000, 'the drawn pages are read');
+    // The last 2 px of the box (4 drawn at twice the size); the report is
+    // centred in it with about 3 px either side.
+    const strip = c.getContext('2d').getImageData(c.width - 4, 0, 4, c.height).data;
+    let inked = 0;
+    for (let i = 0; i < strip.length; i += 4) if (strip[i] < 235 || strip[i + 1] < 235 || strip[i + 2] < 235) inked++;
+    assertEqual(inked, 0, 'the right-hand edge of the drawn pages is blank paper');
+  });
+
+  test('Printed report v221: photos are drawn in the emailed PDF, not left as empty gaps', async () => {
+    const win = frame.contentWindow;
+    const job = { id: 'v221-photos', jobType: 'pest_treatment', name: 'Photo Pty Ltd', address: '3 Lens Lane, Minto NSW 2566' };
+    const drawn = await v221DrawPdf(win, job, await v221PestReport(win));
+    const c = drawn.canvas;
+    assert(c && c.width > 1000, 'the drawn pages are read');
+    // The test photo is magenta, a colour nothing else in the report uses.
+    const g = c.getContext('2d');
+    let magenta = 0;
+    for (let y = 0; y < c.height; y += 400) {
+      const d = g.getImageData(0, y, c.width, Math.min(400, c.height - y)).data;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 200 && d[i + 1] < 80 && d[i + 2] > 200) magenta++;
+    }
+    // Two photos, each about 133 x 100 px drawn at twice the size, three
+    // quarters magenta: tens of thousands of pixels. Before v221: none.
+    assert(magenta > 20000, `the photos are in the picture (${magenta} magenta pixels)`);
+  });
+
+  test('Printed report v221: a section moved to the next page starts on that page, its coloured bar not split across two pages', async () => {
+    const win = frame.contentWindow;
+    const job = { id: 'v221-split', jobType: 'pest_treatment', name: 'Split Pty Ltd', address: '5 Page Road, Ingleburn NSW 2565' };
+    const drawn = await v221DrawPdf(win, job, await v221PestReport(win));
+    const c = drawn.canvas;
+    assert(c && drawn.pageSize, 'the drawn pages are read');
+    // Where html2pdf cuts the picture into pages, in the report's own pixels.
+    const scale = c.width / Math.ceil(drawn.boxWidth);
+    const page = Math.floor(c.width * drawn.pageSize.inner.ratio) / scale;
+    const pages = Math.ceil(c.height / scale / page);
+    assert(pages >= 4, `a report of several pages (${pages})`);
+    const kept = drawn.sections.filter((s) => s.head && s.bottom - s.top <= page);
+    assert(kept.length >= 8, `the sections html2pdf keeps whole are found (${kept.length})`);
+    const split = kept.filter((s) => Math.floor(s.head[0] / page) !== Math.floor((s.head[1] - 1) / page))
+      .map((s) => `${s.title} (${Math.round(Math.ceil(s.head[0] / page) * page - s.head[0])} px left on page ${Math.floor(s.head[0] / page) + 1})`);
+    assertEqual(split.join('; '), '', `every bar is whole on its page (pages ${page} px tall)`);
+  });
+
+  test('Printed report v221: the products table has the dilution rate, between the concentrate and the total', () => {
+    const win = frame.contentWindow;
+    const job = { id: 'v221-rate', jobType: 'pest_treatment', name: 'Rate Pty Ltd' };
+    const html = win.ReportPrint.buildBodyHtml(job, { sections: { chemicals: { products: [
+      { id: 'r1', productName: 'Temprid 75', activeConstituent: 'Beta-cyfluthrin 25 g/L, Imidacloprid 50 g/L', areaApplied: ['Internal'], concentrateUsed: '48 mL', dilutionRate: '8 mL / L', totalMixApplied: '6 L', batchNumber: 'TP-1' },
+      { id: 'r2', productName: 'Maxforce Gold Cockroach Gel', activeConstituent: 'Fipronil 0.3 g/kg', areaApplied: ['Internal'], totalMixApplied: '35 g', batchNumber: 'MF-1' },
+    ] } } }, []);
+    const box = win.document.createElement('div');
+    box.innerHTML = html;
+    const table = box.querySelector('table.product-pdf-table');
+    assert(table, 'the products table is printed');
+    const heads = [...table.querySelectorAll('thead th')].map((th) => th.textContent);
+    assertEqual(heads.join(' | '), 'Product | Active constituent | Applied to | Concentrate | Dilution rate | Total applied | Batch', 'the columns, in order');
+    const rows = [...table.querySelectorAll('tbody tr')].map((tr) => [...tr.children].map((td) => td.textContent));
+    assertEqual(rows[0][4], '8 mL / L', 'the rate from the label is printed');
+    assertEqual(rows[1][4], '—', 'a gel with no rate shows a dash, as the concentrate does');
+    assertEqual(rows[0][5], '6 L', 'and the total is still in its own column');
+  });
+
+  test('Printed report v221: an extreme products row (long unbroken name and batch) still fits the page, and a normal batch number stays on one line', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = { id: 'v221-wide', jobType: 'pest_treatment', name: 'Wide Pty Ltd', address: '9 Wide Way, Leumeah NSW 2560' };
+    const report = { sections: { chemicals: { products: [
+      { id: 'w1', productName: 'Supercalifragilistic Extra-Long-Acting Residual Microencapsulated Insecticide Suspension Concentrate', activeConstituent: 'Lambda-cyhalothrin 25 g/L, Imidacloprid 50 g/L, Piperonyl butoxide 400 g/L',
+        areaApplied: ['Internal', 'External', 'Roof Void', 'Subfloor', 'Garden / Landscape'], concentrateUsed: '1234.5 mL', dilutionRate: '12.5 mL per 1 L water (high-pressure perimeter band)', totalMixApplied: '250 L across all areas', batchNumber: 'BATCH-2026-0912-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0001' },
+      { id: 'w2', productName: 'Pneumonoultramicroscopicsilicovolcanoconiosis-Grade-Dust', activeConstituent: 'Silica', areaApplied: ['Roof Void'], totalMixApplied: '1 kg', batchNumber: 'NOSPACESBATCHNUMBER0123456789ABCDEFGHIJ' },
+      { id: 'w3', productName: 'Temprid 75', activeConstituent: 'Imidacloprid 50 g/L', areaApplied: ['Internal'], concentrateUsed: '48 mL', dilutionRate: '8 mL / L', totalMixApplied: '6 L', batchNumber: 'TP-2026-0418' },
+    ] } } };
+    const html = win.ReportPrint.buildBodyHtml(job, report, []);
+    // Drawn as the PDF draws it: the report's own style sheet, 760 px wide.
+    const box = doc.createElement('div');
+    box.style.cssText = 'width:760px;position:absolute;left:0;top:0;';
+    box.innerHTML = `<style>${win.ReportPrint.STYLE}</style><div class="report-body">${html}</div>`;
+    doc.body.appendChild(box);
+    try {
+      const table = box.querySelector('table.product-pdf-table');
+      assert(table, 'the products table is printed');
+      const edge = box.getBoundingClientRect().right + 0.5;
+      assert(table.getBoundingClientRect().right <= edge, `the table ends inside the page (${Math.round(table.getBoundingClientRect().right - box.getBoundingClientRect().left)} of 760 px)`);
+      // Every word of every cell is inside its own cell.
+      const range = doc.createRange();
+      const out = [];
+      for (const td of table.querySelectorAll('td')) {
+        const cell = td.getBoundingClientRect();
+        range.selectNodeContents(td);
+        if ([...range.getClientRects()].some((r) => r.right > cell.right + 0.5)) out.push(td.textContent.slice(0, 20));
+      }
+      assertEqual(out.join('; '), '', 'no word runs out of its cell');
+    } finally { box.remove(); }
+    // An ordinary table (the demo's general pest products): each batch number
+    // is one line, "TP-2026-0418", not "TP-2026-" over "0418".
+    const plain = doc.createElement('div');
+    plain.style.cssText = 'width:760px;position:absolute;left:0;top:0;';
+    plain.innerHTML = `<style>${win.ReportPrint.STYLE}</style><div class="report-body">${win.ReportPrint.buildBodyHtml(job, { sections: { chemicals: { products: [
+      { id: 'n1', productName: 'Temprid 75', activeConstituent: 'Beta-cyfluthrin 25 g/L, Imidacloprid 50 g/L', areaApplied: ['Internal', 'External'], concentrateUsed: '48 mL', totalMixApplied: '6 L', dilutionRate: '8 mL / L', batchNumber: 'TP-2026-0418' },
+      { id: 'n2', productName: 'Maxforce Gold Cockroach Gel', activeConstituent: 'Fipronil 0.3 g/kg', areaApplied: ['Internal'], totalMixApplied: '35 g', batchNumber: 'MF-2026-1130' },
+      { id: 'n3', productName: 'Coopex Dusting Powder', activeConstituent: 'Permethrin 25:75 250 g/kg', areaApplied: ['Roof Void'], totalMixApplied: '400 g', batchNumber: 'CX-2026-0077' },
+    ] } } }, [])}</div>`;
+    doc.body.appendChild(plain);
+    try {
+      const range = doc.createRange();
+      for (const tr of plain.querySelectorAll('table.product-pdf-table tbody tr')) {
+        const batch = tr.lastElementChild;
+        range.selectNodeContents(batch);
+        const lines = new Set([...range.getClientRects()].map((r) => Math.round(r.top)));
+        assertEqual(lines.size, 1, `the batch number "${batch.textContent}" is on one line`);
+      }
+    } finally { plain.remove(); }
+    // And in the PDF itself: html2canvas draws each piece of a broken word
+    // where the page put it (it drew overflow-wrap:anywhere words whole, on
+    // one line, past the edge), so the right-hand edge is still paper.
+    const drawn = await v221DrawPdf(win, job, report);
+    assertEqual((drawn.past || ['not measured']).slice(0, 6).join('; '), '', 'nothing reaches past html2pdf\'s page box');
+    const c = drawn.canvas;
+    assert(c && c.width > 1000, 'the drawn pages are read');
+    const strip = c.getContext('2d').getImageData(c.width - 4, 0, 4, c.height).data;
+    let inked = 0;
+    for (let i = 0; i < strip.length; i += 4) if (strip[i] < 235 || strip[i + 1] < 235 || strip[i + 2] < 235) inked++;
+    assertEqual(inked, 0, 'the right-hand edge of the drawn pages is blank paper');
+  });
+
+  test('Printed report v221: a very wide photo (a panorama) keeps its shape in the PDF', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = { id: 'v221-pano', jobType: 'pest_treatment', name: 'Pano Pty Ltd' };
+    const tracked = [];
+    const report = { sections: { pestIdentification: { pestPhotos: [
+      { id: 'pano', blob: await fakePhoto(win, 1600, 160, '#ff00ff') },
+      { id: 'tall', blob: await fakePhoto(win, 300, 400, '#00ffff') },
+    ] } } };
+    const box = doc.createElement('div');
+    box.style.cssText = 'width:760px;position:absolute;left:0;top:0;';
+    box.innerHTML = `<style>${win.ReportPrint.STYLE}</style><div class="report-body">${win.ReportPrint.buildBodyHtml(job, report, tracked)}</div>`;
+    doc.body.appendChild(box);
+    try {
+      const imgs = [...box.querySelectorAll('.photos img')];
+      assertEqual(imgs.length, 2, 'both photos are printed');
+      await Promise.all(imgs.map((i) => (i.complete ? null : new Promise((r) => { i.onload = r; i.onerror = r; }))));
+      // html2canvas draws a picture into its box as it is: the box must have
+      // the photo's own shape.
+      for (const [img, want, name] of [[imgs[0], 10, 'the panorama'], [imgs[1], 0.75, 'the portrait photo']]) {
+        const r = img.getBoundingClientRect();
+        const ratio = r.width / r.height;
+        assert(Math.abs(ratio - want) / want < 0.04, `${name} keeps its shape (${Math.round(r.width)} x ${Math.round(r.height)} px, ${ratio.toFixed(2)} to 1, not ${want})`);
+        assert(r.height <= 100.5 && r.right <= box.getBoundingClientRect().right + 0.5, `${name} fits the photo row (${Math.round(r.width)} x ${Math.round(r.height)} px)`);
+      }
+    } finally {
+      box.remove();
+      tracked.forEach((u) => win.URL.revokeObjectURL(u));
+    }
+  });
+
+  test('Printed report v221: a photo field prints only photos this device holds, and the cover photo has a label for the client', () => {
+    const win = frame.contentWindow;
+    const job = { id: 'v221-held', jobType: 'pest_treatment', name: 'Held Pty Ltd' };
+    // Photos synced from another device whose pictures have not come down
+    // yet (sync.js fetches them later): an entry with no blob.
+    const report = { sections: { clientDetails: { clientName: 'Held Pty Ltd', coverPhoto: [{ id: 'not-yet' }] }, pestIdentification: { pestPhotos: [{ id: 'also-not-yet', path: 'x/y.jpg' }] } } };
+    let html = '';
+    try { html = win.ReportPrint.buildBodyHtml(job, report, []); } catch (e) { throw new Error('the report could not be printed at all: ' + e.message); }
+    assert(!/Photos of Pest Activity/.test(html), 'a photo field with nothing to show prints no label over an empty gap');
+    assert(!/<div class="photos">/.test(html), 'and no empty photo row');
+    const pic = new win.Blob([new Uint8Array([255, 216, 255])], { type: 'image/jpeg' });
+    const tracked = [];
+    html = win.ReportPrint.buildBodyHtml(job, { sections: { clientDetails: { coverPhoto: [{ id: 'held', blob: pic }, { id: 'not-yet' }] } } }, tracked);
+    tracked.forEach((u) => win.URL.revokeObjectURL(u));
+    assertEqual((html.match(/<img src="blob:/g) || []).length, 1, 'of a mixed set, the photo that is here is printed');
+    assert(html.includes('<div class="field-label">Front of property</div>'), 'the cover photo is "Front of property" on the client\'s copy');
+    assert(!html.includes('this becomes the report cover'), 'not the technician\'s instruction');
+    const field = win.PEST_TREATMENT_SCHEMA.find((s) => s.id === 'clientDetails').fields.find((f) => f.id === 'coverPhoto');
+    assertEqual(field.label, 'Front of property — this becomes the report cover', 'the editor keeps its wording');
+  });
+
+  test('Printed report v221: section bars take the business\'s chosen brand colour with readable ink; with none chosen each keeps its own colour', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realOrg = win.Org;
+    const B = win.Brand;
+    const rgb = (hex) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+    const hexOf = (css) => '#' + css.match(/\d+/g).slice(0, 3).map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+    const job = { id: 'v221-bars', jobType: 'pest_treatment', name: 'Bar Pty Ltd' };
+    const report = { sections: {} };
+    // Drawn as the PDF draws it: the report's own style sheet, 760 px wide.
+    const draw = (html) => {
+      const box = doc.createElement('div');
+      box.style.width = '760px';
+      box.innerHTML = `<style>${win.ReportPrint.STYLE}</style>${html}`;
+      doc.body.appendChild(box);
+      const bars = [...box.querySelectorAll('.section-head')].map((h) => ({
+        title: h.textContent.trim(), bg: win.getComputedStyle(h).backgroundColor, ink: win.getComputedStyle(h.querySelector('h2')).color,
+      }));
+      box.remove();
+      return bars;
+    };
+    const as = (colour) => { win.Org = Object.assign({}, realOrg, { brand: () => B.brandFrom(colour), brandVars: () => B.cssVars(colour) }); };
+    const termite = await win.DB.addJob({ name: 'Bars Walk Job', jobType: 'termite' });
+    try {
+      await win.ReportUI.recordWalkState(termite.id, { results: { meterBox: { r: 'ok', at: Date.UTC(2026, 10, 15, 0, 5) } } });
+      const walked = await win.DB.getReport(termite.id);
+      // A light red (Arcadian's) takes dark ink; a dark blue takes white.
+      for (const [colour, ink] of [['#ef453e', '#14201a'], ['#1d4ed8', '#ffffff']]) {
+        as(colour);
+        const bars = draw(win.ReportPrint.buildBodyHtml(job, report, []));
+        assert(bars.length > 5, `the bars are drawn (${bars.length})`);
+        for (const b of bars) {
+          assertEqual(b.bg, rgb(colour), `${b.title}: the brand colour`);
+          assertEqual(b.ink, rgb(ink), `${b.title}: readable ink on ${colour}`);
+          // The bar's heading is large bold text: WCAG asks 3 to 1 of it.
+          const other = hexOf(b.ink) === '#ffffff' ? '#14201a' : '#ffffff';
+          assert(B.contrast(hexOf(b.bg), hexOf(b.ink)) >= 3, `${b.title}: contrast at least 3 (${B.contrast(hexOf(b.bg), hexOf(b.ink)).toFixed(2)})`);
+          assert(B.contrast(hexOf(b.bg), hexOf(b.ink)) >= B.contrast(hexOf(b.bg), other), `${b.title}: the more readable of white and dark ink`);
+        }
+        const walk = draw(win.ReportPrint.buildWalkHtml(termite, walked));
+        assertEqual(walk.length, 1, '"What We Inspected" has its bar');
+        assertEqual(walk[0].bg, rgb(colour), '"What We Inspected" too');
+      }
+      // Nothing chosen (Arcadian today): each section's own colour, white text.
+      as('');
+      const schema = win.PEST_TREATMENT_SCHEMA;
+      const bars = draw(win.ReportPrint.buildBodyHtml(job, report, []));
+      for (const b of bars) {
+        const section = schema.find((s) => b.title.replace(/^\d+\.\s*/, '') === s.title);
+        assert(section, `${b.title} is a section of the schema`);
+        assertEqual(b.bg, rgb(section.color), `${b.title}: its own colour, as before`);
+        assertEqual(b.ink, 'rgb(255, 255, 255)', `${b.title}: white text, as before`);
+      }
+      assertEqual(draw(win.ReportPrint.buildWalkHtml(termite, walked))[0].bg, rgb('#0f766e'), '"What We Inspected" keeps its teal');
+    } finally {
+      win.Org = realOrg;
+      await win.DB.deleteJob(termite.id);
+    }
+  });
+
+  test('Printed report v221: in the termite inspection, "What We Inspected" stays readable with a dark brand colour (not white on white)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realOrg = win.Org;
+    const B = win.Brand;
+    const hexOf = (css) => '#' + css.match(/\d+/g).slice(0, 3).map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+    const termite = await win.DB.addJob({ name: 'Client Walk Job', jobType: 'termite' });
+    try {
+      await win.ReportUI.recordWalkState(termite.id, { results: { meterBox: { r: 'ok', at: Date.UTC(2026, 10, 15, 0, 5) } } });
+      const walked = await win.DB.getReport(termite.id);
+      const job = await win.DB.getJob(termite.id);
+      // Drawn as report-client.js draws its PDF: its own style sheet, the
+      // brand's colours on the root, a white sheet.
+      for (const colour of ['#123a66', '#1d4ed8', '#ef453e']) {
+        win.Org = Object.assign({}, realOrg, { brand: () => B.brandFrom(colour), brandVars: () => B.cssVars(colour) });
+        const box = doc.createElement('div');
+        box.innerHTML = `<style>${win.ReportClient.STYLE}</style><div class="cr-root cr-pdf" style="width:700px;background:#fff;${B.cssVars(colour)}"><div class="sheet">${win.ReportClient.buildHtml(job, walked, {})}</div></div>`;
+        doc.body.appendChild(box);
+        try {
+          const h2 = [...box.querySelectorAll('h2')].find((h) => /What We Inspected/.test(h.textContent));
+          assert(h2, `"What We Inspected" is in the termite inspection (${colour})`);
+          const ink = win.getComputedStyle(h2).color;
+          const page = win.getComputedStyle(box.querySelector('.cr-root')).color;
+          assertEqual(ink, page, `with ${colour}: the heading has the page's own text colour, as the other headings do`);
+          // What is behind it: the bar has no background here, so the sheet.
+          let el = h2; let bg = 'rgba(0, 0, 0, 0)';
+          while (el && /rgba\(0, 0, 0, 0\)|transparent/.test(bg)) { bg = win.getComputedStyle(el).backgroundColor; el = el.parentElement; }
+          assert(B.contrast(hexOf(ink), hexOf(bg)) >= 4.5, `with ${colour}: it reads on what is behind it (${ink} on ${bg})`);
+        } finally { box.remove(); }
+      }
+    } finally {
+      win.Org = realOrg;
+      await win.DB.deleteJob(termite.id);
+    }
+  });
+
+  test('Printed report v221: the amendments appendix heading is not white on white', () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const html = win.ReportPrint.buildAmendmentsAppendixHtml({ finalizedAt: Date.UTC(2026, 11, 1), auditLog: [
+      { afterFinalize: true, event: 'field-changed', at: Date.UTC(2026, 11, 2), sectionId: 'recommendations', fieldId: 'x', label: 'Next visit', from: 'a', to: 'b', reason: 'Asked by owner', userEmail: 'o@example.com' },
+    ] }, { jobType: 'pest_treatment' });
+    const box = doc.createElement('div');
+    box.innerHTML = `<style>${win.ReportPrint.STYLE}</style><div class="report-body">${html}</div>`;
+    doc.body.appendChild(box);
+    try {
+      const h2 = box.querySelector('.amendments-page h2');
+      assert(h2 && /Amendments After Finalisation/.test(h2.textContent), 'the appendix is printed');
+      const ink = win.getComputedStyle(h2).color.match(/\d+/g).map(Number);
+      assert(ink[0] < 128 && ink[1] < 128 && ink[2] < 128, `its heading is dark on the white page (${ink.join(', ')})`);
+    } finally { box.remove(); }
+  });
+
+  test('Demo v221: the sample termite sketch marks what each report found (never "Active workings" on a clean inspection)', async () => {
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(!/'Active workings'/.test(demo), 'no sketch says "Active workings" any more');
+    const m = demo.match(/const TERMITE_FINDING_LABEL = \{([\s\S]*?)\};/);
+    assert(m, 'the sketch label follows the report it belongs to');
+    const map = {};
+    for (const [, k, v] of m[1].matchAll(/(\w+): '([^']*)'/g)) map[k] = v;
+    assertEqual(map.termiteClean, 'Old workings', 'the clean inspection marks old workings, as it reports');
+    assertEqual(map.termiteActive, 'Live termites', 'the active one marks live termites');
+    assertEqual(map.okaforPlan, 'Live termites', 'and so does the plan written for it');
+    // Each report's findings say the same thing as its sketch.
+    const said = (key) => { const at = demo.indexOf(`  ${key}(spec, media`); return at < 0 ? '' : demo.slice(at, demo.indexOf('\n    },\n', at)); };
+    const clean = said('termiteClean');
+    assert(clean && /liveTermitesFound: 'No'/.test(clean), 'the clean inspection found no live termites');
+    assert(/TERMITE_FINDING_LABEL\[spec\.report\]/.test(demo), 'the label is looked up by the report being seeded');
+  });
+
+  test('Demo v221: the sample pest evidence photo is its own picture, and the sketch labels stay inside the house', async () => {
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    const at = demo.indexOf('async function buildMedia(spec)');
+    const media = demo.slice(at, demo.indexOf('\n  }\n', at));
+    assert(at > 0 && media.length > 200, 'the demo photos are found');
+    // Which sample picture each name holds: const [p1, p2, ...] = [Front Elevation, ...].
+    const names = (media.match(/const \[([\w, ]+)\] = await Promise\.all\(\[/) || [])[1];
+    assert(names, 'the sample pictures are made together');
+    const zones = [...media.slice(media.indexOf('await Promise.all([')).matchAll(/samplePhotoBlob\(([^,]+),/g)].map((m) => m[1].trim());
+    const zoneOf = Object.fromEntries(names.split(',').map((n, i) => [n.trim(), zones[i]]));
+    const pest = (media.match(/pestPhotos: \[\{ id: DB\.uid\(\), blob: (\w+) \}\]/) || [])[1];
+    assert(pest, 'the pest evidence photo is set');
+    assert(!/Front Elevation/.test(zoneOf[pest] || ''), `"Photos of Pest Activity / Evidence" is not the front of the house (${zoneOf[pest]})`);
+    // The finding's spot is near the east wall: its label is written to the
+    // left of it, so it does not run across the outline.
+    assert(/\[0\.70, 0\.46, finding, 'alert', 'left'\]/.test(media), 'the finding label is written inside the house');
+    assert(/x\.textAlign = side === 'left' \? 'right' : 'left'/.test(demo), 'and the sketch honours that');
+  });
+
   // =====================================================================
   // PC home (v208): Scope on a PC, laptop or large tablet. The bar of
   // labelled icons across the top, the one search box (desk.js) and the

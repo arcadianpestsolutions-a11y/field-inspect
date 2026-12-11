@@ -172,14 +172,18 @@
     x.stroke();
 
     x.font = '12px system-ui, sans-serif';
-    for (const [lx, ly, text, kind] of labels) {
+    // v221 review: a label near an outside wall is written to the left of
+    // its spot ('left'), so it stays inside the house outline.
+    for (const [lx, ly, text, kind, side] of labels) {
       const ax = lx * c.width, ay = ly * c.height;
       x.beginPath();
       x.arc(ax, ay, 4, 0, Math.PI * 2);
       x.fillStyle = kind === 'alert' ? '#c0552a' : '#1a1a1a';
       x.fill();
-      x.fillText(text, ax + 8, ay + 4);
+      x.textAlign = side === 'left' ? 'right' : 'left';
+      x.fillText(text, side === 'left' ? ax - 8 : ax + 8, ay + 4);
     }
+    x.textAlign = 'left';
 
     x.fillStyle = '#666';
     x.font = 'italic 11px system-ui, sans-serif';
@@ -1149,16 +1153,29 @@
       baitCertificate: [[0.16, 0.18, 'Station 1', 'note'], [0.50, 0.18, 'Station 4', 'note'],
         [0.80, 0.40, 'Station 7', 'note'], [0.40, 0.60, 'Station 13 (above-ground)', 'note']],
     };
+    // v221: the termite sketch's marked spot says what that report found. It
+    // used to say "Active workings" on every one, which contradicted the
+    // clean inspections ("No live termites were found", inactive mudding).
+    // A draft has no findings yet, and the other termite documents mark none.
+    const TERMITE_FINDING_LABEL = {
+      termiteClean: 'Old workings',
+      termiteActive: 'Live termites',
+      okaforPlan: 'Live termites',
+    };
+    const termiteRooms = [[0.30, 0.34, 'Living', 'note'], [0.60, 0.32, 'Kitchen', 'note'], [0.21, 0.68, 'Subfloor access', 'note']];
+    const finding = TERMITE_FINDING_LABEL[spec.report];
     const labels = SYSTEM_LABELS[spec.report] || (isTermite
-      ? [[0.30, 0.34, 'Living', 'note'], [0.60, 0.32, 'Kitchen', 'note'],
-         [0.28, 0.68, 'Subfloor access', 'note'], [0.70, 0.46, 'Active workings', 'alert']]
+      ? (finding ? [...termiteRooms, [0.70, 0.46, finding, 'alert', 'left']] : termiteRooms)
       : [[0.28, 0.30, 'Staff kitchen', 'note'], [0.62, 0.30, 'Storage', 'note'],
          [0.30, 0.54, 'Amenities', 'note'], [0.66, 0.52, 'Bait station 3', 'alert']]);
 
-    const [p1, p2, a1] = await Promise.all([
+    // v221 review: the pest evidence photo is its own sample picture, not a
+    // second copy of the front of the house.
+    const [p1, p2, a1, e1] = await Promise.all([
       samplePhotoBlob('Front Elevation', spec.address.split(',')[0], 205),
       samplePhotoBlob('Rear Elevation', 'Yard and boundary', 120),
       samplePhotoBlob(isTermite ? 'Subfloor Access' : 'Treatment Area', 'Access point', 40),
+      samplePhotoBlob('Pest Activity', 'Evidence found', 10),
     ]);
 
     return {
@@ -1167,7 +1184,7 @@
       clientSignature: sampleSignature(spec.name),
       propertyPhotos: [{ id: DB.uid(), blob: p1 }, { id: DB.uid(), blob: p2 }],
       accessPhotos: [{ id: DB.uid(), blob: a1 }],
-      pestPhotos: [{ id: DB.uid(), blob: p1 }],
+      pestPhotos: [{ id: DB.uid(), blob: e1 }],
       treatmentPhotos: [{ id: DB.uid(), blob: a1 }],
     };
   }
