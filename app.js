@@ -5185,6 +5185,40 @@
     }, 300);
   });
 
+  // v224: a job delete the server refused (sync.js restoreRefusedJobDelete):
+  // the job comes back with the sync that follows, and this says why. The
+  // list is drawn again once that sync is done, so it is seen coming back.
+  // Until when the job list is redrawn after each sync (the job may come
+  // back with the sync after the one under way, sync.js pullAgain).
+  let jobsComingBackUntil = 0;
+  function jobDeleteRefusedText(reason) {
+    const why = String(reason || '').trim();
+    return {
+      title: 'Not deleted',
+      text: `Not deleted: the server is keeping this job.${why ? ` ${why}` : ''} It is back in your job list.`,
+    };
+  }
+  window.addEventListener('scope:job-delete-refused', async (e) => {
+    const d = (e && e.detail) || {};
+    jobsComingBackUntil = Date.now() + 3 * 60000;
+    const { title, text } = jobDeleteRefusedText(d.reason);
+    if (window.Dialog && window.Dialog.alert) await window.Dialog.alert(text, { title });
+    else toast(text);
+  });
+  // Another delete the server would not record (a report or an invoice it
+  // keeps): it comes back with the next sync.
+  window.addEventListener('scope:delete-refused', (e) => {
+    const d = (e && e.detail) || {};
+    const what = { reports: 'report', invoices: 'invoice', clients: 'client', leads: 'lead', swms: 'safety statement' }[d.table] || 'record';
+    jobsComingBackUntil = Date.now() + 3 * 60000;
+    toast(`Not deleted: the server is keeping this ${what}. It is back on this device.`);
+  });
+  function redrawAfterRefusedDelete(status) {
+    if (Date.now() > jobsComingBackUntil || !status || status.state !== 'synced') return;
+    if (!currentJobId) renderJobList().catch(() => {});
+  }
+  window.JobDeleteRefusal = { text: jobDeleteRefusedText };
+
   // ---------- Signed in, or the session refreshed ----------
   // Sync tells this about every session it hears of. supabase-js says
   // SIGNED_IN each time the tab comes back into view (after a call, the
@@ -5281,6 +5315,7 @@
     }
 
     Sync.onStatusChange(updateSyncBarText);
+    Sync.onStatusChange(redrawAfterRefusedDelete);
 
     Sync.onAuthChange(authSessionChanged);
 

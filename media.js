@@ -65,13 +65,24 @@
   // { path } or { path: null, error }. The error holds the storage answer
   // (status and message) only, never anything personal.
   let lastError = null;
+  // v224 (migration 070): only the report PDF is ever replaced. Every other
+  // file is named after the one photo or voice note it holds, so a second
+  // upload of the same name is the same bytes again (a retry whose first
+  // answer was lost), and "already there" is the upload done. Asking to
+  // overwrite would be refused once the report is signed, and the photo
+  // would stay listed as not uploaded for ever.
+  const replaceable = (path) => /\/report\/report\.pdf$/.test(String(path || ''));
+  const alreadyThere = (e) => {
+    const code = String((e && (e.statusCode || e.status)) || '');
+    return code === '409' || /already exists|duplicate/i.test(String((e && (e.message || e.error)) || ''));
+  };
   async function uploadWithReason(path, blob) {
     if (!blob || !path) return { path: null, error: null };
     try {
       const { error } = await supabaseClient.storage
         .from(BUCKET)
-        .upload(path, blob, { upsert: true, contentType: contentTypeFor(blob) });
-      if (error) throw error;
+        .upload(path, blob, { upsert: replaceable(path), contentType: contentTypeFor(blob) });
+      if (error && !(alreadyThere(error) && !replaceable(path))) throw error;
       return { path, error: null };
     } catch (e) {
       const err = { message: String((e && e.message) || e), status: (e && e.status) || null, statusCode: (e && e.statusCode) || null };
@@ -80,8 +91,8 @@
       return { path: null, error: err };
     }
   }
-  // Returns the stored path, or null if the upload didn't happen. upsert is on
-  // so a retry after a partial failure overwrites rather than erroring.
+  // Returns the stored path, or null if the upload didn't happen. A retry of
+  // a file already stored counts as done (above); the report PDF overwrites.
   async function uploadBlob(path, blob) {
     return (await uploadWithReason(path, blob)).path;
   }

@@ -902,6 +902,75 @@
   }
   window.SyncCaptureDelete = { deleteCaptureOnServer, deleteCaptureRemoteWith, flushCaptureDeletesWith };
 
+  // ---------- v224: deleting a job on the server, honestly ----------
+  // Before, the phone deleted the job here, deleted its photo files from
+  // storage, and only then asked the server, which could refuse (a report
+  // signed and sent on another phone, a paid invoice): the server kept the
+  // job and its report, but the photos were gone, and this phone never saw
+  // the job again. Now the server is asked first, and the files go only once
+  // it has deleted the job (migration 070 lets only an admin delete them,
+  // never under a kept report). Refused: the job's markers are forgotten,
+  // so the next sync brings it all back here, and the caller says why.
+  // The kept-report and paid-invoice guards raise (P0001, with words meant
+  // for a person); a row-level refusal deletes nothing and says nothing,
+  // so the job is looked for, as for a photo.
+  // deps: { client, restore(id, reason), markDeleted(table, id), removeFiles(id) }.
+  // Resolves { status }: 'deleted' | 'gone' | 'refused' | 'offline' | 'unknown'.
+  const JOB_DELETE_NOT_ADMIN = 'Only an admin of the business can delete a job.';
+  function jobDeleteRefusal(err) {
+    if (!err) return null;
+    const code = String(err.code || '');
+    if (code === 'P0001') {
+      const words = String(err.message || '').trim();
+      return words && words.length <= 300 ? words : 'The server is keeping this job.';
+    }
+    if (code === '42501' || /row-level security|permission denied/i.test(String(err.message || ''))) return JOB_DELETE_NOT_ADMIN;
+    return null;
+  }
+  async function deleteJobOnServer(client, id) {
+    let res;
+    try { res = await client.from('jobs').delete().eq('id', id).select('id'); }
+    catch (e) { return { status: looksOffline(e) ? 'offline' : 'unknown', error: e }; }
+    const { data, error } = res || {};
+    if (error) {
+      const reason = jobDeleteRefusal(error);
+      if (reason) return { status: 'refused', reason, error };
+      return { status: looksOffline(error) ? 'offline' : 'unknown', error };
+    }
+    if (Array.isArray(data) && data.length) return { status: 'deleted' };
+    let still;
+    try { still = await client.from('jobs').select('id').eq('id', id).limit(1); }
+    catch (e) { return { status: looksOffline(e) ? 'offline' : 'unknown', error: e }; }
+    if (!still || still.error) return { status: (still && looksOffline(still.error)) ? 'offline' : 'unknown', error: still && still.error };
+    if (Array.isArray(still.data) && still.data.length) return { status: 'refused', reason: JOB_DELETE_NOT_ADMIN };
+    return { status: 'gone' };
+  }
+  async function deleteJobRemoteWith(deps, id) {
+    if (!id) return { status: 'unknown' };
+    const r = await deleteJobOnServer(deps.client, id);
+    if (r.status === 'refused') {
+      await deps.restore(id, r.reason);
+      return r;
+    }
+    if (r.status !== 'deleted' && r.status !== 'gone') return r;
+    // The server wrote the job's own marker with the delete (070); these
+    // mark it synced here and cover a server without 070 yet.
+    await deps.markDeleted('jobs', id);
+    await deps.markDeleted('reports', id);
+    try { await deps.removeFiles(id); } catch (e) { /* left in storage; harmless, and only an admin can reach it */ }
+    return r;
+  }
+  // Which of this device's waiting markers belong to a job whose delete has
+  // not been settled with the server: they wait with it. Sending a photo's
+  // marker first would delete the photo row on the server, and a job the
+  // server then keeps would come back without it.
+  function heldByJobDelete(marker, unsettled) {
+    if (!marker || !unsettled || !unsettled.size) return false;
+    if (marker.table === 'reports' && unsettled.has(marker.recordId)) return true;
+    return (marker.table === 'captures' || marker.table === 'invoices') && !!marker.jobId && unsettled.has(marker.jobId);
+  }
+  window.SyncJobDelete = { deleteJobOnServer, deleteJobRemoteWith, heldByJobDelete, jobDeleteRefusal };
+
   // ---------- Photos whose upload failed (v223) ----------
   // A photo taken on weak signal can fail to upload while its record still
   // reaches the server: pushCapture and sectionsForPush carry on without a
@@ -1970,9 +2039,13 @@
         // Refused by the server (migration 050): only an admin marks jobs,
         // reports and invoices deleted, and never a signed report that is
         // being kept. Retrying would never succeed, so stop asking.
+        // v224: and a refused delete is not a delete. The marker is
+        // forgotten, so the next sync brings the server's copy back here
+        // instead of this device alone going without it for good.
         if (error.code === '42501' || /row-level security/i.test(error.message || '')) {
-          console.warn(`[sync] the server would not record the deletion of ${table} ${recordId}; it stays on other devices.`);
-          await DB.markDeletionSynced(`${table}:${recordId}`);
+          console.warn(`[sync] the server would not record the deletion of ${table} ${recordId}; it is coming back.`);
+          await DB.forgetDeletion(table, recordId).catch(() => {});
+          try { window.dispatchEvent(new CustomEvent('scope:delete-refused', { detail: { table, id: recordId } })); } catch (e) { /* nothing on screen to tell */ }
           return false;
         }
         if (/relation .* does not exist|could not find the table|schema cache/i.test(error.message || '')) {
@@ -1997,7 +2070,18 @@
   // — a delete that undoes itself as soon as you have signal.
   async function flushPendingTombstones() {
     if (!isReady() || deletionsTableMissing) return;
-    const pending = await DB.getUnsyncedDeletions().catch(() => []);
+    let pending = await DB.getUnsyncedDeletions().catch(() => []);
+    // v224: jobs first, each asked of the server (deleteJobRemote). Its
+    // report, photo and invoice markers wait while the job's answer is not
+    // in; a refusal has forgotten them, so they are read again.
+    const jobIds = pending.filter((t) => t.table === 'jobs').map((t) => t.recordId);
+    const unsettled = new Set();
+    for (const id of jobIds) {
+      const r = await deleteJobRemote(id);
+      if (!r || (r.status !== 'deleted' && r.status !== 'gone' && r.status !== 'refused')) unsettled.add(id);
+    }
+    if (jobIds.length) pending = await DB.getUnsyncedDeletions().catch(() => []);
+    pending = pending.filter((t) => t.table !== 'jobs' && !heldByJobDelete(t, unsettled));
     // v214 review: an undone contact import leaves thousands of client
     // tombstones; they go 200 to a request, not one request each.
     const clientIds = pending.filter((t) => t.table === 'clients').map((t) => t.recordId);
@@ -2098,6 +2182,11 @@
       if (!tomb) continue;
       if ((row.updated_at || 0) > (tomb.deletedAt || 0)) continue; // genuinely newer
       suppressed.add(id);
+      // v224 review: a job delete this device made that the server has not
+      // answered yet is left to deleteJobRemote (flushPendingTombstones),
+      // which asks honestly and puts the job back if refused. Deleting the
+      // row here would skip that. It stays off this phone meanwhile.
+      if ((table === 'jobs' || table === 'reports') && !tomb.syncedAt) continue;
       try {
         const column = table === 'reports' ? 'job_id' : 'id';
         await supabaseClient.from(table).delete().eq(column, id);
@@ -3385,18 +3474,47 @@
     await pushTombstone('invoices', id);
   }
 
+  // v224: the server decides (deleteJobRemoteWith above the guard). Its
+  // markers wait, unsynced, until it has answered; flushPendingTombstones
+  // asks again at the next sync.
   async function deleteJobRemote(id) {
-    if (!isReady()) return;
-    try {
-      const { error } = await supabaseClient.from('jobs').delete().eq('id', id);
-      if (error) throw error;
-    } catch (e) {
-      console.warn('[sync] delete job remote failed:', e.message || e);
+    if (!isReady() || currentRole === 'subcontractor') return { status: 'offline' };
+    const r = await deleteJobRemoteWith({
+      client: supabaseClient,
+      restore: (jobId, reason) => restoreRefusedJobDelete(jobId, reason),
+      // The job cascades server-side, but other devices hold their own
+      // copies of the children and would push them back as orphans.
+      markDeleted: (table, recordId) => pushTombstone(table, recordId),
+      removeFiles: async (jobId) => {
+        if (!window.Media) return;
+        const paths = await window.Media.listJobPaths(jobId);
+        await window.Media.removeBlobs(paths);
+      },
+    }, id);
+    if (r.status === 'offline' || r.status === 'unknown') {
+      console.warn('[sync] delete job remote failed, will retry:', (r.error && (r.error.message || r.error)) || r.status);
     }
-    // The job cascades server-side, but other devices hold their own
-    // copies of the children and would push them back as orphans.
-    await pushTombstone('jobs', id);
-    await pushTombstone('reports', id);
+    return r;
+  }
+
+  // A job delete the server refused is not a delete. Its markers (and those
+  // of its photos and invoices, still waiting) are forgotten, so the next
+  // sync brings the job back from the server with its report, photos and
+  // invoices; 'scope:job-delete-refused' says why.
+  async function restoreRefusedJobDelete(jobId, reason) {
+    const all = await DB.getDeletions().catch(() => []);
+    for (const t of all) {
+      if (!t) continue;
+      const own = (t.table === 'jobs' || t.table === 'reports') && t.recordId === jobId;
+      const child = (t.table === 'captures' || t.table === 'invoices') && t.jobId === jobId && !t.syncedAt;
+      if (own || child) await DB.forgetDeletion(t.table, t.recordId).catch(() => {});
+    }
+    console.warn(`[sync] the server would not delete job ${jobId}; it is coming back.`);
+    try { window.dispatchEvent(new CustomEvent('scope:job-delete-refused', { detail: { jobId, reason: reason || '' } })); } catch (e) { /* nothing on screen to tell */ }
+    // Brought back by a sync that starts after this: now, or (one already
+    // under way may be past its jobs pass) as soon as that one ends.
+    if (pulling) pullAgain = true;
+    else setTimeout(() => { pullAll().catch(() => {}); }, 0);
   }
 
   // Generic last-write-wins reconcile for the id-keyed collections. Jobs and
@@ -3549,6 +3667,7 @@
 
   // ---------- Full two-way sync ----------
   let pulling = false;
+  let pullAgain = false;
   async function pullAll() {
     if (!isReady() || pulling) return { ok: false, reason: 'not-ready' };
     pulling = true;
@@ -3758,6 +3877,9 @@
       // v219 review: after the captures pass, so a refused photo is back
       // (and redrawn) when the message says it is.
       tellRefusedPhotoDeletes();
+      // v224 review: a job delete refused while this sync was already past
+      // its jobs pass comes back with the next one, started now.
+      if (pullAgain) { pullAgain = false; setTimeout(() => { pullAll().catch(() => {}); }, 0); }
     }
   }
 

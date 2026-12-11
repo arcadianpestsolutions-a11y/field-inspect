@@ -44807,6 +44807,173 @@
     assertEqual(repAgain.length, 1, 'sent again with a normal push, which uploads the photo added meanwhile');
   });
 
+  // ---------- v224: business walls and the files of kept reports (migration 070) ----------
+  // A stand-in for supabase-js, as v219's: delete().eq().select() answers
+  // `del`, select().eq().limit() answers `look`. An Error is thrown.
+  const v224Client = (del, look) => {
+    const seen = [];
+    return {
+      seen,
+      from: (table) => {
+        seen.push(table);
+        let op = '';
+        const give = (v) => Promise.resolve().then(() => { if (v instanceof Error) throw v; return v; });
+        const q = {
+          delete() { op = 'delete'; seen.push('delete'); return q; },
+          eq() { return q; },
+          select() { if (op === 'delete') return give(del); op = 'select'; seen.push('look'); return q; },
+          limit() { return give(look); },
+        };
+        return q;
+      },
+    };
+  };
+
+  test('Job delete (v224): the server\'s answer to a job delete is read honestly, with its own words when it keeps a signed report or a paid invoice', async () => {
+    const S = frame.contentWindow.SyncJobDelete;
+    assert(S && typeof S.deleteJobOnServer === 'function', 'one place reads it');
+    const ask = async (del, look) => S.deleteJobOnServer(v224Client(del, look), 'j1');
+    assertEqual((await ask({ data: [{ id: 'j1' }], error: null })).status, 'deleted', 'the row came back deleted');
+    const kept = await ask({ data: null, error: { code: 'P0001', message: 'This report is signed and is kept for 3 years from signing (until 12 Dec 2029).', hint: 'scope-report-kept' } });
+    assertEqual(kept.status, 'refused', 'the kept-report guard refuses');
+    assertEqual(kept.reason, 'This report is signed and is kept for 3 years from signing (until 12 Dec 2029).', 'in the server\'s own words');
+    const paid = await ask({ data: null, error: { code: 'P0001', message: 'Invoice 1042 is paid, and paid invoices are kept.' } });
+    assertEqual(paid.reason, 'Invoice 1042 is paid, and paid invoices are kept.', 'the paid-invoice guard too');
+    const silent = await ask({ data: [], error: null }, { data: [{ id: 'j1' }], error: null });
+    assertEqual(silent.status, 'refused', 'nothing deleted and still there: refused (row-level rules say no without an error)');
+    assert(/admin/.test(silent.reason), 'said as: only an admin deletes a job');
+    assertEqual((await ask({ data: [], error: null }, { data: [], error: null })).status, 'gone', 'never on the server, or already gone');
+    assertEqual((await ask(new TypeError('Failed to fetch'))).status, 'offline', 'no signal, thrown');
+    assertEqual((await ask({ data: null, error: { message: 'TypeError: Failed to fetch' } })).status, 'offline', 'no signal, answered');
+    assertEqual((await ask({ data: null, error: { code: '42501', message: 'permission denied for table jobs' } })).status, 'refused', 'a refusal with an error');
+    assertEqual((await ask({ data: null, error: { code: 'XX000', message: 'something else' } })).status, 'unknown', 'cannot tell: asked again next sync');
+    const long = await ask({ data: null, error: { code: 'P0001', message: 'x'.repeat(400) } });
+    assert(long.status === 'refused' && long.reason.length < 100, 'a long server message is not put in front of a person');
+  });
+
+  test('Job delete (v224): files go only after the server deleted the job; a refusal sends no marker, touches no file and puts the job back', async () => {
+    const S = frame.contentWindow.SyncJobDelete;
+    const run = async (del, look) => {
+      const log = [];
+      const r = await S.deleteJobRemoteWith({
+        client: v224Client(del, look),
+        restore: async (id, reason) => { log.push(`restore ${id}: ${reason}`); },
+        markDeleted: async (table, id) => { log.push(`mark ${table} ${id}`); },
+        removeFiles: async (id) => { log.push(`files ${id}`); },
+      }, 'j1');
+      return { r, log };
+    };
+    let x = await run({ data: [{ id: 'j1' }], error: null });
+    assertEqual(x.log.join(' | '), 'mark jobs j1 | mark reports j1 | files j1', 'deleted: markers, then the files');
+    x = await run({ data: [], error: null }, { data: [], error: null });
+    assertEqual(x.log.join(' | '), 'mark jobs j1 | mark reports j1 | files j1', 'never on the server: the same (a job made and deleted with no signal)');
+    x = await run({ data: null, error: { code: 'P0001', message: 'This report is signed and is kept for 3 years from signing (until 12 Dec 2029).' } });
+    assertEqual(x.log.join(' | '), 'restore j1: This report is signed and is kept for 3 years from signing (until 12 Dec 2029).', 'refused: put back, with why, and nothing else');
+    x = await run(new TypeError('Failed to fetch'));
+    assertEqual(x.log.length, 0, 'no signal: nothing yet, the markers wait for the next sync');
+    assertEqual(x.r.status, 'offline', 'and says so');
+    const failing = await S.deleteJobRemoteWith({
+      client: v224Client({ data: [{ id: 'j1' }], error: null }),
+      restore: async () => {}, markDeleted: async () => {},
+      removeFiles: async () => { throw new Error('storage said no'); },
+    }, 'j1');
+    assertEqual(failing.status, 'deleted', 'a file clean-up that fails does not undo the delete');
+  });
+
+  test('Job delete (v224): a photo, report or invoice marker of a job whose delete the server has not answered waits with it', async () => {
+    const held = frame.contentWindow.SyncJobDelete.heldByJobDelete;
+    const unsettled = new Set(['j1']);
+    assert(held({ table: 'reports', recordId: 'j1' }, unsettled), 'its report');
+    assert(held({ table: 'captures', recordId: 'c1', jobId: 'j1' }, unsettled), 'its photos');
+    assert(held({ table: 'invoices', recordId: 'i1', jobId: 'j1' }, unsettled), 'its invoices');
+    assert(!held({ table: 'captures', recordId: 'c2', jobId: 'j2' }, unsettled), 'another job\'s photo goes');
+    assert(!held({ table: 'captures', recordId: 'c3' }, unsettled), 'a photo marker that names no job goes, as before');
+    assert(!held({ table: 'clients', recordId: 'j1' }, unsettled), 'other tables are not held');
+    assert(!held({ table: 'reports', recordId: 'j1' }, new Set()), 'nothing waiting: nothing held');
+  });
+
+  test('Job delete (v224): the phone no longer deletes photo files itself, and every sync asks the server about waiting job deletes first', async () => {
+    const db = await (await fetch('../db.js', { cache: 'reload' })).text();
+    const at = db.indexOf('async deleteJob(id) {');
+    const body = db.slice(at, db.indexOf('// ---------- Photo / voice captures', at)).replace(/\/\/[^\n]*/g, '');
+    assert(at > 0 && !/removeBlobs|listJobPaths/.test(body), 'DB.deleteJob does not touch storage');
+    assert(body.includes("this.recordDeletion('captures', c.id, { jobId: id })") && body.includes("this.recordDeletion('invoices', i.id, { jobId: id })"), 'its photo and invoice markers name the job');
+    assert(body.includes('window.Sync.deleteJobRemote(id)'), 'and the server is asked');
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const flush = sync.slice(sync.indexOf('async function flushPendingTombstones()'), sync.indexOf('async function flushPendingCaptureDeletes('));
+    assert(/for \(const id of jobIds\) \{\s+const r = await deleteJobRemote\(id\);/.test(flush), 'waiting job deletes are asked of the server');
+    assert(flush.indexOf('deleteJobRemote(id)') < flush.indexOf('pushTombstone(t.table, t.recordId)'), 'before any other marker is sent');
+    assert(flush.includes("t.table !== 'jobs' && !heldByJobDelete(t, unsettled)"), 'job markers are never sent bare, and their children wait');
+    const remote = sync.slice(sync.indexOf('async function deleteJobRemote(id) {'), sync.indexOf('async function restoreRefusedJobDelete('));
+    assert(remote.includes('deleteJobRemoteWith(') && remote.includes('window.Media.removeBlobs(paths)'), 'the files are removed from the server\'s answer only');
+    const restore = sync.slice(sync.indexOf('async function restoreRefusedJobDelete('), sync.indexOf('// Generic last-write-wins reconcile'));
+    assert(restore.includes('DB.forgetDeletion(t.table, t.recordId)') && restore.includes("'scope:job-delete-refused'"), 'a refusal forgets the markers and says so');
+    const push = sync.slice(sync.indexOf('async function pushTombstone(table, recordId)'), sync.indexOf('async function flushPendingTombstones()'));
+    assert(push.includes('DB.forgetDeletion(table, recordId)') && push.includes("'scope:delete-refused'"), 'any refused marker is forgotten, so the server\'s copy comes back');
+    assert(!/42501[\s\S]{0,400}markDeletionSynced/.test(push), 'and is no longer marked as sent');
+    // v224 review: a refusal during a sync is brought back by the next one,
+    // and a delete not answered yet is never done behind deleteJobRemote's back.
+    assert(restore.includes('if (pulling) pullAgain = true;') && sync.includes('if (pullAgain) { pullAgain = false; setTimeout(() => { pullAll().catch(() => {}); }, 0); }'), 'a refusal mid-sync starts another sync after it');
+    const enforce = sync.slice(sync.indexOf('async function enforceTombstones(table, remoteRows)'), sync.indexOf('async function enforceTombstonesBatched('));
+    assert(/suppressed\.add\(id\);[\s\S]{0,500}if \(\(table === 'jobs' \|\| table === 'reports'\) && !tomb\.syncedAt\) continue;/.test(enforce), 'an unanswered job delete is not pushed through by the re-delete pass');
+  });
+
+  test('Job delete (v224): a refused delete is said in plain words, with the server\'s reason', async () => {
+    const R = frame.contentWindow.JobDeleteRefusal;
+    assert(R && typeof R.text === 'function', 'the words are reachable');
+    const t = R.text('This report is signed and is kept for 3 years from signing (until 12 Dec 2029).');
+    assertEqual(t.title, 'Not deleted', 'the title');
+    assertEqual(t.text, 'Not deleted: the server is keeping this job. This report is signed and is kept for 3 years from signing (until 12 Dec 2029). It is back in your job list.', 'the sentence');
+    assertEqual(R.text('').text, 'Not deleted: the server is keeping this job. It is back in your job list.', 'with no reason');
+  });
+
+  test('Uploads (v224): only the report PDF is ever replaced; a photo already stored counts as uploaded', async () => {
+    const src = await (await fetch('../media.js', { cache: 'reload' })).text();
+    assert(src.includes('upsert: replaceable(path)') && !src.includes('upsert: true'), 'the upload asks to overwrite only what may be overwritten');
+    assert(/const replaceable = \(path\) => \/\\\/report\\\/report\\\.pdf\$\//.test(src), 'which is the report PDF');
+    assert(src.includes("code === '409'") && /already exists\|duplicate/.test(src), 'a second upload of the same photo is "already there"');
+    assert(src.includes('if (error && !(alreadyThere(error) && !replaceable(path))) throw error;'), 'and that is the upload done, never for the PDF');
+  });
+
+  test('Migration 070 (v224): deleted markers stay inside their own business, and a signed report\'s files are locked', async () => {
+    const sql = await (await fetch('../supabase-migration-070-business-walls-files.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    const fn = (name) => {
+      const a = code.indexOf(`create or replace function public.${name}(`);
+      return a < 0 ? '' : code.slice(a, code.indexOf('$$;', code.indexOf('as $$', a)) + 3);
+    };
+    const mark = fn('can_mark_deleted');
+    assert(/else false\s+end;/.test(mark) && !/else true/.test(mark), 'an unknown table is refused, no "else true"');
+    for (const t of ['jobs', 'invoices', 'captures', 'clients', 'leads', 'swms']) {
+      assert(new RegExp(`public\\.${t} \\w where \\w\\.id = p_record and \\w\\.org_id <> public\\.my_org_id\\(\\)`).test(mark), `a ${t} record on the server must be the caller's business`);
+    }
+    assert(mark.includes('r.job_id = p_record and r.org_id <> public.my_org_id()'), 'and a report');
+    assert(mark.includes('public.is_admin() and not public.report_is_kept(p_record)') === false && mark.includes('not public.report_is_kept(p_record)')
+      && mark.includes('public.invoice_is_paid_row(i.paid_at, i.xero_status)') && /public\.owns_job\(j\.assigned_to\)\s+and not public\.job_report_signed\(j\.id\)/.test(mark), 'and keeps the rules of 064 and 068');
+    assert(code.includes('add column if not exists confirmed boolean not null default false'), 'markers have confirmed, off unless the server sets it');
+    const conf = fn('deletions_set_confirmed');
+    assert(/new\.confirmed := false;/.test(conf) && /exists \(select 1 from public\.jobs j where j\.id = new\.record_id and j\.org_id = new\.org_id\)/.test(conf), 'set only from the job being in that business');
+    assert(/before insert or update on public\.deletions/.test(code), 'on every write');
+    const tomb = fn('jobs_write_tombstone');
+    assert(/on conflict \(table_name, record_id\) do update\s+set org_id = excluded\.org_id/.test(tomb) && /before delete on public\.jobs/.test(code), 'a job delete writes its own marker, taking back a squatted key');
+    assert(fn('media_in_my_org').includes('and d.org_id = public.my_org_id() and d.confirmed'), 'only a confirmed marker opens a deleted job\'s files');
+    const del = fn('media_may_delete');
+    assert(del.includes('public.is_admin()') && del.includes("not exists (select 1 from public.jobs j where j.id = split_part(object_name, '/', 1))") && del.includes('not public.report_is_kept('), 'files: an admin deletes, and only once the job is gone');
+    const change = fn('media_may_change');
+    assert(change.includes("split_part(object_name, '/', 3) = 'report.pdf'") && change.includes('then public.is_admin() or not public.report_is_kept(') && change.includes('else not public.report_is_kept('), 'files: the PDF until kept (then the office), others until kept');
+    assert(/and d\.confirmed\s+and not exists \(\s+select 1 from public\.jobs j2\s+where j2\.id = d\.record_id and j2\.org_id is distinct from public\.my_org_id\(\)/.test(fn('media_in_my_org')), 'a marker never opens another business\'s live job under the same id');
+    const reuse = fn('jobs_refuse_foreign_deleted_id');
+    assert(reuse.includes("d.table_name = 'jobs' and d.record_id = new.id and d.org_id is distinct from new.org_id") && /before insert on public\.jobs/.test(code), 'a deleted job\'s id cannot be taken by another business');
+    for (const f of ['media_may_change(text) from public, anon', 'media_may_delete(text) from public, anon', 'deletions_set_confirmed() from public, anon, authenticated', 'jobs_write_tombstone() from public, anon, authenticated', 'jobs_refuse_foreign_deleted_id() from public, anon, authenticated']) {
+      assert(code.includes(`revoke execute on function public.${f};`), `nobody signed out runs it: ${f}`);
+    }
+    assert(/create policy "team can delete media" on storage\.objects\s+for delete to authenticated\s+using \(bucket_id = 'inspection-media' and public\.media_in_my_org\(name, true\) and public\.media_may_delete\(name\)\);/.test(code), 'the delete rule');
+    assert(/create policy "team can update media"[\s\S]{0,120}using \(bucket_id = 'inspection-media' and public\.media_in_my_org\(name, false\) and public\.media_may_change\(name\)\)\s+with check \(bucket_id = 'inspection-media' and public\.media_in_my_org\(name, false\) and public\.media_may_change\(name\)\);/.test(code), 'the overwrite rule');
+    assert(/create policy "subcontractor can update own media"[\s\S]{0,400}and not public\.job_report_signed\(split_part\(name, '\/', 1\)\)\)\s+with check/.test(code), 'a subcontractor overwrites only until signed');
+    const disable = code.indexOf('disable trigger deletions_set_confirmed');
+    assert(disable > 0 && code.indexOf('enable trigger deletions_set_confirmed', disable) > disable, 'the one-off confirm turns the trigger back on');
+  });
+
 
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they

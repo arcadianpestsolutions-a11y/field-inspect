@@ -876,21 +876,22 @@ const DB = {
     // A tombstone for the job AND for everything that went with it. The
     // cloud cascades children off the job row, but other devices hold their
     // own copies and would otherwise push the orphans straight back.
+    // v224: the photo and invoice markers name their job, so a delete the
+    // server refuses can forget them with the job's (sync.js
+    // restoreRefusedJobDelete) and the next sync brings everything back.
     await this.recordDeletion('jobs', id);
     await this.recordDeletion('reports', id);
-    for (const c of captures) await this.recordDeletion('captures', c.id);
-    for (const i of invoices) await this.recordDeletion('invoices', i.id);
+    for (const c of captures) await this.recordDeletion('captures', c.id, { jobId: id });
+    for (const i of invoices) await this.recordDeletion('invoices', i.id, { jobId: id });
 
     const jstore = await tx('jobs', 'readwrite');
     await reqToPromise(jstore.delete(id));
 
-    // Storage bytes for this job would otherwise be orphaned in the bucket
-    // forever. Best-effort: a failure here must not leave the job undeleted.
-    if (window.Media) {
-      window.Media.listJobPaths(id)
-        .then((paths) => window.Media.removeBlobs(paths))
-        .catch((e) => console.warn('[db] could not clean up job media:', e.message || e));
-    }
+    // v224: the photo files are not touched here any more. The server is
+    // asked first, and they are removed from storage only once it has
+    // deleted the job (Sync.deleteJobRemote): before, they went at once, and
+    // a job the server kept (its report signed and sent on another phone)
+    // lost its photos.
     if (window.Sync) window.Sync.deleteJobRemote(id);
   },
 
