@@ -44098,6 +44098,307 @@
     }
   });
 
+  // ---------- Photos still downloading when a report is sent (v222) ----------
+  // A report synced from the technician's phone lists its photos before
+  // their pictures have come down to the office's device. Before v222 the
+  // PDF quietly went to the client without them. Tal, 11 Dec 2026: "yes warn
+  // before sending".
+  // A termite inspection (the client layout): its cover is the first
+  // property photo. `more` adds sections.
+  async function v222Job(win, doc, photos, more) {
+    const job = await win.DB.addJob({ name: 'V222 Client', address: '9 Wait St Camden', jobType: 'termite', clientEmail: 'client@v222.test' });
+    await win.DB.saveReport({ jobId: job.id, documentType: 'timber_pest_inspection', sections: { clientDetails: { clientName: job.name, propertyAddress: job.address }, property: { propertyPhotos: photos }, ...(more || {}) }, finalizedAt: Date.now() });
+    await win.ReportUI.openReview(job.id);
+    await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'the report is open');
+    return job;
+  }
+  // Stands in for the photo store: every download asked for, answered by `answer`.
+  function v222Media(win, answer) {
+    const real = win.Media;
+    const asked = [];
+    win.Media = { ...(real || {}), downloadBlob: async (path) => { asked.push(path); return answer(path); } };
+    return { asked, restore() { if (real) win.Media = real; else delete win.Media; } };
+  }
+  // Taps, answers the question it asks with `label`, and returns what it said,
+  // whichever dialog is in place (the suite's double, or the real one).
+  async function v222Answer(win, doc, label, yes, tap) {
+    let said = '';
+    if (win.__realDialog) {
+      const real = win.confirm;
+      win.confirm = (m) => { said = String(m); return yes; };
+      try {
+        tap();
+        const until = performance.now() + 8000;
+        while (!said && performance.now() < until) await wait(20);
+        await wait(50);
+      } finally { win.confirm = real; }
+    } else {
+      tap();
+      await waitFor(() => dialogButton(doc, label), `asked: ${label}`, 8000);
+      said = dialogCard(doc).textContent;
+      dialogButton(doc, label).click();
+    }
+    return said;
+  }
+
+  test('Send (v222): a photo not on this device yet is downloaded before the send sheet opens, kept on the phone, and goes in the PDF', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const drawn = [];
+    win.ReportPrint.generatePdfBlob = async (j, r) => { drawn.push(r); return v212Pdf(win); };
+    const photo = await fakePhoto(win, 300, 400);
+    const media = v222Media(win, () => photo);
+    let job = null;
+    try {
+      job = await v222Job(win, doc, [{ id: 'v222-a', path: 'v222/a.jpg' }, { id: 'v222-b', blob: photo, path: 'v222/b.jpg' }]);
+      doc.getElementById('report-send-btn').click();
+      await waitFor(() => v212Sheet(doc), 'the send sheet opens', 8000);
+      assertEqual(media.asked.join(' '), 'v222/a.jpg', 'only the photo this device did not hold is downloaded');
+      assertEqual(stub.asked.length, 0, `nothing is asked: every photo is here now (${stub.asked.join(' | ')})`);
+      const stored = await win.DB.getReport(job.id);
+      assert(stored.sections.property.propertyPhotos[0].blob, 'the downloaded photo is kept on this device');
+      assertEqual(stored.sections.property.propertyPhotos[0].path, 'v222/a.jpg', 'still pointing at the same stored picture');
+      v212Sheet(doc).querySelector('#send-sheet-send').click();
+      await waitFor(() => stub.calls.length === 1, 'the report is sent');
+      assert(drawn.length === 1 && drawn[0].sections.property.propertyPhotos.every((p) => p.blob), 'the PDF is drawn with both photos');
+    } finally {
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v222): a photo that will not download is named before sending: Wait sends nothing, "Send without it" goes on to the send sheet', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const media = v222Media(win, () => null);
+    let job = null;
+    try {
+      job = await v222Job(win, doc, [{ id: 'v222-c', path: 'v222/c.jpg' }]);
+      const said = await v222Answer(win, doc, 'Wait', false, () => doc.getElementById('report-send-btn').click());
+      assert(/1 photo still downloading/.test(said), `the question says how many photos (${said.slice(0, 80)})`);
+      assert(/without it/.test(said) && /signal/.test(said), 'what happens if it is sent now, and what to do instead');
+      assertEqual(media.asked.join(' '), 'v222/c.jpg', 'it tried to download the photo first');
+      await wait(300);
+      assert(!v212Sheet(doc), 'Wait: the send sheet does not open');
+      assertEqual(stub.calls.length, 0, 'and nothing is sent');
+      await v222Answer(win, doc, 'Send without it', true, () => doc.getElementById('report-send-btn').click());
+      await waitFor(() => v212Sheet(doc), '"Send without it": the send sheet opens', 8000);
+      assertEqual(stub.calls.length, 0, 'still nothing sent until the sheet\'s own Send');
+    } finally {
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v222): Send tapped twice while photos download asks once', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    let release = null;
+    const media = v222Media(win, () => new Promise((resolve) => { release = () => resolve(null); }));
+    let job = null;
+    try {
+      job = await v222Job(win, doc, [{ id: 'v222-d', path: 'v222/d.jpg' }]);
+      const said = v222Answer(win, doc, 'Wait', false, () => {
+        doc.getElementById('report-send-btn').click();
+        doc.getElementById('report-send-btn').click();
+      });
+      await waitFor(() => release, 'the download has started');
+      release();
+      await said;
+      assertEqual(media.asked.length, 1, 'one download, not two');
+      await wait(300);
+      assert(!doc.querySelector('.app-dialog .app-dialog-card'), 'and no second question left on screen');
+      assertEqual(stub.asked.length, 0, `nor a second question asked (${stub.asked.join(' | ')})`);
+      assertEqual(stub.calls.length, 0, 'nothing sent');
+    } finally {
+      if (release) release();
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v222): a photo not uploaded yet from the phone it was taken on is named as that, and nothing is downloaded for it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const media = v222Media(win, () => null);
+    let job = null;
+    try {
+      // What the office gets when the technician's phone synced the report but
+      // its photo upload failed: the photo's id and nothing else.
+      job = await v222Job(win, doc, [{ id: 'v222-e' }]);
+      const said = await v222Answer(win, doc, 'Wait', false, () => doc.getElementById('report-send-btn').click());
+      assert(/1 photo not uploaded yet/.test(said), `named as not uploaded (${said.slice(0, 90)})`);
+      assert(/not been uploaded yet from the phone it was taken on/.test(said) && /technician/.test(said), 'and what has to happen first');
+      assertEqual(media.asked.length, 0, 'there is nothing to download');
+      await wait(200);
+      assert(!v212Sheet(doc), 'Wait: no send sheet');
+      assertEqual(stub.calls.length, 0, 'nothing sent');
+    } finally {
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v222 review): a photo the background download saved after the report was opened is used, not downloaded again or called missing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const drawn = [];
+    win.ReportPrint.generatePdfBlob = async (j, r) => { drawn.push(r); return v212Pdf(win); };
+    const photo = await fakePhoto(win, 400, 300);
+    const media = v222Media(win, () => null);
+    let job = null;
+    try {
+      job = await v222Job(win, doc, [{ id: 'v222-j', path: 'v222/j.jpg' }]);
+      // The report is open; the background download now saves the picture.
+      const stored = await win.DB.getReport(job.id);
+      stored.sections.property.propertyPhotos[0].blob = photo;
+      await win.DB.putReportRaw(stored);
+      doc.getElementById('report-send-btn').click();
+      await waitFor(() => v212Sheet(doc), 'the send sheet opens: nothing is missing', 8000);
+      assertEqual(media.asked.length, 0, 'nothing downloaded again');
+      assertEqual(stub.asked.length, 0, 'nothing asked');
+      v212Sheet(doc).querySelector('#send-sheet-send').click();
+      await waitFor(() => stub.calls.length === 1, 'the report is sent');
+      assert(drawn[0].sections.property.propertyPhotos[0].blob, 'and its PDF has the photo');
+    } finally {
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v222): a photo the PDF does not print (its question answered No) is not counted or downloaded', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const photo = await fakePhoto(win, 400, 300);
+    const media = v222Media(win, () => photo);
+    let job = null;
+    try {
+      job = await v222Job(win, doc, [{ id: 'v222-f', blob: photo, path: 'v222/f.jpg' }], {
+        findings: { liveTermitesFound: 'No', workingsFound: 'No', liveTermitesPhotos: [{ id: 'v222-g', path: 'v222/g.jpg' }] },
+      });
+      assertEqual(win.ReportPrint.photosLeftOut(await win.DB.getJob(job.id), await win.DB.getReport(job.id)).length, 0, 'the PDF builder counts nothing missing');
+      doc.getElementById('report-send-btn').click();
+      await waitFor(() => v212Sheet(doc), 'the send sheet opens', 8000);
+      assertEqual(media.asked.length, 0, 'nothing downloaded');
+      assertEqual(stub.asked.length, 0, 'nothing asked');
+    } finally {
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v222 review): a report closed while its photos download is not sent, and no send sheet opens over another screen', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const photo = await fakePhoto(win, 400, 300);
+    let release = null;
+    const media = v222Media(win, () => new Promise((resolve) => { release = () => resolve(photo); }));
+    let job = null;
+    try {
+      job = await v222Job(win, doc, [{ id: 'v222-h', path: 'v222/h.jpg' }]);
+      doc.getElementById('report-send-btn').click();
+      await waitFor(() => release, 'the download has started');
+      await win.showJobListView();
+      release();
+      await wait(600);
+      assert(!v212Sheet(doc), 'no send sheet opens over the job list');
+      assertEqual(stub.calls.length, 0, 'nothing sent');
+      // Back on the report, Send works again.
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'the report is open again');
+      doc.getElementById('report-send-btn').click();
+      await waitFor(() => v212Sheet(doc), 'Send opens the sheet: the photo came down the first time', 8000);
+    } finally {
+      if (release) release();
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Send (v222 review): the real "still downloading" question starts on Wait, so Enter sends nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const media = v222Media(win, () => null);
+    const double = win.Dialog;
+    let job = null;
+    try {
+      job = await v222Job(win, doc, [{ id: 'v222-i', path: 'v222/i.jpg' }]);
+      if (win.__realDialog) win.Dialog = win.__realDialog;
+      doc.getElementById('report-send-btn').click();
+      await waitFor(() => dialogButton(doc, 'Wait'), 'the question is on screen', 8000);
+      // The dialog moves the focus a frame after it is drawn.
+      await waitFor(() => doc.activeElement === dialogButton(doc, 'Wait'), 'Wait has the focus');
+      dialogButton(doc, 'Wait').click();
+      await waitFor(() => !dialogCard(doc), 'put away');
+      assert(!v212Sheet(doc), 'no send sheet');
+      assertEqual(stub.calls.length, 0, 'nothing sent');
+    } finally {
+      // A failure part-way leaves the question up: answer it, so the send
+      // lets go and the next test starts clean.
+      if (dialogButton(doc, 'Wait')) dialogButton(doc, 'Wait').click();
+      win.Dialog = double;
+      media.restore();
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('Termite inspection PDF (v222): a portrait photo keeps its shape, and the cover photo is cropped to its banner, not squashed', async () => {
+    const win = frame.contentWindow;
+    await win.Common.ensureHtml2pdf();
+    const tall = await fakePhoto(win, 300, 400, '#ff00ff');
+    const wide = await fakePhoto(win, 400, 300, '#00ffff');
+    const cover = await fakePhoto(win, 800, 600, '#ffff00');
+    const job = { id: 'v222-shape', jobType: 'termite', name: 'Shape House', address: '7 Tall St, Camden NSW 2570' };
+    const report = clientReport({
+      clientDetails: { propertyAddress: job.address, inspectionDate: '2026-12-11' },
+      property: { propertyPhotos: [{ id: 'v222-cover', blob: cover }] },
+      findings: { liveTermitesFound: 'No', workingsFound: 'No' },
+      conducive: { waterLeaksFound: 'Yes', waterLeakDetails: 'Dripping tap at the laundry.', waterLeakPhotos: [{ id: 'v222-tall', blob: tall }, { id: 'v222-wide', blob: wide }] },
+    });
+    // What html2canvas is handed: the page as laid out when html2pdf is called.
+    const real = win.html2pdf;
+    let seen = null;
+    win.html2pdf = function (...args) {
+      const root = win.document.querySelector('.cr-root.cr-pdf');
+      seen = root ? [...root.querySelectorAll('.photos img, img.cr-cover')].map((img) => {
+        const r = img.getBoundingClientRect();
+        return { cover: img.classList.contains('cr-cover'), box: r.width / r.height, own: img.naturalWidth / img.naturalHeight, h: r.height };
+      }) : null;
+      return real.apply(this, args);
+    };
+    let blob = null;
+    try { blob = await win.ReportClient.generatePdfBlob(job, report); } finally { win.html2pdf = real; }
+    assertEqual(await blob.slice(0, 5).text(), '%PDF-', 'a PDF is made');
+    assert(seen && seen.length === 3, `the cover and both photos are on the page (${seen ? seen.length : 'none'})`);
+    for (const s of seen) {
+      // html2canvas stretches a picture to its box: the box must be the
+      // picture's own shape. Before v222 every photo's box was 4:3 and the
+      // cover's a 700 x 230 banner.
+      assert(Math.abs(s.box - s.own) < 0.03, `${s.cover ? 'the cover' : 'a photo'} is drawn at its own shape (box ${s.box.toFixed(2)}, picture ${s.own.toFixed(2)})`);
+    }
+    const photos = seen.filter((s) => !s.cover);
+    assert(photos.some((s) => Math.abs(s.own - 0.75) < 0.02), 'the portrait photo is still portrait');
+    assert(photos.every((s) => s.h <= 250), 'and no photo is taller than a 4:3 one beside it');
+    const c = seen.find((s) => s.cover);
+    assert(c.own > 2.5, `the cover is the banner's middle strip, cut from the photo (${c.own.toFixed(2)})`);
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

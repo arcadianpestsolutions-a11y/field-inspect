@@ -357,6 +357,12 @@
     .cr-root .photos figure{margin:0;flex:0 0 calc(50% - 5px);min-width:0;}
     .cr-root.cr-pdf .cr-cover{max-height:230px;}
     .cr-root .photos img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:6px;border:1px solid #dfe4e0;}
+    /* v222: html2canvas, which draws the PDF, does not know object-fit: it
+       stretched every photo to the 4:3 box, so a portrait one came out
+       squashed. In the PDF each photo is drawn whole at its own shape, as
+       wide as its half of the row allows and no taller than a 4:3 one. */
+    .cr-root.cr-pdf .photo-row{align-items:flex-start;}
+    .cr-root.cr-pdf .photos img{width:auto;height:auto;max-width:100%;max-height:248px;aspect-ratio:auto;margin:0 auto;}
     .cr-root figcaption{font-size:12px;color:#5d6d63;margin-top:3px;}
     .cr-root .clear{margin:0;padding-left:22px;} .cr-root .clear li{margin:0 0 3px;}
     .cr-root .facts{width:100%;border-collapse:collapse;font-size:13.5px;}
@@ -398,6 +404,10 @@
     const o = opts || {};
     const captions = o.captions || new Map();
     const urls = Array.isArray(o.trackedUrls) ? o.trackedUrls : [];
+    // v222: each photo this layout would print that has no picture on this
+    // device yet (ReportPrint.photosLeftOut, asked before a send).
+    const miss = Array.isArray(o.missing) ? o.missing : null;
+    const noPicture = (photos) => { if (miss && Array.isArray(photos)) miss.push(...photos.filter((p) => p && typeof p === 'object' && !p.blob)); };
     const U = window.ReportSchemaUtils;
     const P = window.ReportPrint;
     const std = (U && U.inspectionStandard) ? U.inspectionStandard(report) : null;
@@ -415,6 +425,7 @@
 
     const figures = (photos, fallback) => {
       const usable = (Array.isArray(photos) ? photos : []).filter((p) => p && p.blob);
+      noPicture(photos);
       if (!usable.length) return '';
       const one = (p) => {
         const url = URL.createObjectURL(p.blob);
@@ -447,6 +458,9 @@
 
     // ---- cover ----
     const coverPhoto = (Array.isArray(prop.propertyPhotos) ? prop.propertyPhotos : []).find((p) => p && p.blob);
+    // The cover is the first property photo: missing when that one has no picture.
+    const firstCover = (Array.isArray(prop.propertyPhotos) ? prop.propertyPhotos : []).find((p) => p && typeof p === 'object');
+    if (firstCover) noPicture([firstCover]);
     let coverImg = '';
     if (coverPhoto) { const url = URL.createObjectURL(coverPhoto.blob); urls.push(url); coverImg = `<img class="cr-cover" src="${url}" alt="The property">`; }
 
@@ -534,6 +548,9 @@
       const hasPhotos = (x) => x.photos && Array.isArray(c[x.photos]) && c[x.photos].some((p) => p && p.blob);
       const full = conds.filter((x) => str(x.details) || hasPhotos(x));
       const brief = conds.filter((x) => !full.includes(x));
+      // A condition whose photos have none of their pictures here yet is
+      // listed in a line; its photos would be printed once they come down.
+      for (const x of brief) if (x.photos) noPicture(c[x.photos]);
       html += full.map((x) => findingBox('warn', x.name, `<p>${e(x.said)}</p>${para(x.details)}${x.photos ? figures(c[x.photos], x.name) : ''}`)).join('');
       if (brief.length) {
         html += `<div class="finding warn cr-keep">${full.length ? `<h3>${brief.length === 1 ? 'Also found' : `Also found (${brief.length})`}</h3>` : ''}`
@@ -746,6 +763,34 @@
   // off, so it must stay under that.
   const PDF_WIDTH = 700;
 
+  // v222: the cover photo is a banner, cropped to fit (object-fit: cover) on
+  // screen. html2canvas does not know object-fit and squashed the whole photo
+  // into the banner instead, so the PDF's copy is cut to the banner here: the
+  // same middle part the screen shows, drawn at the PDF's own scale.
+  async function cropCoverForPdf(root) {
+    for (const img of root.querySelectorAll('img.cr-cover')) {
+      try {
+        const r = img.getBoundingClientRect();
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        if (!nw || !nh || !r.width || !r.height) continue;
+        const box = r.width / r.height;
+        const own = nw / nh;
+        if (Math.abs(box - own) < 0.01) continue;
+        let sx = 0; let sy = 0; let sw = nw; let sh = nh;
+        if (own > box) { sw = nh * box; sx = (nw - sw) / 2; } else { sh = nw / box; sy = (nh - sh) / 2; }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(Math.min(sw, r.width * 2));
+        canvas.height = Math.round(canvas.width / box);
+        canvas.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+        img.src = canvas.toDataURL('image/jpeg', 0.92);
+        if (img.decode) await img.decode().catch(() => null);
+      } catch (e) {
+        console.warn('[report-client] cover photo not cropped:', e.message || e);
+      }
+    }
+  }
+
   async function generatePdfBlob(job, report) {
     if (subSignedIn()) throw new Error(subNo());
     await window.Common.ensureHtml2pdf();
@@ -762,6 +807,7 @@
     document.body.appendChild(overlay);
     try {
       await window.Common.settled(root);
+      await cropCoverForPdf(root);
       // The summary has a page to itself only when it fits on one: one that
       // ran onto page 2 left the rest of page 2 empty before "What we found".
       const pagePx = PDF_WIDTH * ((297 - 12 - 16) / (210 - 12 - 12));

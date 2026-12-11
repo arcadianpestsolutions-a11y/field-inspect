@@ -4682,14 +4682,147 @@
     return typed && typed.trim() ? { to: typed.trim(), extras: [], officeCopy: false, officeAddress: '' } : null;
   }
 
+  // v222: the photos the client's PDF would show that this device does not
+  // hold: taken on another phone, their pictures not downloaded here yet
+  // (sync.js pullMissingMedia fetches them in the background), or not even
+  // uploaded from that phone yet (no path). The PDF can only draw the ones it
+  // holds (report-print.js, report-client.js), so before v222 a report sent
+  // from the office straight after a sync could go to the client without
+  // them. Counted by the PDF's own builder, so a photo in a hidden question
+  // or one the layout never prints is not.
+  function photosNotHere(job, report) {
+    if (window.ReportPrint && typeof window.ReportPrint.photosLeftOut === 'function') {
+      try { return window.ReportPrint.photosLeftOut(job, report); } catch (e) { console.warn('[report] could not count the photos:', e.message || e); }
+    }
+    const out = [];
+    for (const values of Object.values((report && report.sections) || {})) {
+      if (!values || typeof values !== 'object') continue;
+      for (const val of Object.values(values)) {
+        if (!Array.isArray(val)) continue;
+        for (const p of val) if (p && typeof p === 'object' && !p.blob && typeof p.path === 'string' && p.path) out.push(p);
+      }
+    }
+    return out;
+  }
+  const hasPath = (p) => typeof p.path === 'string' && !!p.path;
+  // Fetches the ones that can be (up to 30 seconds in all, saying how far it
+  // has got), keeps what came down on this device, and asks before sending
+  // without any still missing. Starts on Wait, so a reflex Enter sends nothing.
+  async function okToSendWithoutPhotos(jobId, job, report) {
+    let missing = photosNotHere(job, report);
+    if (!missing.length) return true;
+    // v222 review: the background download (sync.js) saves pictures to this
+    // device without telling the open report, which was read when it was
+    // opened. What it has saved since is taken from the stored copy first,
+    // so those are neither downloaded again nor called missing, and the PDF
+    // (drawn from the open report) has them.
+    try {
+      const stored = await DB.getReport(jobId);
+      const held = new Map();
+      for (const values of Object.values((stored && stored.sections) || {})) {
+        for (const val of Object.values(values || {})) {
+          if (!Array.isArray(val)) continue;
+          for (const e of val) {
+            if (!e || typeof e !== 'object' || !e.blob) continue;
+            if (e.path) held.set(`path:${e.path}`, e.blob);
+            if (e.id) held.set(`id:${e.id}`, e.blob);
+          }
+        }
+      }
+      for (const p of missing) {
+        const blob = (p.path && held.get(`path:${p.path}`)) || (p.id && held.get(`id:${p.id}`));
+        if (blob) p.blob = blob;
+      }
+    } catch (e) { console.warn('[report] could not read the stored photos:', e.message || e); }
+    missing = photosNotHere(job, report);
+    if (!missing.length) return true;
+    const fetchable = missing.filter(hasPath);
+    if (fetchable.length && window.Media && typeof window.Media.downloadBlob === 'function' && navigator.onLine !== false) {
+      const total = fetchable.length;
+      const until = Date.now() + 30000;
+      const got = new Map();
+      let done = 0;
+      const say = () => toast(total === 1 ? 'Downloading a photo for the report…' : `Downloading photos for the report: ${done} of ${total}…`);
+      say();
+      // The toast hides after a couple of seconds; this keeps it up.
+      const keepUp = setInterval(say, 2000);
+      try {
+        for (const p of fetchable) {
+          const left = until - Date.now();
+          if (left <= 0) break;
+          let timer = null;
+          const blob = await Promise.race([
+            Promise.resolve().then(() => window.Media.downloadBlob(p.path)).catch(() => null),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(null), left); }),
+          ]);
+          clearTimeout(timer);
+          done++;
+          if (blob) { p.blob = blob; got.set(p.path, blob); }
+        }
+      } finally {
+        clearInterval(keepUp);
+      }
+      if (got.size) {
+        // Kept on this device, on the stored copy as it is now: the same as
+        // the background download would have done (no edit, no re-upload).
+        try {
+          const stored = await DB.getReport(jobId);
+          if (stored && stored.sections) {
+            for (const values of Object.values(stored.sections)) {
+              for (const val of Object.values(values || {})) {
+                if (!Array.isArray(val)) continue;
+                for (const e of val) if (e && typeof e === 'object' && !e.blob && got.has(e.path)) e.blob = got.get(e.path);
+              }
+            }
+            await DB.putReportRaw(stored);
+          }
+        } catch (e) { console.warn('[report] could not keep the downloaded photos:', e.message || e); }
+      }
+      missing = photosNotHere(job, report);
+      if (!missing.length) return true;
+    }
+    const n = missing.length;
+    const notUp = missing.filter((p) => !hasPath(p)).length;
+    const them = n === 1 ? 'it' : 'them';
+    const count = n === 1 ? '1 photo' : `${n} photos`;
+    const why = !notUp
+      ? `${n === 1 ? 'has' : 'have'} not downloaded to this device yet`
+      : notUp === n
+        ? `${n === 1 ? 'has' : 'have'} not been uploaded yet from the phone ${n === 1 ? 'it was' : 'they were'} taken on`
+        : `${n === 1 ? 'is' : 'are'} not on this device yet (${n - notUp} still downloading, ${notUp} not uploaded yet from the phone ${notUp === 1 ? 'it was' : 'they were'} taken on)`;
+    const todo = notUp
+      ? 'The technician\'s phone sends them once it has signal and Scope is open. Wait and tap Send again later'
+      : 'Check you have signal, wait a minute and tap Send again';
+    // A question already on screen (one opened during the download) means
+    // this one cannot be shown: say so rather than stop without a word.
+    if (document.querySelector('body > .app-dialog')) {
+      toast(`Not sent: ${count} ${n === 1 ? 'is' : 'are'} not on this device yet. Close the open question and tap Send again.`);
+      return false;
+    }
+    return !!(await askConfirm(
+      `${count} on this report ${why}, so the PDF would go to the client without ${them}. ${todo}, or send it without ${them}.`,
+      { title: `${count} ${notUp === n ? 'not uploaded yet' : 'still downloading'}`, okLabel: `Send without ${them}`, cancelLabel: 'Wait', startOnCancel: true }
+    ));
+  }
+
   // Emails the finalized report's PDF to the client, prefilled with the
   // job's saved clientEmail if there is one. Cancelling (or leaving it
   // blank) skips sending entirely — this is a real message to a real
   // client, so it's always an explicit per-report confirmation, never
   // silent/automatic.
   let reportSending = false;
+  // v222: one Send at a time from the first tap until the send sheet opens.
+  // The checks before it wait (the subcontractor question, downloading
+  // photos), and a second tap in that time ran them all again: two downloads,
+  // two questions. Cleared as the sheet opens (emailReportNow).
+  let reportSendBusy = false;
   async function emailReport(jobId) {
     if (reportSending) { toast('Already sending the report…'); return; }
+    if (reportSendBusy) { toast('Getting the report ready to send…'); return; }
+    reportSendBusy = true;
+    try { return await emailReportNow(jobId); } finally { reportSendBusy = false; }
+  }
+  async function emailReportNow(jobId) {
     // v218 (F12): a subcontractor's report nobody has checked asks first.
     if (!await okToSendUnchecked(await DB.getJob(jobId).catch(() => null), currentReport)) return;
     // v198: the demo shows the email the client would get, and sends nothing.
@@ -4700,6 +4833,7 @@
         const cd = (currentReport && currentReport.sections && currentReport.sections.clientDetails) || {};
         const title = reportTitleFor(job.jobType, currentReport);
         const address = cd.propertyAddress || job.address;
+        reportSendBusy = false; // the sheet keeps itself to one (send-sheet.js)
         const who = window.SendSheet ? await askWhoToSend(job, title, address) : { to: job.clientEmail || '', extras: [], officeCopy: false };
         if (!who) return;
         if (window.SendSheet) await window.SendSheet.rememberOnJob(job, who).catch(() => null);
@@ -4708,9 +4842,26 @@
       return;
     }
     if (!window.EmailService) { toast('Email sending is not set up.'); return; }
+    // v222: photos that have not come down to this device yet are fetched
+    // now; any still missing are named before the send sheet, not left out
+    // of the client's PDF without a word. The download leaves the screen in
+    // use: a report closed or another opened meanwhile is not sent (the job
+    // is read by id, the report is whichever is open, so the two would not
+    // match: one report's PDF to another job's client).
+    const reportAtTap = currentReport;
+    const jobAtTap = await DB.getJob(jobId).catch(() => null);
+    if (!jobAtTap) { toast('Could not find this job.'); return; }
+    if (!await okToSendWithoutPhotos(jobId, jobAtTap, reportAtTap)) return;
+    if (currentJobId !== jobId || currentReport !== reportAtTap || (viewReport && viewReport.classList.contains('hidden'))) {
+      toast('Not sent: the report was closed before it was ready. Open it and tap Send again.');
+      return;
+    }
     try {
       const job = await DB.getJob(jobId);
       const cdNow = (currentReport && currentReport.sections && currentReport.sections.clientDetails) || {};
+      // The checks are done: from here the send sheet keeps itself to one,
+      // and a Send tapped again just after it is put away opens it again.
+      reportSendBusy = false;
       const who = await askWhoToSend(job, reportTitleFor(job.jobType, currentReport), cdNow.propertyAddress || job.address || '');
       if (!who || !who.to) return;
       const recipientEmail = who.to;

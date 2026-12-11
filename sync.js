@@ -3092,7 +3092,7 @@
 
 
       for (const report of await DB.getAllReports()) {
-        let changed = false;
+        const got = new Map();
         for (const sectionId of Object.keys(report.sections || {})) {
           const values = report.sections[sectionId] || {};
           for (const fieldId of Object.keys(values)) {
@@ -3101,11 +3101,24 @@
             for (const entry of val) {
               if (entry.blob || !entry.path) continue;
               const blob = await window.Media.downloadBlob(entry.path);
-              if (blob) { entry.blob = blob; changed = true; }
+              if (blob) got.set(entry.path, blob);
             }
           }
         }
-        if (changed) await DB.putReportRaw(report);
+        if (!got.size) continue;
+        // v222 review: the downloads take a while, and the report may have
+        // been saved meanwhile (an edit, or the send's own "sent" marks). The
+        // pictures go onto the copy as it is now, not the one read before
+        // they started, which put that older copy back over the newer save.
+        const fresh = await DB.getReport(report.jobId).catch(() => null);
+        if (!fresh || !fresh.sections) continue;
+        for (const values of Object.values(fresh.sections)) {
+          for (const val of Object.values(values || {})) {
+            if (!Array.isArray(val)) continue;
+            for (const entry of val) if (entry && typeof entry === 'object' && !entry.blob && got.has(entry.path)) entry.blob = got.get(entry.path);
+          }
+        }
+        await DB.putReportRaw(fresh);
       }
     } catch (e) {
       console.warn('[sync] media download pass failed:', e.message || e);

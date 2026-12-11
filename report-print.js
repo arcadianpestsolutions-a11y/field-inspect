@@ -327,7 +327,10 @@
   // the caller can revoke them once done (the print-window path doesn't
   // bother, since closing that tab/window naturally releases them; the PDF
   // path does, since it runs in the current page's lifetime).
-  function buildReportBodyHtml(job, report, trackedUrls) {
+  // missing (v222), if provided, collects every photo the document would
+  // print but this device does not hold (no picture yet): what the send
+  // checks before a report goes out (photosLeftOut below).
+  function buildReportBodyHtml(job, report, trackedUrls, missing) {
     const isPestTreatment = job && job.jobType === 'pest_treatment';
     // v153: a regular inspection is written to AS 3660.2; a pre-purchase one
     // to AS 4349.3, with 3660.2's methods (ReportSchemaUtils.inspectionStandard).
@@ -402,6 +405,7 @@
             // URL.createObjectURL(undefined) threw, so no PDF could be made.
             // With none to show, nothing prints: no label over an empty gap.
             const usable = photos.filter((p) => p && p.blob);
+            if (Array.isArray(missing)) missing.push(...photos.filter((p) => p && typeof p === 'object' && !p.blob));
             if (!usable.length) continue;
             html += `<div class="field"><div class="field-label">${escapeHtml(label)}</div><div class="photos">`;
             for (const p of usable) {
@@ -841,8 +845,25 @@
     }
   }
 
+  // v222: the photos the client's PDF of this report would show but this
+  // device does not hold yet, whichever layout it is made in. Built the same
+  // way as the PDF, so a photo in a hidden question or one the layout does not
+  // print is never counted. Nothing is drawn.
+  function photosLeftOut(job, report) {
+    const missing = [];
+    const urls = [];
+    try {
+      if (clientLayoutFor(job, report)) window.ReportClient.buildHtml(job, report, { trackedUrls: urls, missing });
+      else buildReportBodyHtml(job, report, urls, missing);
+    } finally {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    }
+    return missing;
+  }
+
   window.ReportPrint = {
     init,
+    photosLeftOut,
     buildBodyHtml: (job, report, trackedUrls) => buildReportBodyHtml(job, report, trackedUrls),
     buildWalkHtml,
     buildAmendmentsAppendixHtml,
