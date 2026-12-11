@@ -362,7 +362,7 @@
        squashed. In the PDF each photo is drawn whole at its own shape, as
        wide as its half of the row allows and no taller than a 4:3 one. */
     .cr-root.cr-pdf .photo-row{align-items:flex-start;}
-    .cr-root.cr-pdf .photos img{width:auto;height:auto;max-width:100%;max-height:248px;aspect-ratio:auto;margin:0 auto;}
+    .cr-root.cr-pdf .photos img{width:auto;height:auto;max-width:100%;max-height:248px;aspect-ratio:auto;margin:0;}
     .cr-root figcaption{font-size:12px;color:#5d6d63;margin-top:3px;}
     .cr-root .clear{margin:0;padding-left:22px;} .cr-root .clear li{margin:0 0 3px;}
     .cr-root .facts{width:100%;border-collapse:collapse;font-size:13.5px;}
