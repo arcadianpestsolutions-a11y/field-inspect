@@ -46776,10 +46776,15 @@
       doc.getElementById('job-details-edit-btn').click();
       await waitFor(() => doc.getElementById('jd-notes'), 'the form');
       doc.getElementById('jd-notes').value = 'Side gate';
-      const said = await c226Toasts(win, doc, async () => {
+      const said = await c226Toasts(win, doc, async (heard) => {
         doc.getElementById('back-btn').click();
         await waitFor(async () => (await win.DB.getJob(job.id)).notes === 'Side gate', 'Back saves it');
-        await wait(600);
+        // The stored notes show before DB.updateJob has finished and the
+        // "Details saved" toast follows; slower CI browsers took longer than
+        // a fixed wait. Wait for the first one, then give a second one time
+        // to appear.
+        await waitFor(() => heard.some((s) => /saved/i.test(s)), 'it says "Details saved"', 5000);
+        await wait(800);
       });
       const saves = said.filter((s) => /saved/i.test(s));
       assertEqual(saves.length, 1, `one "saved" message, not two (${said.join(' | ')})`);
