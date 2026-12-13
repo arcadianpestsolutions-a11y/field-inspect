@@ -42560,12 +42560,15 @@
     try {
       await win.InvoiceUI.openById(inv.id);
       await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
-      const said = await catchToasts(win, async () => {
+      const said = await catchToasts(win, async (heard) => {
         doc.getElementById('invoice-paid-btn').click();
         await waitFor(() => doc.querySelector('.paid-method-choice[data-method="Cash"]'), 'asked how it was paid');
         assert(/record the payment in Xero too/.test(doc.querySelector('.paid-method .tester-feedback-sub').textContent), 'the question says so before it is marked');
         doc.querySelector('.paid-method-choice[data-method="Cash"]').click();
         await waitFor(async () => (await win.DB.getInvoice(inv.id)).paidAt, 'marked paid');
+        // The message follows the save; a slower CI browser can be a beat
+        // behind the stored paidAt, so wait for it here rather than after.
+        await waitFor(() => heard.some((t) => /Record this payment in Xero too/.test(t)), `it says so when marked (${heard.join(' / ')})`, 4000).catch(() => {});
       });
       const text = doc.getElementById('invoice-paid-text');
       await waitFor(() => /Record this payment in Xero too/.test(text.textContent), `the paid line says it: ${text.textContent}`);
@@ -46785,6 +46788,10 @@
       doc.getElementById('job-details-edit-btn').click();
       await waitFor(() => doc.getElementById('jd-notes'), 'the form');
       doc.getElementById('jd-notes').value = 'Side gate';
+      // The test before this one ended on "Details saved" too. CI's Chromium
+      // 129 does not change a lone text node set to the same words, so the
+      // listener would hear nothing: start from an empty message.
+      { const t0 = doc.getElementById('toast'); if (t0) { t0.textContent = ''; t0.classList.add('hidden'); } }
       const writes = [];
       const realUpdate = win.DB.updateJob;
       win.DB.updateJob = async function (id, changes) {
