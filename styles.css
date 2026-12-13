@@ -5038,6 +5038,27 @@ button.import-count > span { max-width: 100%; min-width: 0; }
 .import-past-title { font-weight: 600; overflow-wrap: anywhere; }
 .import-past-sub { font-size: 0.82rem; color: var(--text-dim); }
 .import-undo-btn { min-height: 44px; }
+/* v227: possible duplicates, each beside who it might be, with the owner's
+   choice. Two columns where there is room, one under the other on a 320px
+   phone or with large text; every choice is a full 44px tap. */
+.import-count-possible { border-left: 4px solid var(--warning); }
+.import-count-site { border-left: 4px solid var(--accent-2); }
+.import-badge-possible { color: var(--warning); border-color: var(--warning); }
+.import-badge-site { color: var(--accent-2); border-color: var(--accent-2); }
+.import-possibles { margin: 0 0 14px; }
+.import-possibles .import-lead { margin: 0 0 6px; }
+.import-possible-bulk { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
+.import-possible-bulk .btn { min-height: 44px; flex: 1 1 140px; }
+.import-possible { border-color: var(--warning); }
+.import-possible-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
+.import-possible-side { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); }
+.import-possible-side-title { font-size: 0.76rem; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.import-possible-name { font-weight: 700; overflow-wrap: anywhere; }
+.import-possible-choices { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.import-possible-choice { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; overflow-wrap: anywhere; min-width: 0; }
+.import-possible-choice input { width: 22px; height: 22px; flex: none; margin: 0; }
+.import-possible-choice.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.import-possible-choice:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (prefers-reduced-motion: reduce) { .import-bar-fill { transition: none; } }
 
 /* v217: asking the owner to move a job (job-requests.js). Plain blocks and
@@ -5131,6 +5152,40 @@ button.import-count > span { max-width: 100%; min-width: 0; }
 .html2pdf__overlay *,
 .pdf-sheet-quiet,
 .pdf-sheet-quiet * { pointer-events: none !important; }
+
+/* v227: a client's locations, on the client card and on New Job. Every
+   button is a full 44px tap; long addresses wrap rather than run off a
+   320px phone. */
+/* v227 (review R2-1): the address keeps a real width; the buttons wrap
+   below it on a narrow phone. It was squashed to a few letters a line
+   beside Edit and Remove at 320 px, and at 360 px with 125% text. */
+.client-location .section-info { min-width: 0; flex: 1 1 11rem; }
+.client-location .section-name { overflow-wrap: break-word; word-break: normal; }
+.client-location-tag { display: block; margin-top: 2px; font-size: 0.78rem; color: var(--text-dim); overflow-wrap: break-word; }
+.client-location-main .client-location-tag { font-weight: 700; color: var(--text); }
+.client-location-notes { display: block; margin-top: 2px; font-size: 0.8rem; white-space: pre-line; overflow-wrap: break-word; }
+.report-section-item.client-location { flex-wrap: wrap; }
+.client-location-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; justify-content: flex-end; }
+.client-location-btn { min-height: 44px; padding: 6px 12px; font-size: 0.85rem; }
+.client-location-add-row, .client-location-form-row { list-style: none; }
+.client-location-add-row .btn { width: 100%; }
+.client-location-form { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+.client-location-form-title { font-weight: 700; }
+.client-location-field-label { font-size: 0.85rem; font-weight: 600; }
+.client-location-form input, .client-location-form textarea { width: 100%; box-sizing: border-box; min-height: 44px; }
+.client-location-error { margin: 0; color: var(--danger, #b91c1c); font-size: 0.85rem; }
+.client-location-form-actions .btn { min-height: 44px; }
+
+.job-form-locations { margin: 2px 0 8px; }
+.job-locations-title { font-size: 0.8rem; font-weight: 700; margin-bottom: 4px; }
+.job-locations-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.job-location-chip { display: flex; flex-direction: column; align-items: flex-start; max-width: 100%; min-height: 44px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); color: var(--text); text-align: left; font: inherit; font-size: 0.85rem; cursor: pointer; }
+.job-location-chip.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.job-location-chip-address { overflow-wrap: anywhere; }
+.job-location-chip-tag { font-size: 0.74rem; color: var(--text-dim); }
+.job-locations-more { min-height: 44px; }
+.job-location-save-row { display: flex; align-items: center; gap: 8px; min-height: 44px; margin-top: 4px; font-size: 0.85rem; cursor: pointer; }
+.job-location-save-row input { width: 22px; height: 22px; flex: none; }
 
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a

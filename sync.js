@@ -3000,7 +3000,82 @@
       // import made the client, and the calls logged for a client with no
       // job yet. Left off until the database has them.
       ...(clientExtrasMissing ? {} : clientExtrasOf(client)),
+      // Migration 072 (v227): the client's saved locations. Left off until
+      // the database has the column, so a server without it still takes
+      // the name, phone and the rest.
+      ...(clientSitesMissing ? {} : { sites: clientSitesOf(client) }),
     };
+  }
+
+  // ---------- A client's locations (v227, migration 072) ----------
+  // The same "missing column: left off, held, sent later" pattern as the
+  // 061 extras below, kept apart from them: a server can have 061 and not
+  // 072, and one missing must never cost the other.
+  let clientSitesMissing = false;
+  let clientSitesKnown = null;
+  // "clients_sites_shape" (the check) does not match: \b needs a non-word
+  // character before "sites", and "_" is a word character.
+  const CLIENT_SITES_RE = /\bsites\b/;
+  // Tidied the same way the app tidies them (clients.js), so a hand-edited
+  // value on this device cannot fail the database's check and hold back the
+  // client's name and phone with it.
+  function clientSitesOf(client) {
+    const C = typeof window !== 'undefined' ? window.Clients : null;
+    const list = Array.isArray(client && client.sites) ? client.sites : [];
+    return C && typeof C.cleanSites === 'function' ? C.cleanSites(list) : list.slice(0, 500);
+  }
+  const HELD_SITES_KEY = 'scope.client-sites-held.v1';
+  let heldSites = null;
+  let heldSitesToSend = [];
+  function heldSitesSet() {
+    if (!heldSites) {
+      try { const a = JSON.parse(localStorage.getItem(HELD_SITES_KEY) || '[]'); heldSites = new Set(Array.isArray(a) ? a : []); } catch (e) { heldSites = new Set(); }
+    }
+    return heldSites;
+  }
+  function saveHeldSites() { try { localStorage.setItem(HELD_SITES_KEY, JSON.stringify(Array.from(heldSitesSet()))); } catch (e) { /* asked again next pull */ } }
+  const hasClientSites = (c) => !!c && Array.isArray(c.sites) && c.sites.length > 0;
+  // A client sent while the server had no column, with locations on this
+  // device: remembered, so they are sent once the column exists instead of
+  // being wiped by the empty list the new column starts with.
+  function holdClientSites(c) {
+    if (!c || !c.id || !hasClientSites(c) || heldSitesSet().has(c.id)) return;
+    heldSitesSet().add(c.id);
+    saveHeldSites();
+  }
+  function unholdClientSites(id) {
+    if (!id || !heldSitesSet().has(id)) return;
+    heldSitesSet().delete(id);
+    saveHeldSites();
+  }
+  function noteClientSites(missing) {
+    clientSitesKnown = !missing;
+    if (missing && !clientSitesMissing) {
+      clientSitesMissing = true;
+      console.warn('[sync] the clients table has no locations column yet: run supabase-migration-072-client-sites.sql. '
+        + 'Until then a client\'s saved locations stay on the device that added them.');
+    }
+  }
+  // After a client went up: held or not, as the server stood.
+  function afterClientSent(c) {
+    if (!c) return;
+    if (clientExtrasMissing) holdClientExtras(c); else unholdClientExtras(c.id);
+    if (clientSitesMissing) holdClientSites(c); else unholdClientSites(c.id);
+  }
+  // A refusal that names a column this database does not have yet: that
+  // column is left off from now on and the caller sends again. One column
+  // at a time, as PostgREST reports them; false when it is anything else.
+  function clientColumnFallback(error) {
+    const msg = String((error && error.message) || '');
+    if (!msg) return false;
+    if (!clientExtrasMissing && CLIENT_EXTRA_RE.test(msg)) { noteClientExtras(true); return true; }
+    if (!clientArchiveMissing && /archived_/.test(msg)) {
+      clientArchiveMissing = true;
+      console.warn('[sync] clients.archived_at not in the database yet — run supabase-migration-046-follow-ups.sql.');
+      return true;
+    }
+    if (!clientSitesMissing && CLIENT_SITES_RE.test(msg)) { noteClientSites(true); return true; }
+    return false;
   }
   let clientArchiveMissing = false;
   // v214: whether the database has migration 061's client columns. null
@@ -3079,6 +3154,19 @@
     if (has && local && heldSet().has(rc.id)) {
       if (hasClientExtras(local) && remoteExtrasEmpty(rc)) { has = false; heldToSend.push(rc.id); } else unholdClientExtras(rc.id);
     }
+    // v227 (072): the client's locations, on the same rule. A row with no
+    // sites column, or a value that is not a list, never wipes what this
+    // device holds. The column there but still empty, for a client this
+    // device sent while it was missing, keeps the device's and sends them
+    // once. Otherwise the server's list is the one kept (an empty list then
+    // is a real "no locations": another phone removed the last one).
+    let hasSites = Object.prototype.hasOwnProperty.call(rc, 'sites') && Array.isArray(rc.sites);
+    if (hasSites) { clientSitesKnown = true; clientSitesMissing = false; }
+    if (!hasSites && local) holdClientSites(local);
+    if (hasSites && local && heldSitesSet().has(rc.id)) {
+      if (hasClientSites(local) && rc.sites.length === 0) { hasSites = false; heldSitesToSend.push(rc.id); } else unholdClientSites(rc.id);
+    }
+    const sites = hasSites ? clientSitesOf({ sites: rc.sites }) : (Array.isArray(l.sites) ? l.sites : []);
     return {
       id: rc.id,
       name: rc.name || '',
@@ -3094,6 +3182,7 @@
       importBatch: has ? (rc.import_batch || '') : (l.importBatch || ''),
       importRef: has ? (rc.import_ref || '') : (l.importRef || ''),
       followUp: has ? (rc.follow_up && typeof rc.follow_up === 'object' ? rc.follow_up : null) : (l.followUp || null),
+      sites,
       createdAt: rc.created_at,
       updatedAt: rc.updated_at,
     };
@@ -3112,19 +3201,19 @@
       const chunk = all.slice(i, i + 200);
       try {
         let { error } = await supabaseClient.from('clients').upsert(chunk.map(localClientToRemote));
-        if (error && !clientExtrasMissing && CLIENT_EXTRA_RE.test(String(error.message || ''))) {
-          noteClientExtras(true);
-          ({ error } = await supabaseClient.from('clients').upsert(chunk.map(localClientToRemote)));
-        }
-        if (error && !clientArchiveMissing && /archived_/.test(String(error.message || ''))) {
-          clientArchiveMissing = true;
+        // v227: each column the database lacks (061's, 046's, 072's) is
+        // left off in turn and the batch sent again, so a server missing
+        // two of them still takes the clients.
+        for (let n = 0; error && n < 3 && clientColumnFallback(error); n++) {
           ({ error } = await supabaseClient.from('clients').upsert(chunk.map(localClientToRemote)));
         }
         if (error) throw error;
         if (!clientExtrasMissing) clientExtrasKnown = true;
-        // What went up without its contact type and dates is remembered,
-        // so they are sent once the server has the columns (v214 review).
-        if (clientExtrasMissing) chunk.forEach(holdClientExtras); else chunk.forEach((c) => unholdClientExtras(c.id));
+        if (!clientSitesMissing) clientSitesKnown = true;
+        // What went up without its contact type and dates (or locations) is
+        // remembered, so they are sent once the server has the columns
+        // (v214 review; v227).
+        chunk.forEach(afterClientSent);
         sent += chunk.length;
       } catch (e) {
         if (isMissingTableError(e)) return { ok: false, sent, failed: all.length - sent };
@@ -3164,19 +3253,15 @@
     try {
       let { data, error } = await supabaseClient
         .from('clients').upsert(localClientToRemote(client)).select('id');
-      if (error && !clientExtrasMissing && CLIENT_EXTRA_RE.test(String(error.message || ''))) {
-        noteClientExtras(true);
-        ({ data, error } = await supabaseClient.from('clients').upsert(localClientToRemote(client)).select('id'));
-      }
-      if (error && !clientArchiveMissing && /archived_/.test(String(error.message || ''))) {
-        clientArchiveMissing = true;
-        console.warn('[sync] clients.archived_at not in the database yet — run supabase-migration-046-follow-ups.sql.');
+      // v227: one missing column at a time, as pushClients above.
+      for (let n = 0; error && n < 3 && clientColumnFallback(error); n++) {
         ({ data, error } = await supabaseClient.from('clients').upsert(localClientToRemote(client)).select('id'));
       }
       if (error) throw error;
       if (!clientExtrasMissing) clientExtrasKnown = true;
+      if (!clientSitesMissing) clientSitesKnown = true;
       if (refusedByPolicy(data)) { reportPolicyRefusal('client', client.id); return false; }
-      if (clientExtrasMissing) holdClientExtras(client); else unholdClientExtras(client.id);
+      afterClientSent(client);
       return true;
     } catch (e) {
       if (isMissingTableError(e)) {
@@ -3248,6 +3333,46 @@
   // copy), so a change made to another field on another device and not
   // pulled here yet is never overwritten. fills: [{ client, fields: [...] }].
   // Returns { ok, offline, sent, failed }.
+  // v227 (review R1-4): a client's saved locations as the server holds
+  // them, with this fill's change made to them. `fill.sitesBatch` names the
+  // import: its locations are added (those the server lacks, by id or
+  // address), or with `fill.sitesUndo` taken off, and nothing else changes.
+  // Without a batch, this device's locations the server lacks are added;
+  // a fill never removes one it was not asked to.
+  // { sites, updatedAt } | { none } (no such row) | { missing } (no column) | { error }.
+  async function sitesAgainstServer(client, fill) {
+    const { data, error } = await supabaseClient.from('clients').select('sites, updated_at').eq('id', client.id);
+    if (error) {
+      if (CLIENT_SITES_RE.test(String(error.message || ''))) { noteClientSites(true); return { missing: true }; }
+      return { error };
+    }
+    const r = Array.isArray(data) ? data[0] : data;
+    if (!r) return { none: true };
+    const server = clientSitesOf({ sites: Array.isArray(r.sites) ? r.sites : [] });
+    const batch = fill && fill.sitesBatch;
+    if (fill && fill.sitesUndo) {
+      return { sites: batch ? server.filter((s) => s.importBatch !== batch) : server, updatedAt: r.updated_at };
+    }
+    const C = typeof window !== 'undefined' ? window.Clients : null;
+    const same = (a, b) => a.id === b.id || (C && typeof C.sameAddress === 'function' ? C.sameAddress(a.address, b.address) : a.address === b.address);
+    const out = server.slice();
+    for (const s of clientSitesOf(client)) {
+      if (batch && s.importBatch !== batch) continue;
+      if (!out.some((x) => same(x, s))) out.push(s);
+    }
+    return { sites: clientSitesOf({ sites: out }), updatedAt: r.updated_at };
+  }
+  // After a fill went up: the device's copy of the client keeps the list as
+  // the server now has it. Written raw: it is the server's, no push again.
+  async function keepServerSites(id, sites) {
+    try {
+      if (!DB || typeof DB.getClient !== 'function' || typeof DB.putClientRaw !== 'function') return;
+      const now = await DB.getClient(id);
+      if (!now || JSON.stringify(clientSitesOf(now)) === JSON.stringify(sites)) return;
+      await DB.putClientRaw({ ...now, sites });
+    } catch (e) { /* the next pull brings it */ }
+  }
+
   async function pushClientFills(fills) {
     const list = (fills || []).filter((f) => f && f.client && f.client.id && Array.isArray(f.fields) && f.fields.length);
     if (!list.length) return { ok: true, sent: 0, failed: 0 };
@@ -3255,7 +3380,8 @@
     const COLS = { name: 'name', phone: 'phone', email: 'email', address: 'address', notes: 'notes' };
     let sent = 0;
     let failed = 0;
-    for (const { client, fields } of list) {
+    for (const fill of list) {
+      const { client, fields } = fill;
       const row = { updated_at: client.updatedAt };
       const extras = clientExtrasOf(client);
       for (const f of fields) {
@@ -3263,12 +3389,53 @@
         else if (!clientExtrasMissing && f === 'contactType') row.contact_type = extras.contact_type;
         else if (!clientExtrasMissing && f === 'lastServiceAt') row.last_service_at = extras.last_service_at;
         else if (!clientExtrasMissing && f === 'nextDueAt') row.next_due_at = extras.next_due_at;
+        // v227: locations a contact import added to a client already in
+        // Scope go up as the list alone, like the fields it filled.
+        else if (!clientSitesMissing && f === 'sites') row.sites = clientSitesOf(client);
       }
       try {
-        let { data, error } = await supabaseClient.from('clients').update(row).eq('id', client.id).select('id');
+        // v227 (review R1-4): the list is changed against what the server
+        // holds NOW, never replaced by this device's copy. Replacing it
+        // dropped a location another device had added and this one had
+        // not pulled yet, and the next sync then took it off everywhere.
+        let guard = null;
+        if ('sites' in row) {
+          const got = await sitesAgainstServer(client, fill);
+          if (got.missing) delete row.sites;
+          else if (got.none) {
+            const ok = await pushClient(client);
+            if (ok === false) failed++; else sent++;
+            continue;
+          } else if (got.error) throw got.error;
+          else { row.sites = got.sites; guard = got.updatedAt; }
+        }
+        const send = () => {
+          let q = supabaseClient.from('clients').update(row).eq('id', client.id);
+          if (guard != null && 'sites' in row) q = q.eq('updated_at', guard);
+          return q.select('id');
+        };
+        let { data, error } = await send();
+        // Changed on the server between the read and the write: read and
+        // merge again (twice), then write without the guard.
+        for (let tries = 0; !error && guard != null && 'sites' in row && refusedByPolicy(data) && tries < 2; tries++) {
+          const again = await sitesAgainstServer(client, fill);
+          if (again.error || again.none || again.missing) break;
+          row.sites = again.sites;
+          guard = again.updatedAt;
+          ({ data, error } = await send());
+        }
+        if (!error && guard != null && 'sites' in row && refusedByPolicy(data)) {
+          guard = null;
+          ({ data, error } = await send());
+        }
         if (error && !clientExtrasMissing && CLIENT_EXTRA_RE.test(String(error.message || ''))) {
           noteClientExtras(true);
           delete row.contact_type; delete row.last_service_at; delete row.next_due_at;
+          ({ data, error } = await supabaseClient.from('clients').update(row).eq('id', client.id).select('id'));
+        }
+        if (error && 'sites' in row && !clientSitesMissing && CLIENT_SITES_RE.test(String(error.message || ''))) {
+          noteClientSites(true);
+          delete row.sites;
           ({ data, error } = await supabaseClient.from('clients').update(row).eq('id', client.id).select('id'));
         }
         if (error) throw error;
@@ -3280,6 +3447,10 @@
           continue;
         }
         if (clientExtrasMissing) holdClientExtras(client);
+        if (clientSitesMissing) holdClientSites(client);
+        // The device keeps the list the server now has (another device's
+        // location included), so the next sync finds the two the same.
+        if (Array.isArray(row.sites)) await keepServerSites(client.id, row.sites);
         sent++;
       } catch (e) {
         console.warn('[sync] a filled client did not go up, will retry on next sync:', e.message || e);
@@ -3293,9 +3464,13 @@
   // contact type, dates and import label were kept on this device before
   // migration 061 are sent once (remoteClientToLocal lists them).
   async function sendHeldClientExtras() {
-    const ids = heldToSend;
+    // v227: and the locations kept on this device before migration 072.
+    const extraIds = clientExtrasMissing ? [] : heldToSend;
+    const siteIds = clientSitesMissing ? [] : heldSitesToSend;
     heldToSend = [];
-    if (!ids.length || clientExtrasMissing || hostOnly()) return;
+    heldSitesToSend = [];
+    const ids = Array.from(new Set(extraIds.concat(siteIds)));
+    if (!ids.length || hostOnly()) return;
     const list = [];
     for (const id of ids) {
       const c = await DB.getClient(id).catch(() => null);
@@ -3964,6 +4139,9 @@
     canReachServer: () => isReady(),
     checkClientExtras,
     clientExtrasReady: () => clientExtrasKnown,
+    // v227: whether the database has a client's locations column (072):
+    // null until something has said, false while it is missing.
+    clientSitesReady: () => clientSitesKnown,
     pushReferral,
     pushSop,
     deleteJobRemote,

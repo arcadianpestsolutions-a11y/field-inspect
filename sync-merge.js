@@ -39,6 +39,8 @@
   }
   const sameValue = (a, b) => canonical(a) === canonical(b);
 
+  // Every item has an id (an empty list counts).
+  const idList = (arr) => Array.isArray(arr) && arr.every((x) => x && typeof x === 'object' && typeof x.id === 'string');
   const hasIds = (arr) => Array.isArray(arr) && arr.length > 0 && arr.every((x) => x && typeof x === 'object' && typeof x.id === 'string');
 
   // A list of things with ids, changed on both sides: keep additions from either,
@@ -88,6 +90,14 @@
     if (sameValue(remote, base)) return local; // only this side changed it
     // Both changed it, to different things.
     if (hasIds(local) && hasIds(remote)) return mergeById(base, local, remote, path, ctx);
+    // v227 (review R1-7): an empty list is a list of no ids, not "no list".
+    // One phone removing a client's last saved location while another added
+    // one kept a whole side, so the added location was lost. When both are
+    // lists and one side (or the base) has ids, the lists merge item by item.
+    if (idList(local) && idList(remote) && (hasIds(local) || hasIds(remote) || hasIds(base))
+      && (base == null || idList(base))) {
+      return mergeById(base, local, remote, path, ctx);
+    }
     if (local && remote && typeof local === 'object' && typeof remote === 'object' && !Array.isArray(local) && !Array.isArray(remote)) {
       return mergeObjects(base && typeof base === 'object' ? base : {}, local, remote, path, ctx);
     }

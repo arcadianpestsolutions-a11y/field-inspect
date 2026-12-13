@@ -30658,18 +30658,23 @@
     const countBefore = (await win.DB.getClients()).length;
     try {
       await win.ClientsUI.open();
+      // v227: the card left open by an earlier test still has its boxes;
+      // typed into those, the new client was never the one saved.
+      const wasOpen = win.ClientsUI.currentId();
       doc.getElementById('client-new-btn').click();
-      await waitFor(() => field('name') && field('phone'), 'a new client to fill in');
+      await waitFor(() => field('name') && field('phone') && win.ClientsUI.currentId() && win.ClientsUI.currentId() !== wasOpen && !doc.getElementById('view-client').classList.contains('hidden'), 'a new client to fill in');
       setTextInput(win, field('name'), 'Ada Okafor Twin');
       setTextInput(win, field('phone'), '0433887299');
       win.Dialog = win.__realDialog;
       doc.getElementById('client-save-btn').click();
-      await waitFor(() => dialogButton(doc, 'Open Ada Okafor Twin'), 'it asks first');
+      await waitFor(() => dialogButton(doc, 'Open that client'), 'it asks first');
       const text = doc.querySelector('.app-dialog').textContent;
       assert(/Ada Okafor Twin already has this phone number/.test(text), `saying who has it: ${text}`);
-      assert(dialogButton(doc, 'Save as new'), 'and offering to save a new client anyway');
+      // v227: it says "Possible duplicate" and shows who is already here.
+      assert(/Possible duplicate: Ada Okafor Twin, 0433 887 299/.test(text), `showing who is already here: ${text}`);
+      assert(dialogButton(doc, 'Add anyway'), 'and offering to add a new client anyway');
       assertEqual((await withPhone()).length, 1, 'nothing is saved while it asks');
-      dialogButton(doc, 'Open Ada Okafor Twin').click();
+      dialogButton(doc, 'Open that client').click();
       await waitFor(() => /Ada Okafor Twin/.test(doc.getElementById('client-title') ? doc.getElementById('client-title').textContent : doc.body.textContent), 'Ada opens');
       await wait(200);
       assertEqual((await withPhone()).length, 1, 'one Ada, not two');
@@ -36787,7 +36792,11 @@
     ] };
     const map = CI.guessColumns(tbl.headers);
     const p = CI.plan(tbl, map, existing);
-    assertEqual(p.items.map((i) => `${i.status}:${i.match ? i.match.id : '-'}:${i.how}`).join(' '), 'match:e1:email match:e2:phone match:e3:nameAddr new:-: new:-:email new:-:phone', 'email in capitals, +61 phone, name and address written differently, one new, and two different names sharing an email or phone added as their own clients');
+    // v227: a different name sharing an email or phone is now a POSSIBLE
+    // duplicate the owner decides on; left alone it is still added as its
+    // own client (choice 'new'), so nothing is merged by itself.
+    assertEqual(p.items.map((i) => `${i.status}:${i.match ? i.match.id : '-'}:${i.how}`).join(' '), 'match:e1:email match:e2:phone match:e3:nameAddr new:-: possible:-:email possible:-:phone', 'email in capitals, +61 phone, name and address written differently, one new, and two different names sharing an email or phone shown as possible duplicates');
+    assertEqual(`${p.items[4].choice} ${p.items[5].choice} ${p.items[4].into && p.items[4].into.line} ${p.items[5].into && p.items[5].into.line}`, 'new new 6 7', 'each is its own new client unless the owner chooses otherwise');
     assertEqual(`${p.items[4].shares.id} ${p.items[5].shares.id}`, 'e1 e2', 'each says whose email or phone it shares');
     assertEqual(p.items[0].fills.join(','), '', 'Ada keeps her own name: the row\'s "A. Quill" fills nothing');
     assertEqual(p.items[2].fills.join(','), 'phone', 'Cy Hale gets the phone; the notes he has are not touched');
@@ -36795,7 +36804,7 @@
     assertEqual(`${filled.name}|${filled.notes}|${filled.phone}|${filled.address}`, 'Cy Hale|Has a dog|0491 570 806|7 Wattle Way, Testville NSW 2999', 'only the empty phone is filled: name, notes and address are as they were');
     assertEqual(JSON.stringify(CI.fillsFor({ name: 'X', phone: ' ', email: 'x@example.test', contactType: 'owner', nextDueAt: 5 }, { name: 'Y', phone: '0491 570 807', email: 'y@example.test', contactType: 'agent', nextDueAt: 9 })), '["phone"]',
       'a blank phone is filled; a name, email, type or due date that has a value never is');
-    assertEqual(`${p.counts.new} ${p.counts.match} ${p.counts.fill} ${p.counts.shares}`, '3 3 1 2', 'counted');
+    assertEqual(`${p.counts.new} ${p.counts.match} ${p.counts.fill} ${p.counts.shares} ${p.counts.possible} ${p.counts.makes}`, '1 3 1 2 2 3', 'counted (v227: the two sharing rows are possible duplicates, still made as clients by default)');
     // One row matching two different clients (one by email, one by phone):
     // it is matched to one of them only, and the other is left alone.
     const two = CI.plan({ headers: ['Name', 'Email', 'Phone'], rows: [['Ada Quill', 'ada.quill@example.test', '0491 570 805']] }, ['name', 'email', 'phone'], existing);
@@ -38060,12 +38069,14 @@
     lines.push('AG-6,F214 Bob Newbie,0491 570 950,,22 Delta Lane Testville NSW 2999');
     try {
       await b214ToPreview(win, doc, b214File(win, 'f214-agency.csv', b214Csv(lines)));
-      assertEqual(['new', 'match', 'repeat'].map((k) => b214Count(doc, k)).join(' '), '6 0 0', 'six new: own IDs are never repeats, and a different name is not a match (review C2/M1/U2/U3)');
-      assertEqual(b214Count(doc, 'shares'), 1, 'one shares a phone with a client already in Scope');
-      doc.querySelector('#contacts-import-counts [data-count="shares"]').click();
+      // v227: the row with the existing client's phone is a possible
+      // duplicate (was: "added as a separate client" without asking).
+      assertEqual(['new', 'match', 'repeat', 'possible'].map((k) => b214Count(doc, k)).join(' '), '5 0 0 1', 'five new and one possible duplicate: own IDs are never repeats, and a different name is not a match (review C2/M1/U2/U3)');
+      assert(/Import 6 clients/.test(doc.getElementById('contacts-import-go').textContent), 'the possible duplicate is still added as its own client unless the owner chooses');
+      doc.querySelector('#contacts-import-counts [data-count="possible"]').click();
       await waitFor(() => doc.querySelector('#contacts-import-list .import-row-shares'), 'the count lists its rows');
       const said = doc.querySelector('#contacts-import-list .import-row-shares').textContent;
-      assert(/F214 Existing Webb/.test(said) && /added as a separate client/.test(said) && /Nothing of F214 Existing Webb's is changed/.test(said), `it says who and what happens: ${said}`);
+      assert(/F214 Existing Webb/.test(said) && /different name/.test(said) && /Added as a new client unless you choose otherwise/.test(said) && /Nothing of theirs is changed/.test(said), `it says who and what happens: ${said}`);
       doc.querySelector('#contacts-import-counts [data-count="repeat"]').click();
       await waitFor(() => /Repeated in the file \(0\)/.test(doc.getElementById('contacts-import-list').textContent), 'every count opens its list, even an empty one');
       await b214Import(win, doc);
@@ -47009,7 +47020,9 @@
         'Name,Phone,Email,Address',
         '이서연,02 9876 5432,lee.seoyeon.d226@example.test,"5 Test Street, Testville NSW 2999"',
       ])));
-      assertEqual(`${b214Count(doc, 'new')} ${b214Count(doc, 'match')}`, '1 0', 'a different person on the same phone is a new client (v225: "already in Scope")');
+      // v227: shown as a possible duplicate, and added as a new client
+      // unless the owner chooses "Same client".
+      assertEqual(`${b214Count(doc, 'new')} ${b214Count(doc, 'match')} ${b214Count(doc, 'possible')}`, '0 0 1', 'a different person on the same phone is a possible duplicate, never "already in Scope" (v225: "already in Scope")');
       await b214Import(win, doc);
       const after = await win.DB.getClient(existing.id);
       assertEqual(`${after.email || ''}|${after.address || ''}`, '|', 'the client already in Scope keeps an empty email and address (v225: got the other person\'s)');
@@ -47773,6 +47786,906 @@
       win.confirm = realConfirm;
       win.hideAllAppViews();
       await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  // ---------- A client's locations (v227, clients.js, migration 072) ----------
+  // Tal, 13 Dec 2026: "make sure that each client has a allowance for
+  // multiple locations". client.address stays the main address; client.sites
+  // holds the other places, and locationsOf() lists every place once.
+  test('Client locations (v227 A): the helpers add, edit and remove a location, refuse a repeat of one already saved or the main address, keep to the caps, and list every place once with where it came from', async () => {
+    const C = frame.contentWindow.Clients;
+    assertEqual(C.addressKey('12 Smith St, Campbelltown'), C.addressKey('12 Smith Street Campbelltown'), '"St" and "Street" are one place, as the client card has always said');
+    assert(C.sameAddress('5 Oak Rd', '5 oak road') && !C.sameAddress('5 Oak Rd', '7 Oak Rd') && !C.sameAddress('', ''), 'two blanks are not one place');
+    assert(C.addressKey('St') !== '' && C.addressKey('St') !== C.addressKey('Rd'), 'an address of only a street word is not blank');
+    const base = Object.freeze({ id: 'cl-v227', name: 'V227 Agent', address: '1 Office Street, Campbelltown NSW 2560' });
+
+    const a = C.addSite(base, { address: '  14 Waminda Avenue,  Campbelltown ', label: 'Rental - Waminda', notes: 'Key in the lockbox' }, { now: 1000, id: 'site-a' });
+    assert(a.added && a.reason === '', 'a new place is added');
+    assertEqual(JSON.stringify(a.site), '{"id":"site-a","address":"14 Waminda Avenue, Campbelltown","label":"Rental - Waminda","notes":"Key in the lockbox","addedAt":1000}', 'tidied: spaces closed up, label and notes kept');
+    assert(!base.sites && a.client !== base && a.client.sites.length === 1, 'a new client object; the one passed in is not changed');
+    assertEqual(C.addSite(a.client, { address: '14 Waminda Ave Campbelltown' }).reason, 'duplicate', 'the same place written another way is not added twice');
+    assertEqual(C.addSite(a.client, { address: '14 Waminda Ave Campbelltown' }).site.id, 'site-a', 'and says which saved location it is');
+    assertEqual(C.addSite(a.client, { address: '1 Office St, Campbelltown NSW 2560' }).reason, 'main', 'the main address is not saved again as a location');
+    assertEqual(C.addSite(a.client, { address: '   ' }).reason, 'empty', 'a blank address is nothing to add');
+    assert(C.hasLocation(a.client, '14 waminda avenue campbelltown') && C.hasLocation(a.client, '1 Office St Campbelltown NSW 2560') && !C.hasLocation(a.client, '99 Nowhere Rd'), 'hasLocation knows the main address and the saved ones');
+
+    const b = C.addSite(a.client, { address: '8 Kellicar Road, Campbelltown', importBatch: 'imp-20261213-0900-v227' }, { now: 2000, id: 'site-b' });
+    assertEqual(b.site.importBatch, 'imp-20261213-0900-v227', 'a location an import added says which import');
+    const long = C.addSite(b.client, { address: 'x'.repeat(400), label: 'L'.repeat(200), notes: 'N'.repeat(900) }, { id: 'site-long' });
+    assertEqual(`${long.site.address.length} ${long.site.label.length} ${long.site.notes.length}`, `${C.SITE_LIMITS.address} ${C.SITE_LIMITS.label} ${C.SITE_LIMITS.notes}`, 'address 300, label 80, notes 500 at most');
+    assertEqual(`${C.SITE_LIMITS.max} ${C.SITE_LIMITS.address} ${C.SITE_LIMITS.label} ${C.SITE_LIMITS.notes}`, '500 300 80 500');
+    const full = { ...base, sites: Array.from({ length: 500 }, (_, i) => ({ id: `f${i}`, address: `${i + 1} Full Street` })) };
+    assertEqual(C.addSite(full, { address: '9999 Another Lane' }).reason, 'full', 'no more than 500 a client');
+
+    const e1 = C.updateSite(b.client, 'site-a', { label: 'Rental - Unit 3', notes: 'Tenant works nights' });
+    assert(e1.ok && e1.site.label === 'Rental - Unit 3' && e1.site.address === '14 Waminda Avenue, Campbelltown' && e1.site.addedAt === 1000, 'a label and notes change; the address and when it was added stay');
+    assertEqual(C.updateSite(b.client, 'site-a', { address: '8 Kellicar Rd Campbelltown' }).reason, 'duplicate', 'an edit cannot make two saved locations one');
+    assertEqual(C.updateSite(b.client, 'site-a', { address: '' }).reason, 'empty', 'or blank an address');
+    assertEqual(C.updateSite(b.client, 'nope', { label: 'x' }).reason, 'missing');
+    assertEqual(C.updateSite(b.client, 'site-a', { address: '20 New Street' }).client.sites[0].address, '20 New Street', 'a new address is kept in its place in the list');
+
+    const r = C.removeSite(b.client, 'site-a');
+    assert(r.removed && r.removed.id === 'site-a' && r.client.sites.map((s) => s.id).join() === 'site-b', 'remove takes that one off the saved list');
+    assertEqual(C.removeSite(b.client, 'nope').removed, null, 'an unknown one removes nothing');
+    const u = C.removeSitesFromBatch(b.client, 'imp-20261213-0900-v227');
+    assert(u.removed.length === 1 && u.client.sites.map((s) => s.id).join() === 'site-a', 'undoing an import removes the locations it added and nothing else');
+    assertEqual(C.removeSitesFromBatch(b.client, '').removed.length, 0, 'no batch named: nothing removed');
+
+    // Hand-edited or damaged values never throw, and keep one of each place.
+    const messy = C.cleanSites([null, 'x', { address: '' }, { label: 'no address' }, { address: '3 Lithgow St' }, { address: '3 Lithgow Street' }, { id: 7, address: '5 Elm Rd', addedAt: 'soon' }]);
+    assertEqual(messy.map((s) => s.address).join('|'), '3 Lithgow St|5 Elm Rd', 'blanks dropped, a repeat dropped');
+    assertEqual(messy[1].addedAt, 0, 'a bad date is 0, not text');
+    assertEqual(C.cleanSites('not a list').length, 0);
+    assertEqual(C.sitesOf({ sites: [{ address: '3 Lithgow St' }] })[0].id, C.sitesOf({ sites: [{ address: '3 Lithgow St' }] })[0].id, 'a location saved with no id gets the same id each time it is read');
+
+    // Every place, once: the main address, the saved ones, then job-only places.
+    const now = Date.now();
+    const jobs = [
+      { id: 'j1', clientId: base.id, address: '8 Kellicar Rd, Campbelltown', status: 'completed', inspectionEndedAt: now - 86400000, createdAt: now - 90000000 },
+      { id: 'j2', clientId: base.id, address: '8 Kellicar Road Campbelltown', scheduledAt: now + 86400000, createdAt: now },
+      { id: 'j3', clientId: base.id, address: '77 Job Only Street', status: 'completed', inspectionEndedAt: now - 5 * 86400000, createdAt: now - 6 * 86400000 },
+      { id: 'j4', clientId: 'someone-else', address: '1 Elsewhere Street', createdAt: now },
+    ];
+    const list = C.locationsOf(b.client, jobs);
+    assertEqual(list.map((l) => `${l.source}:${l.address}`).join(' | '), 'main:1 Office Street, Campbelltown NSW 2560 | site:14 Waminda Avenue, Campbelltown | site:8 Kellicar Road, Campbelltown | job:77 Job Only Street', 'main first, then saved, then places only seen on jobs; another client\'s job is not theirs');
+    const kel = list[2];
+    assert(kel.saved && kel.siteId === 'site-b' && kel.jobs === 2 && kel.visits === 1 && kel.bookings === 1 && kel.importBatch === 'imp-20261213-0900-v227', `a saved place carries its visits and bookings: ${JSON.stringify(kel)}`);
+    assert(list[0].isMain && list[0].saved && !list[3].saved && list[3].visits === 1 && list[3].siteId === '', 'the main address is marked; a job-only place is not saved yet');
+    assertEqual(C.locationsOf({ id: 'x' }, []).length, 0, 'no address and no jobs: no places');
+    assertEqual(C.locationsOf(null, jobs).length, 0);
+    // summarise() is unchanged by the shared key.
+    assertEqual(C.summarise(b.client, jobs).properties.length, 2, 'the client card\'s own count of places visited is as before');
+  });
+
+  test('Client locations (v227 A): a client\'s locations are kept on the device: made with the client, saved with it, and read back the same', async () => {
+    const win = frame.contentWindow;
+    const C = win.Clients;
+    const made = await win.DB.addClient({ name: 'V227 Kept', phone: '0491 570 227', sites: [{ address: '3 Kept Street', label: 'Shop' }, { address: '3 Kept St' }, { address: '' }] });
+    try {
+      assertEqual(made.sites.map((s) => `${s.address}/${s.label}`).join('|'), '3 Kept Street/Shop', 'tidied as it is made: one of each place, no blanks');
+      const plain = await win.DB.addClient({ name: 'V227 Plain' });
+      assertEqual(JSON.stringify(plain.sites), '[]', 'a client made with none starts with an empty list');
+      await win.DB.deleteClient(plain.id);
+      const added = C.addSite(await win.DB.getClient(made.id), { address: '9 Second Place', notes: 'Gate code 1234' });
+      await win.DB.saveClient(added.client);
+      const back = await win.DB.getClient(made.id);
+      assertEqual(C.sitesOf(back).map((s) => s.address).join('|'), '3 Kept Street|9 Second Place', 'saved and read back');
+      assertEqual(C.sitesOf(back)[1].notes, 'Gate code 1234');
+      await win.DB.saveClient(C.removeSite(back, C.sitesOf(back)[0].id).client);
+      assertEqual(C.sitesOf(await win.DB.getClient(made.id)).map((s) => s.address).join('|'), '9 Second Place', 'and removed');
+    } finally {
+      await win.DB.deleteClient(made.id).catch(() => {});
+    }
+  });
+
+  test('Sync (v227 A): a client\'s locations go up and come down; before migration 072 they are left off, kept on the device and sent once the column is there, never wiped by a missing or empty server value, and nothing else is lost', async () => {
+    const W = frame.contentWindow;
+    const make = await f214SyncSlice([['  function localClientToRemote(client)', '  async function deleteClientRemote(id)']],
+      ['supabaseClient', 'isReady', 'hostOnly', 'currentUserId', 'refusedByPolicy', 'reportPolicyRefusal', 'isMissingTableError', 'console', 'DB', 'localStorage', 'window'],
+      '{ localClientToRemote, pushClients, pushClient, remoteClientToLocal, sendHeldClientExtras, pushClientFills }');
+    let has061 = true;
+    let has072 = false;
+    const db = f214Supa((q) => {
+      const rows = Array.isArray(q.rows) ? q.rows : (q.rows ? [q.rows] : []);
+      if ((q.op === 'upsert' || q.op === 'update') && !has061 && rows.some((r) => 'contact_type' in r)) return { data: null, error: { code: 'PGRST204', message: "Could not find the 'contact_type' column of 'clients' in the schema cache" } };
+      if ((q.op === 'upsert' || q.op === 'update') && !has072 && rows.some((r) => 'sites' in r)) return { data: null, error: { code: 'PGRST204', message: "Could not find the 'sites' column of 'clients' in the schema cache" } };
+      if (q.op === 'update') return { data: [{ id: q.filters[0][2] }], error: null };
+      if (q.op === 'upsert') return { data: rows.map((r) => ({ id: r.id })), error: null };
+      // v227 (review R1-4): a fill reads the server's list first.
+      if (q.op === 'select' && /sites/.test(String(q.cols || ''))) {
+        if (!has072) return { data: null, error: { code: '42703', message: 'column clients.sites does not exist' } };
+        return { data: [{ sites: [], updated_at: 'T1' }], error: null };
+      }
+      return { data: [], error: null };
+    });
+    const HELD = 'scope.client-sites-held.v1';
+    const store = f214Store();
+    const site = (id, address, more) => ({ id, address, label: '', notes: '', addedAt: 5, ...(more || {}) });
+    const local = { id: 'sites-v227', name: 'V227 Sync', phone: '0491 570 228', email: '', address: '1 Office St', notes: '', contactType: 'agent', importBatch: '', createdAt: 1, updatedAt: 2, sites: [site('s1', '14 Waminda Ave'), site('s2', '8 Kellicar Rd', { label: 'Rental' })] };
+    const DBf = { getClient: async (id) => (id === local.id ? local : null) };
+    const S = make(db, () => true, () => false, () => 'u-v227', (d) => Array.isArray(d) && d.length === 0, () => {}, () => false, f214Quiet, DBf, store, { Clients: W.Clients });
+
+    // Sent: tidied as the app tidies them, so a damaged value cannot hold the client back.
+    const row = S.localClientToRemote({ ...local, sites: [...local.sites, { address: '' }, { address: '14 Waminda Avenue' }] });
+    assertEqual(row.sites.map((s) => s.address).join('|'), '14 Waminda Ave|8 Kellicar Rd', 'the locations go with the client, a blank and a repeat dropped');
+
+    // Before 072: left off, the rest still goes, and the device remembers.
+    assertEqual((await S.pushClients([local])).sent, 1, 'before 072 the client still reaches the server');
+    assertEqual(db.calls.length, 2, 'tried once with the locations, then without');
+    const second = db.calls[1].rows[0];
+    assert(!('sites' in second) && second.name === 'V227 Sync' && second.contact_type === 'agent' && second.address === '1 Office St', 'the locations are left off; name, address and 061\'s contact type still go');
+    assert(JSON.parse(store.getItem(HELD) || '[]').includes(local.id), 'the device remembers it holds that client\'s locations');
+    db.calls.length = 0;
+    assertEqual(await S.pushClient({ ...local, id: 'other-v227' }), true, 'one client after that');
+    assertEqual(db.calls.length, 1, 'in one request: the database is known to lack the column');
+
+    // Pulls never wipe them.
+    const pulledOld = S.remoteClientToLocal({ id: local.id, name: 'V227 Sync', phone: '0491 570 228', contact_type: 'agent', created_at: 1, updated_at: 3 }, local);
+    assertEqual(pulledOld.sites.map((s) => s.id).join(), 's1,s2', 'a row with no sites column keeps what the device has');
+    assertEqual(pulledOld.contactType, 'agent', 'and 061\'s columns are read as before');
+    assertEqual(S.remoteClientToLocal({ id: local.id, name: 'V227 Sync', contact_type: 'agent', sites: null, created_at: 1, updated_at: 3 }, local).sites.length, 2, 'a value that is not a list never wipes them');
+
+    // 072 applied: the new column is empty for this client; the device's are kept and sent once.
+    has072 = true;
+    const pulledNew = S.remoteClientToLocal({ id: local.id, name: 'V227 Sync', contact_type: 'agent', sites: [], created_at: 1, updated_at: 3 }, local);
+    assertEqual(pulledNew.sites.map((s) => s.id).join(), 's1,s2', 'the empty new column does not wipe what the device kept');
+    db.calls.length = 0;
+    await S.sendHeldClientExtras();
+    const up = db.calls.find((q) => q.op === 'upsert');
+    assert(up && up.rows[0].id === local.id && up.rows[0].sites.length === 2 && up.rows[0].sites[1].label === 'Rental', 'they are sent once the column is there');
+    assertEqual(JSON.parse(store.getItem(HELD) || '[]').join(), 'other-v227', 'and no longer held (the other one sent before 072 still is, until a pull finds it)');
+
+    // From then on the server's list is the one kept.
+    const fromServer = S.remoteClientToLocal({ id: local.id, name: 'V227 Sync', contact_type: 'agent', sites: [site('s9', '3 Lithgow St', { label: 'Unit 3' }), { address: '' }], created_at: 1, updated_at: 4 }, local);
+    assertEqual(fromServer.sites.map((s) => `${s.id}:${s.label}`).join(), 's9:Unit 3', 'a list from the server is read, tidied');
+    assertEqual(S.remoteClientToLocal({ id: local.id, name: 'V227 Sync', contact_type: 'agent', sites: [], created_at: 1, updated_at: 5 }, local).sites.length, 0, 'an empty list for a client not held is a real "none" (another phone removed the last one)');
+    assertEqual(S.remoteClientToLocal({ id: 'new-v227', name: 'New', contact_type: '', sites: [site('n1', '2 New St')], created_at: 1, updated_at: 2 }, null).sites[0].address, '2 New St', 'a client new to this device comes with its locations');
+
+    // Fills from a contact import: the list alone.
+    db.calls.length = 0;
+    assertEqual((await S.pushClientFills([{ client: { ...local, updatedAt: 9 }, fields: ['sites'] }])).sent, 1);
+    const upd = db.calls.filter((q) => q.op === 'update');
+    assertEqual(Object.keys(upd[0].rows).sort().join(','), 'sites,updated_at', 'locations an import added go up as the list alone');
+    db.calls.length = 0;
+    assertEqual((await S.pushClientFills([{ client: { ...local, updatedAt: 9 }, fields: ['phone'] }])).sent, 1);
+    assert(!('sites' in db.calls[0].rows) && db.calls.length === 1, 'and only when the import added some');
+
+    // A server with neither 061 nor 072: still takes the client, one column at a time.
+    has061 = false;
+    has072 = false;
+    const T = make(db, () => true, () => false, () => 'u-v227', (d) => Array.isArray(d) && d.length === 0, () => {}, () => false, f214Quiet, DBf, f214Store(), { Clients: W.Clients });
+    db.calls.length = 0;
+    assertEqual(await T.pushClient(local), true, 'missing both, the client still goes');
+    const last = db.calls[db.calls.length - 1].rows;
+    assert(db.calls.length === 3 && !('sites' in last) && !('contact_type' in last) && last.name === 'V227 Sync' && last.phone === '0491 570 228', `left off one at a time, the name and phone kept (${db.calls.length} tries)`);
+    db.calls.length = 0;
+    const fills = await T.pushClientFills([{ client: { ...local, updatedAt: 9 }, fields: ['sites', 'phone'] }]);
+    assert(fills.sent === 1 && !('sites' in db.calls[db.calls.length - 1].rows) && db.calls[db.calls.length - 1].rows.phone === '0491 570 228', 'a fill without the column still sends the phone');
+  });
+
+  test('Client locations (v227 A): migration 072 adds clients.sites as a checked list, safe to run twice; the demo has an agent with three saved locations, jobs at two', async () => {
+    const sql = await (await fetch('../supabase-migration-072-client-sites.sql', { cache: 'reload' })).text();
+    assert(/alter table public\.clients add column if not exists sites jsonb not null default '\[\]'::jsonb;/.test(sql), 'the column, added only if missing, an empty list to start');
+    assert(/if not exists \(select 1 from pg_constraint where conname = 'clients_sites_shape'\)/.test(sql), 'the check is added only once');
+    assert(/jsonb_typeof\(sites\) = 'array'/.test(sql) && /jsonb_array_length\(sites\) <= 500/.test(sql) && /octet_length\(sites::text\) <= 524288/.test(sql), 'always a list, no more than 500, no more than 512 KB');
+    assert(/grant select \(sites\), insert \(sites\), update \(sites\)\s+on public\.clients to authenticated;/.test(sql), 'granted by column, said plainly');
+    assert(/covered by the table's\s+--\s*grants already/.test(sql), 'and it says a new column needs no new grant');
+    assert(!/grant [^;]* to anon/i.test(sql) && !/\bdrop (table|column)\b/i.test(sql) && !/\bdelete from\b/i.test(sql), 'nothing for anyone signed out, nothing removed');
+    const statements = sql.replace(/--[^\n]*/g, '').split(';').map((x) => x.trim()).filter(Boolean);
+    assert(/^select\s/i.test(statements[statements.length - 1]), 'it ends with a check of what it did');
+
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    const seeds = demo.slice(demo.indexOf('const SEED_JOBS = ['), demo.indexOf('// ---------- report builders ----------'));
+    const harbour = Array.from(seeds.matchAll(/name: 'Harbour Lane Property', address: '([^']+)'[\s\S]*?clientPhone: '([^']+)'/g)).map((m) => ({ address: m[1], phone: m[2] }));
+    assertEqual(harbour.length, 2, 'two sample jobs for the agent');
+    assert(harbour[0].phone === harbour[1].phone && harbour[0].address !== harbour[1].address, 'one client (one phone), two places');
+    const block = demo.slice(demo.indexOf("find((c) => c.name === 'Harbour Lane Property')"), demo.indexOf('// v210: the starting services\' prices'));
+    const places = Array.from(block.matchAll(/\{ address: '([^']+)', label: '([^']+)'/g)).map((m) => ({ address: m[1], label: m[2] }));
+    assertEqual(places.length, 3, 'three saved locations, each labelled');
+    const C = frame.contentWindow.Clients;
+    let client = { id: 'demo-hl', name: 'Harbour Lane Property', address: 'Suite 2, 171 Queen Street, Campbelltown NSW 2560' };
+    places.forEach((p) => { client = C.addSite(client, p).client; });
+    const jobs = harbour.map((h, i) => ({ id: `hj${i}`, clientId: 'demo-hl', address: h.address, scheduledAt: Date.now() + (i + 6) * 86400000, createdAt: Date.now() }));
+    const list = C.locationsOf(client, jobs);
+    assertEqual(list.filter((l) => l.source === 'site').length, 3, 'all three are saved');
+    assertEqual(list.filter((l) => l.source === 'site' && l.bookings > 0).length, 2, 'two of them have a job booked');
+    assertEqual(list.filter((l) => l.source === 'job').length, 0, 'every job is at a saved location');
+    assert(/'Harbour Lane Property': 'agent'/.test(demo), 'and it is an agent');
+    const starting = new Set(frame.contentWindow.Services.STARTING.map((s) => s.id));
+    assert(Array.from(seeds.matchAll(/key: 'harbour\w+'[\s\S]*?service: '([a-z-]+)'/g)).every((m) => starting.has(m[1])), 'booked as starting services');
+  });
+
+  // ---------- v227 B: locations on the client card and New Job; possible duplicate on a new client ----------
+  test('Client card (v227 B): Locations shows the main address, saved locations with their label and access notes, and places only on jobs; add, change and remove by real clicks; a place on a job is saved in one tap; jobs are never touched', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const C = win.Clients;
+    const made = [];
+    let client = null;
+    const realConfirm = win.confirm;
+    const row = (addr) => Array.from(doc.querySelectorAll('#client-properties li.client-location')).find((li) => li.querySelector('.section-name').textContent === addr);
+    const btnIn = (li, text) => li && Array.from(li.querySelectorAll('button')).find((b) => b.textContent.trim() === text);
+    try {
+      client = await win.DB.addClient({ name: 'V227B Gumleaf Agency', phone: '0491 570 271', address: '1 Office Street, Campbelltown NSW 2560' });
+      await win.DB.saveClient({ ...(await win.DB.getClient(client.id)), contactType: 'agent' });
+      let c = await win.DB.getClient(client.id);
+      c = C.addSite(c, { address: '14 Waminda Avenue, Campbelltown NSW 2560', label: 'Rental', notes: 'Keys at the office' }).client;
+      await win.DB.saveClient(c);
+      const j = await win.DB.addJob({ name: 'V227B Gumleaf Agency', address: '8 Kellicar Road, Campbelltown NSW 2560', clientId: client.id });
+      made.push(j.id);
+      await win.DB.updateJob(j.id, { status: 'completed', inspectionEndedAt: new Date(2026, 9, 20, 10).getTime() });
+
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => row('8 Kellicar Road, Campbelltown NSW 2560'), 'the place on a job is listed');
+      const heading = doc.getElementById('client-properties').previousElementSibling;
+      assertEqual(heading.textContent, 'Locations', 'the list is called Locations');
+      const main = row('1 Office Street, Campbelltown NSW 2560');
+      assert(main && /Main address/.test(main.textContent), 'the main address is there and marked');
+      assert(!btnIn(main, 'Remove') && !btnIn(main, 'Edit'), 'the main address is changed in its own box, not here');
+      const rental = row('14 Waminda Avenue, Campbelltown NSW 2560');
+      assert(rental && /Rental/.test(rental.textContent) && /Access: Keys at the office/.test(rental.textContent), `a saved location shows its label and notes: ${rental && rental.textContent}`);
+      const kel = row('8 Kellicar Road, Campbelltown NSW 2560');
+      assertEqual(kel.querySelector('.section-sub').textContent, '1 visit · last 20 Oct 2026', 'a place on a job keeps its visit line');
+      assert(/not saved/.test(kel.textContent), 'and says it is not saved yet');
+
+      // Add one.
+      doc.getElementById('client-location-add-btn').click();
+      await waitFor(() => doc.getElementById('client-location-address'), 'the add form opens');
+      assertEqual(doc.activeElement, doc.getElementById('client-location-address'), 'the cursor starts in the address box');
+      // An address already saved is refused, in words.
+      setTextInput(win, doc.getElementById('client-location-address'), '14 Waminda Ave, Campbelltown NSW 2560');
+      doc.getElementById('client-location-save').click();
+      await waitFor(() => !doc.getElementById('client-location-error').classList.contains('hidden'), 'a repeat is refused');
+      assert(/already saved/.test(doc.getElementById('client-location-error').textContent), 'saying it is already saved');
+      setTextInput(win, doc.getElementById('client-location-address'), '3 Queen Street, Campbelltown NSW 2560');
+      setTextInput(win, doc.getElementById('client-location-label'), 'Unit 3');
+      setTextInput(win, doc.getElementById('client-location-notes'), 'Tenant: call first');
+      doc.getElementById('client-location-save').click();
+      doc.getElementById('client-location-save').click();
+      await waitFor(() => row('3 Queen Street, Campbelltown NSW 2560'), 'the new location is listed');
+      assert(!doc.getElementById('client-location-form'), 'the form closes');
+      let sites = C.sitesOf(await win.DB.getClient(client.id));
+      assertEqual(sites.map((s) => `${s.address}|${s.label}|${s.notes}`).join(' / '), '14 Waminda Avenue, Campbelltown NSW 2560|Rental|Keys at the office / 3 Queen Street, Campbelltown NSW 2560|Unit 3|Tenant: call first', 'saved once, even with a double tap');
+
+      // Change it.
+      btnIn(row('3 Queen Street, Campbelltown NSW 2560'), 'Edit').click();
+      await waitFor(() => doc.getElementById('client-location-label'), 'the change form opens');
+      assertEqual(doc.getElementById('client-location-label').value, 'Unit 3', 'filled with what is saved');
+      setTextInput(win, doc.getElementById('client-location-label'), 'Unit 3B');
+      doc.getElementById('client-location-save').click();
+      await waitFor(() => /Unit 3B/.test((row('3 Queen Street, Campbelltown NSW 2560') || {}).textContent || ''), 'the change is shown');
+      sites = C.sitesOf(await win.DB.getClient(client.id));
+      assertEqual(sites.find((s) => s.address.startsWith('3 Queen')).label, 'Unit 3B', 'and saved');
+
+      // Cancel on the remove question keeps it; Remove takes it off.
+      win.confirm = () => false;
+      btnIn(row('3 Queen Street, Campbelltown NSW 2560'), 'Remove').click();
+      await wait(150);
+      assertEqual(C.sitesOf(await win.DB.getClient(client.id)).length, 2, 'asked first: Cancel keeps it');
+      let asked = '';
+      win.confirm = (m) => { asked = m; return true; };
+      btnIn(row('3 Queen Street, Campbelltown NSW 2560'), 'Remove').click();
+      await waitFor(() => !row('3 Queen Street, Campbelltown NSW 2560'), 'removed from the list');
+      assert(/Remove this location\?/.test(asked), `the question: ${asked}`);
+      assertEqual(C.sitesOf(await win.DB.getClient(client.id)).length, 1, 'and from the saved list');
+
+      // A place on a job, saved in one tap; removing it later leaves the job alone.
+      btnIn(row('8 Kellicar Road, Campbelltown NSW 2560'), 'Save as a location').click();
+      await waitFor(() => btnIn(row('8 Kellicar Road, Campbelltown NSW 2560'), 'Remove'), 'it is now a saved location');
+      assertEqual(row('8 Kellicar Road, Campbelltown NSW 2560').querySelector('.section-sub').textContent, '1 visit · last 20 Oct 2026', 'still with its visits');
+      asked = '';
+      btnIn(row('8 Kellicar Road, Campbelltown NSW 2560'), 'Remove').click();
+      await waitFor(() => btnIn(row('8 Kellicar Road, Campbelltown NSW 2560'), 'Save as a location'), 'off the saved list, still a place on a job');
+      assert(/job is not changed/.test(asked), `the question says the job is not changed: ${asked}`);
+      const job = await win.DB.getJob(j.id);
+      assertEqual(`${job.address}|${job.clientId}`, `8 Kellicar Road, Campbelltown NSW 2560|${client.id}`, 'the job is untouched');
+
+      // Offboarded: read only.
+      await win.DB.saveClient({ ...(await win.DB.getClient(client.id)), archivedAt: Date.now(), archivedReason: 'Test' });
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => row('14 Waminda Avenue, Campbelltown NSW 2560'), 'drawn again');
+      assert(!doc.getElementById('client-location-add-btn') && !doc.querySelector('#client-properties .client-location-btn'), 'an offboarded client\'s locations cannot be changed');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await atJobList(win, doc);
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      if (client) await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('New Job (v227 B): a client\'s locations are one tap each and fill the address; a new address is offered as a location, ticked, and saved for that client with the job; untick and it is not', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const C = win.Clients;
+    const made = [];
+    let client = null;
+    const chip = (addr) => Array.from(doc.querySelectorAll('#job-form-locations .job-location-chip')).find((b) => b.querySelector('.job-location-chip-address').textContent === addr);
+    const createdJob = async (before) => {
+      await waitFor(async () => (await win.DB.getJobsForClient(client.id)).length > before, 'the job is made');
+      const all = await win.DB.getJobsForClient(client.id);
+      all.forEach((x) => { if (!made.includes(x.id)) made.push(x.id); });
+      return all.sort((a, b) => b.createdAt - a.createdAt)[0];
+    };
+    try {
+      client = await win.DB.addClient({ name: 'V227B Harbour Agents', phone: '0491 570 272', address: '9 Office Lane, Camden NSW 2570' });
+      let c = { ...(await win.DB.getClient(client.id)), contactType: 'agent' };
+      c = C.addSite(c, { address: '21 Argyle Street, Camden NSW 2570', label: 'Shop' }).client;
+      c = C.addSite(c, { address: '5 Hill Street, Camden NSW 2570' }).client;
+      await win.DB.saveClient(c);
+
+      // Opened for the client (Follow-ups' Book): an agent's address is not filled in; the locations are offered.
+      win.openNewJobForClient(await win.DB.getClient(client.id));
+      await waitFor(() => chip('21 Argyle Street, Camden NSW 2570'), 'the client\'s locations are offered');
+      assertEqual(doc.getElementById('job-address').value, '', 'the agent\'s office is not put in as the property');
+      assert(/Locations for V227B Harbour Agents/.test(doc.getElementById('job-form-locations').textContent), 'named for the client');
+      assert(chip('9 Office Lane, Camden NSW 2570') && /Main address/.test(chip('9 Office Lane, Camden NSW 2570').textContent), 'the main address is one of them, marked');
+      assert(/Shop/.test(chip('21 Argyle Street, Camden NSW 2570').textContent), 'a label is shown');
+      chip('21 Argyle Street, Camden NSW 2570').click();
+      assertEqual(doc.getElementById('job-address').value, '21 Argyle Street, Camden NSW 2570', 'one tap fills the address');
+      await waitFor(() => chip('21 Argyle Street, Camden NSW 2570').getAttribute('aria-pressed') === 'true', 'and that one is shown as picked');
+      assert(!doc.getElementById('job-location-save-row'), 'a saved place is not offered again');
+      doc.getElementById('job-form-save').click();
+      const first = await createdJob(0);
+      assertEqual(`${first.address}|${first.clientId}`, `21 Argyle Street, Camden NSW 2570|${client.id}`, 'booked at that location for the client');
+      assertEqual(C.sitesOf(await win.DB.getClient(client.id)).length, 2, 'no location added for a place already saved');
+
+      // A new job, the client found by the phone typed: a new address is offered, ticked.
+      await win.showJobListView();
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job opens');
+      assert(!doc.getElementById('job-form-locations'), 'nothing offered before the client is known');
+      setTextInput(win, doc.getElementById('job-name'), 'V227B Harbour Agents');
+      setTextInput(win, doc.getElementById('job-phone'), '0491570272');
+      await waitFor(() => chip('5 Hill Street, Camden NSW 2570'), 'found by the phone: their locations are offered', 3000);
+      const addr = doc.getElementById('job-address');
+      addr.focus();
+      setTextInput(win, addr, '77 New Road, Camden NSW 2570');
+      await waitFor(() => doc.getElementById('job-location-save'), 'a new address is offered as a location');
+      assert(doc.getElementById('job-location-save').checked, 'ticked to start with');
+      assert(/Save as a location for V227B Harbour Agents/.test(doc.getElementById('job-location-save-row').textContent), 'named for the client');
+      doc.getElementById('job-phone').focus();
+      doc.getElementById('job-form-save').click();
+      const second = await createdJob(1);
+      assertEqual(second.address, '77 New Road, Camden NSW 2570', 'the typed address is the job\'s');
+      await waitFor(async () => C.hasLocation(await win.DB.getClient(client.id), '77 New Road, Camden NSW 2570'), 'and saved as a location for the client');
+
+      // Unticked: the job is made, no location is saved.
+      await win.showJobListView();
+      win.openNewJobForClient(await win.DB.getClient(client.id));
+      await waitFor(() => chip('77 New Road, Camden NSW 2570'), 'the new location is offered next time');
+      setTextInput(win, doc.getElementById('job-address'), '2 Other Place, Camden NSW 2570');
+      await waitFor(() => doc.getElementById('job-location-save'), 'offered');
+      doc.getElementById('job-location-save').click();
+      assert(!doc.getElementById('job-location-save').checked, 'unticked');
+      doc.getElementById('job-phone').focus();
+      doc.getElementById('job-form-save').click();
+      const third = await createdJob(2);
+      assertEqual(third.address, '2 Other Place, Camden NSW 2570');
+      await wait(150);
+      assert(!C.hasLocation(await win.DB.getClient(client.id), '2 Other Place, Camden NSW 2570'), 'unticked: not saved as a location');
+    } finally {
+      win.hideAllAppViews();
+      await atJobList(win, doc);
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      if (client) await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('Clients (v227 B): a new client with the same name as one already here shows the possible duplicate (name, phone, address); Add anyway keeps the new one; Open that client opens the one already here', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const field = (id) => doc.querySelector(`#client-fields [data-field-row="${id}"] input, #client-fields [data-field-row="${id}"] textarea`);
+    const named = async () => (await win.DB.getClients()).filter((c) => /^v227b callum hale$/i.test(String(c.name || '').trim()));
+    const doubled = win.Dialog;
+    const first = await win.DB.addClient({ name: 'V227B Callum Hale', phone: '0491 570 273', address: '4 Hale Street, Narellan NSW 2567' });
+    const countBefore = (await win.DB.getClients()).length;
+    try {
+      await win.ClientsUI.open();
+      win.Dialog = win.__realDialog;
+      // Open that client. (The card left from an earlier test still has its
+      // boxes: wait for the new client's own.)
+      const wasOpen = win.ClientsUI.currentId();
+      doc.getElementById('client-new-btn').click();
+      await waitFor(() => field('name') && win.ClientsUI.currentId() && win.ClientsUI.currentId() !== wasOpen && !doc.getElementById('view-client').classList.contains('hidden'), 'a new client to fill in');
+      setTextInput(win, field('name'), 'v227b callum  hale');
+      doc.getElementById('client-save-btn').click();
+      await waitFor(() => dialogButton(doc, 'Open that client'), 'it shows the possible duplicate');
+      const text = doc.querySelector('.app-dialog').textContent;
+      assert(/Possible duplicate: V227B Callum Hale, 0491 570 273, 4 Hale Street, Narellan NSW 2567/.test(text), `with who is already here: ${text}`);
+      assert(/has the same name/.test(text), 'and why');
+      assert(dialogButton(doc, 'Add anyway'), `Add anyway is offered: ${Array.from(doc.querySelectorAll('.app-dialog button')).map((b) => b.textContent).join('|')}`);
+      assertEqual((await named()).length, 1, 'nothing saved while it asks');
+      dialogButton(doc, 'Open that client').click();
+      await waitFor(() => win.ClientsUI.currentId() === first.id, 'the one already here opens');
+      await wait(150);
+      assertEqual((await win.DB.getClients()).length, countBefore, 'the blank new one is not kept');
+      // Add anyway.
+      await win.ClientsUI.open();
+      doc.getElementById('client-new-btn').click();
+      await waitFor(() => field('name') && win.ClientsUI.currentId() && win.ClientsUI.currentId() !== first.id && !doc.getElementById('view-client').classList.contains('hidden'), 'another new client');
+      setTextInput(win, field('name'), 'V227B Callum Hale');
+      doc.getElementById('client-save-btn').click();
+      await waitFor(() => dialogButton(doc, 'Add anyway'), 'asked again');
+      dialogButton(doc, 'Add anyway').click();
+      await waitFor(async () => (await named()).length === 2, 'two clients of that name: the person chose');
+      // A different name is not asked about.
+      const added = win.ClientsUI.currentId();
+      doc.getElementById('client-new-btn').click();
+      await waitFor(() => field('name') && win.ClientsUI.currentId() !== added && !doc.getElementById('view-client').classList.contains('hidden'), 'one more');
+      setTextInput(win, field('name'), 'V227B Callum Hales Builders');
+      doc.getElementById('client-save-btn').click();
+      await wait(300);
+      assert(!doc.querySelector('.app-dialog'), 'a different name is not a possible duplicate');
+    } finally {
+      win.Dialog = doubled;
+      for (const c of await named()) await win.DB.deleteClient(c.id).catch(() => {});
+      for (const c of (await win.DB.getClients()).filter((x) => /^V227B Callum Hales Builders$/.test(x.name || ''))) await win.DB.deleteClient(c.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  // ---------- Contact import: possible duplicates and locations (v227 C) ----------
+  // Tal, 13 Dec 2026: "show the user that there is a duplicate or possible
+  // duplicate and make sure that each client has a allowance for multiple
+  // locations".
+  test('Contact import (v227 C): a sure match at a new address adds it as a location; the same person at another address in the file is another location; possible duplicates default to "different", a choice is kept when the plan is worked out again, and running it again adds nothing twice', () => {
+    const W = frame.contentWindow;
+    const CI = W.ContactsImport;
+    const C = W.Clients;
+    const existing = [
+      { id: 'x-agent', name: 'C227 Harbour Agent', email: 'pm.c227@example.test', phone: '', address: '1 Queen St, Camden NSW 2570', sites: [{ id: 'hand', address: '3 Hand Street, Camden', label: 'Added by hand', addedAt: 1 }] },
+      { id: 'x-ada', name: 'C227 Ada Okafor', phone: '0491 570 271', email: '', address: '3 Elm Rd, Testville NSW 2999' },
+      { id: 'x-bo', name: 'C227 Bo Moss', phone: '0491 570 272', email: '', address: '' },
+    ];
+    const map = ['name', 'email', 'phone', 'address'];
+    const rows = [
+      ['C227 Harbour Agent', 'pm.c227@example.test', '', '5 Rental Road, Testville NSW 2999'], // 2: match, adds 5 Rental Rd
+      ['C227 Harbour Agent', 'PM.C227@example.test', '', '7 Rental Road, Testville NSW 2999'], // 3: same person, another address
+      ['C227 Harbour Agent', 'pm.c227@example.test', '', '7 Rental Rd Testville 2999'], // 4: that address again, written another way
+      ['C227 Harbour Agent', 'pm.c227@example.test', '', '1 Queen Street Camden 2570'], // 5: the main address, without NSW
+      ['C227 Ada Okafor', 'ada2.c227@example.test', '0491 570 279', '9 Other St, Testville'], // 6: same name only: possible
+      ['C227 Robert Moss', '', '0491 570 272', ''], // 7: Bo's phone, another name: possible
+      ['C227 Zed New', 'zed.c227@example.test', '', '1 Zed St, Testville'], // 8: new
+      ['C227 Zed New', 'zed.c227@example.test', '', '2 Zed St, Testville'], // 9: Zed at another address
+      ['C227 Yan Two', '', '', '4 Yan St, Testville'], // 10: new
+      ['C227 Yan Two', '', '0491 111 227', '8 Yan St, Testville'], // 11: same name as row 10, nothing else: possible
+    ];
+    const p = CI.plan({ rows }, map, existing);
+    const said = (q) => q.items.map((i) => `${i.line}:${i.status}${i.choice ? '/' + i.choice : ''}>${i.into ? (i.into.client ? i.into.client.id : 'row' + i.into.line) : '-'}${i.site ? '+' + i.site.split(',')[0] : ''}`);
+    assertEqual(said(p).join(' | '), '2:match>x-agent+5 Rental Road | 3:site>x-agent+7 Rental Road | 4:repeat>- | 5:repeat>- | 6:possible/new>row6 | 7:possible/new>row7 | 8:new>row8 | 9:site>row8+2 Zed St | 10:new>row10 | 11:possible/new>row11',
+      'a match adds its new address; the same person elsewhere adds a location; the same place written another way is a repeat; possible duplicates are new clients until the owner chooses');
+    assertEqual(`${p.items[4].possible.kind} ${p.items[4].possible.with.id} ${p.items[5].possible.kind} ${p.items[5].possible.with.id} ${p.items[9].possible.kind} ${p.items[9].possible.line}`, 'name x-ada shares x-bo file 10', 'each possible duplicate says who it might be: by name, by a shared phone, or an earlier row');
+    const k = p.counts;
+    assertEqual(`${k.new} ${k.match} ${k.possible} ${k.possibleNew} ${k.site} ${k.repeat} ${k.sites} ${k.sitesExisting} ${k.makes} ${k.existingWork}`, '2 1 3 3 2 2 3 2 5 2', 'counted');
+
+    // The owner's choices, kept by row: a new due-date choice keeps them.
+    const choices = {};
+    choices[p.items[4].choiceKey] = 'same';
+    choices[p.items[5].choiceKey] = 'skip';
+    choices[p.items[9].choiceKey] = 'same';
+    const q = CI.plan({ rows }, map, existing, { choices, dueChoice: 'all' });
+    assertEqual([4, 5, 9].map((n) => said(q)[n]).join(' | '), '6:possible/same>x-ada+9 Other St | 7:possible/skip>- | 11:possible/same>row10+8 Yan St',
+      '"Same client" goes into that client (or the earlier row\'s new client) with the address as a location; "Skip" leaves the row out');
+    assertEqual(q.items[4].fills.join(','), 'email', 'Ada gets only her empty email: her own phone is kept');
+    assertEqual(`${q.counts.makes} ${q.counts.possibleSame} ${q.counts.possibleSkip}`, '2 2 1', 'two new clients now (Zed and Yan)');
+    const changed = rows.slice();
+    changed[4] = ['C227 Ada Okafor', 'ada3.c227@example.test', '0491 570 279', '9 Other St, Testville'];
+    assertEqual(CI.plan({ rows: changed }, map, existing, { choices }).items[4].choice, 'new', 'a row that changed is asked about again');
+
+    // What saving does (contacts-import-ui.js uses these): fills only empty
+    // fields, adds the address once, tagged with the import.
+    const ada = CI.applyRow(existing[1], q.items[4], 'imp-c227');
+    assertEqual(`${ada.client.phone}|${ada.client.email}|${ada.client.address}|${C.sitesOf(ada.client).map((s) => `${s.address}@${s.importBatch}`).join()}`, '0491 570 271|ada2.c227@example.test|3 Elm Rd, Testville NSW 2999|9 Other St, Testville@imp-c227', 'Ada: email filled, phone and address kept, one location added');
+    assertEqual(CI.applyRow(ada.client, q.items[4], 'imp-c227').sites, 0, 'the same row again adds nothing');
+    let agent = existing[0];
+    for (const it of q.items.filter((i) => i.into && i.into.client && i.into.client.id === 'x-agent')) agent = CI.applyRow(agent, it, 'imp-c227').client;
+    assertEqual(C.sitesOf(agent).map((s) => s.address.split(',')[0]).join('|'), '3 Hand Street|5 Rental Road|7 Rental Road', 'the agent keeps the hand-made location and gains two');
+    const zedNew = CI.extrasForNew(q).get(8);
+    assertEqual(zedNew.map((i) => i.line).join(), '9', 'the new client from row 8 gets row 9\'s address');
+
+    // Run again against the clients as saved: nothing is added twice.
+    const after = [agent, ada.client, existing[2],
+      { id: 'n-zed', name: 'C227 Zed New', email: 'zed.c227@example.test', phone: '', address: '1 Zed St, Testville', sites: [{ id: 'z2', address: '2 Zed St, Testville', importBatch: 'imp-c227' }], importBatch: 'imp-c227' },
+      { id: 'n-yan', name: 'C227 Yan Two', email: '', phone: '0491 111 227', address: '4 Yan St, Testville', sites: [{ id: 'y8', address: '8 Yan St, Testville', importBatch: 'imp-c227' }], importBatch: 'imp-c227' }];
+    const again = CI.plan({ rows }, map, after, { choices });
+    assertEqual(`${again.counts.sites} ${again.counts.new} ${again.counts.makes}`, '0 0 0', `run again: no location and nobody added twice (${said(again).join(' | ')})`);
+
+    // Undo: the import's locations come off clients that were already here,
+    // and nothing else of theirs.
+    const u = CI.undoPlan(after, [], 'imp-c227', [], {});
+    assertEqual(u.remove.map((c) => c.id).sort().join(), 'n-yan,n-zed', 'the clients it made go');
+    assertEqual(u.sites.map((x) => `${x.client.id}:${x.removed.length}:${C.sitesOf(x.without).map((s) => s.id).join('+')}`).sort().join(' '), 'x-ada:1: x-agent:2:hand', 'the locations it added to Ada and the agent come off; the hand-made one stays');
+    assertEqual(u.sites.find((x) => x.client.id === 'x-ada').without.email, 'ada2.c227@example.test', 'a filled field stays, as before');
+    const b = CI.batches(after).find((x) => x.id === 'imp-c227');
+    assertEqual(`${b.count} ${b.sites}`, '2 3', 'the import is listed with its clients and the locations it added to others');
+  });
+
+  test('Contact import (v227 C): possible duplicates are listed beside who they might be; "different" is ticked by default; the bulk buttons and each choice work by real taps and survive going back to the columns; "same client" fills only empty details and adds a location; skip adds nobody; Undo takes off only that import\'s locations', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const C = win.Clients;
+    const mine = (c) => /^C227 /.test(c.name || '');
+    const agent0 = await win.DB.addClient({ name: 'C227 Harbour Agent', email: 'pm.c227ui@example.test', address: '1 Queen St, Camden NSW 2570' });
+    const ada0 = await win.DB.addClient({ name: 'C227 Ada Okafor', phone: '0491 570 281', address: '3 Elm Rd, Testville NSW 2999' });
+    const bo0 = await win.DB.addClient({ name: 'C227 Bo Moss', phone: '0491 570 282' });
+    const realConfirm = win.confirm;
+    let watch = null;
+    const csv = b214Csv([
+      'Name,Email,Phone,Address',
+      'C227 Harbour Agent,pm.c227ui@example.test,,"5 Rental Road, Testville NSW 2999"',
+      'C227 Harbour Agent,pm.c227ui@example.test,,"7 Rental Road, Testville NSW 2999"',
+      'C227 Zed New,zed.c227ui@example.test,,"1 Zed St, Testville"',
+      'C227 Zed New,zed.c227ui@example.test,,"2 Zed St, Testville"',
+      'C227 Ada Okafor,ada2.c227ui@example.test,0491 570 289,"9 Other St, Testville"',
+      'C227 Robert Moss,,0491 570 282,',
+    ]);
+    const card = (name) => Array.from(doc.querySelectorAll('#contacts-import-possible-list .import-possible')).find((c) => c.querySelector('.import-possible-side .import-possible-name').textContent === name);
+    // Read from what is drawn after the preview is worked out again (the
+    // highlighted choice), not from the radio a tap ticks at once.
+    const picked = (name) => { const r = card(name) && card(name).querySelector('.import-possible-choice.active input[type="radio"]:checked'); return r ? r.value : ''; };
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'c227.csv', csv));
+      assertEqual(['new', 'match', 'possible', 'site', 'repeat'].map((k) => b214Count(doc, k)).join(' '), '1 1 2 2 0', 'one new, one already in Scope, two possible duplicates, two more locations');
+      assert(/gets a new location/.test(doc.querySelector('#contacts-import-counts [data-count="match"]').textContent), 'the match count says it adds a location');
+      const box = doc.getElementById('contacts-import-possibles');
+      assert(b214Shown(box) && /Possible duplicates: you decide \(2\)/.test(box.textContent), 'the possible duplicates are listed for the owner to decide');
+      const ada = card('C227 Ada Okafor');
+      assert(ada, 'Ada\'s row is listed');
+      const sides = Array.from(ada.querySelectorAll('.import-possible-side')).map((s) => s.textContent);
+      assert(/In the file \(row 6\)/.test(sides[0]) && /ada2\.c227ui@example\.test/.test(sides[0]) && /9 Other St/.test(sides[0]), `the row as it is in the file: ${sides[0]}`);
+      assert(/Already in Scope/.test(sides[1]) && /0491 570 281/.test(sides[1]) && /3 Elm Rd/.test(sides[1]), `beside the client already here: ${sides[1]}`);
+      assert(/Same name as C227 Ada Okafor/.test(ada.textContent), `and why: ${ada.textContent}`);
+      assert(/Same phone number as C227 Bo Moss, with a different name/.test(card('C227 Robert Moss').textContent), 'Robert shares Bo\'s phone');
+      assertEqual(`${picked('C227 Ada Okafor')} ${picked('C227 Robert Moss')}`, 'new new', '"Different client" is ticked to start with');
+      for (const lab of ada.querySelectorAll('.import-possible-choice')) assert(lab.getBoundingClientRect().height >= 44, `each choice is a 44px tap: ${lab.textContent}`);
+      assert(/Same client: add to C227 Ada Okafor/.test(ada.textContent) && /Different client: add as new/.test(ada.textContent) && /Skip this row/.test(ada.textContent), 'the three choices are said plainly');
+      assert(/Import 3 clients/.test(doc.getElementById('contacts-import-go').textContent), 'by default both are added as new clients, with Zed');
+
+      // Bulk buttons, by real taps.
+      doc.getElementById('contacts-import-possible-all-same').click();
+      await waitFor(() => picked('C227 Ada Okafor') === 'same' && picked('C227 Robert Moss') === 'same', '"All same client" ticks Same for every row');
+      assert(/Import 1 client/.test(doc.getElementById('contacts-import-go').textContent), 'then only Zed is new');
+      doc.getElementById('contacts-import-possible-all-new').click();
+      await waitFor(() => picked('C227 Ada Okafor') === 'new' && picked('C227 Robert Moss') === 'new', '"All different" puts them back');
+
+      // Two quick taps, one straight after the other: neither is lost.
+      card('C227 Ada Okafor').querySelector('input[value="skip"]').click();
+      card('C227 Robert Moss').querySelector('input[value="same"]').click();
+      await waitFor(() => picked('C227 Ada Okafor') === 'skip' && picked('C227 Robert Moss') === 'same', 'both quick taps are kept');
+
+      // One at a time.
+      card('C227 Ada Okafor').querySelector('input[value="same"]').click();
+      await waitFor(() => picked('C227 Ada Okafor') === 'same', 'Ada: same client');
+      card('C227 Robert Moss').querySelector('input[value="skip"]').click();
+      await waitFor(() => picked('C227 Robert Moss') === 'skip' && picked('C227 Ada Okafor') === 'same', 'Robert: skip, and Ada\'s choice stays');
+      assert(/You chose the same client: adds their empty email and the address as a location to C227 Ada Okafor/.test(card('C227 Ada Okafor').textContent), `it says what "same" will do: ${card('C227 Ada Okafor').textContent}`);
+
+      // Back to the columns and forward again: the choices are kept.
+      doc.getElementById('contacts-import-back-cols').click();
+      await waitFor(() => doc.getElementById('contacts-import-check'), 'back at the columns');
+      doc.getElementById('contacts-import-check').click();
+      await waitFor(() => card('C227 Ada Okafor'), 'the preview again');
+      assertEqual(`${picked('C227 Ada Okafor')} ${picked('C227 Robert Moss')}`, 'same skip', 'the choices are still there');
+      assert(/Import 1 client/.test(doc.getElementById('contacts-import-go').textContent), `only Zed is new: ${doc.getElementById('contacts-import-go').textContent}`);
+
+      watch = b214WatchSends(win);
+      await b214Import(win, doc);
+      watch.stop();
+      const sentCalls = watch.calls.join(' | ');
+      watch = null;
+      const done = doc.getElementById('contacts-import-done-words').textContent;
+      assert(/1 new client added/.test(done) && /3 locations added to clients already in Scope/.test(done) && /1 more location saved with the new clients/.test(done), `the end says what happened: ${done}`);
+      const agent = await win.DB.getClient(agent0.id);
+      assertEqual(C.sitesOf(agent).map((s) => s.address.split(',')[0]).join('|'), '5 Rental Road|7 Rental Road', 'the agent has both rentals as locations');
+      const batch = C.sitesOf(agent)[0].importBatch;
+      assert(/^imp-/.test(batch) && C.sitesOf(agent).every((s) => s.importBatch === batch), 'tagged with the import');
+      assertEqual(`${agent.address}|${agent.email}`, '1 Queen St, Camden NSW 2570|pm.c227ui@example.test', 'the agent\'s own details are as they were');
+      const ada1 = await win.DB.getClient(ada0.id);
+      assertEqual(`${ada1.phone}|${ada1.email}|${ada1.address}|${C.sitesOf(ada1).map((s) => s.address).join()}`, '0491 570 281|ada2.c227ui@example.test|3 Elm Rd, Testville NSW 2999|9 Other St, Testville', 'Ada: her phone and address kept, the empty email filled, the address added as a location');
+      const bo = await win.DB.getClient(bo0.id);
+      assertEqual(`${bo.name}|${bo.address || ''}|${C.sitesOf(bo).length}`, 'C227 Bo Moss||0', 'Bo is untouched');
+      const all = (await win.DB.getClients()).filter(mine);
+      assertEqual(all.map((c) => c.name).sort().join(','), 'C227 Ada Okafor,C227 Bo Moss,C227 Harbour Agent,C227 Zed New', 'Robert was skipped and Ada was not added twice');
+      const zed = all.find((c) => c.name === 'C227 Zed New');
+      assertEqual(`${zed.address}|${C.sitesOf(zed).map((s) => s.address).join()}`, '1 Zed St, Testville|2 Zed St, Testville', 'Zed\'s second address is his location');
+      assertEqual(sentCalls, '', 'not one call to anything that could send or alert');
+
+      // A location added by hand since is kept by Undo.
+      const hand = C.addSite(agent, { address: '11 Hand Street, Camden', label: 'By hand' });
+      await win.DB.saveClient(hand.client);
+
+      // The same file again: nobody and no location added twice.
+      await b214ToPreview(win, doc, b214File(win, 'c227.csv', csv));
+      const k = win.ContactsImportUI.state().plan.counts;
+      assertEqual(`${k.new} ${k.sites} ${k.possible}`, '0 0 1', `again: nothing new, no location twice; Robert is asked about again (${JSON.stringify(k)})`);
+      card('C227 Robert Moss').querySelector('input[value="skip"]').click();
+      await waitFor(() => picked('C227 Robert Moss') === 'skip', 'Robert skipped again');
+      assert(doc.getElementById('contacts-import-go').disabled && /Nothing to import/.test(doc.getElementById('contacts-import-go').textContent), 'so there is nothing to import');
+
+      // Undo.
+      await b214Open(win, doc);
+      const row = () => doc.querySelector(`#contacts-import-past .import-past-row[data-batch="${batch}"]`);
+      await waitFor(() => row(), 'the import is listed');
+      assert(/1 client from this import in your list; 3 locations it added to clients already in Scope/.test(row().textContent), `it says what it added: ${row().textContent}`);
+      const asked = [];
+      win.confirm = (m) => { asked.push(String(m)); return true; };
+      row().querySelector('.import-undo-btn').click();
+      await waitFor(() => asked.length === 1, 'it asks first');
+      assert(/Removes the 1 client this import added that have no jobs, and the 3 locations it added to clients already in Scope\./.test(asked[0]) && /Their jobs are not touched/.test(asked[0]), `the question says what goes: ${asked[0]}`);
+      await waitFor(async () => !(await win.DB.getClients()).some((c) => c.name === 'C227 Zed New'), 'Zed is removed');
+      await waitFor(async () => C.sitesOf(await win.DB.getClient(ada0.id)).length === 0, 'Ada\'s imported location comes off');
+      const agent2 = await win.DB.getClient(agent0.id);
+      assertEqual(C.sitesOf(agent2).map((s) => s.address.split(',')[0]).join('|'), '11 Hand Street', 'the agent keeps only the location added by hand');
+      assertEqual((await win.DB.getClient(ada0.id)).email, 'ada2.c227ui@example.test', 'a filled empty field stays, as Undo always did');
+    } finally {
+      win.confirm = realConfirm;
+      if (watch) watch.stop();
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  // ---------- v227 review fixes ----------
+  test('Client locations (v227 fix R1-3, R2-4): two real places are never one location ("12 Smith St" and "12 Smith Rd", "1/23" and "12/3"), and an address with or without the state is one', async () => {
+    const C = frame.contentWindow.Clients;
+    const CI = frame.contentWindow.ContactsImport;
+    assert(!C.sameAddress('12 Smith St', '12 Smith Rd'), 'a street and a road are two places');
+    assert(!C.sameAddress('1/23 King St', '12/3 King St'), 'unit 1 at 23 is not unit 12 at 3');
+    assert(C.sameAddress('12 Smith St, Camden', '12 Smith Street Camden'), '"St" and "Street" are still one');
+    assert(C.sameAddress('8 Kellicar Road, Campbelltown 2560', '8 Kellicar Road, Campbelltown NSW 2560'), 'with or without NSW is one place');
+    const main = { id: 'k227', name: 'Key Agent', address: '12 Smith St Camden' };
+    const a = C.addSite(main, { address: '12 Smith Rd Camden' });
+    assert(a.added, `the road is added, not refused as the main address (${a.reason})`);
+    const b = C.addSite(C.addSite(a.client, { address: '8 Kellicar Road, Campbelltown NSW 2560' }).client, { address: '8 Kellicar Road, Campbelltown 2560' });
+    assertEqual(b.reason, 'duplicate', 'the same place without the state is not saved twice');
+    assertEqual(C.cleanSites([{ id: 'x1', address: '1/23 King St' }, { id: 'x2', address: '12/3 King St' }]).length, 2, 'two such places both stay on every read');
+    const X = { id: 'X227k', name: 'Harbour Lane Key', email: 'pm.k227@example.test', address: '12 Smith St Camden', sites: [] };
+    const p = CI.plan({ headers: [], rows: [['Harbour Lane Key', 'pm.k227@example.test', '12 Smith Rd Camden'], ['Harbour Lane Key', 'pm.k227@example.test', '1/23 King St Narellan'], ['Harbour Lane Key', 'pm.k227@example.test', '12/3 King St Narellan']] }, ['name', 'email', 'address'], [X], {});
+    assertEqual(p.items.map((i) => `${i.status}:${i.site}`).join(' | '), 'match:12 Smith Rd Camden | site:1/23 King St Narellan | site:12/3 King St Narellan', 'the import keeps all three properties');
+    assertEqual(p.counts.sites, 3);
+  });
+
+  test('Contact import (v227 fix R1-1, R1-2): a row the owner said is the same client is known when the same file is chosen again, and adds nobody; a big file with common first names is worked out quickly', async () => {
+    const W = frame.contentWindow;
+    const C = W.Clients;
+    const CI = W.ContactsImport;
+    const map = ['name', 'phone', 'address'];
+    // Shares a phone under another name.
+    let X = { id: 'X227r', name: 'Gumleaf Realty R', phone: '0491570103', address: '1 Office St', sites: [] };
+    const rows = [['Priya Nand R', '0491 570 103', '22 Tallowwood Street Narellan']];
+    const p1 = CI.plan({ headers: [], rows }, map, [X], {});
+    assertEqual(`${p1.items[0].status} ${p1.items[0].choice}`, 'possible new', 'asked, "different" to start with');
+    const p2 = CI.plan({ headers: [], rows }, map, [X], { choices: { [p1.items[0].choiceKey]: 'same' } });
+    X = CI.applyRow(X, p2.items[0], 'imp-20261213-1000-r1').client;
+    assertEqual(C.sitesOf(X).length, 1, 'the address is a location of the client');
+    const again = CI.plan({ headers: [], rows }, map, [X], {});
+    assertEqual(`${again.items[0].status} ${again.counts.makes} ${again.counts.sites}`, 'match 0 0', 'chosen again: a sure match, nobody new, no location twice');
+    assert(CI.nowInScope(CI.scopeIndex([X]), again.items[0].client), 'and the import\'s last check knows it too');
+    // The same name with nothing else in common.
+    let A = { id: 'A227r', name: 'Ada Okafor R', phone: '0491570111', address: '3 Elm Rd', sites: [] };
+    const rowsA = [['Ada Okafor R', '0491 570 999', '9 Other Road Camden']];
+    const q1 = CI.plan({ headers: [], rows: rowsA }, map, [A], {});
+    assertEqual(q1.items[0].status, 'possible');
+    const q2 = CI.plan({ headers: [], rows: rowsA }, map, [A], { choices: { [q1.items[0].choiceKey]: 'same' } });
+    A = CI.applyRow(A, q2.items[0], 'imp-20261213-1001-r1').client;
+    assertEqual(CI.plan({ headers: [], rows: rowsA }, map, [A], {}).counts.makes, 0, 'nobody added twice');
+    // Names: still found, by a whole name, an initial, or a longer form.
+    assert(CI.plan({ headers: [], rows: [['A. Okafor R', '0491 570 998', '']] }, map, [A], {}).items[0].status === 'possible', '"A. Okafor R" may be Ada');
+    assert(CI.plan({ headers: [], rows: [['Ada Mary Okafor R', '0491 570 997', '']] }, map, [A], {}).items[0].status === 'possible', 'a longer form of the name may be her');
+    assert(CI.plan({ headers: [], rows: [['Ada Smith', '0491 570 996', '']] }, map, [A], {}).items[0].status === 'new', 'a first name alone is not asked about');
+    // 5,000 clients and 20,000 rows, ten common first names.
+    const F = ['John', 'Mary', 'David', 'Sarah', 'Michael', 'Emma', 'James', 'Olivia', 'Peter', 'Lisa'];
+    const clients = [];
+    for (let i = 0; i < 5000; i++) clients.push({ id: `p${i}`, name: `${F[i % 10]} Sur${i % 400}x ${i}`, phone: `04${10000000 + i}`, address: `${i} Long Rd Camden`, sites: [] });
+    const big = [];
+    for (let i = 0; i < 20000; i++) big.push([`${F[i % 10]} Q${i}z`, `05${10000000 + i}`, `${i} Short St Narellan`]);
+    const t0 = performance.now();
+    const pb = CI.plan({ headers: [], rows: big }, map, clients, {});
+    const ms = performance.now() - t0;
+    assert(pb.counts.new === 20000 && ms < 15000, `worked out in ${Math.round(ms)} ms (it took about a minute before the fix)`);
+  });
+
+  test('Client locations (v227 fix R1-6, R2-3, R1-7): a location changed by hand is the office\'s and Undo keeps it; a phone removing the last location while another adds one keeps the added one', async () => {
+    const W = frame.contentWindow;
+    const C = W.Clients;
+    const CI = W.ContactsImport;
+    const b = 'imp-20261213-1100-r6';
+    let X = { id: 'X227u', name: 'Undo Agent', address: '1 Office St', sites: [] };
+    X = C.addSite(X, { address: '5 Rental Rd', importBatch: b }, { id: 'u1' }).client;
+    X = C.addSite(X, { address: '7 Rental Rd', importBatch: b }, { id: 'u2' }).client;
+    const same = C.updateSite(X, 'u2', { label: '' });
+    assertEqual(same.site.importBatch, b, 'a save that changes nothing leaves it the import\'s');
+    X = C.updateSite(X, 'u1', { label: 'Unit 3', notes: 'Key at office, gate 1234' }).client;
+    assert(!C.sitesOf(X).find((s) => s.id === 'u1').importBatch, 'changed by hand: no longer the import\'s');
+    const u = CI.undoPlan([X], [], b);
+    assertEqual(u.sites[0].removed.map((s) => s.id).join(), 'u2', 'Undo takes off only the one left as the import made it');
+    assertEqual(C.removeSitesFromBatch(X, b).client.sites.map((s) => s.notes).join(), 'Key at office, gate 1234', 'the gate code stays');
+    // Offline edits on two phones.
+    const S1 = { id: 's1', address: '1 A St', label: '', notes: '', addedAt: 1 };
+    const S2 = { id: 's2', address: '2 B St', label: '', notes: '', addedAt: 2 };
+    const base = { id: 'X', name: 'n', sites: [S1], updatedAt: 10 };
+    const d = W.SyncMerge.reconcile({ base, local: { ...base, sites: [], updatedAt: 30 }, remote: { ...base, sites: [S1, S2], updatedAt: 20 } });
+    assertEqual(`${d.merged.sites.map((s) => s.id).join()}|${d.conflicts.length}`, 's2|0', 'the removed one stays removed and the added one is kept');
+  });
+
+  test('Sync (v227 fix R1-4): an import\'s locations are added to the server\'s list as it is now, and Undo takes off only that import\'s; another phone\'s location is never lost', async () => {
+    const W = frame.contentWindow;
+    const make = await f214SyncSlice([['  function localClientToRemote(client)', '  async function deleteClientRemote(id)']],
+      ['supabaseClient', 'isReady', 'hostOnly', 'currentUserId', 'refusedByPolicy', 'reportPolicyRefusal', 'isMissingTableError', 'console', 'DB', 'localStorage', 'window'],
+      '{ pushClientFills }');
+    const site = (id, address, more) => ({ id, address, label: '', notes: '', addedAt: 5, ...(more || {}) });
+    let server = { sites: [site('p1', '3 Phone Street')], updated_at: 'T1' };
+    let bumpOnce = false;
+    const db = f214Supa((q) => {
+      if (q.op === 'select') return { data: [{ sites: server.sites, updated_at: server.updated_at }], error: null };
+      if (q.op === 'update') {
+        const guard = q.filters.find((f) => f[1] === 'updated_at');
+        if (bumpOnce) { bumpOnce = false; server = { sites: server.sites.concat([site('p2', '4 Other Phone Street')]), updated_at: 'T2' }; }
+        if (guard && guard[2] !== server.updated_at) return { data: [], error: null };
+        server = { sites: q.rows.sites || server.sites, updated_at: 'T3' };
+        return { data: [{ id: 'x' }], error: null };
+      }
+      return { data: [], error: null };
+    });
+    let stored = null;
+    const local = { id: 'r4', name: 'R4 Agent', updatedAt: 9, sites: [site('i1', '5 Import Road', { importBatch: 'imp-b' })] };
+    const DBf = { getClient: async () => stored || local, putClientRaw: async (c) => { stored = c; return c; } };
+    const S = make(db, () => true, () => false, () => 'u', (d) => Array.isArray(d) && d.length === 0, () => {}, () => false, f214Quiet, DBf, f214Store(), { Clients: W.Clients });
+    assertEqual((await S.pushClientFills([{ client: local, fields: ['sites'], sitesBatch: 'imp-b' }])).sent, 1);
+    assertEqual(server.sites.map((s) => s.id).join(), 'p1,i1', 'the phone\'s location is kept, the import\'s added');
+    assertEqual(stored && stored.sites.map((s) => s.id).join(), 'p1,i1', 'and this device keeps the list the server now has');
+    // Changed on the server between the read and the write: read again.
+    bumpOnce = true;
+    const local2 = { ...local, sites: [site('i1', '5 Import Road', { importBatch: 'imp-b' }), site('i2', '6 Import Road', { importBatch: 'imp-b' })] };
+    stored = null;
+    await S.pushClientFills([{ client: local2, fields: ['sites'], sitesBatch: 'imp-b' }]);
+    assertEqual(server.sites.map((s) => s.id).join(), 'p1,i1,p2,i2', 'a location added meanwhile is kept too');
+    // Undo: only the import's come off.
+    await S.pushClientFills([{ client: { ...local, sites: [] }, fields: ['sites'], sitesBatch: 'imp-b', sitesUndo: true }]);
+    assertEqual(server.sites.map((s) => s.id).join(), 'p1,p2', 'Undo takes off only that import\'s locations');
+  });
+
+  test('Client card (v227 fix R1-5, R2-1, R2-2, R2-5, R2-6): Save keeps a location that arrived meanwhile; a location typed and not saved is kept by Save and Back; the address keeps its width at 320 px; a job is booked from the card; the box being typed in stays in view', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const C = win.Clients;
+    let client = null;
+    const field = (id) => doc.querySelector(`#client-fields [data-field-row="${id}"] input, #client-fields [data-field-row="${id}"] textarea`);
+    const row = (addr) => Array.from(doc.querySelectorAll('#client-properties li.client-location')).find((li) => li.querySelector('.section-name').textContent === addr);
+    const open = async () => {
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => row('1 Office Street, Campbelltown NSW 2560') && !doc.getElementById('view-client').classList.contains('hidden'), 'the client card');
+    };
+    const listShown = () => doc.getElementById('view-client').classList.contains('hidden');
+    try {
+      client = await win.DB.addClient({ name: 'V227R Harbour Agent', phone: '0491 570 291', address: '1 Office Street, Campbelltown NSW 2560' });
+      await win.DB.saveClient(C.addSite(await win.DB.getClient(client.id), { address: '14 Waminda Avenue, Campbelltown NSW 2560', label: 'Rental - Unit 3' }).client);
+
+      // R1-5: a location that arrives by sync while the card is open survives Save.
+      await open();
+      const now = await win.DB.getClient(client.id);
+      await win.DB.putClientRaw(C.addSite(now, { address: '60 Lindesay Street, Campbelltown NSW 2560' }).client);
+      setTextInput(win, field('phone'), '0491 570 292');
+      doc.getElementById('client-save-btn').click();
+      await waitFor(listShown, 'saved and back at the list');
+      let saved = await win.DB.getClient(client.id);
+      assertEqual(`${saved.phone}|${C.sitesOf(saved).length}`, '0491 570 292|2', 'the new phone is saved and the location from the other phone is kept');
+
+      // R2-1: at 320 px the address is not squashed beside its buttons.
+      await frameViewport(win, 320);
+      await open();
+      const name = row('14 Waminda Avenue, Campbelltown NSW 2560').querySelector('.section-name').getBoundingClientRect();
+      assert(name.width > 150, `the address is ${Math.round(name.width)} px wide (it was 39)`);
+      frame.style.width = '';
+      await waitFor(() => win.innerWidth > 330, 'the frame is back');
+
+      // R2-2: typed, then the big Save bar.
+      doc.getElementById('client-location-add-btn').click();
+      await waitFor(() => doc.getElementById('client-location-address'), 'the add form');
+      setTextInput(win, doc.getElementById('client-location-address'), '77 Queen Street, Campbelltown NSW 2560');
+      doc.getElementById('client-save-btn').click();
+      await waitFor(listShown, 'back at the list');
+      saved = await win.DB.getClient(client.id);
+      assert(C.hasLocation(saved, '77 Queen Street, Campbelltown NSW 2560'), 'the location typed is saved with the client');
+      assert(/Client and location saved|Location saved/.test(doc.getElementById('toast').textContent), `and the toast says so: ${doc.getElementById('toast').textContent}`);
+      // An edit, then Back.
+      await open();
+      const unit = row('14 Waminda Avenue, Campbelltown NSW 2560');
+      Array.from(unit.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Edit').click();
+      await waitFor(() => doc.getElementById('client-location-label'), 'the change form');
+      setTextInput(win, doc.getElementById('client-location-label'), 'Rental - Unit 3B');
+      doc.getElementById('client-back-btn').click();
+      await waitFor(listShown, 'Back leaves the card');
+      saved = await win.DB.getClient(client.id);
+      assertEqual(C.sitesOf(saved).find((s) => s.address.startsWith('14 Waminda')).label, 'Rental - Unit 3B', 'Back keeps the change');
+      // One that cannot be saved keeps the card open and says why.
+      await open();
+      doc.getElementById('client-location-add-btn').click();
+      await waitFor(() => doc.getElementById('client-location-address'), 'the add form');
+      setTextInput(win, doc.getElementById('client-location-address'), '1 Office St, Campbelltown 2560');
+      doc.getElementById('client-save-btn').click();
+      await waitFor(() => doc.getElementById('client-location-error') && !doc.getElementById('client-location-error').classList.contains('hidden'), 'it says why');
+      assert(!listShown() && /main address/.test(doc.getElementById('client-location-error').textContent), 'the card stays open');
+      doc.getElementById('client-location-cancel').click();
+      await waitFor(() => !doc.getElementById('client-location-form'), 'the form closes');
+
+      // R2-5: Book a job from the card.
+      const book = doc.getElementById('client-book-job-btn');
+      assert(book && book.getBoundingClientRect().height >= 44, 'a 44 px "Book a job" button');
+      book.click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.querySelector('#job-form-locations .job-location-chip'), 'New Job opens with the client\'s locations');
+      assertEqual(win.newJobClientId(), client.id, 'for this client');
+      const chips = Array.from(doc.querySelectorAll('#job-form-locations .job-location-chip-address')).map((x) => x.textContent);
+      assert(chips.includes('14 Waminda Avenue, Campbelltown NSW 2560') && chips.includes('77 Queen Street, Campbelltown NSW 2560'), `the saved locations are there: ${chips.join(' | ')}`);
+      doc.getElementById('job-form-cancel').click();
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'closed');
+
+      // R2-6: typing the phone on New Job, the phone box stays in view.
+      frame.style.height = '640px';
+      await wait(100);
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job');
+      const phone = doc.getElementById('job-phone');
+      phone.focus();
+      setTextInput(win, phone, '0491 570 292');
+      await waitFor(() => doc.querySelector('#job-form-locations .job-location-chip'), 'the locations appear');
+      await wait(150);
+      const r = phone.getBoundingClientRect();
+      assert(r.top >= 0 && r.bottom <= win.innerHeight + 1, `the phone box is in view (${Math.round(r.top)}-${Math.round(r.bottom)} of ${win.innerHeight})`);
+    } finally {
+      frame.style.width = '';
+      frame.style.height = '';
+      win.hideAllAppViews();
+      await atJobList(win, doc);
+      const jf = doc.getElementById('job-form');
+      if (jf && !jf.classList.contains('hidden')) {
+        const realConfirm = win.confirm;
+        win.confirm = () => true;
+        doc.getElementById('job-form-cancel').click();
+        await wait(200);
+        win.confirm = realConfirm;
+      }
+      if (client) await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v227 fix R2-7): a file with no old-system number never says "number in the old system"; an address already saved for them says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^R227 /.test(c.name || '');
+    const csv = b214Csv([
+      'Name,Phone,Email,Address',
+      'R227 Coastal Realty,0491 570 293,coastal.r227@example.test,"1 Ocean St, Testville"',
+      'R227 Coastal Realty,0491 570 293,coastal.r227@example.test,"9 Bay Rd, Testville"',
+      'R227 Coastal Realty,0491 570 293,coastal.r227@example.test,"1 Ocean Street, Testville"',
+    ]);
+    // Every list opened, its cards read.
+    const readAll = async () => {
+      let text = '';
+      for (const key of ['match', 'repeat', 'site', 'new']) {
+        const tile = doc.querySelector(`#contacts-import-counts [data-count="${key}"]`);
+        if (!tile) continue;
+        if (tile.getAttribute('aria-pressed') !== 'true') tile.click();
+        await waitFor(() => doc.querySelector(`#contacts-import-counts [data-count="${key}"]`).getAttribute('aria-pressed') === 'true', `the ${key} list opens`);
+        await wait(50);
+        text += ` ${doc.getElementById('view-contacts-import').textContent}`;
+      }
+      return text;
+    };
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'r227.csv', csv));
+      const text1 = await readAll();
+      assert(!/number in the old system\)/.test(text1), 'not on the first look');
+      await b214Import(win, doc);
+      await b214ToPreview(win, doc, b214File(win, 'r227.csv', csv));
+      const text2 = await readAll();
+      assert(!/same number in the old system/.test(text2), `nor when the file is chosen again: ${text2.slice(0, 400)}`);
+      assert(/imported before from this row|the same details/.test(text2), 'it says the row is known');
+      const k = win.ContactsImportUI.state().plan;
+      assert(k.items.some((i) => i.placeKnown) && /already one of their locations/.test(text2), `an address already saved for them says so (${k.items.map((i) => i.status).join()})`);
+    } finally {
+      await b214Cleanup(win, mine);
     }
   });
 

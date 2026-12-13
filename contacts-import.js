@@ -15,6 +15,13 @@
 // file again adds nobody twice: each row remembers where it came from (the
 // file's own id when it has one, else a fingerprint of the row).
 //
+// v227: A MAYBE IS ASKED, NEVER GUESSED. A row that might be someone already
+// here (their phone or email under another name, or the same name with
+// nothing else in common) is listed for the owner to decide: same client,
+// different client (the default), or skip. A sure match at a new address,
+// and the same person at another address further down the file, add that
+// address as one of the client's locations; Undo takes those off again.
+//
 // THE FILE IS READ IN THE BROWSER. Picked by the person inside Scope, read
 // here, never sent anywhere as a file.
 //
@@ -531,6 +538,18 @@
         const at = idx[how].get(k[how]);
         if (at) at.push(c); else idx[how].set(k[how], [c]);
       }
+      // v227 (review R1-1): a row the owner said is the same client (or one
+      // that added a location) left its import ref on the location it
+      // added. The same file chosen again finds that row is this client,
+      // a sure match, instead of asking again with "add as new" ticked.
+      if (Array.isArray(c.sites)) {
+        for (const s of c.sites) {
+          const ref = s && s.importRef ? String(s.importRef) : '';
+          if (!ref || ref === k.ref) continue;
+          const at = idx.ref.get(ref);
+          if (!at) idx.ref.set(ref, [c]); else if (!at.includes(c)) at.push(c);
+        }
+      }
     }
     return idx;
   }
@@ -599,26 +618,193 @@
     return at >= now - RECENT_MS ? at : null;
   }
 
+  // ---------- Locations and possible duplicates (v227) ----------
+  // Tal, 13 Dec 2026: "show the user that there is a duplicate or possible
+  // duplicate and make sure that each client has a allowance for multiple
+  // locations". A row that is surely a client already in Scope, at an
+  // address they do not have yet, adds that address as one of their
+  // locations (clients.js addSite). A row that only MIGHT be someone already
+  // here is listed for the owner to decide; nothing is merged unless they
+  // choose "Same client".
+  // The address key clients.js uses for locations, so the import and the
+  // client card agree on what "the same place" is.
+  // v227 (review R1-3): that key alone. The import's own placeKey runs the
+  // words together, so "1/23 King St" was "12/3 King St" and one of two
+  // real properties was dropped as a repeat. clients.js's key now leaves
+  // out the state as this one does ("12 Smith St Camden NSW 2570" and
+  // "12 Smith Street Camden 2570" are still one place).
+  const locKeys = (a) => {
+    const C = window.Clients;
+    const k = C && typeof C.addressKey === 'function' ? C.addressKey(a)
+      : noMarks(String(a || '').toLowerCase()).replace(STATE_WORDS, ' ').split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean).map((w) => STREET_TYPES[w] || w).join(' ');
+    return k ? [`a:${k}`] : [];
+  };
+  const sitesList = (client) => {
+    const C = window.Clients;
+    if (C && typeof C.sitesOf === 'function') return C.sitesOf(client);
+    return Array.isArray(client && client.sites) ? client.sites : [];
+  };
+  function savedLocKeys(client) {
+    const keys = new Set();
+    for (const k of locKeys(client && client.address)) keys.add(k);
+    for (const s of sitesList(client)) for (const k of locKeys(s && s.address)) keys.add(k);
+    return keys;
+  }
+  const knownIn = (keys, a) => locKeys(a).some((k) => keys.has(k));
+  // Whether an address is already one of the client's places (main or saved).
+  const hasPlace = (client, a) => knownIn(savedLocKeys(client), a);
+  // A name alone says "maybe the same client" only when it says enough: two
+  // full names that agree ("Ada Okafor" and "A. Okafor"), or one word
+  // written exactly the same. "Smith" is not asked about every Smith.
+  function nameOnlyAgree(a, b) {
+    return entriesAgree(nameEntry({ name: a }), nameEntry({ name: b }));
+  }
+  // v227 (review R1-2): each name's words are worked out once, when it goes
+  // into the index or is looked up, never again for every check. Working
+  // them out on every check (and checking every client sharing a common
+  // first name) took a 20,000-row file from half a second to a minute.
+  let nameSeq = 0;
+  function nameEntry(c) {
+    const name = c && c.name;
+    return { c, words: nameWords(name), key: nameKey(name), seq: nameSeq++ };
+  }
+  function entriesAgree(x, y) {
+    const A = x.words;
+    const B = y.words;
+    if (!A.length || !B.length) return false;
+    if (Math.min(A.length, B.length) < 2) return !!x.key && x.key === y.key;
+    const fits = (S, L) => { const all = new Set(L); return S.every((w) => all.has(w) || (w.length === 1 && L.some((v) => v[0] === w))); };
+    return A.length <= B.length ? fits(A, B) || (A.length === B.length && fits(B, A)) : fits(B, A);
+  }
+  const fullWords = (words) => Array.from(new Set(words.filter((w) => w.length > 1))).sort();
+  const pushTo = (map, k, e) => { const at = map.get(k); if (at) at.push(e); else map.set(k, [e]); };
+  // The index is narrow on purpose: by the whole name, by each PAIR of its
+  // words, and (for a name with one whole word, "A. Okafor") by that word.
+  // Two names that agree with two or more whole words each always share a
+  // pair, so a common first name alone never brings up thousands to check.
+  function nameIndex() { return { key: new Map(), pair: new Map(), one: new Map(), word: new Map() }; }
+  function nameIndexAdd(ix, c) {
+    const e = nameEntry(c);
+    if (!e.words.length) return;
+    if (e.key) pushTo(ix.key, e.key, e);
+    const full = fullWords(e.words);
+    if (full.length >= 2) {
+      for (let i = 0; i < full.length; i++) for (let j = i + 1; j < full.length; j++) pushTo(ix.pair, `${full[i]}\u001f${full[j]}`, e);
+    } else if (full.length === 1) pushTo(ix.one, full[0], e);
+    for (const w of full) pushTo(ix.word, w, e);
+  }
+  // The first client (or earlier row) whose name may be this one's, or null.
+  // Gives up after a few hundred checks so a huge file never stalls.
+  function nameCandidate(ix, name) {
+    const me = nameEntry({ name });
+    if (!me.words.length) return null;
+    const lists = [];
+    if (me.key) lists.push(ix.key.get(me.key));
+    const full = fullWords(me.words);
+    if (full.length >= 2) {
+      for (let i = 0; i < full.length; i++) for (let j = i + 1; j < full.length; j++) lists.push(ix.pair.get(`${full[i]}\u001f${full[j]}`));
+      for (const w of full) lists.push(ix.one.get(w));
+    } else if (full.length === 1) lists.push(ix.word.get(full[0]));
+    let best = null;
+    let checks = 0;
+    const seen = new Set();
+    for (const list of lists) {
+      for (const e of list || []) {
+        if (seen.has(e)) continue;
+        seen.add(e);
+        if (++checks > 400) return best ? best.c : null;
+        if ((!best || e.seq < best.seq) && entriesAgree(e, me)) best = e;
+      }
+    }
+    return best ? best.c : null;
+  }
+  // The owner's answer for a possible duplicate. 'new' (the default: nothing
+  // merged unless they choose), 'same' or 'skip'.
+  const POSSIBLE_CHOICES = ['new', 'same', 'skip'];
+  // The key a choice is kept under: the row (its line and what it holds) and
+  // who it might be. A new due-date choice, or going back to the columns,
+  // keeps the answer while the row and the other client are the same.
+  function possibleKey(line, row, withKey) {
+    const raw = (Array.isArray(row) ? row : []).map((v) => clean(v)).join('\u001f');
+    return `${line}|${fingerprint(raw)}|${withKey}`;
+  }
+
   // What importing would do with every row, before anything is saved.
-  // status: 'new' (`shares`: a different client already in Scope has the
-  // same phone or email) | 'match' (already in Scope; `fills` may be empty)
-  // | 'repeat' (an earlier row of this file) | 'noname' | 'skipped' (empty).
-  // opts: { dueChoice, now }.
+  // status: 'new' | 'match' (surely already in Scope; `fills` may be empty)
+  // | 'possible' (v227: maybe someone already in Scope, or an earlier row;
+  // the owner decides, `choice`) | 'site' (v227: the same person as an
+  // earlier row, at another address: that address becomes a location of
+  // the client that row became) | 'repeat' (an earlier row of this file)
+  // | 'noname' | 'skipped' (empty).
+  // v227: every row that goes into a client has `into`: { client } (one
+  // already in Scope) or { line } (the new client row `line` becomes), or
+  // null (left out); and `site`, an address to save as a location of it.
+  // `shares` is kept for a possible duplicate that has the same phone or
+  // email as a client already in Scope.
+  // opts: { dueChoice, now, choices } (choices: { [possibleKey]: 'same' |
+  // 'new' | 'skip' }, or a Map).
   function plan(tbl, mapping, existingClients, opts) {
     const o = opts || {};
     const now = typeof o.now === 'number' ? o.now : Date.now();
     const dueChoice = DUE_CHOICES.includes(o.dueChoice) ? o.dueChoice : 'recent';
+    const choices = o.choices || {};
+    const choiceOf = (key) => {
+      const v = choices instanceof Map ? choices.get(key) : choices[key];
+      return POSSIBLE_CHOICES.includes(v) ? v : 'new';
+    };
     const idxScope = indexOf(existingClients);
     const idxFile = indexOf([]);
+    const namesScope = nameIndex();
+    for (const c of existingClients || []) if (c && c.name) nameIndexAdd(namesScope, c);
+    const namesFile = nameIndex();
+    const byLine = new Map();
     const items = [];
-    const counts = { rows: 0, new: 0, match: 0, fill: 0, repeat: 0, noname: 0, skipped: 0, shares: 0, refClash: 0, pastDue: 0, oldDue: 0, dueDropped: 0 };
+    const counts = {
+      rows: 0, new: 0, match: 0, fill: 0, repeat: 0, noname: 0, skipped: 0, shares: 0, refClash: 0, pastDue: 0, oldDue: 0, dueDropped: 0,
+      // v227
+      possible: 0, possibleSame: 0, possibleNew: 0, possibleSkip: 0, site: 0, sites: 0, sitesExisting: 0, sitesNew: 0, makes: 0, existingWork: 0,
+    };
     const problems = { phone: 0, email: 0, date: 0 };
+
+    // v227: the places each client this import touches has (or will have
+    // after the rows before), so one address is added once.
+    const targets = new Map();
+    const intoOf = (line) => { const it = byLine.get(line); return it ? it.into : null; };
+    function targetState(into) {
+      const tk = into.client ? `c:${into.client.id}` : `l:${into.line}`;
+      let t = targets.get(tk);
+      if (!t) {
+        if (into.client) t = { keys: savedLocKeys(into.client), mainBlank: blank(into.client.address) };
+        else {
+          const root = byLine.get(into.line);
+          const a = root ? root.client.address : '';
+          t = { keys: new Set(locKeys(a)), mainBlank: blank(a) };
+        }
+        targets.set(tk, t);
+      }
+      return t;
+    }
+    // The address this row adds as a location of its client, or ''. With
+    // `canFill`, a client with no main address gets it as their address
+    // instead (an empty field filled, as before).
+    function bring(item, canFill) {
+      const a = item.client.address;
+      const ks = locKeys(a);
+      if (!item.into || !ks.length) return '';
+      const t = targetState(item.into);
+      if (knownIn(t.keys, a)) return '';
+      for (const k of ks) t.keys.add(k);
+      if (canFill && t.mainBlank) { t.mainBlank = false; return ''; }
+      return a;
+    }
+    const knownAt = (into, address) => !locKeys(address).length || (!!into && knownIn(targetState(into).keys, address));
+
     const rows = (tbl && tbl.rows) || [];
     rows.forEach((row, i) => {
       counts.rows++;
       const r = rowToClient(row, mapping);
       for (const p of new Set(r.problems)) problems[p]++;
-      const item = { line: i + 2, client: r.client, status: '', match: null, how: '', fills: [], repeatOf: 0, shares: null };
+      const item = { line: i + 2, client: r.client, status: '', match: null, how: '', fills: [], repeatOf: 0, shares: null, into: null, site: '', possible: null, choice: '', choiceKey: '', siteOf: 0 };
       if (!r.anything) { item.status = 'skipped'; counts.skipped++; items.push(item); return; }
       if (!r.client.name) { item.status = 'noname'; counts.noname++; items.push(item); return; }
       // Repeated in the file: the same number in the old system, or the same
@@ -626,6 +812,7 @@
       // email. Two rows with their own numbers are never repeats of each
       // other, and two names that differ never are (v214 review).
       const inFile = find(idxFile, r.client);
+      let fileSame = null;
       if (inFile && inFile.match) {
         const sameRef = inFile.how === 'ref';
         const sameName = namesAgree(inFile.match.name, r.client.name);
@@ -636,22 +823,75 @@
           counts.refClash++;
           r.client.importRef = `row:${fingerprint([nameKey(r.client.name), placeKey(r.client.address), phoneKey(r.client.phone), emailKey(r.client.email), r.fileRef].join('|'))}`;
         } else if (!ownRefs) {
-          item.status = 'repeat'; item.repeatOf = inFile.match.__line; item.how = inFile.how;
-          counts.repeat++; items.push(item); return;
+          const rootLine = inFile.match.__root || inFile.match.__line;
+          const rootInto = intoOf(rootLine);
+          // v227: the same person at an address the earlier row did not
+          // have (an agent's list exported once per property) is another
+          // location of that client, no longer dropped. The same place
+          // again is a plain repeat, as before.
+          const sameAsEarlier = knownAt(null, r.client.address) || knownIn(new Set(locKeys(inFile.match.address)), r.client.address);
+          const sameAddr = sameAsEarlier || (rootInto && knownAt(rootInto, r.client.address));
+          if (sameAddr) {
+            item.status = 'repeat'; item.repeatOf = inFile.match.__line; item.how = inFile.how;
+            // v227 (review R2-7): another address of theirs that is already
+            // one of their locations (a file chosen again), said as that.
+            item.placeKnown = !sameAsEarlier;
+            counts.repeat++; items.push(item); return;
+          }
+          item.status = 'site'; item.siteOf = rootLine; item.how = inFile.how;
+          item.into = rootInto;
+          item.site = bring(item, false);
+          counts.site++;
+          add(idxFile, { ...r.client, __line: item.line, __root: rootLine, __fileRef: r.fileRef });
+          byLine.set(item.line, item);
+          items.push(item);
+          return;
+        } else {
+          // v227: two rows with their own numbers but the same person: the
+          // owner decides (the default keeps them two clients, as before).
+          fileSame = inFile;
         }
       }
       // The due date as it will be kept, after the choice above.
       const rawDue = r.client.nextDueAt;
       item.rawDue = rawDue;
-      add(idxFile,{ ...r.client, __line: item.line, __fileRef: r.fileRef });
+      add(idxFile, { ...r.client, __line: item.line, __fileRef: r.fileRef });
       const inScope = find(idxScope, r.client, oldRowRef(r));
       if (inScope && inScope.match) {
         item.status = 'match'; item.match = inScope.match; item.how = inScope.how;
+        item.into = { client: inScope.match };
       } else {
-        item.status = 'new';
-        if (inScope && inScope.shares) { item.shares = inScope.shares; item.how = inScope.how; counts.shares++; }
+        // v227: possible duplicates. A different name with the same phone or
+        // email as a client already in Scope (an agency's tenants share its
+        // number); a name that agrees with one, with nothing else in common;
+        // or the same in this file.
+        let poss = null;
+        if (inScope && inScope.shares) poss = { kind: 'shares', with: inScope.shares, how: inScope.how, line: 0 };
+        if (!poss) { const c = nameCandidate(namesScope, r.client.name); if (c) poss = { kind: 'name', with: c, how: 'name', line: 0 }; }
+        if (!poss && fileSame) {
+          const e = fileSame.match;
+          poss = { kind: 'file', with: e, how: fileSame.how, line: e.__root || e.__line };
+        }
+        if (!poss) { const f = nameCandidate(namesFile, r.client.name); if (f) poss = { kind: 'file', with: f, how: 'name', line: f.__line }; }
+        if (poss) {
+          item.status = 'possible';
+          item.possible = poss;
+          item.how = poss.how;
+          if (poss.kind === 'shares') { item.shares = poss.with; counts.shares++; }
+          item.choiceKey = possibleKey(item.line, row, poss.line ? `row${poss.line}` : `id:${poss.with.id}`);
+          item.choice = choiceOf(item.choiceKey);
+          if (item.choice === 'same') item.into = poss.line ? intoOf(poss.line) : { client: poss.with };
+          else if (item.choice === 'new') item.into = { line: item.line };
+          else item.into = null;
+          counts.possible++;
+          if (item.choice === 'same') counts.possibleSame++; else if (item.choice === 'new') counts.possibleNew++; else counts.possibleSkip++;
+        } else {
+          item.status = 'new';
+          item.into = { line: item.line };
+        }
       }
-      if (rawDue != null && (item.status === 'new' || blank(item.match.nextDueAt))) {
+      const dueOn = item.into && item.into.client ? item.into.client : null;
+      if (rawDue != null && item.into && (!dueOn || blank(dueOn.nextDueAt))) {
         if (rawDue < now) counts.pastDue++;
         if (rawDue < now - RECENT_MS) counts.oldDue++;
       }
@@ -661,12 +901,63 @@
         item.fills = fillsFor(item.match, r.client);
         counts.match++;
         if (item.fills.length) counts.fill++;
-      } else {
+        item.site = bring(item, true);
+      } else if (item.status === 'possible' && item.choice === 'same') {
+        if (item.into && item.into.client) item.fills = fillsFor(item.into.client, r.client);
+        item.site = bring(item, true);
+      } else if (item.status === 'new') {
         counts.new++;
+      }
+      byLine.set(item.line, item);
+      // Only a row that is its own client (or the one it matched) is a name
+      // later rows can be asked about.
+      if (item.status === 'new' || item.status === 'match' || (item.status === 'possible' && item.choice !== 'skip')) {
+        nameIndexAdd(namesFile, { name: r.client.name, __line: item.line, address: r.client.address, phone: r.client.phone, email: r.client.email });
       }
       items.push(item);
     });
+    for (const it of items) {
+      if (!it.into) continue;
+      if (it.site) { counts.sites++; if (it.into.client) counts.sitesExisting++; else counts.sitesNew++; }
+      if (it.into.client && (it.fills.length || it.site)) counts.existingWork++;
+    }
+    counts.makes = counts.new + counts.possibleNew;
     return { items, counts, problems, dueChoice };
+  }
+
+  // v227: what each new client gets from other rows of the file: the
+  // locations of the same person at other addresses, and (from a possible
+  // duplicate the owner said is the same client) empty details filled.
+  // Map of line -> [items].
+  function extrasForNew(p) {
+    const by = new Map();
+    for (const it of (p && p.items) || []) {
+      if (!it.into || !it.into.line || it.into.line === it.line) continue;
+      const at = by.get(it.into.line);
+      if (at) at.push(it); else by.set(it.into.line, [it]);
+    }
+    return by;
+  }
+  // v227: a client with what the rows bring it: empty fields filled (only
+  // from a row that is surely them, or that the owner said is), then the
+  // row's address as a location when it is not one of theirs yet. Pure.
+  // Returns { client, fields, sites }.
+  function applyRow(client, item, batchId) {
+    let next = client;
+    const fields = [];
+    const fillOk = item.status === 'match' || item.status === 'possible';
+    if (fillOk) {
+      const f = fillsFor(next, item.client);
+      if (f.length) { next = withFills(next, item.client, f); fields.push(...f); }
+    }
+    let sites = 0;
+    const a = item.client.address;
+    const C = window.Clients;
+    if (a && C && typeof C.addSite === 'function' && !hasPlace(next, a)) {
+      const got = C.addSite(next, { address: a, importBatch: batchId, importRef: item.client.importRef || '' });
+      if (got.added) { next = got.client; sites++; fields.push('sites'); }
+    }
+    return { client: next, fields, sites };
   }
 
   // v214 review: a row still new, checked again just before its batch is
@@ -709,13 +1000,26 @@
   }
 
   // Every import whose clients are in the list, newest first.
+  // v227: and every import that added locations to clients already in
+  // Scope (`sites`: how many), so it can be undone even when it made no
+  // new client.
+  const batchSites = (c, id) => (Array.isArray(c && c.sites) ? c.sites : []).filter((s) => s && s.importBatch && (!id || s.importBatch === id));
   function batches(clients) {
     const by = new Map();
+    const of = (id, c) => by.get(id) || { id, count: 0, sites: 0, at: batchTime(id) || (c && c.createdAt) || 0 };
     for (const c of clients || []) {
-      if (!c || !c.importBatch) continue;
-      const b = by.get(c.importBatch) || { id: c.importBatch, count: 0, at: batchTime(c.importBatch) || c.createdAt || 0 };
-      b.count++;
-      by.set(c.importBatch, b);
+      if (!c) continue;
+      if (c.importBatch) {
+        const b = of(c.importBatch, c);
+        b.count++;
+        by.set(c.importBatch, b);
+      }
+      for (const s of batchSites(c)) {
+        if (s.importBatch === c.importBatch) continue;
+        const b = of(s.importBatch, null);
+        b.sites++;
+        by.set(s.importBatch, b);
+      }
     }
     return Array.from(by.values()).sort((a, b) => b.at - a.at);
   }
@@ -747,11 +1051,24 @@
     const keepJobs = mine.filter((c) => withJobs.has(c.id));
     const keepWorked = mine.filter((c) => !withJobs.has(c.id) && workedOnSince(c, o.savedUntil));
     const kept = new Set(keepJobs.concat(keepWorked));
+    // v227: the locations this import added to clients that were already in
+    // Scope come off them, and nothing else of theirs changes (`sites`:
+    // [{ client, without, removed }], `without` is the client as it will be
+    // saved). A client the import made keeps its own locations: it is
+    // removed whole, or kept whole.
+    const sites = [];
+    for (const c of clients || []) {
+      if (!c || !batchId || c.importBatch === batchId) continue;
+      const removed = batchSites(c, batchId);
+      if (!removed.length) continue;
+      sites.push({ client: c, removed, without: { ...c, sites: c.sites.filter((s) => !(s && s.importBatch === batchId)) } });
+    }
     return {
       remove: mine.filter((c) => !kept.has(c)),
       keep: keepJobs.concat(keepWorked),
       keepJobs,
       keepWorked,
+      sites,
     };
   }
 
@@ -785,5 +1102,7 @@
     phoneKey, tidyPhone, looksLikeEmail, placeKey, nameKey, namesAgree, contactTypeFrom, parseDate,
     rowToClient, fillsFor, withFills, plan, keptDue, DUE_CHOICES, scopeIndex, nowInScope, add,
     newBatchId, batchTime, newClient, batches, undoPlan, sampleCsv,
+    // v227
+    POSSIBLE_CHOICES, possibleKey, extrasForNew, applyRow, hasPlace,
   };
 })();

@@ -58,7 +58,16 @@
     // file picked meanwhile wins), when the screen was left, and the
     // "Stop the import?" question while it is open.
     dueChoice: 'recent', listing: '', listShown: 0, reading: 0, readingName: '', leftAt: 0, stopAsk: null,
+    // v227: the owner's answer for each possible duplicate, by
+    // ContactsImport.possibleKey (kept while the file is the same), and how
+    // many of them are shown.
+    choices: {}, possibleShown: 0,
   };
+
+  const planOpts = () => ({ dueChoice: st.dueChoice, choices: st.choices });
+  // v227 (review R1-2): the clients a possible-duplicate tap plans against
+  // (see choose); forgotten whenever the screen moves on.
+  let choiceClients = null;
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -112,7 +121,7 @@
     build();
     const resume = !(opts && opts.fresh) && !st.running && st.table && (st.step === 'columns' || st.step === 'preview')
       && st.leftAt && Date.now() - st.leftAt < RESUME_MS;
-    if (resume && st.step === 'preview') st.plan = CI.plan(st.table, st.mapping, await DB.getClients(), { dueChoice: st.dueChoice });
+    if (resume && st.step === 'preview') st.plan = CI.plan(st.table, st.mapping, await DB.getClients(), planOpts());
     else if (!st.running && !resume) reset();
     st.leftAt = 0;
     await draw();
@@ -127,7 +136,7 @@
   function reset() {
     Object.assign(st, {
       step: 'pick', fileName: '', encoding: '', separator: ',', table: null, mapping: [], plan: null, stop: false, result: null, error: '',
-      dueChoice: 'recent', listing: '', listShown: 0, leftAt: 0,
+      dueChoice: 'recent', listing: '', listShown: 0, leftAt: 0, choices: {}, possibleShown: 0,
     });
   }
 
@@ -150,6 +159,7 @@
 
   async function goTo(step) {
     st.step = step;
+    choiceClients = null;
     await draw();
     window.scrollTo(0, 0);
     if (body) body.scrollTop = 0;
@@ -256,7 +266,11 @@
       row.dataset.batch = b.id;
       const words = el('div', 'import-past-words');
       words.appendChild(el('div', 'import-past-title', `${b.at ? fmtWhen(b.at) : 'An import'}${m.fileName ? ` · ${m.fileName}` : ''}`));
-      words.appendChild(el('div', 'import-past-sub', `${plural(b.count, 'client')} from this import in your list`));
+      // v227: and the locations it added to clients already in Scope.
+      const subBits = [];
+      if (b.count) subBits.push(`${plural(b.count, 'client')} from this import in your list`);
+      if (b.sites) subBits.push(`${plural(b.sites, 'location')} it added to clients already in Scope`);
+      words.appendChild(el('div', 'import-past-sub', subBits.join('; ')));
       row.appendChild(words);
       row.appendChild(button('Undo this import', 'btn-secondary import-undo-btn', () => undo(b.id), ''));
       box.appendChild(row);
@@ -289,7 +303,7 @@
       if (!tbl.headers.length || !tbl.rows.length) throw new Error('This file has no rows under its headings. Check it is the contacts list, saved as CSV.');
       if (tbl.tooMany) throw new Error(`This file has more than ${n(CI.MAX_ROWS)} rows. Split it into smaller files and import each.`);
       st.reading = 0;
-      Object.assign(st, { fileName: String(file.name || 'contacts.csv').slice(0, 120), encoding, separator: tbl.separator, table: tbl, mapping: CI.guessColumns(tbl.headers), plan: null, listing: '', listShown: 0 });
+      Object.assign(st, { fileName: String(file.name || 'contacts.csv').slice(0, 120), encoding, separator: tbl.separator, table: tbl, mapping: CI.guessColumns(tbl.headers), plan: null, listing: '', listShown: 0, choices: {}, possibleShown: 0 });
       await goTo('columns');
     } catch (e) {
       if (stale()) return;
@@ -374,16 +388,40 @@
 
   async function checkPlan() {
     if (!hasName(st.mapping)) { drawNameWarning(); return; }
-    st.plan = CI.plan(st.table, st.mapping, await DB.getClients(), { dueChoice: st.dueChoice });
+    st.plan = CI.plan(st.table, st.mapping, await DB.getClients(), planOpts());
     st.listing = '';
     st.listShown = 0;
     await goTo('preview');
   }
 
   // ---------- step 3: the preview ----------
-  const STATUS_WORDS = { new: 'New', match: 'Already in Scope', repeat: 'Repeated in the file', noname: 'No name: left out', skipped: 'Empty: left out' };
+  const STATUS_WORDS = {
+    new: 'New', match: 'Already in Scope', repeat: 'Repeated in the file', noname: 'No name: left out', skipped: 'Empty: left out',
+    // v227
+    possible: 'Possible duplicate', site: 'Another location',
+  };
+  const whoIs = (c) => (window.Clients && c && c.id ? window.Clients.labelFor(c) : (c && c.name) || 'them');
+  // v227: who a row goes into, said plainly: a client already in Scope, or
+  // the new client an earlier row of the file becomes.
+  function intoWords(item) {
+    if (!item.into) return '';
+    if (item.into.client) return whoIs(item.into.client);
+    const root = st.plan && st.plan.items.find((i) => i.line === item.into.line);
+    return root ? `${root.client.name || 'the client'} (row ${root.line})` : `row ${item.into.line}`;
+  }
+  const locWords = (k) => (k === 1 ? 'Adds 1 location' : `Adds ${n(k)} locations`);
   const typeLabel = (k) => (window.Clients && window.Clients.contactTypeLabel ? window.Clients.contactTypeLabel(k) : k);
 
+  // v227 (review R2-7): why two rows are one client, in words the owner
+  // knows. A file with no "number in the old system" column is matched by
+  // Scope's own fingerprint of the row, so it never says "number in the old
+  // system" for that.
+  function sameWhat(item, how) {
+    if (how === 'ref' && /^row:/.test(String((item.client && item.client.importRef) || ''))) {
+      return item.status === 'match' ? 'imported before from this row' : 'the same details';
+    }
+    return `same ${CI.MATCH_WORDS[how] || 'details'}`;
+  }
   function itemCard(item) {
     const c = item.client;
     const card = el('div', `import-row import-row-${item.status}`);
@@ -398,19 +436,50 @@
     if (more.length) card.appendChild(el('div', 'import-row-line', more.join(' · ')));
     if (c.notes) card.appendChild(el('div', 'import-row-notes', c.notes.length > 140 ? c.notes.slice(0, 140) + '...' : c.notes));
     if (item.status === 'match') {
-      const who = window.Clients ? window.Clients.labelFor(item.match) : item.match.name;
-      card.appendChild(el('div', 'import-row-match', item.fills.length
-        ? `Matches ${who} (same ${CI.MATCH_WORDS[item.how]}). Adds their empty ${item.fills.map((k) => CI.FILL_WORDS[k]).join(', ')}. Nothing they have is changed.`
-        : `Matches ${who} (same ${CI.MATCH_WORDS[item.how]}). Nothing new to add, so they are left as they are.`));
+      const who = whoIs(item.match);
+      const loc = item.site ? ` ${locWords(1)}: ${item.site}.` : '';
+      const el1 = el('div', 'import-row-match', item.fills.length
+        ? `Matches ${who} (${sameWhat(item, item.how)}). Adds their empty ${item.fills.map((k) => CI.FILL_WORDS[k]).join(', ')}.${loc} Nothing they have is changed.`
+        : item.site
+          ? `Matches ${who} (${sameWhat(item, item.how)}).${loc} Nothing they have is changed.`
+          : `Matches ${who} (${sameWhat(item, item.how)}). Nothing new to add, so they are left as they are.`);
+      card.appendChild(el1);
     } else if (item.status === 'repeat') {
-      card.appendChild(el('div', 'import-row-match', `Same client as row ${item.repeatOf} (same ${CI.MATCH_WORDS[item.how]}). Only row ${item.repeatOf} is used.`));
-    } else if (item.status === 'new' && item.shares) {
-      // v214 review: a different name with the same phone or email is a
-      // different client (an agency's tenants share its number).
-      const who = window.Clients ? window.Clients.labelFor(item.shares) : item.shares.name;
-      card.appendChild(el('div', 'import-row-match import-row-shares', `Has the same ${CI.MATCH_WORDS[item.how]} as ${who}, with a different name, so it is added as a separate client. Nothing of ${who}'s is changed.`));
+      card.appendChild(el('div', 'import-row-match', item.placeKnown
+        ? `Same client as row ${item.repeatOf} (${sameWhat(item, item.how)}). That address is already one of their locations, so nothing is added.`
+        : `Same client as row ${item.repeatOf} (${sameWhat(item, item.how)}). Only row ${item.repeatOf} is used.`));
+    } else if (item.status === 'site') {
+      // v227: the same person at another address (an agent's list exported
+      // once per property): the address is another location, not dropped.
+      card.appendChild(el('div', 'import-row-match import-row-site', item.into && item.site
+        ? `Same client as row ${item.siteOf} (${sameWhat(item, item.how)}), at another address. ${locWords(1)} to ${intoWords(item)}: ${item.site}.`
+        : `Same client as row ${item.siteOf}, which is skipped, so this row is left out too.`));
+    } else if (item.status === 'possible') {
+      card.appendChild(el('div', 'import-row-match import-row-shares', possibleWords(item)));
     }
     return card;
+  }
+
+  // v227: why a row might be someone already here, and what happens with
+  // the answer chosen.
+  function possibleWhy(item) {
+    const p = item.possible;
+    const who = p.line ? `row ${p.line} of this file` : whoIs(p.with);
+    if (p.how === 'name') return `Same name as ${who}, but no phone or email in common.`;
+    return `Same ${p.how === 'ref' ? 'details' : (CI.MATCH_WORDS[p.how] || 'details')} as ${who}, with ${namesDiffer(item) ? 'a different name' : 'the same name'}.`;
+  }
+  const namesDiffer = (item) => !CI.namesAgree(item.client.name, item.possible.with.name);
+  function possibleWords(item) {
+    const why = possibleWhy(item);
+    if (item.choice === 'skip') return `${why} You chose to skip this row.`;
+    if (item.choice === 'same') {
+      if (!item.into) return `${why} You chose the same client, but that row is skipped, so this one is too.`;
+      const adds = [];
+      if (item.fills.length) adds.push(`their empty ${item.fills.map((k) => CI.FILL_WORDS[k]).join(', ')}`);
+      if (item.site) adds.push(`the address as a location`);
+      return `${why} You chose the same client: adds ${adds.length ? adds.join(' and ') : 'nothing new'} to ${intoWords(item)}. Nothing they have is changed.`;
+    }
+    return `${why} Added as a new client unless you choose otherwise. Nothing of theirs is changed.`;
   }
 
   // v214 review: each count opens the list of its rows, 50 at a time, so
@@ -418,14 +487,16 @@
   const LIST_WORDS = {
     new: 'New clients', match: 'Already in Scope', shares: 'Same phone or email as another client', repeat: 'Repeated in the file',
     noname: 'With no name (left out)', skipped: 'Empty rows (left out)', due: 'Next due date already passed',
+    // v227
+    possible: 'Possible duplicates', site: 'Another location of a client in this file',
   };
   const PAGE = 50;
   function itemsFor(key) {
     const items = st.plan ? st.plan.items : [];
-    if (key === 'shares') return items.filter((i) => i.status === 'new' && i.shares);
+    if (key === 'shares') return items.filter((i) => i.status === 'possible' && i.shares);
     if (key === 'due') {
       const now = Date.now();
-      return items.filter((i) => (i.status === 'new' || i.status === 'match') && rawDueOf(i) != null && rawDueOf(i) < now);
+      return items.filter((i) => (i.status === 'new' || i.status === 'match' || i.status === 'possible') && rawDueOf(i) != null && rawDueOf(i) < now);
     }
     return items.filter((i) => i.status === key);
   }
@@ -459,7 +530,7 @@
     }
     sel.addEventListener('change', async () => {
       st.dueChoice = CI.DUE_CHOICES.includes(sel.value) ? sel.value : 'recent';
-      st.plan = CI.plan(st.table, st.mapping, await DB.getClients(), { dueChoice: st.dueChoice });
+      st.plan = CI.plan(st.table, st.mapping, await DB.getClients(), planOpts());
       const y = window.scrollY;
       await draw();
       window.scrollTo(0, y);
@@ -485,6 +556,127 @@
         drawListing(box);
       }, 'contacts-import-list-more'));
     }
+  }
+
+  // v227: possible duplicates, each shown beside the client (or earlier
+  // row) it might be, with the owner's choice. Tal, 13 Dec 2026: "show the
+  // user that there is a duplicate or possible duplicate". The default is
+  // "Different client": nothing is merged unless the owner chooses.
+  const CHOICE_WORDS = {
+    same: (who) => `Same client: add to ${who}`,
+    new: () => 'Different client: add as new',
+    skip: () => 'Skip this row',
+  };
+  function sideOf(title, c) {
+    const side = el('div', 'import-possible-side');
+    side.appendChild(el('div', 'import-possible-side-title', title));
+    side.appendChild(el('div', 'import-possible-name', (c && c.name) || '(no name)'));
+    for (const [label, v] of [['Phone', c && c.phone], ['Email', c && c.email], ['Address', c && c.address]]) {
+      side.appendChild(el('div', 'import-row-line', `${label}: ${v ? String(v) : '(none)'}`));
+    }
+    return side;
+  }
+  function possibleCard(item, idx) {
+    const p = item.possible;
+    const card = el('div', 'import-row import-row-possible import-possible');
+    card.dataset.key = item.choiceKey;
+    card.dataset.line = String(item.line);
+    const sides = el('div', 'import-possible-sides');
+    sides.appendChild(sideOf(`In the file (row ${item.line})`, item.client));
+    sides.appendChild(sideOf(p.line ? `Row ${p.line} of the file` : 'Already in Scope', p.with));
+    card.appendChild(sides);
+    const what = el('div', 'import-row-match import-possible-what', possibleWords(item));
+    what.setAttribute('aria-live', 'polite');
+    card.appendChild(what);
+    const group = el('div', 'import-possible-choices');
+    group.setAttribute('role', 'radiogroup');
+    group.setAttribute('aria-label', `What to do with row ${item.line}`);
+    const who = p.line ? `${p.with.name || 'that row'} (row ${p.line})` : whoIs(p.with);
+    for (const key of ['same', 'new', 'skip']) {
+      const id = `contacts-import-possible-${idx}-${key}`;
+      const lab = el('label', `import-possible-choice${item.choice === key ? ' active' : ''}`);
+      lab.htmlFor = id;
+      const radio = el('input');
+      radio.type = 'radio';
+      radio.id = id;
+      radio.name = `contacts-import-possible-${idx}`;
+      radio.value = key;
+      radio.checked = item.choice === key;
+      radio.dataset.choice = key;
+      radio.addEventListener('change', () => { if (radio.checked) choose([item], key, id); });
+      lab.append(radio, el('span', '', CHOICE_WORDS[key](who)));
+      group.appendChild(lab);
+    }
+    card.appendChild(group);
+    return card;
+  }
+  // The answer kept at once, then the preview worked out again (a row that
+  // is "the same client" can change what later rows of the file do), and
+  // the screen put back where it was with the same choice focused. A quick
+  // second tap while that runs is kept too: it is never dropped, and the
+  // preview is worked out once more after it.
+  let redrawing = false;
+  let redrawAgain = false;
+  let focusAfter = '';
+  async function choose(items, key, focusId) {
+    if (st.running || st.step !== 'preview') return;
+    for (const it of items) if (it && it.choiceKey) st.choices[it.choiceKey] = key;
+    focusAfter = focusId || '';
+    if (redrawing) { redrawAgain = true; return; }
+    redrawing = true;
+    try {
+      // v227 (review R1-2): a burst of taps (or a bulk button after a tap)
+      // is worked out once, and the client list read for the preview is
+      // reused for half a minute rather than read again on every tap. The
+      // import itself still reads the clients fresh (importNow).
+      await sleep(120);
+      do {
+        redrawAgain = false;
+        if (!choiceClients || Date.now() - choiceClients.at > 30000) {
+          // eslint-disable-next-line no-await-in-loop
+          choiceClients = { at: Date.now(), list: await DB.getClients() };
+        }
+        st.plan = CI.plan(st.table, st.mapping, choiceClients.list, planOpts());
+        if (st.step !== 'preview') return;
+        const y = window.scrollY;
+        // eslint-disable-next-line no-await-in-loop
+        await draw();
+        window.scrollTo(0, y);
+      } while (redrawAgain);
+      const f = focusAfter && document.getElementById(focusAfter);
+      if (f) { try { f.focus({ preventScroll: true }); } catch (e) { f.focus(); } }
+    } finally {
+      redrawing = false;
+    }
+  }
+  function possibleBox(p) {
+    const all = p.items.filter((i) => i.status === 'possible');
+    const box = el('section', 'import-possibles');
+    box.id = 'contacts-import-possibles';
+    box.appendChild(el('h2', 'business-heading', `Possible duplicates: you decide (${n(all.length)})`));
+    box.appendChild(el('p', 'import-lead', 'These rows might be someone already in Scope, or an earlier row of this file. '
+      + 'Scope cannot be sure, so it asks. Each is added as a new client unless you choose "Same client". '
+      + 'Same client only fills their empty details and adds the address as a location: nothing they have is changed.'));
+    const k = p.counts;
+    box.appendChild(el('p', 'import-hint', `Same client: ${n(k.possibleSame)} · Different: ${n(k.possibleNew)} · Skipped: ${n(k.possibleSkip)}`));
+    const bulk = el('div', 'import-possible-bulk');
+    bulk.appendChild(button('All same client', 'btn-secondary', () => choose(all, 'same', 'contacts-import-possible-all-same'), 'contacts-import-possible-all-same'));
+    bulk.appendChild(button('All different', 'btn-secondary', () => choose(all, 'new', 'contacts-import-possible-all-new'), 'contacts-import-possible-all-new'));
+    box.appendChild(bulk);
+    const list = el('div', 'import-rows');
+    list.id = 'contacts-import-possible-list';
+    const shown = Math.max(PAGE, st.possibleShown || 0);
+    all.slice(0, shown).forEach((item, i) => list.appendChild(possibleCard(item, i)));
+    box.appendChild(list);
+    if (all.length > shown) {
+      box.appendChild(button(`Show ${n(Math.min(PAGE, all.length - shown))} more (${n(all.length - shown)} left)`, 'btn-secondary full', async () => {
+        st.possibleShown = shown + PAGE;
+        const y = window.scrollY;
+        await draw();
+        window.scrollTo(0, y);
+      }, 'contacts-import-possible-more'));
+    }
+    return box;
   }
 
   async function drawPreview() {
@@ -517,8 +709,15 @@
       grid.appendChild(t);
     };
     tile('new', k.new, k.new === 1 ? 'new client' : 'new clients');
-    tile('match', k.match, k.fill ? `already in Scope (${n(k.fill)} ${k.fill === 1 ? 'gets' : 'get'} empty details filled)` : 'already in Scope');
-    if (k.shares) tile('shares', k.shares, `${k.shares === 1 ? 'shares' : 'share'} a phone or email with another client (added as their own)`);
+    // v227: and how many of them gain a location.
+    const matchSites = p.items.filter((i) => i.status === 'match' && i.site).length;
+    const matchBits = [];
+    if (k.fill) matchBits.push(`${n(k.fill)} ${k.fill === 1 ? 'gets' : 'get'} empty details filled`);
+    if (matchSites) matchBits.push(`${n(matchSites)} ${matchSites === 1 ? 'gets' : 'get'} a new location`);
+    tile('match', k.match, matchBits.length ? `already in Scope (${matchBits.join(', ')})` : 'already in Scope');
+    // v227: rows that might be someone already here: the owner decides.
+    if (k.possible) tile('possible', k.possible, `possible ${k.possible === 1 ? 'duplicate' : 'duplicates'} (you decide)`);
+    if (k.site) tile('site', k.site, `${k.site === 1 ? 'is another location' : 'are other locations'} of a client in this file`);
     tile('repeat', k.repeat, 'repeated in the file');
     tile('noname', k.noname, 'with no name (left out)');
     tile('skipped', k.skipped, k.skipped === 1 ? 'empty row (left out)' : 'empty rows (left out)');
@@ -535,6 +734,8 @@
     for (const t of probs) body.appendChild(el('p', 'import-warn', t));
     const note = await extrasNote();
     if (note) body.appendChild(note);
+
+    if (k.possible) body.appendChild(possibleBox(p));
 
     body.appendChild(el('h2', 'business-heading', 'The first rows, as they will be saved'));
     const first = el('div', 'import-rows');
@@ -553,12 +754,15 @@
     body.appendChild(listing);
     drawListing(listing);
     const bar = el('div', 'import-actions');
-    const fills = k.fill;
+    // v227: new clients include possible duplicates the owner leaves as
+    // "Different client"; work on clients already here includes locations.
+    const touch = k.existingWork;
     let label = 'Nothing to import';
-    if (k.new) label = `Import ${plural(k.new, 'client')}`;
-    else if (fills) label = `Add the missing details to ${plural(fills, 'client')}`;
+    if (k.makes) label = `Import ${plural(k.makes, 'client')}`;
+    else if (touch && k.sitesExisting) label = `Add the new details to ${plural(touch, 'client')}`;
+    else if (touch) label = `Add the missing details to ${plural(touch, 'client')}`;
     const go = button(label, 'btn-primary full', runImport, 'contacts-import-go');
-    go.disabled = !k.new && !fills;
+    go.disabled = !k.makes && !touch;
     bar.appendChild(go);
     bar.appendChild(button('Back to the columns', 'btn-secondary full', () => goTo('columns'), 'contacts-import-back-cols'));
     body.appendChild(bar);
@@ -654,21 +858,26 @@
     try {
       // Worked out again against the list as it is now, so a second tap, or
       // a sync since the preview, can never add a client twice.
-      const fresh = CI.plan(st.table, st.mapping, await DB.getClients(), { dueChoice: st.dueChoice });
+      const fresh = CI.plan(st.table, st.mapping, await DB.getClients(), planOpts());
       st.plan = fresh;
-      const newOnes = fresh.items.filter((i) => i.status === 'new');
-      const filling = fresh.items.filter((i) => i.status === 'match' && i.fills.length);
+      // v227: new clients include possible duplicates left as "Different
+      // client"; work on clients already in Scope includes the locations a
+      // row adds and the rows the owner said are the same client.
+      const newOnes = fresh.items.filter((i) => i.into && i.into.line === i.line);
+      const filling = fresh.items.filter((i) => i.into && i.into.client && (i.fills.length || i.site));
+      const extras = CI.extrasForNew(fresh);
       const carried = continuingBatch(fresh.counts.rows);
       const batchId = carried || CI.newBatchId();
       const startedAt = carried ? (readMemory()[carried].at || Date.now()) : Date.now();
       const before = carried ? (readMemory()[carried] || {}) : {};
       st.result = {
         batchId, total: newOnes.length + filling.length, done: 0, made: 0, filled: 0, stopped: false, offline: false, startedAt,
-        slow: 0, notSent: 0, addedMeanwhile: 0, carried: !!carried,
+        slow: 0, notSent: 0, addedMeanwhile: 0, carried: !!carried, sitesAdded: 0, sitesNew: 0,
       };
       const memo = () => ({
         fileName: st.fileName, at: startedAt, rows: fresh.counts.rows,
         made: (before.made || 0) + st.result.made, filled: (before.filled || 0) + st.result.filled,
+        sitesAdded: (before.sitesAdded || 0) + st.result.sitesAdded,
         // v226 (CODEA-1): when this import last saved its clients; a change
         // after this is the office's, and Undo keeps that client.
         savedUntil: Date.now(),
@@ -683,15 +892,18 @@
         const chunk = filling.slice(i, i + BATCH);
         // Two rows can match the same client (one by email, one by phone):
         // the second builds on the first's fills, never on the old copy.
+        // v227: and on its locations, so an address is added once, tagged
+        // with this import so Undo can take it off again.
         const byId = new Map();
         for (const item of chunk) {
-          const had = byId.get(item.match.id);
+          const cid = item.into.client.id;
+          const had = byId.get(cid);
           // eslint-disable-next-line no-await-in-loop
-          const now = had ? had.record : await DB.getClient(item.match.id);
+          const now = had ? had.record : await DB.getClient(cid);
           if (!now) continue;
-          const fills = CI.fillsFor(now, item.client);
-          if (!fills.length) continue;
-          byId.set(now.id, { record: CI.withFills(now, item.client, fills), fields: Array.from(new Set([...(had ? had.fields : []), ...fills])) });
+          const got = CI.applyRow(now, item, batchId);
+          if (!got.fields.length) continue;
+          byId.set(now.id, { record: got.client, fields: Array.from(new Set([...(had ? had.fields : []), ...got.fields])), sites: (had ? had.sites : 0) + got.sites });
         }
         const list = Array.from(byId.values());
         // v214 review: the filled fields alone go to the cloud, never this
@@ -700,12 +912,13 @@
         const { saved, pushed } = await DB.saveClientsBatch(list.map((x) => x.record), { push: !fieldsOnly });
         const savedById = new Map(saved.map((c) => [c.id, c]));
         const going = fieldsOnly
-          ? Promise.resolve(S.pushClientFills(list.map((x) => ({ client: savedById.get(x.record.id) || x.record, fields: x.fields })))).catch((e) => ({ ok: false, error: e }))
+          ? Promise.resolve(S.pushClientFills(list.map((x) => ({ client: savedById.get(x.record.id) || x.record, fields: x.fields, sitesBatch: batchId })))).catch((e) => ({ ok: false, error: e }))
           : pushed;
         // eslint-disable-next-line no-await-in-loop
         const sent = await Promise.race([going, sleep(15000).then(() => ({ ok: false, slow: true }))]);
         tally(sent, list.length);
-        st.result.filled += list.length;
+        st.result.filled += list.filter((x) => x.fields.some((f) => f !== 'sites')).length;
+        st.result.sitesAdded += list.reduce((t, x) => t + x.sites, 0);
         st.result.done += chunk.length;
         showProgress();
         // eslint-disable-next-line no-await-in-loop
@@ -719,7 +932,18 @@
         const idx = CI.scopeIndex(await DB.getClients());
         const still = chunk.filter((item) => !CI.nowInScope(idx, item.client));
         st.result.addedMeanwhile += chunk.length - still.length;
-        const records = still.map((item) => CI.newClient(item, batchId, DB.uid(), startedAt));
+        // v227: each new client with the other addresses of the same person
+        // in the file as its locations, and what a row the owner said is
+        // the same client brings.
+        const records = still.map((item) => {
+          let rec = CI.newClient(item, batchId, DB.uid(), startedAt);
+          for (const extra of extras.get(item.line) || []) {
+            const got = CI.applyRow(rec, extra, batchId);
+            rec = got.client;
+            st.result.sitesNew += got.sites;
+          }
+          return rec;
+        });
         // eslint-disable-next-line no-await-in-loop
         const { saved, pushed } = await DB.saveClientsBatch(records);
         // eslint-disable-next-line no-await-in-loop
@@ -733,7 +957,7 @@
         await sleep(0);
       }
       st.result.stopped = st.stop && st.result.done < st.result.total;
-      if (st.result.made || st.result.filled || carried) remember(batchId, { ...memo(), stopped: st.result.stopped });
+      if (st.result.made || st.result.filled || st.result.sitesAdded || carried) remember(batchId, { ...memo(), stopped: st.result.stopped });
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'contact import');
       st.result = Object.assign(st.result || {}, { failed: (e && e.message) || 'The import did not finish.' });
@@ -756,6 +980,9 @@
     const lines = [];
     lines.push(`${plural(r.made || 0, 'new client')} added.`);
     if (r.filled) lines.push(`${plural(r.filled, 'client')} already in Scope had empty details filled. Nothing they had was changed.`);
+    // v227
+    if (r.sitesAdded) lines.push(`${plural(r.sitesAdded, 'location')} added to clients already in Scope.`);
+    if (r.sitesNew) lines.push(`${plural(r.sitesNew, 'more location')} saved with the new clients (the same person at another address).`);
     if (r.stopped) lines.push(`Stopped after ${n(r.done)} of ${n(r.total)}. Choose the same file again to bring in the rest: nobody is added twice.`);
     if (r.failed) lines.push(`${r.failed} What was saved is kept. Choose the same file again to carry on: nobody is added twice.`);
     if (r.carried) lines.push('This carried on the import of the same file that was stopped, so it counts as one import.');
@@ -774,7 +1001,7 @@
     body.appendChild(p);
     const bar = el('div', 'import-actions');
     bar.appendChild(button('Open Clients', 'btn-primary full', async () => { reset(); if (window.ClientsUI) await window.ClientsUI.open(); }, 'contacts-import-open-clients'));
-    if (r.made) bar.appendChild(button('Undo this import', 'btn-secondary full', () => undo(r.batchId), 'contacts-import-undo'));
+    if (r.made || r.sitesAdded) bar.appendChild(button('Undo this import', 'btn-secondary full', () => undo(r.batchId), 'contacts-import-undo'));
     body.appendChild(bar);
   }
 
@@ -808,7 +1035,10 @@
       const u = CI.undoPlan(clients, jobs, batchId, withJobsThere, { savedUntil: Number((readMemory()[batchId] || {}).savedUntil) || 0 });
       const keepJobs = u.keepJobs || u.keep;
       const keepWorked = u.keepWorked || [];
-      if (!u.remove.length) {
+      // v227: the locations this import added to clients already in Scope.
+      const siteFixes = u.sites || [];
+      const siteCount = siteFixes.reduce((t, x) => t + x.removed.length, 0);
+      if (!u.remove.length && !siteCount) {
         toast(u.keep.length ? 'Every client from this import has a job, a call or a change since, so they are kept.' : 'Nothing from this import is left to remove.');
         return false;
       }
@@ -816,14 +1046,17 @@
       // are kept, and the question says how many.
       let kept = keepJobs.length ? ` ${plural(keepJobs.length, 'client has', 'clients have')} a job since and ${keepJobs.length === 1 ? 'is' : 'are'} kept.` : '';
       if (keepWorked.length) kept += ` ${plural(keepWorked.length, 'client has', 'clients have')} a call, a snooze or a change since and ${keepWorked.length === 1 ? 'is' : 'are'} kept.`;
+      const what = [];
+      if (u.remove.length) what.push(`the ${plural(u.remove.length, 'client')} this import added that have no jobs`);
+      if (siteCount) what.push(`the ${plural(siteCount, 'location')} it added to clients already in Scope`);
       const ok = await askConfirm(
-        `Removes the ${plural(u.remove.length, 'client')} this import added that have no jobs.${kept} Details it added to clients already in Scope stay. Nothing is sent to anyone.`,
-        { title: 'Undo this import?', okLabel: `Remove ${plural(u.remove.length, 'client')}`, danger: true },
+        `Removes ${what.join(', and ')}.${kept} ${siteCount ? 'Their jobs are not touched, and the empty details it filled on them stay.' : 'Details it added to clients already in Scope stay.'} Nothing is sent to anyone.`,
+        { title: 'Undo this import?', okLabel: u.remove.length ? `Remove ${plural(u.remove.length, 'client')}` : `Remove ${plural(siteCount, 'location')}`, danger: true },
       );
       if (!ok) return false;
       let ids = u.remove.map((c) => c.id);
       let notRemoved = 0;
-      if (cloud) {
+      if (cloud && ids.length) {
         const r = await S.deleteClientsRemote(ids);
         if (r.offline) { toast(NEEDS_SIGNAL); return false; }
         ids = r.removed || [];
@@ -831,10 +1064,31 @@
       }
       const gone = ids.length ? await DB.deleteClientsBatch(ids) : 0;
       if (cloud && ids.length && typeof S.pushTombstones === 'function') await S.pushTombstones('clients', ids);
-      remember(batchId, { undoneAt: Date.now(), removed: gone, notRemoved });
+      // v227: this import's locations come off clients already in Scope,
+      // read fresh (a location added by hand since is kept), and only the
+      // list of locations goes to the cloud.
+      let sitesGone = 0;
+      if (siteFixes.length) {
+        const changed = [];
+        for (const f of siteFixes) {
+          const now = await DB.getClient(f.client.id);
+          if (!now || !Array.isArray(now.sites)) continue;
+          const left = now.sites.filter((x) => !(x && x.importBatch === batchId));
+          if (left.length === now.sites.length) continue;
+          sitesGone += now.sites.length - left.length;
+          changed.push({ ...now, sites: left });
+        }
+        const fieldsOnly = !!(S && typeof S.pushClientFills === 'function');
+        const { saved } = await DB.saveClientsBatch(changed, { push: !fieldsOnly });
+        if (fieldsOnly && saved.length && !window.IS_DEMO) {
+          await Promise.resolve(S.pushClientFills(saved.map((c) => ({ client: c, fields: ['sites'], sitesBatch: batchId, sitesUndo: true })))).catch(() => null);
+        }
+      }
+      remember(batchId, { undoneAt: Date.now(), removed: gone, notRemoved, sitesRemoved: sitesGone });
+      const sitesSaid = sitesGone ? ` ${plural(sitesGone, 'location')} taken off clients already in Scope.` : '';
       toast(notRemoved
-        ? `${plural(gone, 'client')} removed. ${plural(notRemoved, 'client')} could not be removed from Scope's cloud just now and ${notRemoved === 1 ? 'is' : 'are'} kept. Try Undo again later.`
-        : `${plural(gone, 'client')} removed.`);
+        ? `${plural(gone, 'client')} removed.${sitesSaid} ${plural(notRemoved, 'client')} could not be removed from Scope's cloud just now and ${notRemoved === 1 ? 'is' : 'are'} kept. Try Undo again later.`
+        : (!gone && sitesGone ? `${plural(sitesGone, 'location')} taken off clients already in Scope.` : `${plural(gone, 'client')} removed.${sitesSaid}`));
       reset();
       await draw();
       return true;

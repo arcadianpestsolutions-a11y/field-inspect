@@ -1187,7 +1187,7 @@ const DB = {
   },
 
   // ---------- Clients ----------
-  async addClient({ name, phone, email, address, notes }) {
+  async addClient({ name, phone, email, address, notes, sites }) {
     const store = await tx('clients', 'readwrite');
     const now = Date.now();
     const record = {
@@ -1199,6 +1199,9 @@ const DB = {
       // A strata manager in the city has properties all over Macarthur.
       address: address || '',
       notes: notes || '',
+      // v227 (072): the other places this client has work done, as
+      // window.Clients keeps them (addSite / cleanSites). Starts empty.
+      sites: window.Clients && Array.isArray(sites) ? window.Clients.cleanSites(sites) : [],
       createdAt: now,
       updatedAt: now,
     };

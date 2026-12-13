@@ -94,8 +94,7 @@
     for (const job of theirs) {
       const addr = String(job.address || '').trim();
       if (!addr) continue;
-      const key = addr.toLowerCase().replace(/\b(st|street|rd|road|ave|avenue|cres|crescent|pl|place|dr|drive)\b\.?/g, '')
-        .replace(/[^a-z0-9]/g, '');
+      const key = addressKey(addr);
       if (!seen.has(key)) seen.set(key, { address: addr, jobs: 0, lastAt: 0, visits: 0, lastVisitAt: 0, bookings: 0, nextAt: 0, waiting: 0 });
       const entry = seen.get(key);
       entry.jobs++;
@@ -167,6 +166,235 @@
     return by;
   }
 
+  // ---------- Locations (v227, migration 072) ----------
+  // Tal, 13 Dec 2026: "make sure that each client has a allowance for
+  // multiple locations". client.address stays the main / postal address;
+  // client.sites is the list of other places saved for the client (an
+  // agent's rentals, a strata manager's buildings), each
+  // { id, address, label, notes, addedAt, importBatch }. A job still keeps
+  // its own address: a location is something to pick from, never a pointer
+  // a job reads live (the same reason a job copies the client's details).
+
+  // The loose address key summarise() has always used, so "12 Smith St" and
+  // "12 Smith Street" are one place everywhere. An address that is only a
+  // street word ("St") keeps its letters rather than becoming "" and so
+  // matching every other such address.
+  //
+  // v227 (review R1-3, R2-4): the key now decides whether a location is
+  // saved, not only how visits are grouped, so it must never make two real
+  // places one. It used to delete the street type and every separator, so
+  // "12 Smith St" was "12 Smith Rd" and "1/23 King St" was "12/3 King St".
+  // Street types are now written one way (street -> st) and kept, the words
+  // are kept apart, and the state and country are left out (techs often
+  // type "Campbelltown 2560" with no NSW), the same rule the contact import
+  // has used since v214. Letters of every alphabet count (v226 BREAK-1).
+  const STREET_WORDS = {
+    street: 'st', road: 'rd', avenue: 'ave', av: 'ave', crescent: 'cres', cr: 'cres', place: 'pl', drive: 'dr',
+    court: 'ct', close: 'cl', parade: 'pde', highway: 'hwy', lane: 'ln', terrace: 'tce', boulevard: 'bvd', blvd: 'bvd',
+    circuit: 'cct', way: 'wy', grove: 'gr', square: 'sq', esplanade: 'esp', parkway: 'pwy',
+  };
+  const STATE_WORDS = /\b(nsw|vic|qld|sa|wa|tas|act|nt|new south wales|victoria|queensland|australia)\b/g;
+  const noMarks = (s) => { try { return s.normalize('NFD').replace(/[̀-ͯ]/g, '').normalize('NFC'); } catch (e) { return s; } };
+  function addressKey(address) {
+    const lower = noMarks(String(address || '').trim().toLowerCase());
+    if (!lower) return '';
+    const key = lower.replace(STATE_WORDS, ' ').split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean)
+      .map((w) => STREET_WORDS[w] || w).join(' ');
+    return key || lower.replace(/\s+/g, ' ');
+  }
+  const sameAddress = (a, b) => { const ka = addressKey(a); return !!ka && ka === addressKey(b); };
+
+  // v227: the caps, said once. 500 a client is far past any real agent's
+  // book and keeps one client's row well inside the database's check (072).
+  const SITE_LIMITS = { max: 500, address: 300, label: 80, notes: 500 };
+  const clip = (v, n) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n);
+  // Notes keep their line breaks (access notes are often a short list).
+  const clipNotes = (v, n) => String(v == null ? '' : v).replace(/\r\n?/g, '\n').trim().slice(0, n);
+  let siteSeq = 0;
+  const newSiteId = () => `site-${Date.now().toString(36)}-${(siteSeq++).toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+  // One saved location, tidied. null when it has no address: a location is
+  // a place, and a label with nowhere attached is nothing to pick.
+  function cleanSite(s) {
+    if (!s || typeof s !== 'object') return null;
+    const address = clip(s.address, SITE_LIMITS.address);
+    if (!address) return null;
+    const out = {
+      // One with no id (written by hand) gets one made from its address, so
+      // the same location has the same id every time it is read.
+      id: clip(s.id, 80) || `site-a-${addressKey(address).replace(/\s+/g, '-').slice(0, 60)}`,
+      address,
+      label: clip(s.label, SITE_LIMITS.label),
+      notes: clipNotes(s.notes, SITE_LIMITS.notes),
+      addedAt: typeof s.addedAt === 'number' && Number.isFinite(s.addedAt) ? Math.round(s.addedAt) : 0,
+    };
+    if (s.importBatch) out.importBatch = clip(s.importBatch, 60);
+    // v227 (review R1-1): the file row this location came from (an import's
+    // own id, or its row fingerprint), so the same file chosen again knows
+    // the row is already this client and adds nobody twice. Kept when the
+    // location is edited: it says where it came from, not who may undo it.
+    if (s.importRef) out.importRef = clip(s.importRef, 130);
+    return out;
+  }
+
+  // A client's saved locations, tidied: no blanks, one of each address (the
+  // first kept), no more than the cap. Never throws on a hand-edited value.
+  function cleanSites(list) {
+    const out = [];
+    const keys = new Set();
+    for (const s of Array.isArray(list) ? list : []) {
+      const c = cleanSite(s);
+      if (!c) continue;
+      const k = addressKey(c.address);
+      if (keys.has(k)) continue;
+      keys.add(k);
+      out.push(c);
+      if (out.length >= SITE_LIMITS.max) break;
+    }
+    return out;
+  }
+  const sitesOf = (client) => cleanSites(client && client.sites);
+
+  // Whether this address is already one of the client's: the main address
+  // or a saved location (job-only addresses are not "saved").
+  function hasLocation(client, address) {
+    if (!client || !addressKey(address)) return false;
+    if (sameAddress(client.address, address)) return true;
+    return sitesOf(client).some((s) => sameAddress(s.address, address));
+  }
+
+  // Add a location. Pure: returns { client, site, added, reason } with a NEW
+  // client object (the caller saves it); the one passed in is not changed.
+  // reason when nothing was added: 'empty' (no address), 'main' (it is the
+  // main address), 'duplicate' (already saved; site is that one), 'full'.
+  // opts: { now, id } for the suite.
+  function addSite(client, details, opts) {
+    const o = opts || {};
+    const d = details || {};
+    const base = client || {};
+    const sites = sitesOf(base);
+    const address = clip(d.address, SITE_LIMITS.address);
+    if (!address) return { client: base, site: null, added: false, reason: 'empty' };
+    if (sameAddress(base.address, address)) return { client: base, site: null, added: false, reason: 'main' };
+    const already = sites.find((s) => sameAddress(s.address, address));
+    if (already) return { client: base, site: already, added: false, reason: 'duplicate' };
+    if (sites.length >= SITE_LIMITS.max) return { client: base, site: null, added: false, reason: 'full' };
+    const site = cleanSite({
+      id: o.id || newSiteId(),
+      address,
+      label: d.label,
+      notes: d.notes,
+      addedAt: typeof o.now === 'number' ? o.now : Date.now(),
+      importBatch: d.importBatch,
+      importRef: d.importRef,
+    });
+    return { client: { ...base, sites: sites.concat([site]) }, site, added: true, reason: '' };
+  }
+
+  // Change a saved location's address, label or notes. Pure, as addSite.
+  // reason: 'missing' (no such location), 'empty', 'main', 'duplicate'
+  // (another saved location has that address).
+  function updateSite(client, id, patch) {
+    const base = client || {};
+    const sites = sitesOf(base);
+    const i = sites.findIndex((s) => s.id === id);
+    if (i < 0) return { client: base, site: null, ok: false, reason: 'missing' };
+    const p = patch || {};
+    const address = p.address !== undefined ? clip(p.address, SITE_LIMITS.address) : sites[i].address;
+    if (!address) return { client: base, site: sites[i], ok: false, reason: 'empty' };
+    if (sameAddress(base.address, address)) return { client: base, site: sites[i], ok: false, reason: 'main' };
+    if (sites.some((s, j) => j !== i && sameAddress(s.address, address))) {
+      return { client: base, site: sites[i], ok: false, reason: 'duplicate' };
+    }
+    const site = cleanSite({
+      ...sites[i],
+      address,
+      label: p.label !== undefined ? p.label : sites[i].label,
+      notes: p.notes !== undefined ? p.notes : sites[i].notes,
+    });
+    // v227 (review R1-6, R2-3): a location the office has changed by hand
+    // is theirs now, not the import's. "Undo this import" took an edited
+    // one away with its gate code and key-holder notes; dropping the import
+    // tag on a real change keeps it.
+    if (site.importBatch && (site.address !== sites[i].address || site.label !== sites[i].label || site.notes !== sites[i].notes)) {
+      delete site.importBatch;
+    }
+    const next = sites.slice();
+    next[i] = site;
+    return { client: { ...base, sites: next }, site, ok: true, reason: '' };
+  }
+
+  // Take a location off the saved list. Jobs at that address are not
+  // touched (they keep their own address), so it still shows as a place
+  // visited. Pure: { client, removed }.
+  function removeSite(client, id) {
+    const base = client || {};
+    const sites = sitesOf(base);
+    const next = sites.filter((s) => s.id !== id);
+    if (next.length === sites.length) return { client: base, removed: null };
+    return { client: { ...base, sites: next }, removed: sites.find((s) => s.id === id) };
+  }
+
+  // "Undo this import": the locations that import added, and nothing else.
+  // Pure: { client, removed: [sites] }.
+  function removeSitesFromBatch(client, batch) {
+    const base = client || {};
+    const sites = sitesOf(base);
+    if (!batch) return { client: base, removed: [] };
+    const removed = sites.filter((s) => s.importBatch === batch);
+    if (!removed.length) return { client: base, removed };
+    return { client: { ...base, sites: sites.filter((s) => s.importBatch !== batch) }, removed };
+  }
+
+  // Every place known for a client, once each: the main address first, then
+  // the saved locations in the order they were added, then addresses only
+  // seen on jobs (latest first). Each carries where it came from (source:
+  // 'main' | 'site' | 'job'), whether it is saved, and the visit counts
+  // summarise() works out, so the card and a booking picker read one list.
+  function locationsOf(client, jobs) {
+    if (!client) return [];
+    const props = summarise(client, jobs || []).properties;
+    const byKey = new Map(props.map((p) => [addressKey(p.address), p]));
+    const used = new Set();
+    const counts = (key) => {
+      const p = byKey.get(key);
+      if (p) used.add(key);
+      return {
+        jobs: p ? p.jobs : 0,
+        visits: p ? p.visits : 0,
+        lastVisitAt: p ? p.lastVisitAt : 0,
+        bookings: p ? p.bookings : 0,
+        nextAt: p ? p.nextAt : 0,
+        waiting: p ? p.waiting : 0,
+        lastAt: p ? p.lastAt : 0,
+      };
+    };
+    const out = [];
+    const seen = new Set();
+    const main = clip(client.address, SITE_LIMITS.address);
+    if (main) {
+      const key = addressKey(main);
+      seen.add(key);
+      out.push({ key, address: main, label: '', notes: '', siteId: '', source: 'main', isMain: true, saved: true, ...counts(key) });
+    }
+    for (const s of sitesOf(client)) {
+      const key = addressKey(s.address);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        key, address: s.address, label: s.label, notes: s.notes, siteId: s.id, importBatch: s.importBatch || '',
+        source: 'site', isMain: false, saved: true, ...counts(key),
+      });
+    }
+    for (const p of props) {
+      const key = addressKey(p.address);
+      if (seen.has(key) || used.has(key)) continue;
+      seen.add(key);
+      out.push({ key, address: p.address, label: '', notes: '', siteId: '', source: 'job', isMain: false, saved: false, ...counts(key) });
+    }
+    return out;
+  }
+
   window.Clients = {
     normalisePhone,
     normaliseEmail,
@@ -178,5 +406,18 @@
     CONTACT_TYPES,
     contactTypeLabel,
     jobsByClient,
+    // v227: locations.
+    SITE_LIMITS,
+    addressKey,
+    sameAddress,
+    cleanSite,
+    cleanSites,
+    sitesOf,
+    hasLocation,
+    addSite,
+    updateSite,
+    removeSite,
+    removeSitesFromBatch,
+    locationsOf,
   };
 })();

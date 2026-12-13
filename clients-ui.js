@@ -101,6 +101,8 @@
   async function openList() {
     const [clients, jobs] = await Promise.all([DB.getClients(), DB.getJobs()]);
     allClients = clients;
+    // v227: an add / change location form is not left open for next time.
+    locForm = null;
     jobsBy = window.Clients.jobsByClient ? window.Clients.jobsByClient(jobs) : new Map();
     summaries.clear();
     searchText.clear();
@@ -377,6 +379,291 @@
     return parts.length ? parts.join(' · ') : 'No visits yet';
   }
 
+  // ---------- v227: a client's locations ----------
+  // Tal, 13 Dec 2026: "make sure that each client has a allowance for
+  // multiple locations". An agent or strata manager has work done at many
+  // places, so they are saved on the client and offered when a job is
+  // booked (app.js). The helpers are in clients.js; this draws them, and
+  // adds, changes and removes saved ones. Removing one only takes it off
+  // the saved list: jobs keep their own address and are never touched.
+  // Built with DOM nodes (addresses are typed by people and synced).
+  let locForm = null; // { mode: 'add' | 'edit', siteId }
+  let locClientId = '';
+  let locJobs = [];
+  let locBusy = false;
+
+  const LOC_REASON = {
+    empty: 'Type the address.',
+    main: 'That is already their main address.',
+    duplicate: 'That location is already saved for this client.',
+    full: 'This client already has the most locations Scope keeps (500).',
+    missing: 'That location is no longer saved. It may have been removed on another device.',
+  };
+
+  function locButton(text, cls, onClick) {
+    const b = textEl('button', `btn btn-secondary client-location-btn ${cls}`, text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function renderLocations() {
+    const C = window.Clients;
+    // The heading said "Properties" before v227; a cached page may still.
+    const heading = propsEl.previousElementSibling;
+    if (heading && heading.tagName === 'H2' && heading.textContent !== 'Locations') heading.textContent = 'Locations';
+    propsEl.textContent = '';
+    if (!current) return;
+    const readOnly = offboarded(current);
+    // A page with an older clients.js: the places from the jobs, as before.
+    const list = C && C.locationsOf
+      ? C.locationsOf(current, locJobs)
+      : C.summarise(current, locJobs).properties.map((p) => ({ ...p, key: p.address, source: 'job', saved: false, label: '', notes: '', siteId: '' }));
+    const canSave = !readOnly && !!(C && C.addSite);
+    for (const loc of list) {
+      if (locForm && locForm.mode === 'edit' && loc.siteId && locForm.siteId === loc.siteId && !readOnly) {
+        propsEl.appendChild(locationForm(loc));
+        continue;
+      }
+      const li = textEl('li', `report-section-item client-location client-location-${loc.source}`);
+      li.dataset.locationKey = loc.key || '';
+      if (loc.siteId) li.dataset.siteId = loc.siteId;
+      const icon = textEl('span', 'section-icon', loc.isMain ? '📮' : '🏠');
+      icon.style.background = '#7c3aed';
+      icon.setAttribute('aria-hidden', 'true');
+      const info = textEl('span', 'section-info');
+      info.append(textEl('span', 'section-name', loc.address), textEl('span', 'section-sub', propertyLine(loc)));
+      const tag = loc.isMain ? 'Main address' : (loc.source === 'job' ? 'Only on their jobs, not saved' : (loc.label || 'Saved location'));
+      info.appendChild(textEl('span', `client-location-tag client-location-tag-${loc.source}`, tag));
+      if (loc.notes) info.appendChild(textEl('span', 'client-location-notes', `Access: ${loc.notes}`));
+      li.append(icon, info);
+      if (canSave && (loc.source === 'site' || loc.source === 'job')) {
+        const actions = textEl('span', 'client-location-actions');
+        if (loc.source === 'site') {
+          actions.append(
+            locButton('Edit', 'client-location-edit', () => openLocationForm('edit', loc.siteId)),
+            locButton('Remove', 'client-location-remove', () => removeLocation(loc)),
+          );
+        } else {
+          actions.append(locButton('Save as a location', 'client-location-keep', () => keepJobLocation(loc)));
+        }
+        li.appendChild(actions);
+      }
+      propsEl.appendChild(li);
+    }
+    if (!list.length && !(locForm && locForm.mode === 'add')) {
+      propsEl.appendChild(textEl('p', 'empty-hint', readOnly
+        ? 'No locations.'
+        : 'No locations yet. Add one, or they appear as jobs are booked.'));
+    }
+    if (!canSave) return;
+    // v227 (review R2-5): a job is booked from the client, with their
+    // locations one tap each on New Job. Before, the only way to the
+    // locations was typing the client's exact phone or email there.
+    if (typeof window.openNewJobForClient === 'function' && !(locForm && locForm.mode === 'add')) {
+      const bookRow = textEl('li', 'client-location-add-row client-location-book-row');
+      const book = locButton('Book a job for this client', 'client-location-book', () => bookForClient());
+      book.id = 'client-book-job-btn';
+      bookRow.appendChild(book);
+      propsEl.appendChild(bookRow);
+    }
+    if (locForm && locForm.mode === 'add') {
+      propsEl.appendChild(locationForm(null));
+    } else {
+      const row = textEl('li', 'client-location-add-row');
+      const add = locButton('+ Add a location', 'client-location-add', () => openLocationForm('add', ''));
+      add.id = 'client-location-add-btn';
+      row.appendChild(add);
+      propsEl.appendChild(row);
+    }
+  }
+
+  function openLocationForm(mode, siteId) {
+    if (locBusy || !current || offboarded(current)) return;
+    locForm = { mode, siteId: siteId || '' };
+    renderLocations();
+    const box = document.getElementById('client-location-address');
+    if (box) { try { box.focus(); } catch (e) { /* not focusable yet */ } }
+  }
+
+  function closeLocationForm() {
+    locForm = null;
+    renderLocations();
+    const add = document.getElementById('client-location-add-btn');
+    if (add) { try { add.focus({ preventScroll: true }); } catch (e) { /* gone */ } }
+  }
+
+  // The add / change form, in the list where it is used. Not a pop-up: it
+  // has three boxes, and a phone's keyboard covers half a pop-up.
+  function locationForm(loc) {
+    const L = (window.Clients && window.Clients.SITE_LIMITS) || { address: 300, label: 80, notes: 500 };
+    const li = textEl('li', 'client-location-form-row');
+    const form = document.createElement('form');
+    form.id = 'client-location-form';
+    form.className = 'client-location-form';
+    form.noValidate = true;
+    form.appendChild(textEl('div', 'client-location-form-title', loc ? 'Change this location' : 'Add a location'));
+    const box = (id, label, tag, value, max, placeholder) => {
+      const wrap = textEl('label', 'client-location-field');
+      wrap.setAttribute('for', id);
+      wrap.appendChild(textEl('span', 'client-location-field-label', label));
+      const input = document.createElement(tag);
+      input.id = id;
+      if (tag === 'input') { input.type = 'text'; input.autocomplete = 'off'; } else { input.rows = 2; }
+      input.maxLength = max;
+      input.placeholder = placeholder;
+      input.value = value || '';
+      form.appendChild(wrap);
+      form.appendChild(input);
+      return input;
+    };
+    const address = box('client-location-address', 'Address', 'input', loc ? loc.address : '', L.address, 'Street, suburb');
+    const label = box('client-location-label', 'Label (optional)', 'input', loc ? loc.label : '', L.label, 'For example: Rental, Unit 3');
+    const notes = box('client-location-notes', 'Access notes (optional)', 'textarea', loc ? loc.notes : '', L.notes, 'Keys, gate code, who to call first');
+    const err = textEl('p', 'client-location-error hidden');
+    err.id = 'client-location-error';
+    err.setAttribute('role', 'alert');
+    form.appendChild(err);
+    const row = textEl('div', 'row gap client-location-form-actions');
+    const cancel = textEl('button', 'btn btn-secondary flex1', 'Cancel');
+    cancel.type = 'button';
+    cancel.id = 'client-location-cancel';
+    cancel.addEventListener('click', () => { if (!locBusy) closeLocationForm(); });
+    const save = textEl('button', 'btn btn-primary flex1', loc ? 'Save changes' : 'Save location');
+    save.type = 'submit';
+    save.id = 'client-location-save';
+    row.append(cancel, save);
+    form.appendChild(row);
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      saveLocationForm({ address: address.value, label: label.value, notes: notes.value }, save, err);
+    });
+    // Esc closes the form, not the client (nav-history.js skips a handled one).
+    form.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' && e.key !== 'Esc') return;
+      e.preventDefault();
+      if (!locBusy) closeLocationForm();
+    });
+    li.appendChild(form);
+    return li;
+  }
+
+  // Read the client fresh, change its saved list, save it. One at a time:
+  // a double tap on Save must not add the same place twice.
+  async function changeSites(change) {
+    if (locBusy || !current) return null;
+    locBusy = true;
+    try {
+      const fresh = await DB.getClient(current.id);
+      if (!fresh) { toast('That client is no longer here.'); return null; }
+      const r = change(fresh);
+      if (!r || !r.ok) return r;
+      const saved = await DB.saveClient(r.client);
+      // Only the saved list changes here: anything typed in the boxes above
+      // and not saved yet stays typed (Save or Back keeps it, as before).
+      current = { ...current, sites: saved.sites, updatedAt: saved.updatedAt };
+      return r;
+    } finally {
+      locBusy = false;
+    }
+  }
+
+  async function saveLocationForm(input, saveBtn, errEl, quiet) {
+    if (locBusy || !locForm) return false;
+    const C = window.Clients;
+    const mode = locForm.mode;
+    const siteId = locForm.siteId;
+    if (saveBtn) saveBtn.disabled = true;
+    let r = null;
+    try {
+      r = await changeSites((fresh) => {
+        if (mode === 'edit') return C.updateSite(fresh, siteId, input);
+        const a = C.addSite(fresh, input);
+        return { ...a, ok: a.added };
+      });
+    } catch (e) {
+      r = { ok: false, reason: 'error' };
+    }
+    if (r && r.ok) {
+      if (!quiet) toast(mode === 'edit' ? 'Location saved' : 'Location added');
+      closeLocationForm();
+      if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
+      return true;
+    }
+    if (saveBtn) saveBtn.disabled = false;
+    if (!r) return false;
+    if (errEl) {
+      errEl.textContent = LOC_REASON[r.reason] || 'That location could not be saved. Try again.';
+      errEl.classList.remove('hidden');
+    }
+    return false;
+  }
+
+  // v227 (review R2-2): a location typed in the form and not saved yet is
+  // saved by the card's big Save bar and by Back too. It used to be dropped
+  // while the toast said "Client saved". 'none' (nothing typed, or nothing
+  // changed), 'saved', or 'blocked' (it cannot be saved: the form says why
+  // and the card stays open).
+  async function savePendingLocation() {
+    if (!locForm || !current || offboarded(current)) return 'none';
+    if (locBusy) return 'blocked';
+    const C = window.Clients;
+    const val = (id) => { const x = document.getElementById(id); return x ? String(x.value || '') : ''; };
+    const input = { address: val('client-location-address'), label: val('client-location-label'), notes: val('client-location-notes') };
+    const tidy = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+    if (locForm.mode === 'add') {
+      if (!tidy(input.address) && !tidy(input.label) && !tidy(input.notes)) { locForm = null; return 'none'; }
+    } else {
+      const site = C.sitesOf(current).find((x) => x.id === locForm.siteId);
+      if (!site) { locForm = null; return 'none'; }
+      if (tidy(input.address) === tidy(site.address) && tidy(input.label) === tidy(site.label) && tidy(input.notes) === tidy(site.notes)) {
+        locForm = null;
+        return 'none';
+      }
+    }
+    const ok = await saveLocationForm(input, document.getElementById('client-location-save'), document.getElementById('client-location-error'), true);
+    if (ok) return 'saved';
+    const box = document.getElementById('client-location-address');
+    if (box) {
+      try { box.scrollIntoView({ block: 'center' }); } catch (e) { /* old browser */ }
+      try { box.focus({ preventScroll: true }); } catch (e) { box.focus(); }
+    }
+    return 'blocked';
+  }
+
+  async function removeLocation(loc) {
+    if (locBusy || !current || !loc.siteId) return;
+    const who = window.Clients.labelFor(current);
+    const jobs = loc.jobs || 0;
+    const ok = await askConfirm(
+      `${loc.address} comes off ${who}'s saved locations.`
+        + (jobs ? ` Its ${jobs === 1 ? 'job is' : `${jobs} jobs are`} not changed, and it still shows here as a place on their jobs.` : ''),
+      { title: 'Remove this location?', okLabel: 'Remove', danger: true },
+    );
+    if (!ok) return;
+    const r = await changeSites((fresh) => {
+      const x = window.Clients.removeSite(fresh, loc.siteId);
+      return { ...x, ok: !!x.removed };
+    });
+    if (r && r.ok) toast('Location removed');
+    else if (r) toast('That location was already removed.');
+    if (locForm && locForm.siteId === loc.siteId) locForm = null;
+    renderLocations();
+    if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
+  }
+
+  // A place only seen on their jobs, saved in one tap.
+  async function keepJobLocation(loc) {
+    const r = await changeSites((fresh) => {
+      const a = window.Clients.addSite(fresh, { address: loc.address });
+      return { ...a, ok: a.added || a.reason === 'duplicate' };
+    });
+    if (r && r.ok) toast('Saved as a location');
+    else if (r) toast(LOC_REASON[r.reason] || 'That location could not be saved.');
+    renderLocations();
+    if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
+  }
+
   // ---------- one client ----------
   // v214: a search still waiting for typing to pause is dropped.
   async function openClient(id) {
@@ -387,7 +674,7 @@
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     current = await DB.getClient(id);
     if (!current) { toast('That client is no longer here.'); return openList(); }
-    openedWith = { phone: current.phone || '', email: current.email || '' };
+    openedWith = { phone: current.phone || '', email: current.email || '', name: current.name || '' };
 
     values = {
       name: current.name, phone: current.phone, email: current.email,
@@ -405,18 +692,14 @@
         + (summary.nextDueAt ? ` · next due ${fmtDate(summary.nextDueAt)}` : '')
       : 'No jobs yet';
 
-    // Properties, derived from their jobs rather than kept as a second list
-    // that would need keeping in step. Same reasoning as the station register.
-    propsEl.innerHTML = summary.properties.length
-      ? summary.properties.map((p) => `
-          <li class="report-section-item">
-            <span class="section-icon" style="background:#7c3aed">🏠</span>
-            <span class="section-info">
-              <span class="section-name">${escapeHtml(p.address)}</span>
-              <span class="section-sub">${escapeHtml(propertyLine(p))}</span>
-            </span>
-          </li>`).join('')
-      : '<p class="empty-hint">No addresses yet — they appear as jobs are booked.</p>';
+    // v227: "Locations": the main address, the places saved for the client,
+    // and the places only seen on their jobs (clients.js locationsOf). The
+    // visit counts are still derived from the jobs, as the old "Properties"
+    // list was. A form left open on another client is not carried over.
+    if (locClientId !== current.id) locForm = null;
+    locClientId = current.id;
+    locJobs = jobs;
+    renderLocations();
 
     jobsEl.innerHTML = '';
     if (!summary.jobs.length) {
@@ -618,11 +901,24 @@
     // showed the phone number as the name (overnight run, 29 Nov 2026).
     if (!String(typed().name || '').trim()) { toast('Enter the client\'s name.'); return; }
     if (await stopForDuplicate()) return;
+    const loc = await savePendingLocation();
+    if (loc === 'blocked') return;
     const before = Object.assign({}, current);
-    current = await DB.saveClient(Object.assign({}, current, typed()));
+    current = await DB.saveClient(await withFreshSites(current, typed()));
     const updated = await carryContactToOpenJobs(before, current);
-    toast(updated ? `Client saved, and ${updated} upcoming ${updated === 1 ? 'job' : 'jobs'} updated` : 'Client saved');
+    const what = loc === 'saved' ? 'Client and location saved' : 'Client saved';
+    toast(updated ? `${what}, and ${updated} upcoming ${updated === 1 ? 'job' : 'jobs'} updated` : what);
     await openList();
+  }
+
+  // v227 (review R1-5): the client as saved now, with what was typed on top.
+  // The card's copy was read when it opened; a location that arrived by
+  // sync (or an import) since was wiped by the next Save, and the removal
+  // then went to every device. The saved list is never a box on this form,
+  // so it is always taken from the record as it is now.
+  async function withFreshSites(base, fields) {
+    const fresh = base && base.id ? await DB.getClient(base.id).catch(() => null) : null;
+    return Object.assign({}, fresh || base, fields);
   }
 
   // A new phone or email reaches the jobs still to come (v164). The office-
@@ -685,8 +981,18 @@
   // here, or save this one as a new client anyway. Back, Esc or a tap outside
   // keeps editing. Only for a phone or email changed on this screen.
   // Returns true when the save should not go ahead.
-  let openedWith = { phone: '', email: '' };
+  // v227 (Tal, 13 Dec 2026: "show the user that there is a duplicate or
+  // possible duplicate"): the same name counts too, and the question shows
+  // who is already here (name, phone, address) so the person can tell.
+  // The name is compared whole, letters and numbers only ("ada okafor" is
+  // "Ada Okafor"), never loosely: "John" alone is not every John.
+  let openedWith = { phone: '', email: '', name: '' };
   let madeHere = '';
+  const nameKeyOf = (name) => {
+    const I = window.ContactsImport;
+    if (I && I.nameKey) return I.nameKey(name);
+    return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  };
   async function stopForDuplicate() {
     const C = window.Clients;
     if (!current || !C || !C.matchClient) return false;
@@ -695,15 +1001,27 @@
     const email = String(t.email || '').trim();
     const phoneNew = !!phone && C.normalisePhone(phone) !== C.normalisePhone(openedWith.phone);
     const emailNew = !!email && C.normaliseEmail(email) !== C.normaliseEmail(openedWith.email);
-    if (!phoneNew && !emailNew) return false;
+    const nk = nameKeyOf(t.name);
+    const nameNew = !!nk && nk !== nameKeyOf(openedWith.name);
+    if (!phoneNew && !emailNew && !nameNew) return false;
     const others = (await DB.getClients()).filter((c) => c && c.id !== current.id);
-    const match = C.matchClient(others, { phone: phoneNew ? phone : '', email: emailNew ? email : '' });
+    let match = phoneNew || emailNew ? C.matchClient(others, { phone: phoneNew ? phone : '', email: emailNew ? email : '' }) : null;
+    let what = '';
+    if (match) {
+      what = phoneNew && C.normalisePhone(match.phone) === C.normalisePhone(phone) ? 'already has this phone number' : 'already has this email';
+    } else if (nameNew) {
+      match = others.find((c) => nameKeyOf(c.name) === nk) || null;
+      what = 'has the same name';
+    }
     if (!match) return false;
-    const samePhone = phoneNew && C.normalisePhone(match.phone) === C.normalisePhone(phone);
     const who = C.labelFor(match);
+    const seen = [String(match.name || '').trim() || who, match.phone, match.address]
+      .map((v) => String(v || '').trim()).filter(Boolean).join(', ');
+    const adding = !!madeHere && current.id === madeHere;
     const answer = await askConfirm(
-      `${who} already has this ${samePhone ? 'phone number' : 'email'}${match.archivedAt ? ' (offboarded)' : ''}. Open ${who} instead, or save this as a new client?`,
-      { title: 'Already a client?', okLabel: `Open ${who}`, cancelLabel: 'Save as new', dismissValue: null },
+      `Possible duplicate: ${seen}. ${who} ${what}${match.archivedAt ? ' (offboarded)' : ''}. `
+        + `Open that client, or ${adding ? 'add this one anyway' : 'save this one anyway'}?`,
+      { title: 'Possible duplicate', okLabel: 'Open that client', cancelLabel: adding ? 'Add anyway' : 'Save anyway', dismissValue: null },
     );
     if (answer === null) return true;
     if (!answer) return false;
@@ -740,22 +1058,57 @@
     if (leaving) return;
     leaving = true;
     try {
-      const here = current;
-      if (here) {
-        const empty = !['name', 'phone', 'email', 'address', 'notes']
-          .some((k) => String((values && values[k]) || '').trim() || String(here[k] || '').trim());
-        if (empty && !(await DB.getJobsForClient(here.id)).length) {
-          await DB.deleteClient(here.id);
-          if (current === here) current = null;
-        } else if (changed()) {
-          if (await stopForDuplicate()) return;
-          // Back keeps what was typed (v157), the way the invoice screen does.
-          // It used to drop a corrected phone number without a word.
-          current = await DB.saveClient(Object.assign({}, here, typed()));
-          toast('Client saved');
-        }
-      }
+      if (!(await keepWhatWasTyped())) return;
       await openList();
+    } finally {
+      leaving = false;
+    }
+  }
+  // What Back (and "Book a job") keep before leaving the card: what was
+  // typed, and (v227, review R2-2) a location typed and not saved yet.
+  // False when the card must stay open (a possible duplicate, or a location
+  // that cannot be saved).
+  async function keepWhatWasTyped() {
+    const here = current;
+    if (!here) return true;
+    // A blank "+ New client" left with nothing typed is not kept, even with
+    // a location half-typed: a place with no client to belong to.
+    const empty = !['name', 'phone', 'email', 'address', 'notes']
+      .some((k) => String((values && values[k]) || '').trim() || String(here[k] || '').trim())
+      && !(window.Clients.sitesOf(here).length);
+    if (empty && !(await DB.getJobsForClient(here.id)).length) {
+      locForm = null;
+      await DB.deleteClient(here.id);
+      if (current === here) current = null;
+      return true;
+    }
+    const loc = await savePendingLocation();
+    if (loc === 'blocked') return false;
+    const now = current && current.id === here.id ? current : here;
+    if (changed()) {
+      if (await stopForDuplicate()) return false;
+      // Back keeps what was typed (v157), the way the invoice screen does.
+      // It used to drop a corrected phone number without a word.
+      current = await DB.saveClient(await withFreshSites(now, typed()));
+      toast(loc === 'saved' ? 'Client and location saved' : 'Client saved');
+    } else if (loc === 'saved') {
+      toast('Location saved');
+    }
+    return true;
+  }
+
+  // v227 (review R2-5): New Job for this client, their locations offered.
+  async function bookForClient() {
+    if (leaving || locBusy || !current) return;
+    leaving = true;
+    try {
+      const id = current.id;
+      if (!String(typed().name || '').trim() && !String(current.name || '').trim()) { toast('Enter the client\'s name.'); return; }
+      if (!(await keepWhatWasTyped())) return;
+      const client = await DB.getClient(id);
+      if (!client) return;
+      current = null;
+      window.openNewJobForClient(client);
     } finally {
       leaving = false;
     }

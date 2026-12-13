@@ -410,6 +410,21 @@
       clientPhone: '0447 231 909', clientEmail: 'strata@pemberton.example.com',
       dayOffset: 4, hour: 8, mins: 180,
     },
+    // v227: a property manager with several rentals, one client with many
+    // locations. Two of her three saved locations have a job booked; the
+    // third is saved with no job yet (seeded below, after the clients).
+    {
+      key: 'harbourWaminda', name: 'Harbour Lane Property', address: '14 Waminda Avenue, Campbelltown NSW 2560',
+      lat: -34.0712, lng: 150.8096, jobType: 'pest_treatment', service: 'general-pest-spray',
+      clientPhone: '0491 570 160', clientEmail: 'rentals@harbourlane.example.com',
+      dayOffset: 6, hour: 9, mins: 60,
+    },
+    {
+      key: 'harbourKellicar', name: 'Harbour Lane Property', address: '8 Kellicar Road, Campbelltown NSW 2560',
+      lat: -34.0687, lng: 150.8212, jobType: 'termite', service: 'termite-inspection',
+      clientPhone: '0491 570 160', clientEmail: 'rentals@harbourlane.example.com',
+      dayOffset: 8, hour: 10, mins: 90,
+    },
   ];
 
   // ---------- report builders ----------
@@ -1350,6 +1365,7 @@
         'Campbelltown Early Learning': 'business', 'Raby Road Warehouse': 'business',
         'Minto Marketplace Cafe': 'business', 'Narellan Town Dental': 'business',
         'Rydal Street Units': 'strata', 'Pemberton Street Units': 'strata', "St George's Parish Hall": 'other',
+        'Harbour Lane Property': 'agent',
       };
       for (const c of await DB.getClients()) {
         if (TYPES[c.name] && !c.contactType) await DB.saveClient({ ...c, contactType: TYPES[c.name] });
@@ -1369,6 +1385,23 @@
           if (inv.jobId === job.id) await DB.saveInvoice({ ...inv, emailedAt: doneAt + 5 * 60000, emailStatus: 'delivered' });
         }
         await DB.saveClient({ ...ada, followUp: { log: [{ at: atLocal(-2, 11, 20), outcome: 'thinking', note: 'Went through the action plan options with her.' }] } });
+      }
+    }
+    // v227: Harbour Lane Property's office is its main address, and three of
+    // its rentals are saved locations: two with a job booked (seeded above),
+    // one with none yet, so the client card and a new booking have a list
+    // of places to show and pick from.
+    if (DB.getClients && DB.saveClient && window.Clients && window.Clients.addSite) {
+      const hl = (await DB.getClients()).find((c) => c.name === 'Harbour Lane Property');
+      if (hl && !window.Clients.sitesOf(hl).length) {
+        let next = { ...hl, address: hl.address || 'Suite 2, 171 Queen Street, Campbelltown NSW 2560' };
+        const places = [
+          { address: '14 Waminda Avenue, Campbelltown NSW 2560', label: 'Rental - Waminda Ave', notes: 'Tenant works nights. Text before knocking.' },
+          { address: '8 Kellicar Road, Campbelltown NSW 2560', label: 'Rental - Kellicar Rd', notes: 'Key in the lockbox by the side gate.' },
+          { address: 'Unit 3, 52 Lithgow Street, Campbelltown NSW 2560', label: 'Rental - Unit 3', notes: '' },
+        ];
+        places.forEach((p, i) => { next = window.Clients.addSite(next, p, { now: atLocal(-20 + i, 10) }).client; });
+        await DB.saveClient(next);
       }
     }
     // v210: the starting services' prices, from the sample invoices just made.

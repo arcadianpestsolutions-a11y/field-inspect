@@ -2602,6 +2602,7 @@
     jobEmailInput.value = '';
     jobNotesInput.value = '';
     if (returningClientPanel) { returningClientPanel.classList.add('hidden'); returningClientPanel.innerHTML = ''; }
+    resetNewJobLocations();
     const schedDate = document.getElementById('job-scheduled-date');
     const schedTime = document.getElementById('job-scheduled-time');
     if (schedDate) schedDate.value = '';
@@ -2718,6 +2719,8 @@
     if (!client.contactType || client.contactType === 'owner') jobAddressInput.value = client.address || '';
     // Filled in for them, not typed: Cancel asks only about what is typed next.
     markNewJobFormStart();
+    // v227: their locations, one tap each.
+    refreshNewJobLocations();
     if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
   };
@@ -2732,6 +2735,7 @@
     const from = newJobFrom;
     newJobFrom = null;
     newJobClientId = null;
+    resetNewJobLocations();
     showNewJobFor();
     showNewJobFrom();
     // For desk.js: back to the PC screen New Job was opened from.
@@ -2766,7 +2770,169 @@
   let clientHistoryDebounceTimer = null;
   function scheduleClientHistoryCheck() {
     clearTimeout(clientHistoryDebounceTimer);
-    clientHistoryDebounceTimer = setTimeout(checkClientHistory, 400);
+    clientHistoryDebounceTimer = setTimeout(() => {
+      checkClientHistory();
+      // v227: the client the phone or email belongs to, and their locations.
+      refreshNewJobLocations();
+    }, 400);
+  }
+
+  // ---------- v227: the client's locations on New Job ----------
+  // Tal, 13 Dec 2026: "make sure that each client has a allowance for
+  // multiple locations". Booking for a client already in Scope (opened for
+  // them, or their phone or email typed), their locations are one tap each
+  // and fill the property address; typing still works. An address they do
+  // not have yet is offered (ticked, never forced) as a new location for
+  // them, saved with the job. The client is found by the same rule the save
+  // uses (createJobFromForm), so the location goes to the client the job is
+  // linked to. Nothing is sent to anyone.
+  const NEW_JOB_LOC_SHOWN = 6;
+  let newJobLocClient = null;
+  let newJobLocList = [];
+  let newJobLocToken = 0;
+  let newJobLocAll = false;
+  let newJobLocTick = true;
+  function resetNewJobLocations() {
+    newJobLocToken++;
+    newJobLocClient = null;
+    newJobLocList = [];
+    newJobLocAll = false;
+    newJobLocTick = true;
+    drawNewJobLocations();
+  }
+  async function refreshNewJobLocations() {
+    const token = ++newJobLocToken;
+    const C = window.Clients;
+    let client = null;
+    let list = [];
+    try {
+      if (!isSubUser() && C && C.locationsOf && !jobForm.classList.contains('hidden')) {
+        if (newJobClientId) {
+          client = await DB.getClient(newJobClientId);
+        } else {
+          const phone = jobPhoneInput.value.trim();
+          const email = jobEmailInput.value.trim();
+          if (phone || email) client = C.matchClient(await DB.getClients(), { phone, email });
+        }
+        if (client) list = C.locationsOf(client, await DB.getJobsForClient(client.id));
+      }
+    } catch (err) {
+      client = null;
+      list = [];
+    }
+    if (token !== newJobLocToken) return;
+    if (!client || !newJobLocClient || newJobLocClient.id !== client.id) newJobLocAll = false;
+    newJobLocClient = client || null;
+    newJobLocList = list;
+    drawNewJobLocations();
+  }
+  window.refreshNewJobLocations = refreshNewJobLocations;
+  // Whether the typed address is a place this client has never had.
+  function newJobAddressIsNew() {
+    const C = window.Clients;
+    const typed = jobAddressInput.value.trim();
+    if (!newJobLocClient || !typed || !C || !C.addressKey) return false;
+    const k = C.addressKey(typed);
+    return !newJobLocList.some((l) => l.key === k) && !C.hasLocation(newJobLocClient, typed);
+  }
+  // v227 (review R2-6): the list is drawn while the phone or email is
+  // being typed, between the address and the phone box, so the box being
+  // typed in jumped down the screen (below a phone's keyboard). A box that
+  // has the cursor is brought back into view after the list is drawn.
+  function drawNewJobLocations() {
+    const focused = document.activeElement;
+    const watch = focused && focused !== document.body && jobForm.contains(focused)
+      && !(focused.closest && focused.closest('#job-form-locations')) ? focused : null;
+    const before = watch ? watch.getBoundingClientRect().top : 0;
+    drawNewJobLocationsNow();
+    if (!watch || !watch.isConnected) return;
+    const after = watch.getBoundingClientRect().top;
+    if (Math.abs(after - before) < 4) return;
+    try { watch.scrollIntoView({ block: 'center' }); } catch (e) { /* old browser */ }
+  }
+  function drawNewJobLocationsNow() {
+    let box = document.getElementById('job-form-locations');
+    const C = window.Clients;
+    const client = newJobLocClient;
+    const offerSave = newJobAddressIsNew();
+    if (!client || (!newJobLocList.length && !offerSave)) { if (box) box.remove(); return; }
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'job-form-locations';
+      box.className = 'job-form-locations';
+      const field = jobAddressInput.closest('.address-field');
+      if (field && field.parentNode === jobForm) jobForm.insertBefore(box, field.nextSibling);
+      else jobForm.insertBefore(box, jobAddressInput.nextSibling);
+    }
+    box.textContent = '';
+    const who = C.labelFor(client);
+    if (newJobLocList.length) {
+      const title = document.createElement('div');
+      title.className = 'job-locations-title';
+      title.id = 'job-locations-title';
+      title.textContent = `Locations for ${who}: tap one to use it`;
+      box.appendChild(title);
+      const row = document.createElement('div');
+      row.className = 'job-locations-chips';
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-labelledby', 'job-locations-title');
+      const typedKey = C.addressKey(jobAddressInput.value);
+      const shown = newJobLocAll ? newJobLocList : newJobLocList.slice(0, NEW_JOB_LOC_SHOWN);
+      for (const loc of shown) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'job-location-chip';
+        chip.dataset.locationKey = loc.key;
+        const on = !!typedKey && typedKey === loc.key;
+        chip.classList.toggle('active', on);
+        chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+        const addr = document.createElement('span');
+        addr.className = 'job-location-chip-address';
+        addr.textContent = loc.address;
+        const tag = document.createElement('span');
+        tag.className = 'job-location-chip-tag';
+        tag.textContent = loc.isMain ? 'Main address' : (loc.label || (loc.saved ? 'Saved location' : 'Visited before'));
+        chip.append(addr, tag);
+        chip.addEventListener('click', () => {
+          jobAddressInput.value = loc.address;
+          selectedAddressCoords = null;
+          clearTimeout(addressDebounceTimer);
+          hideAddressSuggestions();
+          drawNewJobLocations();
+        });
+        row.appendChild(chip);
+      }
+      if (newJobLocList.length > NEW_JOB_LOC_SHOWN) {
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'link-btn job-locations-more';
+        more.textContent = newJobLocAll ? 'Show fewer' : `Show all ${newJobLocList.length}`;
+        more.addEventListener('click', () => { newJobLocAll = !newJobLocAll; drawNewJobLocations(); });
+        row.appendChild(more);
+      }
+      box.appendChild(row);
+    }
+    if (offerSave) {
+      const label = document.createElement('label');
+      label.className = 'job-location-save-row';
+      label.id = 'job-location-save-row';
+      const tick = document.createElement('input');
+      tick.type = 'checkbox';
+      tick.id = 'job-location-save';
+      tick.checked = newJobLocTick;
+      tick.addEventListener('change', () => { newJobLocTick = tick.checked; });
+      const words = document.createElement('span');
+      words.textContent = `Save as a location for ${who}`;
+      label.append(tick, words);
+      box.appendChild(label);
+    }
+  }
+  // What to save with the job, read before the form is reset: the client
+  // and the new address, or null.
+  function newJobLocationToSave() {
+    if (!newJobLocClient || !newJobLocTick || !newJobAddressIsNew()) return null;
+    if (!document.getElementById('job-location-save')) return null;
+    return { clientId: newJobLocClient.id, address: jobAddressInput.value.trim() };
   }
 
   async function checkClientHistory() {
@@ -2856,6 +3022,8 @@
     // Best effort: a job must never fail to save because a client record
     // could not be made. An unlinked job is a tidiness problem, a lost job is
     // not.
+    // v227: a new address to keep as one of the client's locations.
+    const keepLocation = asSub ? null : newJobLocationToSave();
     let clientId = null;
     try {
       // v214: opened for one client (window.openNewJobForClient).
@@ -2901,6 +3069,18 @@
       serviceId: pickedService ? pickedService.id : '',
       serviceName: pickedService ? pickedService.name : '',
     });
+    // v227: saved for the client the job was linked to, and only that one.
+    // Best effort, like the client link: the job is already saved.
+    if (keepLocation && clientId && keepLocation.clientId === clientId && window.Clients && window.Clients.addSite) {
+      try {
+        const fresh = await DB.getClient(clientId);
+        const added = fresh ? window.Clients.addSite(fresh, { address: keepLocation.address }) : null;
+        if (added && added.added) await DB.saveClient(added.client);
+      } catch (err) {
+        console.warn('[app] could not save the location for this client:', err.message || err);
+      }
+    }
+    resetNewJobLocations();
     // First next time on this device.
     if (pickedService) window.Services.rememberPick(pickedService.id);
     if (window.BookingEdit) window.BookingEdit.resetNewJobLength();
@@ -3163,6 +3343,8 @@
   }
 
   jobAddressInput.addEventListener('input', () => {
+    // v227: which location is picked, and whether to offer saving a new one.
+    if (newJobLocClient) drawNewJobLocations();
     selectedAddressCoords = null;
     const query = jobAddressInput.value.trim();
     clearTimeout(addressDebounceTimer);
