@@ -46345,10 +46345,16 @@
   async function c226Toasts(win, doc, fn) {
     const said = [];
     const el = doc.getElementById('toast');
+    // Older Chromium (CI's 129) sets a lone text child's data in place when
+    // textContent is assigned, so a toast can arrive as a characterData
+    // change rather than a new node. Both count.
     const mo = new win.MutationObserver((records) => {
-      for (const r of records) for (const n of r.addedNodes) if (n.textContent) said.push(n.textContent);
+      for (const r of records) {
+        if (r.type === 'characterData') { if (r.target.data) said.push(r.target.data); continue; }
+        for (const n of r.addedNodes) if (n.textContent) said.push(n.textContent);
+      }
     });
-    if (el) mo.observe(el, { childList: true });
+    if (el) mo.observe(el, { childList: true, characterData: true, subtree: true });
     try { await fn(said); } finally { await wait(0); mo.disconnect(); }
     return said;
   }
