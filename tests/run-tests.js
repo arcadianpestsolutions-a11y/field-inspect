@@ -46776,6 +46776,9 @@
       doc.getElementById('job-details-edit-btn').click();
       await waitFor(() => doc.getElementById('jd-notes'), 'the form');
       doc.getElementById('jd-notes').value = 'Side gate';
+      const asks = [];
+      const realAsk = win.Common && win.Common.askConfirm;
+      if (realAsk) win.Common.askConfirm = (m, o) => { asks.push(String(m).slice(0, 120)); return realAsk(m, o); };
       const said = await c226Toasts(win, doc, async (heard) => {
         doc.getElementById('back-btn').click();
         await waitFor(async () => (await win.DB.getJob(job.id)).notes === 'Side gate', 'Back saves it');
@@ -46789,17 +46792,19 @@
           // What the screen showed instead, so a failure on another browser
           // says why without its log.
           const t = doc.getElementById('toast');
-          const errs = (win.ErrorLog && win.ErrorLog.list ? win.ErrorLog.list() : []).slice(-4).map((x) => x.message).join(' / ');
+          const errs = (win.ErrorLog && win.ErrorLog.list ? win.ErrorLog.list() : []).map((x) => x.message)
+            .filter((m) => !/^\[geo\]|^\[photo-prep\]/.test(m)).slice(-4).join(' / ');
           const view = Array.from(doc.querySelectorAll('.view')).filter((v) => v.offsetParent !== null).map((v) => v.id).join(',');
           throw new Error(`no "Details saved" (heard: ${heard.join(' | ')}; toast now: "${t && t.textContent}" ${t && t.className}; ` +
             `form open: ${!!doc.getElementById('jd-notes')}; card: ${!!doc.getElementById('job-details-card')}; views: ${view}; ` +
-            `dialog: ${(doc.querySelector('.app-dialog') || {}).textContent || 'none'}; errors: ${errs || 'none'})`);
+            `dialog: ${(doc.querySelector('.app-dialog') || {}).textContent || 'none'}; asked: ${asks.join(' | ') || 'nothing'}; errors: ${errs || 'none'})`);
         }
         await wait(800);
       });
       const saves = said.filter((s) => /saved/i.test(s));
       assertEqual(saves.length, 1, `one "saved" message, not two (${said.join(' | ')})`);
     } finally {
+      if (realAsk) win.Common.askConfirm = realAsk;
       win.hideAllAppViews();
       await win.showJobListView();
       await win.DB.deleteJob(job.id).catch(() => {});
