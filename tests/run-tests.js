@@ -41576,6 +41576,9 @@
       win.confirm = real.confirm;
       assert(/also in the report, under Damage Photos \(Findings & Observations\)/.test(asked), `the question says where it is in the report: ${asked}`);
       await waitFor(async () => !(await win.DB.getCaptures(job.id)).some((c) => c.id === one.id), 'the photo is deleted');
+      // The list hides the photo at once (Undo is offered); the report is
+      // changed when the delete commits, a beat later on a slow machine.
+      await waitFor(async () => ((await win.DB.getReport(job.id)).sections.findings.damagePhotos || []).length === 1, 'the report is changed', 5000).catch(() => {});
       let report = await win.DB.getReport(job.id);
       assertEqual(report.sections.findings.damagePhotos.map((p) => p.captureId).join(), two.id, 'and taken out of the report, the other left');
       assert(report.auditLog.some((e) => e.fieldId === 'damagePhotos' && e.via === 'photo deleted from the job' && e.from === '2 photos' && e.to === '1 photo'), 'with a line in the history');
@@ -41605,6 +41608,7 @@
       doc.getElementById('detail-delete').click();
       await waitFor(async () => !(await win.DB.getCaptures(job.id)).some((c) => c.id === two.id), 'with a reason it is deleted');
       win.prompt = real.prompt;
+      await waitFor(async () => ((await win.DB.getReport(job.id)).sections.findings.damagePhotos || []).length === 0, 'the signed report is changed', 5000).catch(() => {});
       report = await win.DB.getReport(job.id);
       assertEqual(report.sections.findings.damagePhotos.length, 0, 'and out of the signed report');
       assert(report.auditLog.some((e) => e.fieldId === 'damagePhotos' && e.reason === 'Wrong photo: the house next door'), 'with the reason in its history');
