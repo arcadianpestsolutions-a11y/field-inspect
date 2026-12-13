@@ -168,7 +168,12 @@
     }
     return true;
   }
+  // Any click at all, a real one or a script's (v226): a screen that changes
+  // straight after one was changed by it, so it is guarded (below,
+  // armForNewScreen); one that changes by itself is not.
+  let lastClickAt = 0;
   function guardTap(e) {
+    lastClickAt = Date.now();
     if (!swallowsTap(e)) { if (e && e.isTrusted) lastTapAt = Date.now(); return; }
     e.preventDefault();
     e.stopPropagation();
@@ -540,6 +545,39 @@
     tapGuardAt = lastPointer;
   }
 
+  // v226 (bug hunt on v225, "ghost second tap"): about a dozen places
+  // changed the screen without arming the guard, so the second tap of a
+  // double tap pressed whatever was drawn there next: a job row's second tap
+  // started the job, "Business figures" made a draft invoice, Save on a
+  // client opened a blank new client. Rather than one call in each place,
+  // every whole screen that appears (a .view shown or added) and every panel
+  // that goes away (the screen behind it is under the finger again) arms
+  // the guard here, so a screen added later is guarded too. Never shortens a
+  // guard that is already running.
+  function armForNewScreen() {
+    // Only after a click (a tap, Enter, or a script's) just now: a screen
+    // that changes by itself (sync, a timer, the start-up) has no finger on
+    // it to guard against, and a tap straight after must never be dropped.
+    if (!lastClickAt || Date.now() - lastClickAt > POINTER_FRESH_MS) return;
+    const before = tapGuardUntil;
+    armTapGuard();
+    if (before > tapGuardUntil) tapGuardUntil = before;
+  }
+  let screensShown = null;
+  const isScreen = (n) => !!n && n.nodeType === 1 && !!n.classList && n.classList.contains('view');
+  function screenRecord(r) {
+    if (r.type === 'attributes') return isScreen(r.target);
+    for (const n of r.addedNodes) if (isScreen(n)) return true;
+    for (const n of r.removedNodes) if (isScreen(n)) return true;
+    return false;
+  }
+  function keepScreens() {
+    const now = new Set(Array.from(document.querySelectorAll('.view')).filter((v) => !v.classList.contains('hidden')));
+    const appeared = screensShown && Array.from(now).some((v) => !screensShown.has(v));
+    screensShown = now;
+    if (appeared) armForNewScreen();
+  }
+
   // ---------- Panels over the screen (v211, L8) ----------
   // Team, Help, Settings, Block out time, a Home list, the photo and the rest
   // are drawn over the screen without present(), and keyboard focus walked
@@ -619,6 +657,9 @@
       p.__returnFocus = active && active !== document.body && !p.contains(active) ? active : openerOf(p);
     }
     panelsShown = nowSet;
+    // v226: a panel that goes away puts the screen behind it under the
+    // finger (Settings' Save, double-clicked, opened the Home list behind).
+    if (closed.length) armForNewScreen();
     const top = topPanel();
     for (const id of BARS_BEHIND) {
       const bar = document.getElementById(id);
@@ -655,18 +696,24 @@
   function watchPanels() {
     if (!document.body) return;
     new MutationObserver((records) => {
+      let panels = false;
+      let screens = false;
       for (const r of records) {
-        if (r.type === 'childList' ? r.target === document.body : r.target.parentNode === document.body) {
-          try { keepPanels(); } catch (e) { /* never break the page */ }
-          return;
-        }
+        if (!panels && (r.type === 'childList' ? r.target === document.body : r.target.parentNode === document.body)) panels = true;
+        if (!screens && screenRecord(r)) screens = true;
+        if (panels && screens) break;
       }
+      if (screens) { try { keepScreens(); } catch (e) { /* never break the page */ } }
+      if (panels) { try { keepPanels(); } catch (e) { /* never break the page */ } }
     }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
     document.addEventListener('keydown', onPanelKey);
     keepPanels();
+    keepScreens();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watchPanels);
   else watchPanels();
 
-  window.Dialog = { confirm, prompt, alert, copyText, photoFiling, swallowsTap, armTapGuard, armOpenGuard };
+  // armForNewScreen (v226): the same guard for a list or card drawn again in
+  // place, armed only when a click just now caused it (never a sync's redraw).
+  window.Dialog = { confirm, prompt, alert, copyText, photoFiling, swallowsTap, armTapGuard, armOpenGuard, armForNewScreen };
 })();

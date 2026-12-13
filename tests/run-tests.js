@@ -211,6 +211,8 @@
       // the tests can see the real screens arm them.
       armTapGuard: (opts) => { if (win.__realDialog && win.__realDialog.armTapGuard) win.__realDialog.armTapGuard(opts); },
       armOpenGuard: (overlay) => { if (win.__realDialog && win.__realDialog.armOpenGuard) win.__realDialog.armOpenGuard(overlay); },
+      // v226: the same guard for a list redrawn in place after a tap.
+      armForNewScreen: () => { if (win.__realDialog && win.__realDialog.armForNewScreen) win.__realDialog.armForNewScreen(); },
     };
   }
 
@@ -1035,7 +1037,8 @@
     try {
       const field = doc.querySelector('#report-section-fields .photo-field');
       const importer = Array.from(field.querySelectorAll('input[type="file"]')).find((i) => !i.hasAttribute('capture'));
-      const file = new win.File([new Uint8Array([1, 2, 3])], 'a.jpg', { type: 'image/jpeg' });
+      // v226 (TAP-2): a real photo; bytes that are not one are refused now.
+      const file = await fakePhoto(win, 200, 150);
       const dt = new win.DataTransfer();
       dt.items.add(file);
       importer.files = dt.files;
@@ -1943,7 +1946,8 @@
     assert(/const reportLabel = givenTitle \|\|/.test(fn), 'a report email uses the title printed on the PDF');
     assert(/taxInvoice === false \? 'Invoice' : 'Tax Invoice'/.test(fn), 'not registered for GST: never called a tax invoice');
     const report = await (await fetch('../report.js', { cache: 'reload' })).text();
-    assert(/documentTitle: reportTitleFor\(job\.jobType, currentReport\)/.test(report), 'the app sends the report title');
+    // v226 (CODEB-1): the report held at the tap, `report`, since v226.
+    assert(/documentTitle: reportTitleFor\(job\.jobType, (currentReport|report)\)/.test(report), 'the app sends the report title');
     const inv = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
     assert(/taxInvoice: totals\.gstRegistered/.test(inv), 'and the invoice says whether GST applies');
   });
@@ -2511,7 +2515,8 @@
     openSection('About the Property Inspected');
     await wait(200);
     const fileInput = doc.querySelector('.photo-field input[type="file"]');
-    const file = new win.File(['x'], 'front.jpg', { type: 'image/jpeg' });
+    // v226 (TAP-2): a real photo; bytes that are not one are refused now.
+    const file = await fakePhoto(win, 200, 150);
     const dt = new win.DataTransfer();
     dt.items.add(file);
     fileInput.files = dt.files;
@@ -2568,7 +2573,8 @@
 
     const treeInput = doc.querySelectorAll('.photo-field input[type="file"]')[1];
     const dt = new win.DataTransfer();
-    dt.items.add(new win.File(['x'], 't.jpg', { type: 'image/jpeg' }));
+    // v226 (TAP-2): a real photo; bytes that are not one are refused now.
+    dt.items.add(await fakePhoto(win, 200, 150));
     treeInput.files = dt.files;
     treeInput.dispatchEvent(new win.Event('change', { bubbles: true }));
     await wait(250);
@@ -2676,7 +2682,8 @@
     const out = [];
     for (const s of schema) for (const f of s.fields || []) {
       const fd = f.formerDefault;
-      if (fd && Number(fd.before) === 14 && sections[s.id] && sections[s.id][f.id] === fd.value) {
+      // v226: set 15's taken-away starting answers too.
+      if (fd && (Number(fd.before) === 14 || Number(fd.before) === 15) && sections[s.id] && sections[s.id][f.id] === fd.value) {
         out.push({ at: 1, event: 'field-changed', sectionId: s.id, fieldId: f.id, label: f.label, from: '(blank)', to: fd.value });
       }
     }
@@ -3088,7 +3095,10 @@
       'Falls to the North', 'Falls to the South', 'Falls to the East', 'Falls to the West', 'Relatively Flat']);
     has('clientDetails', 'weather', ['Prolonged dry period', 'Prolonged wet period', 'Fine']);
     has('findings', 'termiteSpecies', ['Microcerotermes', 'Mastotermes', 'Porotermes', 'Coptotermes', 'Not determinable']);
-    assertEqual(field('property', 'floorType').default, 'Concrete Slab', 'the description defaults are unchanged');
+    // v226 (VET-4): no longer filled in; kept as the old starting answer, so a
+    // draft that still holds it untouched can be asked again.
+    assertEqual(field('property', 'floorType').default, undefined, 'the floor is asked, not filled in');
+    assertEqual(field('property', 'floorType').formerDefault.value, 'Concrete Slab', 'the old starting answer is remembered');
   });
 
   test('Recurring: rebooking carries the client across and clears the old due date', async () => {
@@ -3584,8 +3594,12 @@
     assertEqual(doc.getElementById('invoice-property').value, '42 Bill St', 'property prefilled');
     assert(doc.querySelectorAll('.invoice-line').length >= 1, 'should start with a default line item');
 
+    // v226 (NAV-3): not kept just for being opened; Save keeps it, numbered.
+    assertEqual((await win.DB.getInvoicesForJob(job.id)).length, 0, 'not kept just for being opened (v226)');
+    doc.getElementById('invoice-save-btn').click();
+    await waitFor(async () => (await win.DB.getInvoicesForJob(job.id)).length === 1, 'Save keeps it');
     const saved = await win.DB.getInvoicesForJob(job.id);
-    assertEqual(saved.length, 1, 'invoice should be persisted on open');
+    assertEqual(saved.length, 1, 'invoice should be persisted once saved');
     assert(/^INV-\d{4}-\d{4}$/.test(saved[0].number), `unexpected invoice number: ${saved[0].number}`);
 
     // v157: the line's own amount follows the typing, and the printed copy is a
@@ -3961,7 +3975,8 @@
     }
 
     const report = await (await fetch('../report.js', { cache: 'reload' })).text();
-    assert(/window\.Tester\.askAfterReport\(\{ jobId: currentJobId/.test(report), 'finalising a report asks the tester');
+    // v226 (CODEB-1): the job signed, held from the save, `signedJobId`.
+    assert(/window\.Tester\.askAfterReport\(\{ jobId: (currentJobId|signedJobId)/.test(report), 'finalising a report asks the tester');
     const sql = await (await fetch('../supabase-migration-045-tester-feedback.sql', { cache: 'reload' })).text();
     assert(/o\.id = org_id and o\.tester/.test(sql), 'the database only takes trial records from a business on trial');
     assert(/grant select, insert on public\.tester_feedback to authenticated/.test(sql) && !/^grant[^;\n]*update[^;\n]*tester_/m.test(sql),
@@ -4521,7 +4536,8 @@
 
     const fileInput = doc.querySelector('.photo-field input[type="file"]');
     assert(fileInput, 'photo field file input should render');
-    const file = new win.File(['x'], 'bug.jpg', { type: 'image/jpeg' });
+    // v226 (TAP-2): a real photo; bytes that are not one are refused now.
+    const file = await fakePhoto(win, 200, 150);
     const dt = new win.DataTransfer();
     dt.items.add(file);
     fileInput.files = dt.files;
@@ -4586,7 +4602,8 @@
     assert(treeRow, 'tree photo field should render');
     const treeFileInput = treeRow.querySelector('input[type="file"][capture]');
     assert(treeFileInput, 'and offer a camera input');
-    const file = new win.File(['x'], 'tree.jpg', { type: 'image/jpeg' });
+    // v226 (TAP-2): a real photo; bytes that are not one are refused now.
+    const file = await fakePhoto(win, 200, 150);
     const dt = new win.DataTransfer();
     dt.items.add(file);
     treeFileInput.files = dt.files;
@@ -10671,6 +10688,10 @@
       await win.DB.updateJob(job.id, { status: 'completed' });
       await win.InvoiceUI.open(job.id);
       await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      // v226 (NAV-3): not kept, and no number taken, just for being opened.
+      await wait(200);
+      assertEqual((await win.DB.getInvoicesForJob(job.id)).length, 0, 'opened only: nothing kept (v226)');
+      doc.getElementById('invoice-save-btn').click();
       // v209 review: saved and shown first, numbered just after.
       await waitFor(async () => ((await win.DB.getInvoicesForJob(job.id))[0] || {}).number === `INV-${year}-0503`, 'numbered by the business counter');
       const saved = await win.DB.getInvoicesForJob(job.id);
@@ -10690,6 +10711,9 @@
       await Promise.all([first, second]);
       await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the screen opens without waiting for the counter');
       assert(Date.now() - t0 < 2000, `and straight away (${Date.now() - t0} ms)`);
+      assertEqual((await win.DB.getInvoicesForJob(slowJob.id)).length, 0, 'two quick taps: nothing kept yet (v226)');
+      doc.getElementById('invoice-save-btn').click();
+      await waitFor(async () => (await win.DB.getInvoicesForJob(slowJob.id)).length === 1, 'Save keeps it');
       assertEqual((await win.DB.getInvoicesForJob(slowJob.id)).length, 1, 'two quick taps: one draft');
       await wait(500);
       assertEqual(((await win.DB.getInvoicesForJob(slowJob.id))[0] || {}).number || '', '', 'the counter never answered: no number yet, never a guess');
@@ -10729,6 +10753,9 @@
       await win.InvoiceUI.open(job.id);
       await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens with no signal');
       const sub = doc.getElementById('invoice-subtitle');
+      // v226 (NAV-3): kept once it is saved, not just for being opened.
+      doc.getElementById('invoice-save-btn').click();
+      await waitFor(async () => (await win.DB.getInvoicesForJob(job.id)).length === 1, 'Save keeps it');
       let stored = (await win.DB.getInvoicesForJob(job.id))[0];
       assert(stored, 'it is saved on the phone straight away');
       assertEqual(stored.number, '', 'with no number: the counter could not be asked');
@@ -10816,6 +10843,9 @@
         await wait(100);
         await win.InvoiceUI.open(own.id);
         await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'their own job\'s invoice opens');
+        // v226 (NAV-3): kept once saved, not just for being opened.
+        doc.getElementById('invoice-save-btn').click();
+        await waitFor(async () => (await win.DB.getInvoicesForJob(own.id)).length === 1, 'Save keeps it');
         const mine = await win.DB.getInvoicesForJob(own.id);
         assertEqual(mine.length, 1, 'and is saved');
         assert(/^INV-\d{4}-\d{4}$/.test(mine[0].number), 'with a number');
@@ -16444,8 +16474,10 @@
       assertEqual(win.NavHistory.handleBack(), 'closed a sheet');
       await waitFor(() => !doc.querySelector('.paid-method'), 'the sheet is gone');
       await wait(200);
+      // v226 (NAV-3): it may not be kept yet (typed a moment ago); either way, never paid.
       const inv = (await win.DB.getInvoicesForJob(job.id))[0];
-      assert(inv && !inv.paidAt, 'and the invoice was not marked paid');
+      assert(!inv || !inv.paidAt, 'and the invoice was not marked paid');
+      assert(/Not paid yet/.test(doc.getElementById('invoice-paid-text').textContent), 'and the screen still says not paid');
     } finally {
       await atJobList(win, doc);
       win.NavHistory.setHistory(null);
@@ -17406,7 +17438,7 @@
     assert(D.swallowsTap(tapAt(100, 100), later, null), 'armed by a screen: the next tap on the spot is dropped');
     assert(!D.swallowsTap(tapAt(100, 100), later + 1000, null), 'and a second later it is not');
     const src = await (await fetch('../report.js', { cache: 'reload' })).text();
-    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 7, 'Save & Back, the Back arrow, each finish-step question as it is drawn (v211), the end of the finish step, a station card\'s or product card\'s ✕ (v212 review) and "Work it out from Options and Prices" (v214 review) all arm it');
+    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 9, 'Save & Back, the Back arrow, each finish-step question as it starts to be drawn (v226 review, NEW-2) and once it is (v211), the end of the finish step, a station card\'s or product card\'s ✕ (v212 review), "Work it out from Options and Prices" (v214 review) and the agreement\'s Save on the way into the inspection (v226) all arm it');
   });
 
   // ---------- v211: the ghost second tap, and the ways out of panels (button-mash run on v209) ----------
@@ -17684,6 +17716,9 @@
       await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'inspectionClassification', 'Regular inspection (recommended at least every 12 months)');
       await win.ReportUI.prefillFieldValue(job.id, 'property', 'furnishingStatus', 'At the time of the inspection the property was fully furnished');
       await win.ReportUI.prefillFieldValue(job.id, 'property', 'occupancyStatus', 'At the time of inspection the property was occupied');
+      // v226 (VET-4): the building's description lost its starting answers too;
+      // answered here as they were, so this test keeps to the steps it checks.
+      for (const [id, v] of [['structureType', 'Detached house'], ['structureHeight', 'Single Storey'], ['wallConstruction', 'Brick Veneer'], ['floorType', 'Concrete Slab'], ['roofConstruction', 'Timber Truss — Cement Tile']]) await win.ReportUI.prefillFieldValue(job.id, 'property', id, v);
       await win.ReportUI.prefillFieldValue(job.id, 'access', 'invasivePerformed', 'No');
       await win.ReportUI.openReview(job.id, 'timber_pest_inspection');
       await waitFor(() => doc.getElementById('report-next-btn'), 'the card is drawn');
@@ -20366,10 +20401,17 @@
     await DB.saveReferral({ ...ref, status: 'earned', earnedAt: Date.now() });
     const job = await DB.addJob({ name: 'Carol Referrer', jobType: 'termite', clientId: carol.id });
     await win.InvoiceUI.open(job.id);
+    await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
     await wait(300);
+    // v226 (NAV-3): on the new invoice as it opens, and used up only once the
+    // invoice is kept (a look, then Back, uses nothing up).
+    assert(win.InvoiceUI.printableHtml().includes('Referral credit: thank you for referring Dave Referred'), 'the credit line is already on the new invoice');
+    assertEqual((await DB.getReferral(ref.id)).status, 'earned', 'not used up just for opening it (v226)');
+    doc.getElementById('invoice-save-btn').click();
+    await waitFor(async () => (await DB.getInvoicesForJob(job.id)).length === 1, 'Save keeps it');
     const inv = (await DB.getInvoicesForJob(job.id))[0];
-    assert(inv.lineItems.some((l) => l.referralId === ref.id), 'the credit line is already on the new invoice');
-    assertEqual((await DB.getReferral(ref.id)).status, 'credited', 'and the referral says so');
+    assert(inv.lineItems.some((l) => l.referralId === ref.id), 'kept with the credit line');
+    await waitFor(async () => (await DB.getReferral(ref.id)).status === 'credited', 'and the referral says so');
     const paidBtn = doc.getElementById('invoice-paid-btn');
     assert(paidBtn && /Mark as paid/.test(paidBtn.textContent), 'the invoice offers Mark as paid');
     assert(/Not paid yet/.test(doc.getElementById('invoice-paid-text').textContent), 'and says it is not paid');
@@ -21037,6 +21079,9 @@
     await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'inspectionClassification', 'Regular inspection (recommended at least every 12 months)');
     await win.ReportUI.prefillFieldValue(job.id, 'property', 'furnishingStatus', 'At the time of the inspection the property was fully furnished');
     await win.ReportUI.prefillFieldValue(job.id, 'property', 'occupancyStatus', 'At the time of inspection the property was occupied');
+    // v226 (VET-4): the building's description lost its starting answers too;
+    // answered here as they were, so this test keeps to the steps it checks.
+    for (const [id, v] of [['structureType', 'Detached house'], ['structureHeight', 'Single Storey'], ['wallConstruction', 'Brick Veneer'], ['floorType', 'Concrete Slab'], ['roofConstruction', 'Timber Truss — Cement Tile']]) await win.ReportUI.prefillFieldValue(job.id, 'property', id, v);
     await win.ReportUI.prefillFieldValue(job.id, 'access', 'invasivePerformed', 'No');
     await win.ReportUI.openReview(job.id, 'timber_pest_inspection');
     await waitFor(() => doc.getElementById('report-progress'), 'the card is drawn');
@@ -21802,7 +21847,10 @@
       await win.ReportUI.prefillWeather(termite.id, { text: 'Fine, 25°C, wind 5 km/h', temperatureC: 25, windKmh: 5, windDirection: 'S' });
       const r = await win.DB.getReport(termite.id);
       assertEqual(r.sections.clientDetails.weather, 'Fine, 25°C, wind 5 km/h', 'the weather sentence');
-      assert(!(r.sections.safety && r.sections.safety.windSpeed) && !r.sections.weatherLookup, 'and nothing else');
+      // v226 (APPR-3): the sentence it wrote is noted, so "Not started after
+      // all" can take back only what Start filled.
+      const memo = r.sections.weatherLookup || {};
+      assert(!(r.sections.safety && r.sections.safety.windSpeed) && Object.keys(memo).every((k) => k === 'sentence'), 'and nothing else');
     } finally { await win.DB.deleteJob(termite.id); }
   });
 
@@ -22447,7 +22495,8 @@
     await waitFor(() => !carriedNote(doc), 'cleared');
     const p = (await win.DB.getReport(after.id)).sections.property;
     assertEqual(p.floorType, 'Timber Floor', 'an answer the form offers comes across');
-    assertEqual(p.wallConstruction, 'Brick Veneer', 'one it no longer offers is left at the form\'s own starting answer');
+    // v226 (VET-4): the walls have no starting answer any more, so they are left to ask.
+    assertEqual(p.wallConstruction, undefined, 'one it no longer offers is left for the technician to answer');
 
     win.hideAllAppViews();
     for (const job of cleanup) await win.DB.deleteJob(job.id);
@@ -22580,7 +22629,8 @@
       assertEqual(works.productsProposed.length, 1, 'the proposed product');
       assertEqual(works.productsProposed[0].productName, 'Requiem Termite Bait');
       assert(works.productsProposed[0].id !== 'old' && !works.productsProposed[0].areaApplied, 'as a new row of its own, product and active only');
-      assertEqual(works.durableNoticeCommitted, 'Yes', 'the plan\'s own starting answer is left as it was');
+      // v226 (OFF-7): no starting answer any more; it is left to ask.
+      assertEqual(works.durableNoticeCommitted, undefined, 'the durable notice is left for the technician to answer');
       assert(!works.optionsConsidered && !works.preWorksRequired, 'what the inspection never asked is still for the technician to write');
       const warranty = plan.sections.warranty;
       assertEqual(warranty.warrantyPeriod, '2 years', 'the warranty period');
@@ -25391,7 +25441,8 @@
       assert(db.includes('base.getMonth() + Number(job.recurrenceMonths)'), 'the next visit is worked out from any number of months');
       const report = await (await fetch('../report.js', { cache: 'reload' })).text();
       // v220: and a general pest service's 12 months starts no plan at all.
-      assert(report.includes('const planUpdate = (!currentJob.recurrenceMonths && intervalMonths && currentJob.jobType !== \'pest_treatment\')'), 'signing a report keeps a plan already chosen');
+      // v226 (CODEB-1): the job signed is held as `signedJob` from the save.
+      assert(/const planUpdate = \(!(currentJob|signedJob)\.recurrenceMonths && intervalMonths && \1\.jobType !== 'pest_treatment'\)/.test(report), 'signing a report keeps a plan already chosen');
       const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
       assert(sync.includes('row.recurrence_months = job.recurrenceMonths || null;') && sync.includes('recurrenceMonths: rj.recurrence_months || null,'), 'and sync carries it as it is');
     } finally {
@@ -28423,8 +28474,10 @@
       assert(pickRow, 'listing the finished job with no invoice');
       pickRow.click();
       await waitFor(() => navView(doc) === 'view-invoice', 'picking it opens its invoice');
-      const made = await win.DB.getInvoicesForJob(done.id);
-      assertEqual(made.length, 1, 'a draft for that job');
+      // v226 (NAV-3): the new invoice for that job is on screen; it is kept
+      // once something is saved, not just for being opened.
+      assert(/Shortcut Finished Job/.test(doc.getElementById('invoice-subtitle').textContent) || doc.getElementById('invoice-client-name').value.includes('Shortcut Finished Job'), 'the invoice for that job');
+      assertEqual((await win.DB.getInvoicesForJob(done.id)).length, 0, 'not kept just for being opened (v226)');
       await goHome();
       tile('new-enquiry').click();
       await waitFor(() => navView(doc) === 'view-lead', 'New enquiry opens a new enquiry');
@@ -30912,6 +30965,9 @@
       await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'inspectionClassification', 'Regular inspection (recommended at least every 12 months)');
       await win.ReportUI.prefillFieldValue(job.id, 'property', 'furnishingStatus', 'At the time of the inspection the property was fully furnished');
       await win.ReportUI.prefillFieldValue(job.id, 'property', 'occupancyStatus', 'At the time of inspection the property was occupied');
+      // v226 (VET-4): the building's description lost its starting answers too;
+      // answered here as they were, so this test keeps to the steps it checks.
+      for (const [id, v] of [['structureType', 'Detached house'], ['structureHeight', 'Single Storey'], ['wallConstruction', 'Brick Veneer'], ['floorType', 'Concrete Slab'], ['roofConstruction', 'Timber Truss — Cement Tile']]) await win.ReportUI.prefillFieldValue(job.id, 'property', id, v);
       await win.ReportUI.prefillFieldValue(job.id, 'access', 'invasivePerformed', 'No');
       await win.ReportUI.openReview(job.id, 'timber_pest_inspection');
       await waitFor(() => doc.getElementById('report-next-btn'), 'the card is drawn');
@@ -41089,12 +41145,9 @@
     // The client signs at the start: these say how the signature is taken.
     'REPORT_SCHEMA.agreement.agreementStatus': 'how the agreement is signed, not a finding',
     'REPORT_SCHEMA.acknowledgement.ackStatus': 'how the report is acknowledged, not a finding',
-    // Descriptions of the building, carried forward from the last visit.
-    'REPORT_SCHEMA.property.structureType': 'building description',
-    'REPORT_SCHEMA.property.structureHeight': 'building description',
-    'REPORT_SCHEMA.property.wallConstruction': 'building description',
-    'REPORT_SCHEMA.property.floorType': 'building description',
-    'REPORT_SCHEMA.property.roofConstruction': 'building description',
+    // v226 (VET-4): the building's five descriptions are no longer here.
+    // They are carried from the last visit, but a first visit's guess
+    // ("Detached house, Single Storey, Brick Veneer") was never asked.
     // The kit the inspector carries (its label says it is carried).
     'REPORT_SCHEMA.access.toolsUsed': 'the inspector\'s usual tools, a description',
     'REPORT_SCHEMA.conducive.moistureMeterType': 'the meter the inspector owns, a description',
@@ -41106,8 +41159,8 @@
     'PEST_TREATMENT_SCHEMA.safety.sdsAvailable': 'safety data sheets are offered',
     'PEST_TREATMENT_SCHEMA.safety.reEntryPeriod': 'usual label wording, edited per product',
     'PEST_TREATMENT_SCHEMA.safety.withholdingPeriod': 'usual label wording, edited per product',
-    // Commitments of the business, not findings.
-    'TERMITE_ACTION_PLAN_SCHEMA.proposedWorks.durableNoticeCommitted': 'the business commits to the notice',
+    // Commitments of the business, not findings. (v226, OFF-7: the plan's
+    // "A durable notice will be installed" is asked now.)
     'TERMITE_CERTIFICATE_SCHEMA.durableNotice.noticeInstalled': 'Yes then asks where and for a photo on the same page',
     'TERMITE_CERTIFICATE_SCHEMA.warranty.futureInspectionScope': 'standard scope wording, edited if needed',
     'SWMS_SCHEMA.swmsSignoff.monitoringMethod': 'standard wording for how the controls are checked',
@@ -41125,6 +41178,10 @@
     'TERMITE_CERTIFICATE_SCHEMA.installation.partialInstallation', 'TERMITE_CERTIFICATE_SCHEMA.warranty.reinspectionInterval',
     'TERMITE_MONITORING_SCHEMA.stations.stationsDamaged', 'TERMITE_MONITORING_SCHEMA.findings.structureChecked',
     'TERMITE_MONITORING_SCHEMA.recommendations.warrantyStatus', 'TERMITE_MONITORING_SCHEMA.recommendations.monitoringInterval',
+    // v226 (set 15): VET-4 and OFF-7.
+    'REPORT_SCHEMA.property.structureType', 'REPORT_SCHEMA.property.structureHeight', 'REPORT_SCHEMA.property.wallConstruction',
+    'REPORT_SCHEMA.property.floorType', 'REPORT_SCHEMA.property.roofConstruction',
+    'TERMITE_ACTION_PLAN_SCHEMA.proposedWorks.durableNoticeCommitted',
   ];
 
   test('Starting answers (v218, 30-user test): descriptions only, on every document', () => {
@@ -42470,6 +42527,9 @@
 
       // A draft numbered on this device's own count (the demo, no counter).
       await win.InvoiceUI.open(draftJob.id);
+      // v226 (NAV-3): kept (and so numbered) once saved, not just for being opened.
+      await waitFor(() => !frame.contentDocument.getElementById('view-invoice').classList.contains('hidden'), 'the draft opens');
+      frame.contentDocument.getElementById('invoice-save-btn').click();
       await waitFor(async () => ((await win.DB.getInvoicesForJob(draftJob.id))[0] || {}).number, 'the draft has its number');
       const number = (await win.DB.getInvoicesForJob(draftJob.id))[0].number;
       await atJobList(win, doc);
@@ -42477,6 +42537,8 @@
       assert(asked[0] && asked[0].includes(number) && /never used again/.test(asked[0]), `the question names ${number} and says it is never used again: ${asked[0]}`);
       await waitFor(async () => !(await win.DB.getJob(draftJob.id)), 'Delete deletes the job');
       await win.InvoiceUI.open(nextJob.id);
+      await waitFor(() => !frame.contentDocument.getElementById('view-invoice').classList.contains('hidden'), 'the next invoice opens');
+      frame.contentDocument.getElementById('invoice-save-btn').click();
       await waitFor(async () => ((await win.DB.getInvoicesForJob(nextJob.id))[0] || {}).number, 'the next invoice has its number');
       const next = (await win.DB.getInvoicesForJob(nextJob.id))[0].number;
       assert(next !== number, `the next invoice does not take ${number} again (got ${next})`);
@@ -43941,7 +44003,10 @@
       assertEqual(stored.sections.access.invasivePerformed, undefined, 'and "no invasive work"');
       assertEqual(stored.sections.findings.reinspectionInterval, undefined, 'and the 12 months nobody chose');
       assertEqual(stored.sections.worksWarranty.reinspectionAfterWorks, '12 months', 'the chosen one stays');
-      assertEqual(stored.sections.property.structureType, 'Detached house', 'descriptions stay');
+      // v226 (VET-4): the building's starting answers went in set 15, so an
+      // older draft's untouched "Detached house" is asked too.
+      assertEqual(stored.sections.property.structureType, undefined, 'and the building type nobody chose (v226)');
+      assert(keys.includes('property.structureType'), 'which is asked (v226)');
       assertEqual(stored.finalizedAt, null, 'still a draft');
       assertEqual(doc.getElementById('report-title').textContent, 'Inspection Report', 'the header claims no Standard until the type is chosen');
       // Each is in the History, drawn.
@@ -43950,7 +44015,7 @@
       if (body.classList.contains('hidden')) toggle.click();
       await waitFor(() => !body.classList.contains('hidden') && /taken off/.test(body.textContent), 'the History is open');
       const lines = body.textContent.match(/Starting answer "[^"]*" taken off\. Nobody chose it, so it is asked\./g) || [];
-      assertEqual(lines.length, 5, `the History names each one taken off (${lines.length})`);
+      assertEqual(lines.length, 6, `the History names each one taken off (${lines.length})`);
       assert(/Starting answer "No" taken off/.test(body.textContent), 'by its old answer');
       win.hideAllAppViews();
 
@@ -45085,6 +45150,2580 @@
     assert(disable > 0 && code.indexOf('enable trigger deletions_set_confirmed', disable) > disable, 'the one-off confirm turns the trigger back on');
   });
 
+  // ---------- v226 A226 (bug hunt on v225: the ghost second tap, and screen changes) ----------
+  // Every name carries "(v226". A script cannot make a real tap, so each
+  // ghost-tap test taps the real control with el.click(), and the moment the
+  // screen has changed it asks the real guard (dialog.js swallowsTap) whether
+  // a real tap on that same spot would be dropped: the second tap of a double
+  // tap. It then checks that a tap a second later, and a tap somewhere else
+  // straight away, still act. The CDP script in the v226 notes makes the
+  // same double taps with real input. Nothing here sends anything.
+  const v226Shown = (doc, id) => { const v = doc.getElementById(id); return !!v && !v.classList.contains('hidden'); };
+  async function v226Ghost(win, doc, el, changed, what) {
+    const D = win.__realDialog;
+    el.scrollIntoView({ block: 'center' });
+    await wait(60);
+    const at = centreOf(el);
+    let dropped = null;
+    let under = '';
+    const look = () => {
+      if (dropped !== null) return;
+      let ok = false;
+      try { ok = !!changed(); } catch (e) { ok = false; }
+      if (!ok) return;
+      dropped = D.swallowsTap(ghostAt(doc, at), Date.now(), at);
+      const u = doc.elementFromPoint(at.x, at.y);
+      const c = u && (u.closest('button,a,li,label,input,select') || u);
+      under = c ? `${c.tagName.toLowerCase()}${c.id ? '#' + c.id : ''} "${(c.textContent || c.value || '').trim().replace(/\s+/g, ' ').slice(0, 40)}"` : 'nothing';
+    };
+    // Read in the same moment the screen changes (a mutation), not after a
+    // fixed wait: the guard only lasts about half a second.
+    const mo = new win.MutationObserver(look);
+    mo.observe(doc.body, { subtree: true, childList: true, attributes: true });
+    try {
+      el.click();
+      look();
+      await waitFor(() => { look(); return dropped !== null; }, `${what}: the screen changes`, 8000);
+    } finally { mo.disconnect(); }
+    const later = D.swallowsTap(ghostAt(doc, at), Date.now() + 1000, at);
+    const far = { x: at.x, y: at.y > 300 ? at.y - 220 : at.y + 220 };
+    const elsewhere = D.swallowsTap({ isTrusted: true, target: doc.elementFromPoint(far.x, far.y), clientX: far.x, clientY: far.y, detail: 1 }, Date.now(), at);
+    return { dropped, under, at, later, elsewhere };
+  }
+  function v226Holds(g, what) {
+    assert(g.dropped, `${what}: a real second tap on the same spot straight after is dropped (v225: it pressed ${g.under})`);
+    assert(!g.later, `${what}: a tap there a second later acts`);
+    assert(!g.elsewhere, `${what}: a tap somewhere else straight away acts`);
+  }
+
+  test('Ghost tap (v226 A226, TAP-1): a double tap on a Jobs row opens the job and the second tap cannot press Start on it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V226 Ghost Row Job', address: '1 Ghost Row St', jobType: 'pest_treatment' });
+    try {
+      await atJobList(win, doc);
+      if (win.TodayUI && win.TodayUI.setTab) win.TodayUI.setTab('all');
+      await win.showJobListView();
+      const row = () => Array.from(doc.querySelectorAll('#job-list li')).find((li) => li.textContent.includes('V226 Ghost Row Job'));
+      await waitFor(row, 'the job is listed');
+      const g = await v226Ghost(win, doc, row(), () => v226Shown(doc, 'view-job'), 'Jobs row');
+      v226Holds(g, 'the job screen');
+      const stored = await win.DB.getJob(job.id);
+      assertEqual(stored.status, 'new', 'the job is not started');
+      assert(!stored.inspectionStartedAt, 'and has no start time');
+    } finally {
+      if (win.TodayUI && win.TodayUI.setTab) win.TodayUI.setTab('today');
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Ghost tap (v226 A226, TAP-1): a double tap on a row of a client\'s history opens the job, and the second tap is dropped', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await win.DB.addClient({ name: 'V226 History Client', phone: '0400 226 001' });
+    const job = await win.DB.addJob({ name: 'V226 History Client', address: '2 History St', jobType: 'termite', clientId: client.id });
+    try {
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.querySelector('#client-jobs li'), 'the history is drawn');
+      await wait(700); // the client screen's own guard, as it was drawn, has run out
+      const g = await v226Ghost(win, doc, doc.querySelector('#client-jobs li'), () => v226Shown(doc, 'view-job'), 'client history row');
+      v226Holds(g, 'the job screen from a client');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteClient(client.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('Ghost tap (v226 A226, VET-1): a double tap on Next in the walk cannot answer the roof void question drawn under it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const box = doc.createElement('div');
+    box.style.cssText = 'position:fixed;inset:0;z-index:2147483000;overflow:auto;background:#0b1220;color:#fff;padding:8px';
+    doc.body.appendChild(box);
+    const jobId = 'v226-vet1-' + Date.now();
+    let saved = null;
+    const answers = [];
+    const walk = win.PhotoWalk.mount({
+      container: box, jobId, items, done: () => new Set(['Subfloor Entry']), setZone: () => {},
+      saveNotes: async () => true, saveAnswer: async (area, value) => { answers.push(`${area}=${value}`); return true; }, saveResults: (st) => { saved = st; },
+    });
+    try {
+      walk.start();
+      Array.from(box.querySelectorAll('.walk-area')).find((b) => /Subfloor/.test(b.textContent)).click();
+      await waitFor(() => box.querySelector('[data-answer="blocked"]'), 'the subfloor question');
+      box.querySelector('[data-answer="blocked"]').click();
+      await waitFor(() => saved && saved.answers.subfloor === 'blocked' && !box.querySelector('[data-answer]'), 'on to the subfloor entry photo');
+      await wait(700); // the guard from that answer has run out
+      const next = Array.from(box.querySelectorAll('button')).find((b) => /^Next/.test(b.textContent.trim()) && !b.disabled);
+      assert(next, 'the photo step has Next');
+      const g = await v226Ghost(win, doc, next, () => !!box.querySelector('[data-answer]') && /roof void/i.test(box.textContent), 'walk Next');
+      v226Holds(g, 'the roof void question');
+      assert(!saved.answers.roof, 'nobody answered the roof void');
+      assert(!answers.some((a) => a.startsWith('roof=')), 'and nothing went to the report');
+    } finally {
+      walk.destroy();
+      box.remove();
+      try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+    }
+  });
+
+  test('Ghost tap (v226 A226, TAP-3 + OWN-3): a double tap on Save on a client goes to the list, and the second tap is dropped there', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await win.DB.addClient({ name: 'V226 Save Twice Client', phone: '0400 226 002' });
+    try {
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => v226Shown(doc, 'view-client'), 'the client is open');
+      await wait(700); // the client screen's own guard, as it was drawn, has run out
+      const before = (await win.DB.getClients()).length;
+      const g = await v226Ghost(win, doc, doc.getElementById('client-save-btn'), () => v226Shown(doc, 'view-clients'), 'client Save');
+      v226Holds(g, 'the client list');
+      assertEqual((await win.DB.getClients()).length, before, 'no blank client was added');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteClient(client.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('Ghost tap (v226 A226, TAP-4): a double tap on Business figures cannot press "tap to invoice" on it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      await atJobList(win, doc);
+      doc.getElementById('open-more-btn').click();
+      await waitFor(() => v226Shown(doc, 'more-sheet'), 'More opens');
+      await wait(500);
+      const btn = doc.getElementById('open-business-btn');
+      if (btn.classList.contains('hidden')) btn.classList.remove('hidden');
+      const before = (await win.DB.getAllInvoices()).length;
+      const g = await v226Ghost(win, doc, btn, () => v226Shown(doc, 'view-business'), 'Business figures');
+      v226Holds(g, 'Money');
+      await wait(300);
+      assertEqual((await win.DB.getAllInvoices()).length, before, 'no invoice was made');
+    } finally {
+      doc.getElementById('more-sheet').classList.add('hidden');
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  test('Ghost tap (v226 A226, TAP-5): a double click on a saved report cannot open the Send sheet', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V226 Archive Job', address: '5 Archive St', jobType: 'termite' });
+    try {
+      await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: 'V226 Archive Client', propertyAddress: '5 Archive St' } }, finalizedAt: Date.now() });
+      await win.ReportUI.openArchive();
+      const row = () => Array.from(doc.querySelectorAll('#archive-list li')).find((li) => li.textContent.includes('V226 Archive'));
+      await waitFor(row, 'the report is listed');
+      const g = await v226Ghost(win, doc, row(), () => v226Shown(doc, 'view-report'), 'Saved reports row');
+      v226Holds(g, 'the report');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Ghost tap (v226 A226, TAP-8): a double tap on Back on a client or an enquiry goes back one screen, not two', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await win.DB.addClient({ name: 'V226 Back Client', phone: '0400 226 003' });
+    const lead = await win.DB.addLead({ name: 'V226 Back Enquiry', phone: '0400 226 004', source: 'Google' });
+    try {
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => v226Shown(doc, 'view-client'), 'the client is open');
+      await wait(700);
+      v226Holds(await v226Ghost(win, doc, doc.getElementById('client-back-btn'), () => v226Shown(doc, 'view-clients'), 'client Back'), 'Back from a client');
+      await win.LeadsUI.openLead(lead.id);
+      await waitFor(() => v226Shown(doc, 'view-lead'), 'the enquiry is open');
+      await wait(600);
+      v226Holds(await v226Ghost(win, doc, doc.getElementById('lead-back-btn'), () => v226Shown(doc, 'view-leads'), 'enquiry Back'), 'Back from an enquiry');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteClient(client.id).catch(() => {});
+      await win.DB.deleteLead(lead.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('Ghost tap (v226 A226, OWN-2): a double click on Save on a team member cannot switch off the permission drawn under it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    T._demoReset();
+    await atJobList(win, doc);
+    try {
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'the team is listed');
+      doc.getElementById('team-edit-1').click();
+      await waitFor(() => doc.getElementById('team-licence-1'), 'the form opens');
+      setTextInput(win, doc.getElementById('team-licence-1'), 'LIC-V226');
+      await wait(600);
+      const g = await v226Ghost(win, doc, doc.getElementById('team-save-1'), () => doc.getElementById('team-edit-1') && !doc.getElementById('team-licence-1'), 'team Save');
+      v226Holds(g, 'the team list');
+    } finally {
+      f211ClosePanels(doc);
+      T._demoReset();
+    }
+  });
+
+  test('Ghost tap (v226 A226, OWN-4): Save in Settings closes it, and the second click cannot open what is behind', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const restore = f211ServicesOrg(win);
+    try {
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-panel'), 'Settings opens');
+      await wait(600);
+      const save = Array.from(doc.querySelectorAll('#business-panel button')).filter((b) => /^Save/.test(b.textContent.trim())).pop();
+      const g = await v226Ghost(win, doc, save, () => !doc.getElementById('business-panel'), 'Settings Save');
+      v226Holds(g, 'the screen behind Settings');
+    } finally {
+      restore();
+      f211ClosePanels(doc);
+    }
+  });
+
+  test('Ghost tap (v226 A226, OFF-5): a double tap on a service\'s ↓ cannot press the neighbour\'s ↓ and put it back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const restore = f211ServicesOrg(win);
+    try {
+      await f211OpenServices(win, doc);
+      await wait(700); // the panel's own guard, as it opened, has run out
+      const names = () => Array.from(doc.querySelectorAll('#services-list .services-row .services-name')).map((n) => n.textContent);
+      const before = names();
+      const down = doc.querySelector('#services-list .services-row .services-down');
+      const g = await v226Ghost(win, doc, down, () => names()[0] === before[1], 'service ↓');
+      v226Holds(g, 'the services list');
+      assertEqual(names().slice(0, 2).join('|'), [before[1], before[0]].join('|'), 'moved one place');
+    } finally {
+      restore();
+      f211ClosePanels(doc);
+    }
+  });
+
+  test('Ghost tap (v226 A226, TAP-6): a double tap on More keeps the sheet open, and a double tap on Close cannot press the screen behind', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const sheet = doc.getElementById('more-sheet');
+    const D = win.__realDialog;
+    try {
+      await atJobList(win, doc);
+      const more = doc.getElementById('open-more-btn');
+      const at = centreOf(more.getClientRects().length ? more : doc.getElementById('tab-more'));
+      more.click();
+      await waitFor(() => !sheet.classList.contains('hidden'), 'More opens');
+      // Inside the sheet: the open guard holds a tap on the spot it was opened from.
+      const inside = doc.elementFromPoint(at.x, at.y);
+      assert(inside && sheet.contains(inside), 'the sheet opens under the finger');
+      assert(D.swallowsTap(ghostAt(doc, at), Date.now(), at), `the second tap inside the sheet is dropped (v225: it pressed ${inside.textContent.trim().slice(0, 30)})`);
+      // On the dimmed area: a real second click there straight away does not shut it.
+      const dimmed = new win.MouseEvent('click', { bubbles: true });
+      sheet.dispatchEvent(dimmed);
+      assert(sheet.classList.contains('hidden'), 'a script\'s click on the dimmed area still closes it');
+      more.click();
+      await waitFor(() => !sheet.classList.contains('hidden'), 'More opens again');
+      await wait(600);
+      const close = doc.getElementById('more-close-btn');
+      v226Holds(await v226Ghost(win, doc, close, () => sheet.classList.contains('hidden'), 'More Close'), 'the screen behind More');
+    } finally {
+      sheet.classList.add('hidden');
+    }
+  });
+
+  test('Ghost tap (v226 A226, VET-10): the agreement opened from Start says where Save goes, and Save guards the screen that follows', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V226 Agreement Job', address: '10 Agree St', jobType: 'termite' });
+    const saveBtn = doc.getElementById('section-save-btn');
+    const plain = saveBtn.textContent;
+    win.AGREEMENT_PROMPT_IN_TEST = true;
+    try {
+      // The real way in: Start inspection, "Sign it now".
+      await win.showJobViewById(job.id);
+      await waitFor(() => v226Shown(doc, 'view-job') && doc.getElementById('start-inspection-btn').getClientRects().length, 'the job is open');
+      const answered = expectQuestion(win, doc, 'Sign it now', true);
+      doc.getElementById('start-inspection-btn').click();
+      await answered();
+      await waitFor(() => v226Shown(doc, 'view-report-section'), 'the agreement opens');
+      assertEqual(saveBtn.textContent, 'Save and start the inspection', 'the button says where it goes (v225: "Save & Back to Report", then the camera opened)');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !v226Shown(doc, 'view-report-section'), 'Back leaves it');
+      assertEqual(saveBtn.textContent, plain, 'every other way into a section reads as before');
+      // Save on the way somewhere: the next screen is guarded.
+      let ran = 0;
+      await win.ReportUI.openSectionThen(job.id, 'agreement', async () => { ran += 1; await win.showJobViewById(job.id); }, { saveLabel: 'Save and start the inspection' });
+      await waitFor(() => v226Shown(doc, 'view-report-section') && doc.querySelector('[data-field-row="agreementStatus"]'), 'the agreement again');
+      // The client is not here: recorded on the agreement itself, so it saves.
+      const row = doc.querySelector('[data-field-row="agreementStatus"]');
+      const select = row.querySelector('select');
+      if (select) { select.value = 'No client agreement'; select.dispatchEvent(new win.Event('change', { bubbles: true })); }
+      else Array.from(row.querySelectorAll('button')).find((x) => x.textContent.trim() === 'No client agreement').click();
+      await wait(600);
+      const g = await v226Ghost(win, doc, saveBtn, () => ran > 0 && v226Shown(doc, 'view-job'), 'agreement Save');
+      v226Holds(g, 'the screen after the agreement');
+      assertEqual(saveBtn.textContent, plain, 'and the button reads as before once it has gone on');
+    } finally {
+      win.AGREEMENT_PROMPT_IN_TEST = false;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Invoice (v226 A226, NAV-3): a new invoice opened just to look, then Back, leaves nothing and uses no number; a change keeps it, numbered', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V226 Peek Invoice Job', address: '3 Peek St', jobType: 'pest_treatment' });
+    const forJob = async () => win.DB.getInvoicesForJob(job.id);
+    try {
+      await win.DB.updateJob(job.id, { status: 'completed', inspectionEndedAt: Date.now() });
+      const all0 = (await win.DB.getAllInvoices()).length;
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => v226Shown(doc, 'view-invoice'), 'the invoice opens');
+      const offered = doc.getElementById('invoice-subtitle').textContent.split(' · ')[0];
+      await wait(400);
+      assertEqual((await forJob()).length, 0, 'only looking keeps nothing (v225: a numbered draft was saved the moment it opened)');
+      doc.getElementById('invoice-back-btn').click();
+      await waitFor(() => !v226Shown(doc, 'view-invoice'), 'Back leaves it');
+      await wait(300);
+      assertEqual((await forJob()).length, 0, 'Back leaves nothing behind');
+      assertEqual((await win.DB.getAllInvoices()).length, all0, 'no invoice appeared anywhere, so Money is unchanged');
+      // Opened again: the same number is offered, as none was used up.
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => v226Shown(doc, 'view-invoice'), 'it opens again');
+      assertEqual(doc.getElementById('invoice-subtitle').textContent.split(' · ')[0], offered, 'with the same number');
+      // Something changed: kept, with its number.
+      setTextInput(win, doc.getElementById('invoice-client-name'), 'V226 Peek Client Changed');
+      doc.getElementById('invoice-back-btn').click();
+      await waitFor(() => !v226Shown(doc, 'view-invoice'), 'Back leaves it');
+      await waitFor(async () => (await forJob()).length === 1, 'the changed one is kept');
+      const kept = (await forJob())[0];
+      assertEqual(kept.clientName, 'V226 Peek Client Changed', 'with the change');
+      await waitFor(async () => !!((await forJob())[0] || {}).number, 'and its number');
+      // Opened again: the kept one, not a second.
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => v226Shown(doc, 'view-invoice'), 'it opens a third time');
+      doc.getElementById('invoice-back-btn').click();
+      await waitFor(() => !v226Shown(doc, 'view-invoice'), 'and Back');
+      await wait(300);
+      assertEqual((await forJob()).length, 1, 'still just the one');
+    } finally {
+      win.hideAllAppViews();
+      for (const inv of await forJob()) await win.DB.deleteInvoice(inv.id).catch(() => {});
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Saved reports (v226 A226, OWN-6): scrolling to the end of the list on a short phone screen never scrolls the page away', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const jobs = [];
+    try {
+      for (let i = 0; i < 5; i++) {
+        const j = await win.DB.addJob({ name: `V226 Scroll Job ${i}`, address: `${i + 1} Scroll St`, jobType: 'termite' });
+        jobs.push(j);
+        await win.DB.saveReport({ jobId: j.id, sections: { clientDetails: { clientName: `V226 Scroll Client ${i}`, propertyAddress: `${i + 1} Scroll St` } }, finalizedAt: Date.now() });
+      }
+      frame.style.height = `${420 + (frame.offsetHeight - frame.clientHeight)}px`;
+      await waitFor(() => win.innerHeight <= 425, 'a short phone screen');
+      await win.ReportUI.openArchive();
+      await waitFor(() => doc.querySelectorAll('#archive-list li').length >= 5, 'the list is drawn');
+      await waitFor(() => doc.getElementById('restore-file'), 'with the restore file box');
+      const scroller = doc.querySelector('#view-archive .content') || doc.scrollingElement;
+      scroller.scrollTop = 100000;
+      win.scrollTo(0, 100000);
+      await wait(150);
+      const tall = doc.documentElement.scrollHeight;
+      assert(tall <= win.innerHeight + 1, `the page is no taller than the screen: ${tall} for ${win.innerHeight} (v225: the hidden restore box sat below the list and made it taller)`);
+      const view = doc.getElementById('view-archive').getBoundingClientRect();
+      assert(view.top >= 0 && view.top < win.innerHeight / 2 && view.bottom >= win.innerHeight - 1, `the screen still fills the frame after scrolling to the end (${Math.round(view.top)} to ${Math.round(view.bottom)})`);
+    } finally {
+      win.scrollTo(0, 0);
+      await v211cPhoneAgain(win);
+      win.hideAllAppViews();
+      for (const j of jobs) await win.DB.deleteJob(j.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Tap targets (v226 A226, APPR-6): the area chips over the camera are thumb-sized, and on a phone on its side the front-photo card covers none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V226 Chips Job', address: '6 Chip St', jobType: 'pest_treatment' });
+    try {
+      await openInspection(win, doc, job, { guided: false });
+      const chips = () => Array.from(doc.querySelectorAll('#inspection-checklist-row .inspection-checklist-chip')).filter((c) => c.getClientRects().length);
+      await waitFor(() => chips().length >= 2, 'the area chips are drawn');
+      for (const c of chips()) assert(c.getBoundingClientRect().height >= 44, `"${c.textContent.trim()}" is ${Math.round(c.getBoundingClientRect().height)} px tall (v225: 31)`);
+      frame.style.width = `${812 + (frame.offsetWidth - frame.clientWidth)}px`;
+      frame.style.height = `${375 + (frame.offsetHeight - frame.clientHeight)}px`;
+      await waitFor(() => win.innerWidth > 800 && win.innerHeight < 380, 'a phone on its side');
+      await wait(150);
+      const prompt = doc.querySelector('#inspection-modal .inspection-prompt');
+      assert(prompt && prompt.getClientRects().length, 'the front-photo card is showing');
+      for (const c of chips()) {
+        const r = c.getBoundingClientRect();
+        if (r.bottom <= 0 || r.top >= win.innerHeight || r.right <= 0 || r.left >= win.innerWidth) continue;
+        const p = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        const hit = doc.elementFromPoint(p.x, p.y);
+        assert(hit && c.contains(hit), `"${c.textContent.trim()}" is on top where it is drawn (v225: under ${hit ? (hit.className || hit.tagName) : 'nothing'})`);
+      }
+    } finally {
+      await v211cPhoneAgain(win);
+      await closeInspection(win, doc, job);
+    }
+  });
+
+  test('Tap targets (v226 A226, OFF-6): "Turn off" automated messages on a job is a full-size button', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V226 Comms Job', address: '7 Comms St', jobType: 'pest_treatment', clientPhone: '0400 226 007' });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.querySelector('#job-comms-row .comms-toggle'), 'the messages row');
+      const content = doc.querySelector('#view-job .content');
+      if (content.classList.contains('job-more-closed')) doc.getElementById('job-more-toggle').click();
+      await waitFor(() => doc.querySelector('#job-comms-row .comms-toggle').getClientRects().length, 'shown under More');
+      const r = doc.querySelector('#job-comms-row .comms-toggle').getBoundingClientRect();
+      assert(r.height >= 44 && r.width >= 44, `Turn off is ${Math.round(r.width)} x ${Math.round(r.height)} px (v225: about 50 x 25)`);
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Walk tabs (v226 A226, VET-7): at larger text every area tab fits, and what is left shows as a count apart from the name', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const box = doc.createElement('div');
+    box.style.cssText = 'position:fixed;inset:0;z-index:2147483000;overflow:auto;background:#0b1220;color:#fff;padding:8px';
+    doc.body.appendChild(box);
+    const root = doc.documentElement;
+    const size = root.style.fontSize;
+    const jobId = 'v226-vet7-' + Date.now();
+    const walk = win.PhotoWalk.mount({
+      container: box, jobId, items, done: () => new Set(), setZone: () => {},
+      saveNotes: async () => true, saveAnswer: async () => true, saveResults: () => {},
+    });
+    try {
+      walk.start();
+      root.style.fontSize = '125%';
+      await wait(100);
+      const tabs = Array.from(box.querySelectorAll('.walk-area'));
+      assert(tabs.length >= 3, 'the area tabs are drawn');
+      for (const t of tabs) {
+        assert(t.scrollWidth <= t.clientWidth + 1, `"${t.getAttribute('aria-label')}" fits its tab: ${t.scrollWidth} in ${t.clientWidth} (v225: "Roof void 2" spilled out)`);
+        const left = t.querySelector('.walk-area-left');
+        assert(left && left.getBoundingClientRect().right <= t.getBoundingClientRect().right + 1, `${t.dataset.area}: the count is inside the tab`);
+      }
+      const roof = tabs.find((t) => t.dataset.area === 'roof');
+      assert(/^Roof void: \d+ still to do$/.test(roof.getAttribute('aria-label')), `read out as what is left, not "2 roof voids": ${roof.getAttribute('aria-label')}`);
+      assert(roof.querySelector('.walk-area-name').textContent === 'Roof void', 'the name stands on its own');
+    } finally {
+      root.style.fontSize = size;
+      walk.destroy();
+      box.remove();
+      try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+    }
+  });
+
+
+  // ---------- v226 B226 (bug hunt on v225: reports and the inspection) ----------
+  // Every name carries "(v226". Nothing here sends anything: the map and
+  // photo hosts are stood in for inside the page (no request leaves), and no
+  // test taps Send.
+
+  // The page's own map lookups fail, as with no signal: every request to
+  // another host is refused and every picture from one will not load.
+  function b226Offline(win) {
+    const realFetch = win.fetch;
+    const RealImage = win.Image;
+    const outside = (u) => /^https?:\/\//i.test(String(u)) && !/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/)/i.test(String(u));
+    win.fetch = (u, o) => (outside(u && u.url ? u.url : u) ? Promise.reject(new TypeError('Failed to fetch')) : realFetch.call(win, u, o));
+    const src = Object.getOwnPropertyDescriptor(win.HTMLImageElement.prototype, 'src');
+    win.Image = function OfflineImage(w, h) {
+      const img = new RealImage(w, h);
+      Object.defineProperty(img, 'src', {
+        configurable: true,
+        get: () => src.get.call(img),
+        set: (v) => src.set.call(img, outside(v) ? 'data:text/plain,not-a-picture' : v),
+      });
+      return img;
+    };
+    return () => { win.fetch = realFetch; win.Image = RealImage; };
+  }
+  // The colour of one pixel of a picture (a data URL), read in the page.
+  async function b226PixelOf(doc, dataUrl, x, y) {
+    const img = doc.createElement('img');
+    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });
+    const c = doc.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0);
+    return Array.from(g.getImageData(x, y, 1, 1).data);
+  }
+  const b226Pixel = (canvas, x, y) => Array.from(canvas.getContext('2d').getImageData(x, y, 1, 1).data);
+  function b226Stroke(win, canvas, from, to) {
+    const r = canvas.getBoundingClientRect();
+    const at = (fx, fy, type) => canvas.dispatchEvent(new win.MouseEvent(type, { bubbles: true, cancelable: true, clientX: r.left + r.width * fx, clientY: r.top + r.height * fy, buttons: 1 }));
+    canvas.dispatchEvent(new (win.PointerEvent || win.MouseEvent)('pointerdown', { bubbles: true, clientX: r.left + r.width * from[0], clientY: r.top + r.height * from[1] }));
+    at(from[0], from[1], 'mousedown');
+    for (let i = 1; i <= 6; i++) at(from[0] + (to[0] - from[0]) * i / 6, from[1] + (to[1] - from[1]) * i / 6, 'mousemove');
+    win.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true }));
+  }
+  const b226Toast = (doc) => (doc.getElementById('toast') || {}).textContent || '';
+
+  test('Site sketch (v226 B226, VET-2): with no signal the aerial lookup gives no picture, and a part-loaded one is white, never black', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const restore = b226Offline(win);
+    try {
+      // Outside NSW, so only the stitched tiles are tried.
+      const none = await win.Geo.fetchAerialImage(-37.8136, 144.9631);
+      assert(none === null, `no tile came back: no picture at all (v225: a black JPEG laid over the plan): got ${String(none).slice(0, 30)}`);
+    } finally { restore(); }
+    // Every tile "loads" but holds nothing: the empty parts must come out white.
+    const RealImage = win.Image;
+    const blank = (() => { const c = doc.createElement('canvas'); c.width = 256; c.height = 256; return c.toDataURL('image/png'); })();
+    const src = Object.getOwnPropertyDescriptor(win.HTMLImageElement.prototype, 'src');
+    win.Image = function EmptyTile(w, h) {
+      const img = new RealImage(w, h);
+      Object.defineProperty(img, 'src', { configurable: true, get: () => src.get.call(img), set: (v) => src.set.call(img, /arcgisonline/.test(String(v)) ? blank : v) });
+      return img;
+    };
+    try {
+      const pic = await win.Geo.fetchAerialImage(-37.8136, 144.9631);
+      assert(typeof pic === 'string' && pic.startsWith('data:image/jpeg'), 'a picture is made from the tiles that came back');
+      const px = await b226PixelOf(doc, pic, 20, 20);
+      assert(px[0] > 240 && px[1] > 240 && px[2] > 240, `a part with nothing in it is white: ${px.join(',')} (v225: 0,0,0)`);
+    } finally { win.Image = RealImage; }
+  });
+
+  test('Site sketch (v226 B226, VET-2): offline the pad stays a white plan that says why, draws, and saves white', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Offline Sketch', address: '9 Lonsdale St, Melbourne VIC 3000', addressLat: -37.8106, addressLng: 144.9631, jobType: 'termite' });
+    const restore = b226Offline(win);
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Site Sketch');
+      await waitFor(() => { const c = doc.querySelector('.sketch-canvas'); return c && c.getBoundingClientRect().width > 0; }, 'the pad is up');
+      const canvas = doc.querySelector('.sketch-canvas');
+      const hint = () => (doc.querySelector('.sketch-field .empty-hint') || {}).textContent || '';
+      // The map lookups have had their turn: either the pad says so, or (v225)
+      // a black picture was laid over it.
+      await waitFor(() => /No map outline or aerial photo/.test(hint()) || b226Pixel(canvas, 10, 10)[0] < 40, 'the map lookups are done', 8000);
+      const corner = b226Pixel(canvas, 10, 10);
+      assert(corner[0] > 240 && corner[1] > 240 && corner[2] > 240, `the plan is white: ${corner.join(',')} (v225: 0,0,0, a black box)`);
+      assert(/draw the outline by hand/i.test(hint()), `and it says to draw by hand: ${hint()}`);
+      b226Stroke(win, canvas, [0.2, 0.3], [0.7, 0.6]);
+      await wait(50);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => {
+        const rep = await win.DB.getReport(job.id);
+        return rep && rep.sections.siteSketch && String(rep.sections.siteSketch.sketchImage || '').startsWith('data:image/png');
+      }, 'the drawing is saved');
+      const saved = (await win.DB.getReport(job.id)).sections.siteSketch.sketchImage;
+      const px = await b226PixelOf(doc, saved, 10, 10);
+      assert(px[0] > 240 && px[1] > 240 && px[2] > 240, `the saved sketch (what prints) is white behind the drawing: ${px.join(',')}`);
+      const mid = await b226PixelOf(doc, saved, Math.round(340 * 0.45), Math.round(420 * 0.45));
+      assert(mid[0] < 120, `and the line drawn shows on it: ${mid.join(',')}`);
+    } finally {
+      restore();
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Site sketch (v226 B226, VET-8): Undo takes back the last change only, and back to blank leaves nothing to save', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Undo Sketch', address: '1 Undo St, Melbourne VIC 3000', addressLat: -37.81, addressLng: 144.96, jobType: 'termite' });
+    const restore = b226Offline(win);
+    const asked = [];
+    const realConfirm = win.confirm;
+    win.confirm = (m) => { asked.push(String(m)); return true; };
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Site Sketch');
+      await waitFor(() => { const c = doc.querySelector('.sketch-canvas'); return c && c.getBoundingClientRect().width > 0; }, 'the pad is up');
+      const canvas = doc.querySelector('.sketch-canvas');
+      await waitFor(() => /No map outline or aerial photo/.test((doc.querySelector('.sketch-field .empty-hint') || {}).textContent || ''), 'the map lookups are done', 8000).catch(() => {});
+      const undo = Array.from(doc.querySelectorAll('.sketch-field button')).find((b) => /Undo/.test(b.textContent));
+      assert(undo, 'the pad has an Undo button (v225: none; one stray stroke meant Clear)');
+      assert(undo.disabled, 'with nothing to undo yet');
+      const r = undo.getBoundingClientRect();
+      assert(r.width > 0 && r.height >= 36, `it is drawn and tappable (${Math.round(r.width)}x${Math.round(r.height)})`);
+      const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      assert(hit === undo || undo.contains(hit), 'and nothing covers it');
+      const blankPad = canvas.toDataURL();
+      b226Stroke(win, canvas, [0.2, 0.2], [0.6, 0.3]);
+      await wait(30);
+      const afterOne = canvas.toDataURL();
+      assert(afterOne !== blankPad, 'the first stroke is drawn');
+      b226Stroke(win, canvas, [0.2, 0.7], [0.8, 0.8]);
+      await wait(30);
+      assert(canvas.toDataURL() !== afterOne, 'the second stroke is drawn');
+      assert(!undo.disabled, 'Undo is ready');
+      undo.click();
+      await waitFor(() => canvas.toDataURL() === afterOne, 'Undo takes back the second stroke and keeps the first');
+      undo.click();
+      await waitFor(() => canvas.toDataURL() === blankPad, 'Undo again takes the pad back to blank');
+      assert(undo.disabled, 'and then there is nothing left to undo');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'Back goes to the report');
+      assert(!asked.some((m) => /Discard/.test(m)), `a pad undone back to blank is not unsaved work: ${asked.join(' | ')}`);
+    } finally {
+      restore();
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Starting answers (v226 B226, VET-4): a new termite report asks the building\'s type, height, walls, floor and roof, and prints none nobody gave', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Two Storey', jobType: 'termite', address: '4 Weatherboard Rd' });
+    const signedJob = await win.DB.addJob({ name: 'B226 Signed Under 14', jobType: 'termite', address: '5 Weatherboard Rd' });
+    const carriedJob = await win.DB.addJob({ name: 'B226 Carried Draft', jobType: 'termite', address: '6 Weatherboard Rd' });
+    const ids = ['structureType', 'structureHeight', 'wallConstruction', 'floorType', 'roofConstruction'];
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      await wait(150);
+      // Nothing stored yet is fine: nothing was given.
+      const report = (await win.DB.getReport(job.id)) || { jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: null, sections: {} };
+      for (const id of ids) assertEqual((report.sections.property || {})[id], undefined, `${id} starts empty (v225: "Detached house, Single Storey, Brick Veneer...")`);
+      const asked = new Set();
+      for (const q of win.ReportUI.finishQuestions()) { asked.add(q.key); for (const m of q.missing || []) asked.add(`${q.sectionId}.${m.fieldId}`); }
+      for (const id of ids) assert(asked.has(`property.${id}`), `property.${id} is asked before signing`);
+      const html = win.ReportPrint.buildBodyHtml(job, report, []);
+      for (const guess of ['Detached house', 'Single Storey', 'Brick Veneer', 'Cement Tile']) assert(!html.includes(guess), `the print has no "${guess}" nobody gave`);
+      win.hideAllAppViews();
+
+      // Signed under set 14 with the old starting answers: opens, prints and
+      // checks as signed, and nothing is asked again.
+      const sections = fillRequired(win, win.REPORT_SCHEMA);
+      Object.assign(sections.property, { structureType: 'Detached house', structureHeight: 'Single Storey', wallConstruction: 'Brick Veneer', floorType: 'Concrete Slab', roofConstruction: 'Timber Truss — Cement Tile' });
+      const at = win.Date.now() - 3 * 86400000;
+      await win.DB.saveReport({ jobId: signedJob.id, documentType: 'timber_pest_inspection', schemaVersion: 14, finalizedAt: at, emailedAt: at, sections, auditLog: [] });
+      await win.DB.updateJob(signedJob.id, { status: 'completed' });
+      const before = JSON.stringify((await win.DB.getReport(signedJob.id)).sections);
+      await win.ReportUI.openReview(signedJob.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the signed report opens');
+      await wait(200);
+      const signedNow = await win.DB.getReport(signedJob.id);
+      assertEqual(JSON.stringify(signedNow.sections), before, 'a report signed under set 14 keeps every answer');
+      assert(win.ReportPrint.buildBodyHtml(signedJob, signedNow, []).includes('Brick Veneer'), 'and prints what it was signed with');
+      assert(doc.getElementById('schema-mismatch-notice') ? doc.getElementById('schema-mismatch-notice').classList.contains('hidden') : true, 'and is not told its questions changed');
+      win.hideAllAppViews();
+
+      // A draft from set 14 whose building answers came from last visit keeps them.
+      await win.DB.saveReport({
+        jobId: carriedJob.id, documentType: 'timber_pest_inspection', schemaVersion: 14, finalizedAt: null, auditLog: [],
+        sections: { property: { structureType: 'Detached house', wallConstruction: 'Brick Veneer' }, carried: { sectionId: 'property', fields: ['structureType', 'wallConstruction'], at: 1 } },
+      });
+      await win.ReportUI.openReview(carriedJob.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the carried draft opens');
+      await wait(200);
+      const carried = await win.DB.getReport(carriedJob.id);
+      assertEqual(carried.sections.property.structureType, 'Detached house', 'an answer carried from last visit stays');
+      assertEqual(carried.sections.property.wallConstruction, 'Brick Veneer', 'both of them');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of [job, signedJob, carriedJob]) await win.DB.deleteJob(j.id);
+    }
+  });
+
+  test('Starting answers (v226 B226, OFF-7): a new action plan asks whether a durable notice will be installed, and prints no "Yes" nobody gave', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Plan Notice', jobType: 'termite', preferredDocumentType: 'termite_action_plan', address: '7 Notice St' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      await wait(150);
+      const report = (await win.DB.getReport(job.id)) || { jobId: job.id, documentType: 'termite_action_plan', finalizedAt: null, sections: {} };
+      assertEqual(win.ReportUI.currentDocumentType ? win.ReportUI.currentDocumentType() : report.documentType, 'termite_action_plan', 'an action plan');
+      assertEqual((report.sections.proposedWorks || {}).durableNoticeCommitted, undefined, 'nothing is stamped in (v225: "Yes")');
+      const keys = win.ReportUI.finishQuestions().map((q) => q.key);
+      assert(keys.includes('proposedWorks.durableNoticeCommitted'), `it is asked: ${keys.join(' ')}`);
+      const html = win.ReportPrint.buildBodyHtml(job, report, []);
+      assert(!/durable notice will be installed[^<]*<\/[^>]+>\s*<[^>]+>\s*Yes/i.test(html), 'and the print does not say it will be');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Repeat plan (v226 B226, APPR-1): a plan set on a finished job raises the next visit, and the words say what really happens', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const visit = win.Date.now() - 86400000;
+    const job = await win.DB.addJob({ name: 'B226 Quarterly', jobType: 'pest_treatment', address: '8 Plan St' });
+    await win.DB.updateJob(job.id, { status: 'completed', inspectionEndedAt: visit, nextDueAt: visit + 365 * 86400000, reinspectionIntervalMonths: 12 });
+    const signedTermite = await win.DB.addJob({ name: 'B226 Yearly Termite', jobType: 'termite', address: '9 Plan St' });
+    await win.DB.updateJob(signedTermite.id, { status: 'completed', inspectionEndedAt: visit, nextDueAt: visit + 365 * 86400000, reinspectionIntervalMonths: 12, recurrenceMonths: 12 });
+    const sheet = () => doc.getElementById('plan-interval-sheet');
+    const openPlan = async (id) => {
+      await win.showJobViewById(id);
+      await waitFor(() => doc.getElementById('job-more-toggle') && doc.getElementById('plan-btn'), 'the job screen is drawn');
+      if (doc.getElementById('job-more-toggle').getAttribute('aria-expanded') !== 'true') doc.getElementById('job-more-toggle').click();
+      await waitFor(() => doc.getElementById('plan-btn').offsetParent !== null, 'the plan button is showing');
+    };
+    let next = null;
+    try {
+      await openPlan(job.id);
+      doc.getElementById('plan-btn').click();
+      await waitFor(sheet, 'the sheet of intervals');
+      sheet().querySelector('.plan-interval[data-months="3"]').click();
+      await waitFor(async () => { next = (await win.DB.getJobs()).find((j) => j.recurringFromId === job.id); return !!next; },
+        'the next visit is raised (v225: none, as the report\'s yearly date stood in the way)');
+      const due = new win.Date(visit);
+      due.setMonth(due.getMonth() + 3);
+      assert(Math.abs(next.nextDueAt - due.getTime()) < 2 * 86400000, `due about 3 months after the visit: ${new win.Date(next.nextDueAt).toDateString()}`);
+      assertEqual(next.recurrenceMonths, 3, 'and it carries the plan on');
+      const after = await win.DB.getJob(job.id);
+      assertEqual(after.recurrenceMonths, 3, 'the plan is kept');
+      assertEqual(after.nextDueAt, null, 'and the yearly date it takes over from is gone, so the client is not due twice');
+      await waitFor(() => /every 3 months/.test(doc.getElementById('plan-text').textContent), 'the job says every 3 months');
+      // A signed inspection on a plan, with its due date standing: it comes
+      // back through Follow-ups, and the job says that rather than "raised".
+      await openPlan(signedTermite.id);
+      const words = doc.getElementById('plan-text').textContent;
+      assert(/Follow-ups/.test(words) && !/raised automatically/.test(words), `the words say what happens: ${words}`);
+    } finally {
+      if (sheet()) sheet().remove();
+      win.showJobListView();
+      if (next) await win.DB.deleteJob(next.id).catch(() => {});
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(signedTermite.id);
+    }
+  });
+
+  test('Start by mistake (v226 B226, APPR-3 + APPR-5): the real start time prints, "Not started after all" undoes a slip, and Leave names the button a spray job has', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Lena Slip', jobType: 'pest_treatment', address: '10 Slip St' });
+    const hh = (t) => new win.Date(t).toTimeString().slice(0, 5);
+    const modal = doc.getElementById('inspection-modal');
+    const asked = [];
+    const realConfirm = win.confirm;
+    win.confirm = (m) => { asked.push(String(m)); return true; };
+    const leave = async () => {
+      doc.getElementById('inspection-leave-btn').click();
+      await waitFor(() => modal.classList.contains('hidden'), 'left for now');
+      await waitFor(() => navView(doc) === 'view-job', 'back on the job');
+    };
+    const shown = (id) => { const b = doc.getElementById(id); return !!b && !b.classList.contains('hidden') && b.offsetParent !== null; };
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('start-inspection-btn') && doc.getElementById('start-inspection-btn').offsetParent !== null, 'Start is showing');
+      doc.getElementById('start-inspection-btn').click();
+      await waitFor(() => !modal.classList.contains('hidden'), 'the treatment opens');
+      await waitFor(async () => { const r = await win.DB.getReport(job.id); return r && r.sections.clientDetails && r.sections.clientDetails.inspectionTime; }, 'Start fills the start time');
+      await leave();
+      const leaveText = asked.find((m) => /for now\?/.test(m)) || '';
+      assert(/Add more photos/.test(leaveText) && !/Continue inspection/.test(leaveText), `the Leave question names the spray job's own button: ${leaveText}`);
+      assert(/Leave the treatment for now\?/.test(leaveText), 'and calls it a treatment');
+      assert(/Add more photos/.test(doc.getElementById('resume-inspection-btn').textContent), 'which is the button the job shows');
+
+      // The slip was two hours ago; the real start is now.
+      const slip = win.Date.now() - 2 * 3600000;
+      await win.DB.updateJob(job.id, { inspectionStartedAt: slip });
+      const r0 = await win.DB.getReport(job.id);
+      r0.sections.clientDetails = { ...r0.sections.clientDetails, inspectionTime: hh(slip) };
+      await win.DB.saveReport(r0);
+      await win.showJobViewById(job.id);
+      await waitFor(() => shown('resume-inspection-btn'), 'the way back on');
+      await waitFor(() => shown('not-started-btn'), 'and, with nothing recorded, "Not started after all" (v225: no way back)');
+      doc.getElementById('resume-inspection-btn').click();
+      await waitFor(() => !modal.classList.contains('hidden'), 'carried on');
+      await waitFor(async () => (await win.DB.getJob(job.id)).inspectionStartedAt > slip + 3600000, 'the job takes the real start');
+      const started = (await win.DB.getJob(job.id)).inspectionStartedAt;
+      await waitFor(async () => ((await win.DB.getReport(job.id)).sections.clientDetails || {}).inspectionTime === hh(started),
+        `the report's start time is the real one, ${hh(started)}, not the slip's ${hh(slip)} (v225 kept the slip's)`);
+      await leave();
+
+      // Not started after all: back to not started, and the start time comes off.
+      await waitFor(() => shown('not-started-btn'), '"Not started after all" is offered');
+      const b = doc.getElementById('not-started-btn').getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2), doc.getElementById('not-started-btn'), 'drawn, with nothing over it');
+      doc.getElementById('not-started-btn').click();
+      await waitFor(async () => (await win.DB.getJob(job.id)).status === 'new', 'the job is back to not started').catch(async (e) => {
+        const r = await win.DB.getReport(job.id);
+        throw new Error(`${e.message} [toast: ${b226Toast(doc)}] [asked: ${asked.join(' | ')}] [walk: ${JSON.stringify((r && r.sections.walkthrough) || {})}] [audit: ${((r && r.auditLog) || []).map((x) => x.event).join(',')}]`);
+      });
+      assert(asked.some((m) => /back to not started/i.test(m)), 'after asking');
+      assertEqual((await win.DB.getJob(job.id)).inspectionStartedAt, null, 'with no start time');
+      assertEqual(((await win.DB.getReport(job.id)).sections.clientDetails || {}).inspectionTime, undefined, 'and none on the report');
+      await waitFor(() => shown('start-inspection-btn'), 'Start is offered again');
+
+      // Once a photo is in, the visit has begun: no way back, and the first start stays.
+      doc.getElementById('start-inspection-btn').click();
+      await waitFor(() => !modal.classList.contains('hidden'), 'started again');
+      await waitFor(async () => (await win.DB.getJob(job.id)).inspectionStartedAt, 'started');
+      await win.DB.addCapture({ jobId: job.id, zone: 'Kitchen', type: 'photo', photoBlob: await fakePhoto(win, 200, 150) });
+      await leave();
+      const first = win.Date.now() - 3600000;
+      await win.DB.updateJob(job.id, { inspectionStartedAt: first });
+      const r1 = await win.DB.getReport(job.id);
+      r1.sections.clientDetails = { ...r1.sections.clientDetails, inspectionTime: hh(first) };
+      await win.DB.saveReport(r1);
+      await win.showJobViewById(job.id);
+      await waitFor(() => shown('resume-inspection-btn'), 'the way back on');
+      await wait(150);
+      assert(!shown('not-started-btn'), 'with a photo taken there is no "Not started after all"');
+      doc.getElementById('resume-inspection-btn').click();
+      await waitFor(() => !modal.classList.contains('hidden'), 'carried on');
+      await wait(300);
+      assertEqual((await win.DB.getJob(job.id)).inspectionStartedAt, first, 'the visit keeps the time it was first started');
+      assertEqual((await win.DB.getReport(job.id)).sections.clientDetails.inspectionTime, hh(first), 'and so does the report');
+      await leave();
+    } finally {
+      win.confirm = realConfirm;
+      if (!modal.classList.contains('hidden') && win.leaveInspection) { win.confirm = () => true; await win.leaveInspection().catch(() => {}); win.confirm = realConfirm; }
+      win.showJobListView();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Photos (v226 B226, TAP-2): a file that is not a photo is not kept in a report\'s photo box, and says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Not A Photo', jobType: 'termite', address: '11 Text St' });
+    const realConfirm = win.confirm;
+    win.confirm = () => true;
+    const feed = (input, files) => {
+      const dt = new win.DataTransfer();
+      for (const f of files) dt.items.add(f);
+      input.files = dt.files;
+      input.dispatchEvent(new win.Event('change', { bubbles: true }));
+    };
+    const notAPhoto = () => new win.File(['this is a text file, not a picture'], 'IMG_0101.jpg', { type: 'image/jpeg' });
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'About the Property Inspected');
+      const row = () => doc.querySelector('#view-report-section [data-field-row="propertyPhotos"]');
+      await waitFor(() => sectionEditorUp(doc) && row(), 'the photo box is up');
+      const input = row().querySelector('input[type="file"][multiple]');
+      assert(input, 'its Import input');
+      doc.getElementById('toast').textContent = '';
+      feed(input, [notAPhoto()]);
+      await waitFor(() => /not a photo Scope can read/.test(b226Toast(doc)), 'it says the file is not a photo Scope can read');
+      assertEqual(row().querySelectorAll('.photo-field-tile').length, 0, 'and keeps nothing (v225: a broken picture that counted as the photo)');
+      doc.getElementById('toast').textContent = '';
+      feed(input, [await fakePhoto(win, 400, 300), notAPhoto()]);
+      await waitFor(() => /1 of those files is not a photo/.test(b226Toast(doc)), 'one good, one not: it says which');
+      await waitFor(() => row().querySelectorAll('.photo-field-tile').length === 1, 'and keeps the real photo');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'left without saving');
+      // The other photo boxes (FormRender: enquiries, clients, SWMS) do the same.
+      const host = doc.createElement('div');
+      doc.body.appendChild(host);
+      try {
+        const values = {};
+        win.FormRender.create({ values, container: host }).renderSection({ id: 'b226', fields: [{ id: 'pics', label: 'Photos', type: 'photos' }] });
+        const gallery = host.querySelector('[data-field-row="pics"] input[type="file"][multiple]');
+        assert(gallery, 'a form photo box has its gallery input');
+        doc.getElementById('toast').textContent = '';
+        feed(gallery, [notAPhoto()]);
+        await waitFor(() => /not a photo Scope can read/.test(b226Toast(doc)), 'the form photo box says so too');
+        assertEqual(host.querySelectorAll('.photo-field-tile').length, 0, 'and keeps nothing');
+        assert(!values.pics || !values.pics.length, 'nothing is stored');
+      } finally { host.remove(); }
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Walk notes (v226 B226, VET-3): a note typed in an Issue box is kept on the phone as it is typed, and when the app is hidden or closed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const box = doc.createElement('div');
+    box.style.cssText = 'position:fixed;inset:0;z-index:2147483000;overflow:auto;background:#0b1220;color:#fff;padding:8px';
+    doc.body.appendChild(box);
+    const jobId = 'v226-vet3-' + Date.now();
+    const sent = [];
+    const walk = win.PhotoWalk.mount({
+      container: box, jobId, items, done: () => new Set(), setZone: () => {}, takePhoto: () => {},
+      saveNotes: async () => true, saveAnswer: async () => true, saveResults: (s) => { sent.push(JSON.stringify(s)); },
+    });
+    const stored = () => win.localStorage.getItem('scope-photo-walk:' + jobId) || '';
+    try {
+      walk.start();
+      const issue = box.querySelector('.walk-check[data-item="trees"] [data-result="issue"]');
+      assert(issue, 'the outside tick list, with Issue on trees and stumps');
+      issue.click();
+      await waitFor(() => box.querySelector('.walk-issue-note'), 'the Issue box opens');
+      setTextInput(win, box.querySelector('.walk-issue-note'), 'Mud leads up the pier');
+      await waitFor(() => stored().includes('Mud leads up the pier'), 'kept on the phone a moment after typing (v225: only on Done or leaving the box)', 3000);
+      // More typed, then the phone puts the app away straight after.
+      setTextInput(win, box.querySelector('.walk-issue-note'), 'Mud leads up the pier at the back');
+      Object.defineProperty(doc, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      try { doc.dispatchEvent(new win.Event('visibilitychange')); } finally { delete doc.visibilityState; }
+      assert(stored().includes('Mud leads up the pier at the back'), 'hidden: kept on the phone at once');
+      assert(sent.some((s) => s.includes('Mud leads up the pier at the back')), 'and sent on to the report');
+      setTextInput(win, box.querySelector('.walk-issue-note'), 'Mud leads up the pier at the back, live');
+      win.dispatchEvent(new win.Event('pagehide'));
+      assert(stored().includes('at the back, live'), 'closed (pagehide): kept too');
+      // What was kept comes back.
+      assert(win.PhotoWalk.loadState(jobId) && JSON.stringify(win.PhotoWalk.loadState(jobId)).includes('at the back, live'), 'and is what the walk reads when it opens again');
+    } finally {
+      walk.destroy();
+      box.remove();
+      try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+    }
+  });
+
+  test('Stations (v226 B226, VET-5): a station holds every result found, and "Bait taken" stops "No termite activity" on a new record only', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Stations', jobType: 'termite', preferredDocumentType: 'termite_monitoring', address: '12 Station St' });
+    const realConfirm = win.confirm;
+    win.confirm = () => true;
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the record is open');
+      openReportSection(doc, 'The Stations');
+      await waitFor(() => sectionEditorUp(doc) && Array.from(doc.querySelectorAll('#view-report-section button')).some((b) => /Add Station/.test(b.textContent)), 'the stations page is up');
+      Array.from(doc.querySelectorAll('#view-report-section button')).find((b) => /Add Station/.test(b.textContent)).click();
+      const chip = (label) => Array.from(doc.querySelectorAll('#view-report-section .station-chip-row .station-chip')).find((b) => b.textContent === label);
+      await waitFor(() => chip('Termite activity'), 'a station card');
+      chip('Termite activity').click();
+      await waitFor(() => chip('Bait taken'), 'redrawn');
+      chip('Bait taken').click();
+      await waitFor(() => chip('Termite activity') && chip('Termite activity').classList.contains('active') && chip('Bait taken').classList.contains('active'),
+        'both are kept (v225: "Bait taken" quietly dropped the activity)');
+      chip('Bait exhausted').click();
+      await waitFor(() => chip('Bait exhausted').classList.contains('active') && !chip('Bait taken').classList.contains('active') && chip('Termite activity').classList.contains('active'), 'taken or exhausted, one or the other');
+      chip('No activity').click();
+      await waitFor(() => chip('No activity').classList.contains('active') && !chip('Termite activity').classList.contains('active'), '"No activity" stands alone');
+      chip('Termite activity').click();
+      await waitFor(() => !chip('No activity').classList.contains('active'), 'and goes when something is found');
+      chip('Bait taken').click();
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => {
+        const rep = await win.DB.getReport(job.id);
+        const rows = rep && rep.sections.stations && rep.sections.stations.stationRecords;
+        return rows && rows[0] && rows[0].status === 'Termite activity, Bait taken';
+      }, 'stored as both, in the list\'s order');
+      // The check against the rows: "Bait taken" alone stops "No" on a new record.
+      const U = win.ReportSchemaUtils;
+      const findings = win.TERMITE_MONITORING_SCHEMA.find((s) => s.id === 'findings');
+      const check = (record) => {
+        const sec = U.resolveSection(findings, record);
+        const field = sec.fields.find((f) => f.id === 'activityFound');
+        return U.fieldValidationErrors(field, { activityFound: 'No' }, { sections: record.sections }).map((e) => e.message).join(' ');
+      };
+      const rows = [{ id: 'a', stationNumber: '3', status: 'Bait taken' }];
+      const draft = { documentType: 'termite_monitoring', finalizedAt: null, schemaVersion: win.REPORT_SCHEMA_VERSION, sections: { stations: { stationRecords: rows } } };
+      assert(/Station 3 is marked "Bait taken"/.test(check(draft)), `a new record cannot say no activity with bait taken (v225: it could): ${check(draft)}`);
+      const both = { ...draft, sections: { stations: { stationRecords: [{ id: 'b', stationNumber: '4', status: 'Termite activity, Bait taken' }] } } };
+      assert(/Station 4/.test(check(both)), 'nor with both on one station');
+      const old = { ...draft, finalizedAt: Date.now() - 86400000, schemaVersion: 14 };
+      assertEqual(check(old), '', 'a record signed under set 14 checks as it was signed');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Amendments (v226 B226, OWN-1): a signed report\'s signature cannot be cleared by an amendment', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Jess Signed', jobType: 'termite', address: '13 Signed St' });
+    const prompts = [];
+    const real = { prompt: win.prompt, confirm: win.confirm };
+    win.prompt = (m) => { prompts.push(String(m)); return 'Client asked'; };
+    win.confirm = () => true;
+    try {
+      const sections = fillRequired(win, win.REPORT_SCHEMA);
+      sections.inspector = { ...sections.inspector, inspectorSignature: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' };
+      const at = win.Date.now() - 86400000;
+      await win.DB.saveReport({ jobId: job.id, documentType: 'timber_pest_inspection', schemaVersion: win.REPORT_SCHEMA_VERSION, finalizedAt: at, sections, auditLog: [] });
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      const sigBefore = sections.inspector.inspectorSignature;
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the signed report opens');
+      openReportSection(doc, 'Inspector Details');
+      const clear = () => Array.from(doc.querySelectorAll('#view-report-section [data-field-row="inspectorSignature"] button')).find((b) => /Clear Signature/.test(b.textContent));
+      await waitFor(() => sectionEditorUp(doc) && clear(), 'the signature is up with its Clear button');
+      clear().click();
+      doc.getElementById('toast').textContent = '';
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => /keeps its signature/.test(b226Toast(doc)), 'it says a signed report keeps its signature');
+      assertEqual(prompts.length, 0, 'no reason is asked for: nothing is recorded (v225: the amendment went through)');
+      const stored = await win.DB.getReport(job.id);
+      assertEqual(stored.sections.inspector.inspectorSignature, sigBefore, 'the stored signature is unchanged');
+      assert(!(stored.auditLog || []).some((e) => e.fieldId === 'inspectorSignature'), 'and the history has no such amendment');
+      assert(sectionEditorUp(doc), 'the page stays open to draw the new one');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'Back, discarding the clear');
+    } finally {
+      win.prompt = real.prompt; win.confirm = real.confirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Inspector Details (v226 B226, TAP-7): opened and left alone, Back asks nothing; a real change still asks', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Untouched Inspector', jobType: 'termite', address: '14 Inspector St' });
+    const realInspector = win.Org.inspector;
+    win.Org.inspector = () => ({ inspectorName: 'Sam Rivera', inspectorLicence: 'L-226', inspectorPhone: '0400 226 226' });
+    const asked = [];
+    const realConfirm = win.confirm;
+    win.confirm = (m) => { asked.push(String(m)); return false; };
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Inspector Details');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('#view-report-section [data-field-row="inspectorName"] input'), 'Inspector Details is up');
+      assertEqual(doc.querySelector('#view-report-section [data-field-row="inspectorName"] input').value, 'Sam Rivera', 'filled from the technician\'s profile');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'Back goes straight to the report');
+      assertEqual(asked.length, 0, `nothing is asked for a page nobody touched (v225: "${asked[0] || 'Discard 3 unsaved changes?'}")`);
+      // A real change is still a change.
+      openReportSection(doc, 'Inspector Details');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('#view-report-section [data-field-row="inspectorPhone"] input'), 'up again');
+      setTextInput(win, doc.querySelector('#view-report-section [data-field-row="inspectorPhone"] input'), '0411 111 111');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => asked.length === 1, 'a change typed in is asked about');
+      assert(/Discard 1 unsaved change/.test(asked[0]), `one change: ${asked[0]}`);
+      // Saved, the filled details are kept.
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => ((await win.DB.getReport(job.id)).sections.inspector || {}).inspectorName === 'Sam Rivera', 'Save keeps the filled name');
+    } finally {
+      win.Org.inspector = realInspector;
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Products (v226 B226, VET-12): a termite plan\'s product list offers termite products, not ant or cockroach gels', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Plan Products', jobType: 'termite', preferredDocumentType: 'termite_action_plan', address: '15 Gel St' });
+    const realConfirm = win.confirm;
+    win.confirm = () => true;
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      openReportSection(doc, 'Proposed Management');
+      const add = () => Array.from(doc.querySelectorAll('#view-report-section [data-field-row="productsProposed"] button')).find((b) => /Add Product/.test(b.textContent));
+      await waitFor(() => sectionEditorUp(doc) && add(), 'Products proposed is up');
+      add().click();
+      await waitFor(() => doc.querySelector('#view-report-section [data-field-row="productsProposed"] select'), 'a product row');
+      const names = Array.from(doc.querySelector('#view-report-section [data-field-row="productsProposed"] select').options).map((o) => o.value);
+      for (const gel of ['Advion Cockroach Gel AEPMA', 'Advion Ant Gel', 'Maxforce Gold Cockroach Gel', 'Wasp Freeze', 'Contrac Blox']) {
+        assert(!names.includes(gel), `"${gel}" is not offered on a termite plan (v225: it was)`);
+      }
+      for (const t of ['Termidor HE Residual Termiticide', 'Trelona Termite Bait', 'Sentricon Always Active', 'Altriset', 'Premise 200 SC']) {
+        assert(names.includes(t), `"${t}" is offered`);
+      }
+      assert(Array.from(doc.querySelector('#view-report-section [data-field-row="productsProposed"] select').options).some((o) => /Other product/.test(o.textContent)), 'and "Other product" is still there');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'left');
+      assert(win.PestProducts.isTermiteProduct('Termidor SC') && !win.PestProducts.isTermiteProduct('Advion Cockroach Gel AEPMA'), 'the list knows which is which');
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Reprints (v226 B226, OWN-7): a signed report keeps the business name, logo and colour it was signed under', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'B226 Reprint', jobType: 'termite', address: '16 Reprint St' });
+    const old = await win.DB.addJob({ name: 'B226 Reprint Old', jobType: 'termite', address: '17 Reprint St' });
+    const real = { name: win.Org.businessName, logo: win.Org.logo, vars: win.Org.brandVars, get: win.Org.get };
+    const logo1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    try {
+      win.Org.businessName = () => 'Arcadian Test Pest Co';
+      win.Org.logo = () => logo1;
+      win.Org.get = () => ({ ...real.get(), brandColour: '#7a1f1f' });
+      win.Org.brandVars = () => win.Brand.cssVars('#7a1f1f');
+      await win.DB.saveReport({ jobId: job.id, sections: fillRequired(win, win.REPORT_SCHEMA), finalizedAt: null });
+      await signThroughScreen(win, doc, job.id);
+      const signed = await win.DB.getReport(job.id);
+      assert(signed.finalizedAt, 'signed');
+      // The business changes its name, logo and colour in Settings.
+      win.Org.businessName = () => 'Renamed Pest Pty Ltd';
+      win.Org.logo = () => '';
+      win.Org.get = () => ({ ...real.get(), brandColour: '#1f3a7a' });
+      win.Org.brandVars = () => win.Brand.cssVars('#1f3a7a');
+      const html = win.ReportPrint.buildBodyHtml(job, signed, []);
+      const head = html.slice(0, 600);
+      assert(head.includes('Arcadian Test Pest Co') && !head.includes('Renamed Pest'), `the reprint shows the name it was signed under (v225: the new name): ${head.replace(/<[^>]+>/g, ' ').slice(0, 120)}`);
+      assert(head.includes('brand-logo') && head.includes(logo1.slice(0, 40)), 'and its logo');
+      assert(head.includes(win.Brand.cssVars('#7a1f1f')), 'and its colour');
+      // Drawn: the print's brand line in the page reads the old name.
+      const box = doc.createElement('div');
+      box.innerHTML = html;
+      doc.body.appendChild(box);
+      try {
+        assertEqual(box.querySelector('.brand').textContent, 'Arcadian Test Pest Co', 'the drawn header');
+      } finally { box.remove(); }
+      // A report signed before v226 has nothing kept, and shows today's, as before.
+      const sections = fillRequired(win, win.REPORT_SCHEMA);
+      const before = { jobId: old.id, sections, finalizedAt: win.Date.now() - 86400000, schemaVersion: 14, auditLog: [] };
+      assert(win.ReportPrint.buildBodyHtml(old, before, []).slice(0, 600).includes('Renamed Pest Pty Ltd'), 'a report signed before v226 prints as it always did');
+      // A draft is today's business.
+      assert(win.ReportPrint.buildBodyHtml(old, { ...before, finalizedAt: null, sections: { ...sections, issuedBy: signed.sections.issuedBy } }, []).slice(0, 600).includes('Renamed Pest Pty Ltd'), 'a draft shows today\'s');
+    } finally {
+      win.Org.businessName = real.name; win.Org.logo = real.logo; win.Org.brandVars = real.vars; win.Org.get = real.get;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(old.id);
+    }
+  });
+
+  test('Report terms (v226 B226, CODEA-3): the baiting-only certificate preview shows the business\'s own certificate wording when it is blank', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const own = 'Our own certificate words.\n\nThe system was installed as described.';
+    const profile = { ...real.get(), id: 'org-b226-terms', name: 'Terms B226 Pty Ltd', termsSupported: true, reportTerms: { v: 1, texts: { certificate: own } } };
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.save = async (c) => { Object.assign(profile, c); return { ...profile }; };
+      await win.openBusinessDetails();
+      const open = doc.getElementById('business-terms-open');
+      assert(open, 'Terms on your reports is in Settings');
+      open.click();
+      await waitFor(() => doc.getElementById('terms-panel'), 'the terms screen opens');
+      const pick = doc.getElementById('terms-kind');
+      pick.value = 'certificate_bait';
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assertEqual(doc.getElementById('terms-text').value, '', 'the baiting-only text is blank');
+      doc.getElementById('terms-preview-btn').click();
+      await waitFor(() => !doc.getElementById('terms-preview').classList.contains('hidden'), 'the preview');
+      const shown = doc.getElementById('terms-preview').textContent;
+      assert(/Our own certificate words/.test(shown), `it shows the business's own certificate text, which is what prints (v225: Scope's wording): ${shown.slice(0, 80)}`);
+      // With the certificate back to Scope's wording, Scope's shows.
+      pick.value = 'certificate';
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      doc.getElementById('terms-reset').click();
+      pick.value = 'certificate_bait';
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => !/Our own certificate words/.test(doc.getElementById('terms-preview').textContent) && doc.getElementById('terms-preview').textContent.trim().length > 40, 'Scope\'s certificate wording shows then');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      for (const id of ['terms-panel', 'business-panel']) { const left = doc.getElementById(id); if (left) left.remove(); }
+    }
+  });
+
+  // ---------- v226 C226 (bug hunt on v225: sending and saving) ----------
+  // Every message shown in the app's toast while `fn` runs, in order, read
+  // from the drawn element (app.js's own toasts do not go through
+  // window.appToast, so catchToasts cannot see them).
+  async function c226Toasts(win, doc, fn) {
+    const said = [];
+    const el = doc.getElementById('toast');
+    const mo = new win.MutationObserver((records) => {
+      for (const r of records) for (const n of r.addedNodes) if (n.textContent) said.push(n.textContent);
+    });
+    if (el) mo.observe(el, { childList: true });
+    try { await fn(said); } finally { await wait(0); mo.disconnect(); }
+    return said;
+  }
+  // A send held by the stand-in email service until the test lets it go.
+  function c226HeldSend(win) {
+    let let_go = null;
+    const held = new Promise((resolve) => { let_go = resolve; });
+    const stub = v212Stub(win, async (args) => { await held; return v212Answer(args); });
+    return { stub, release: () => let_go() };
+  }
+
+  test('Sending (v226 C226, CODEB-1): a report sent while another report is opened is marked as emailed, and the one opened is not', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const { stub, release } = c226HeldSend(win);
+    let a = null;
+    let b = null;
+    try {
+      a = await v212ReportJob(win, doc, { name: 'C226 Raby Road', clientEmail: 'raby@client.test' });
+      b = await win.DB.addJob({ name: 'C226 Campbelltown', address: '3 Other St', jobType: 'termite', clientEmail: 'camp@client.test' });
+      await win.DB.saveReport({ jobId: b.id, sections: { clientDetails: { clientName: b.name, propertyAddress: b.address } }, finalizedAt: Date.now() });
+      await v212OpenSheet(doc);
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => stub.calls.length === 1, 'report A is on its way (held by the stand-in, nothing leaves)');
+      // While it is still sending: Back, and open report B.
+      await win.ReportUI.openReview(b.id);
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'report B is open');
+      await wait(200);
+      release();
+      await waitFor(async () => !!(await win.DB.getReport(a.id)).emailedAt, 'report A, the one sent, is marked as emailed', 6000);
+      await wait(300);
+      const ra = await win.DB.getReport(a.id);
+      const rb = await win.DB.getReport(b.id);
+      assertEqual(ra.emailStatus, 'sent', 'A says sent');
+      assertEqual((ra.emailSends || []).map((s) => s.email).join(), 'raby@client.test', 'to A\'s client');
+      assert(!rb.emailedAt && !rb.emailProviderId && !rb.emailStatus, `report B, only opened, is not marked as emailed (${JSON.stringify({ at: rb.emailedAt, st: rb.emailStatus })})`);
+      assertEqual(stub.calls[0].recipientName, 'C226 Raby Road', 'the email was A\'s, with A\'s client name');
+      assertEqual(stub.calls[0].recipientEmail, 'raby@client.test', 'to A\'s address');
+      const row = doc.getElementById('email-status-row');
+      assert(!row || row.classList.contains('hidden') || row.getBoundingClientRect().height === 0, 'B\'s screen does not show a send it never had');
+    } finally {
+      release();
+      stub.restore();
+      await v212Done(win, doc, [a && a.id, b && b.id]);
+    }
+  });
+
+  test('Sending (v226 C226, CODEB-1): an invoice emailed while another invoice is opened is the one marked as sent', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const I = win.Invoicing;
+    const { stub, release } = c226HeldSend(win);
+    const unOrg = v212Org(win, { email: 'biz@c226.test', officeCopyOn: false, officeCopyEmail: '' });
+    let n = 0;
+    I.setNumberSource(async () => ({ number: `INV-2026-07${70 + (n++)}` }));
+    let a = null;
+    let b = null;
+    try {
+      a = await win.DB.addJob({ name: 'C226 Invoice A', address: '1 Bill St', clientEmail: 'inv.a@home.test' });
+      b = await win.DB.addJob({ name: 'C226 Invoice B', address: '2 Bill St', clientEmail: 'inv.b@home.test' });
+      for (const j of [a, b]) {
+        await win.DB.updateJob(j.id, { status: 'completed' });
+        await win.DB.saveReport({ jobId: j.id, sections: { clientDetails: { clientName: j.name, clientEmail: j.clientEmail } } });
+      }
+      await win.InvoiceUI.open(a.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'invoice A opens');
+      const amt = doc.querySelector('#invoice-lines .invoice-line input[placeholder="0.00"]');
+      amt.value = '220';
+      amt.dispatchEvent(new win.Event('input'));
+      doc.getElementById('invoice-email-btn').click();
+      await waitFor(() => v212Sheet(doc), 'Email invoice opens the send sheet');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => stub.calls.length === 1, 'invoice A is on its way (held, nothing leaves)');
+      // While it is still sending, invoice B is opened.
+      await win.InvoiceUI.open(b.id);
+      await waitFor(() => /C226 Invoice B/.test(doc.getElementById('invoice-client-name').value), 'invoice B is open');
+      release();
+      await waitFor(async () => ((await win.DB.getInvoicesForJob(a.id))[0] || {}).emailedAt, 'invoice A, the one sent, is marked as sent', 6000);
+      await wait(300);
+      const ia = (await win.DB.getInvoicesForJob(a.id))[0];
+      assertEqual(ia.status, 'sent', 'A is sent');
+      assertEqual(stub.calls[0].recipientName, ia.clientName, 'the email carried A\'s name');
+      for (const ib of await win.DB.getInvoicesForJob(b.id)) {
+        assert(!ib.emailedAt && ib.status !== 'sent', `invoice B, only opened, is not marked as sent (${ib.status})`);
+      }
+      assert(/C226 Invoice B/.test(doc.getElementById('invoice-client-name').value), 'and B is still the one on screen');
+    } finally {
+      release();
+      I.setNumberSource(null);
+      stub.restore();
+      unOrg();
+      await v212Done(win, doc, [a && a.id, b && b.id]);
+    }
+  });
+
+  test('Signing (v226 C226, CODEB-1): another report opened while signing waits is not signed, nor is its job marked done', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const make = async (name) => {
+      const job = await win.DB.addJob({ name, address: '7 Sign St', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      const sections = fillRequired(win, win.TERMITE_MONITORING_SCHEMA);
+      sections.clientDetails.inspectionDate = '2026-01-15';
+      sections.stations.stationRecords = [{ id: 's1', assetId: 'a1', stationNumber: '1', status: 'No activity', action: 'Nothing required' }];
+      sections.recommendations.monitoringInterval = 'Every 3 months (the maximum)';
+      sections.recommendations.nextServiceDue = '2026-04-15';
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null });
+      return job;
+    };
+    const a = await make('C226 Sign A');
+    const b = await make('C226 Sign B');
+    // The terms are read fresh before signing when there is a connection
+    // (v214). The stand-in holds that read until the test lets it go.
+    const had = Object.prototype.hasOwnProperty.call(win, 'supabaseClient');
+    const realClient = win.supabaseClient;
+    const realRefresh = win.Org.refresh;
+    let letGo = null;
+    let asked = false;
+    win.Org.refresh = () => { asked = true; return new Promise((r) => { letGo = r; }); };
+    const realConfirm = win.confirm;
+    try {
+      win.supabaseClient = realClient || {};
+      await win.ReportUI.openReview(a.id);
+      await waitFor(() => !doc.getElementById('finalize-report-btn').disabled, 'report A can be signed');
+      win.confirm = () => true;
+      const said = await c226Toasts(win, doc, async () => {
+        doc.getElementById('finalize-report-btn').click();
+        await waitFor(() => asked, 'signing A waits for the terms');
+        win.confirm = realConfirm;
+        // Meanwhile, Back and report B.
+        await win.ReportUI.openReview(b.id);
+        await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'report B is open');
+        await wait(200);
+        if (letGo) letGo();
+        await wait(800);
+      });
+      const rb = await win.DB.getReport(b.id);
+      const jb = await win.DB.getJob(b.id);
+      assert(!rb.finalizedAt, 'report B was not signed: nobody signed it');
+      assert(jb.status !== 'completed', `nor its job marked done (${jb.status})`);
+      assert(said.some((s) => /Not signed: another report was opened/.test(s)), `it says why A was not signed (${said.join(' | ')})`);
+      const ra = await win.DB.getReport(a.id);
+      assert(!ra.finalizedAt, 'and A is left to sign again, not signed behind the screen');
+    } finally {
+      if (letGo) letGo();
+      win.confirm = realConfirm;
+      win.Org.refresh = realRefresh;
+      if (had) win.supabaseClient = realClient; else delete win.supabaseClient;
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(a.id).catch(() => {});
+      await win.DB.deleteJob(b.id).catch(() => {});
+    }
+  });
+
+  test('Portal copy (v226 C226, CODEB-2): marked as reviewed before a photo came down, no copy is made without it; it is made once the photo is here', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win);
+    const drawn = [];
+    win.ReportPrint.generatePdfBlob = async (j, r) => { drawn.push(r); return v212Pdf(win); };
+    const realMedia = win.Media;
+    const uploads = [];
+    win.Media = { ...(realMedia || {}), uploadBlob: async (path) => { uploads.push(path); return path; }, downloadBlob: async () => null };
+    const had = Object.prototype.hasOwnProperty.call(win, 'supabaseClient');
+    const realClient = win.supabaseClient;
+    win.supabaseClient = realClient || {};
+    const unhost = c218HostOrg(win);
+    const photo = await fakePhoto(win, 400, 300);
+    let job = null;
+    try {
+      job = await win.DB.addJob({ name: 'C226 Portal Client', address: '4 Copy St', jobType: 'termite', clientEmail: 'portal@client.test' });
+      await win.DB.updateJob(job.id, { assignedTo: 'sub@example.com' });
+      const at = win.Date.now();
+      // The subcontractor's signed report, synced here, its photo not yet.
+      await win.DB.saveReport({
+        jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: at,
+        sections: { clientDetails: { clientName: job.name, propertyAddress: job.address }, property: { propertyPhotos: [{ id: 'c226-p', path: `${job.id}/report/c226-p.jpg` }] } },
+        auditLog: [{ event: 'finalized', at, userEmail: 'sub@example.com', afterFinalize: false }],
+      });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.getElementById('review-ok-btn'), 'waiting for review');
+      doc.getElementById('review-ok-btn').click();
+      await waitFor(async () => ((await win.DB.getReport(job.id)).auditLog || []).some((e) => e.event === 'reviewed'), 'marked as reviewed');
+      await wait(600);
+      assertEqual(uploads.length, 0, `no copy was put on the client's page with the photo left out (${uploads.join()})`);
+      await waitFor(() => win.ReportUI.portalCopiesDue().includes(job.id), 'the client\'s copy is kept as due');
+      // The photo comes down (sync's background download), then the check a
+      // sync runs for copies still due.
+      const stored = await win.DB.getReport(job.id);
+      stored.sections.property.propertyPhotos[0].blob = photo;
+      await win.DB.putReportRaw(stored);
+      await win.ReportUI.refreshPortalCopy(job.id);
+      assertEqual(uploads.length, 1, 'with the photo here, the copy is made, once');
+      assertEqual(uploads[0], `${job.id}/report/report.pdf`, 'the client\'s copy of this report');
+      assert(drawn.length && drawn[drawn.length - 1].sections.property.propertyPhotos[0].blob, 'drawn with the photo');
+      assert(!win.ReportUI.portalCopiesDue().includes(job.id), 'and nothing is due any more');
+      await win.ReportUI.refreshPortalCopy(job.id);
+      assertEqual(uploads.length, 1, 'asked again with nothing changed: not made again');
+    } finally {
+      unhost();
+      win.Media = realMedia;
+      if (had) win.supabaseClient = realClient; else delete win.supabaseClient;
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('PDF in the background (v226 C226, CODEB-3): while the client\'s copy is drawn out of sight, a tap on a button still reaches the button', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'C226 Quiet PDF', address: '5 Quiet St', jobType: 'termite' });
+    await win.DB.saveReport({ jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: Date.now(), sections: { clientDetails: { clientName: job.name, propertyAddress: job.address } } });
+    const looks = [];
+    let mo = null;
+    try {
+      await win.showJobListView();
+      await wait(200);
+      const target = Array.from(doc.querySelectorAll('#view-joblist button, .bottom-nav button, #bottom-nav button, nav button'))
+        .find((x) => { const r = x.getBoundingClientRect(); return r.width > 20 && r.height > 20 && r.top >= 0 && r.bottom <= win.innerHeight && doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === x; });
+      assert(target, 'a button on the screen to tap');
+      const r = target.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      const look = () => {
+        const over = doc.querySelector('.html2pdf__overlay');
+        if (!over) return;
+        const hit = doc.elementFromPoint(x, y);
+        looks.push({ ok: hit === target || target.contains(hit), what: hit ? `${hit.tagName}.${hit.className}` : 'nothing', pe: win.getComputedStyle(over).pointerEvents });
+      };
+      mo = new win.MutationObserver(look);
+      mo.observe(doc.body, { childList: true, subtree: true });
+      let busy = true;
+      const blob = win.ReportPrint.generatePdfBlob(await win.DB.getJob(job.id), await win.DB.getReport(job.id), { quiet: true }).finally(() => { busy = false; });
+      (async () => { while (busy) { look(); await new Promise((res) => win.requestAnimationFrame(res)); } })();
+      const made = await blob;
+      assert(made && made.size > 1000, 'the PDF is made');
+      assert(looks.length > 0, 'the PDF library\'s own layer was on the page while it drew');
+      const bad = looks.filter((l) => !l.ok);
+      assertEqual(bad.length, 0, `a tap there reaches the button every time, not the hidden copy (${bad.slice(0, 2).map((l) => l.what + ' pe=' + l.pe).join(' | ')})`);
+    } finally {
+      if (mo) mo.disconnect();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Walk (v226 C226, NAV-1): two tabs on one walk keep each other\'s ticks; a tick taken off still comes off', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'C226 Two Tabs', jobType: 'termite' });
+    await win.showJobViewById(job.id);
+    await wait(300);
+    const origPerm = win.navigator.permissions.query;
+    const origGum = win.navigator.mediaDevices.getUserMedia;
+    let made = null;
+    const stream = () => {
+      const c = win.document.createElement('canvas');
+      c.width = 320; c.height = 240;
+      const ctx = c.getContext('2d');
+      const t = win.setInterval(() => { ctx.fillStyle = '#386'; ctx.fillRect(0, 0, 320, 240); }, 50);
+      const s = c.captureStream(15);
+      s.__cleanup = () => win.clearInterval(t);
+      return s;
+    };
+    const stored = async () => (((await win.DB.getReport(job.id)) || { sections: {} }).sections.walkthrough || { results: {}, skipped: [] });
+    try {
+      win.navigator.permissions.query = async () => ({ state: 'granted' });
+      win.navigator.mediaDevices.getUserMedia = async () => { made = stream(); return made; };
+      doc.getElementById('start-inspection-btn').click();
+      await waitFor(() => !doc.getElementById('inspection-modal').classList.contains('hidden'), 'the camera screen', 4000);
+      await wait(300);
+      const walk = doc.getElementById('inspection-walk');
+      await snap(win, doc);
+      await waitFor(() => !walk.classList.contains('hidden') && walk.querySelector('.walk-check[data-item="outsideTaps"]'), 'the outside tick list', 4000);
+      const row = (id) => walk.querySelector(`.walk-check[data-item="${id}"]`);
+      // This tab: Outside Taps OK.
+      row('outsideTaps').querySelector('[data-result="ok"]').click();
+      await waitFor(async () => !!(await stored()).results.outsideTaps, 'this tab\'s tick reaches the report');
+      // The other tab (or another phone, synced here) ticks the downpipes.
+      const other = await win.DB.getReport(job.id);
+      other.sections.walkthrough.results.downpipes = { r: 'issue', at: win.Date.now() + 5, note: 'Gutter overflowing' };
+      await win.DB.saveReport(other);
+      // This tab ticks the fences.
+      await wait(20);
+      row('fences').querySelector('[data-result="ok"]').click();
+      await waitFor(async () => !!(await stored()).results.fences, 'this tab\'s next tick reaches the report');
+      let w = await stored();
+      assertEqual((w.results.downpipes || {}).r, 'issue', 'the other tab\'s tick is still there (it was wiped by the next tick here)');
+      assertEqual(w.results.downpipes.note, 'Gutter overflowing', 'with its note');
+      assertEqual(w.results.outsideTaps.r, 'ok', 'and this tab\'s first tick');
+      // A tick taken off here still comes off.
+      row('outsideTaps').querySelector('[data-result="nothere"]').click();
+      await waitFor(async () => !(await stored()).results.outsideTaps, 'N/A here takes the tick off in the report');
+      w = await stored();
+      assert(w.skipped.includes('outsideTaps'), 'marked as not here');
+      assertEqual((w.results.downpipes || {}).r, 'issue', 'the other tab\'s tick is kept');
+      assertEqual((w.results.fences || {}).r, 'ok', 'and this tab\'s other tick');
+      // The other tab on this phone writes the walk where both keep it: this
+      // screen shows what it ticked.
+      const key = 'scope-photo-walk:' + job.id;
+      const theirs = JSON.parse(win.localStorage.getItem(key) || '{}');
+      theirs.results = { ...(theirs.results || {}), decksPosts: { r: 'ok', at: win.Date.now() + 10 } };
+      win.dispatchEvent(new win.StorageEvent('storage', { key, newValue: JSON.stringify(theirs), oldValue: null }));
+      await waitFor(() => row('decksPosts') && row('decksPosts').querySelector('[data-result="ok"].chosen-ok'), 'the other tab\'s tick shows on this screen');
+      assert(row('fences').querySelector('[data-result="ok"].chosen-ok'), 'and this tab\'s own ticks stay');
+    } finally {
+      if (made && made.__cleanup) made.__cleanup();
+      win.navigator.permissions.query = origPerm;
+      win.navigator.mediaDevices.getUserMedia = origGum;
+      const fin = doc.getElementById('inspection-finish-btn');
+      if (fin && !doc.getElementById('inspection-modal').classList.contains('hidden')) {
+        fin.click();
+        await waitFor(() => doc.getElementById('inspection-modal').classList.contains('hidden'), 'the camera closes', 6000).catch(() => {});
+      }
+      win.hideAllAppViews();
+      await win.showJobListView();
+      try { win.localStorage.removeItem('scope-photo-walk:' + job.id); } catch (e) { /* nothing to clean */ }
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Walk (v226 C226, NAV-1): the merge takes this tab\'s changes onto what is stored, and nothing else', async () => {
+    const P = frame.contentWindow.PhotoWalk;
+    assert(typeof P.mergeThreeWay === 'function', 'the merge is there');
+    const base = { results: { a: { r: 'ok', at: 1 }, b: { r: 'ok', at: 1 } }, skipped: [], answers: {} };
+    const local = { results: { a: { r: 'issue', at: 5, note: 'here' }, c: { r: 'ok', at: 6 } }, skipped: ['b'], answers: { subfloor: 'no' } };
+    const remote = { results: { a: { r: 'ok', at: 1 }, b: { r: 'ok', at: 1 }, d: { r: 'ok', at: 4 } }, skipped: ['e'], answers: { roof: 'yes' } };
+    const m = P.mergeThreeWay(base, local, remote);
+    assertEqual(m.results.a.r, 'issue', 'changed here: this tab\'s');
+    assert(!m.results.b && m.skipped.includes('b'), 'taken off here: off');
+    assertEqual((m.results.c || {}).r, 'ok', 'added here: added');
+    assertEqual((m.results.d || {}).r, 'ok', 'added elsewhere: kept');
+    assert(m.skipped.includes('e'), 'marked not-here elsewhere: kept');
+    assertEqual(m.answers.subfloor, 'no', 'answered here');
+    assertEqual(m.answers.roof, 'yes', 'answered elsewhere: kept');
+    // Both changed one spot: the later tap wins.
+    const later = P.mergeThreeWay(base, { ...base, results: { ...base.results, a: { r: 'issue', at: 5 } } }, { ...base, results: { ...base.results, a: { r: 'ok', at: 9, note: 'theirs' } } });
+    assertEqual(later.results.a.note, 'theirs', 'the later tap wins a spot both changed');
+    // Taken off elsewhere, untouched here: stays off.
+    const gone = P.mergeThreeWay(base, base, { results: { a: { r: 'ok', at: 1 } }, skipped: ['b'], answers: {} });
+    assert(!gone.results.b && gone.skipped.includes('b'), 'taken off elsewhere and not touched here: stays off');
+  });
+
+  test('Enquiry (v226 C226, NAV-4): only reading an enquiry and pressing Back writes nothing over newer changes, and says nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const lead = await win.DB.addLead({ name: 'C226 Tom Whitfield', phone: '0400 111 222', notes: 'Wants a quote' });
+    try {
+      await win.LeadsUI.openLead(lead.id);
+      await waitFor(() => !doc.getElementById('view-lead').classList.contains('hidden') && doc.querySelector('#view-lead [data-field-row="phone"] input'), 'the enquiry is open');
+      // Another tab (or a sync) changes the phone meanwhile.
+      const there = await win.DB.getLead(lead.id);
+      await win.DB.saveLead({ ...there, phone: '0499 999 000' });
+      const stampBefore = (await win.DB.getLead(lead.id)).updatedAt;
+      await wait(20);
+      const said = await c226Toasts(win, doc, async () => {
+        doc.getElementById('lead-back-btn').click();
+        await waitFor(() => !doc.getElementById('view-leads').classList.contains('hidden'), 'back on the board');
+        await wait(200);
+      });
+      const after = await win.DB.getLead(lead.id);
+      assertEqual(after.phone, '0499 999 000', 'the newer phone number stays');
+      assertEqual(after.updatedAt, stampBefore, 'nothing was written');
+      assert(!said.some((s) => /^Saved/.test(s)), `no "Saved" for an enquiry only read (${said.join(' | ')})`);
+      // A change made here is saved, and only that change.
+      await win.LeadsUI.openLead(lead.id);
+      await waitFor(() => !doc.getElementById('view-lead').classList.contains('hidden') && doc.querySelector('#view-lead [data-field-row="notes"] textarea'), 'open again');
+      setTextInput(win, doc.querySelector('#view-lead [data-field-row="notes"] textarea'), 'Wants a quote for Tuesday');
+      const there2 = await win.DB.getLead(lead.id);
+      await win.DB.saveLead({ ...there2, email: 'tom@whitfield.test' });
+      const said2 = await c226Toasts(win, doc, async () => {
+        doc.getElementById('lead-back-btn').click();
+        await waitFor(() => !doc.getElementById('view-leads').classList.contains('hidden'), 'back on the board');
+        await wait(200);
+      });
+      const after2 = await win.DB.getLead(lead.id);
+      assertEqual(after2.notes, 'Wants a quote for Tuesday', 'the note typed here is saved');
+      assertEqual(after2.email, 'tom@whitfield.test', 'the email added elsewhere meanwhile is kept');
+      assertEqual(after2.phone, '0499 999 000', 'and the newer phone');
+      assert(said2.some((s) => /^Saved C226 Tom Whitfield/.test(s)), `it says it saved (${said2.join(' | ')})`);
+    } finally {
+      if (!doc.getElementById('view-lead').classList.contains('hidden')) doc.getElementById('lead-back-btn').click();
+      await wait(200);
+      win.showJobListView();
+      await win.DB.deleteLead(lead.id).catch(() => {});
+    }
+  });
+
+  test('Job details (v226 C226, OFF-4): notes changed somewhere else since the form opened are asked about, never overwritten without a word', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'C226 Notes Job', address: '9 Note St', clientPhone: '0400 000 001', notes: 'Gate code 1234' });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the details card');
+      doc.getElementById('job-details-edit-btn').click();
+      await waitFor(() => doc.getElementById('jd-notes'), 'the form');
+      // Another tab saves new notes, and a new phone.
+      await win.DB.updateJob(job.id, { notes: 'Gate code 9999, dog in yard', clientPhone: '0400 000 002' });
+      doc.getElementById('jd-notes').value = 'Gate code 1234, call first';
+      let said = await v222Answer(win, doc, 'Keep editing', false, () => doc.getElementById('jd-save').click());
+      assert(/changed somewhere else/i.test(said) && /Gate code 9999, dog in yard/.test(said), `asked, naming the notes there now (${said.slice(0, 160)})`);
+      await wait(200);
+      let stored = await win.DB.getJob(job.id);
+      assertEqual(stored.notes, 'Gate code 9999, dog in yard', 'Keep editing: the other notes stay');
+      assert(doc.getElementById('jd-notes') && doc.getElementById('jd-notes').value === 'Gate code 1234, call first', 'and the form keeps what was typed');
+      assert(/Not saved/.test(doc.getElementById('jd-hint').textContent), 'saying it was not saved');
+      said = await v222Answer(win, doc, 'Save mine', true, () => doc.getElementById('jd-save').click());
+      await waitFor(async () => (await win.DB.getJob(job.id)).notes === 'Gate code 1234, call first', 'Save mine: saved');
+      stored = await win.DB.getJob(job.id);
+      assertEqual(stored.clientPhone, '0400 000 002', 'the phone changed elsewhere (not touched here) is kept, never asked about');
+    } finally {
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Job details (v226 C226, NAV-5): Back after an edit saves once and says so once', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'C226 One Toast', address: '1 Toast St' });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the details card');
+      doc.getElementById('job-details-edit-btn').click();
+      await waitFor(() => doc.getElementById('jd-notes'), 'the form');
+      doc.getElementById('jd-notes').value = 'Side gate';
+      const said = await c226Toasts(win, doc, async () => {
+        doc.getElementById('back-btn').click();
+        await waitFor(async () => (await win.DB.getJob(job.id)).notes === 'Side gate', 'Back saves it');
+        await wait(600);
+      });
+      const saves = said.filter((s) => /saved/i.test(s));
+      assertEqual(saves.length, 1, `one "saved" message, not two (${said.join(' | ')})`);
+    } finally {
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Today (v226 C226, APPR-7): a job given to you while Today is showing appears in Your day straight away', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'C226 Narellan Dental', address: '4 Elyard St', scheduledAt: liveAt(15) + 86400000 });
+    win.localStorage.setItem('scope-home-tab', 'today');
+    try {
+      win.showJobListView();
+      await wait(700);
+      await win.TodayUI.render();
+      const panel = doc.getElementById('today-panel');
+      await waitFor(() => panel && panel.offsetParent !== null, 'Today is showing');
+      assert(!panel.querySelector('#today-waiting'), 'with no "waiting" list on it');
+      assert(!/C226 Narellan Dental/.test(panel.textContent), 'the job is not today\'s yet');
+      // The approval's own save (no redraw of its own), then the app's own
+      // "job requests changed" event, as JobRequests.approve sends it.
+      const now = await win.DB.getJob(job.id);
+      await win.DB.putJobRaw({ ...now, scheduledAt: liveAt(15) });
+      doc.dispatchEvent(new win.CustomEvent('scope-job-requests'));
+      await waitFor(() => /C226 Narellan Dental/.test(doc.getElementById('today-panel').textContent), 'the job shows in Your day', 1500);
+    } finally {
+      win.localStorage.setItem('scope-home-tab', 'all');
+      win.showJobListView();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Unsaved work (v226 C226, OFF-2): Back or Esc on "Unsaved work found" keeps the work for later; only "Discard it" throws it away', async () => {
+    await reloadFrame();
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'C226 Keep My Draft', jobType: 'termite' });
+    await win.DB.saveSectionDraft(job.id, 'conducive', { treeAssessmentNotes: 'Typed before the phone died' });
+    const double = win.Dialog;
+    const openSection = async () => {
+      Array.from(doc.querySelectorAll('#report-section-list .report-section-item'))
+        .find((el) => el.textContent.includes('Conducive Conditions')).click();
+      await waitFor(() => dialogButton(doc, 'Restore it'), 'asked about the unsaved work');
+    };
+    try {
+      win.Dialog = win.__realDialog;
+      await win.ReportUI.openReview(job.id);
+      await wait(300);
+      await openSection();
+      const said = await c226Toasts(win, doc, async () => {
+        doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await waitFor(() => !doc.querySelector('.app-dialog'), 'Esc puts the question away');
+        await wait(300);
+      });
+      assert(await win.DB.getSectionDraft(job.id, 'conducive'), 'Esc did not throw the unsaved work away: it is still on the phone');
+      assert(said.some((s) => /kept/i.test(s)), `it says the work is kept (${said.join(' | ')})`);
+      const ta = doc.querySelectorAll('#view-report-section textarea')[0];
+      assertEqual(ta.value, '', 'not put in the box: nobody chose Restore');
+      // Back out of the section without touching it: still kept.
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'back on the report');
+      await wait(300);
+      const kept = await win.DB.getSectionDraft(job.id, 'conducive');
+      assert(kept && kept.values && kept.values.treeAssessmentNotes === 'Typed before the phone died', 'still kept after leaving the section');
+      // Asked again next time; "Discard it" is the one way to throw it away.
+      await openSection();
+      assert(dialogButton(doc, 'Discard it'), 'with a plain "Discard it"');
+      dialogButton(doc, 'Discard it').click();
+      await waitFor(async () => !(await win.DB.getSectionDraft(job.id, 'conducive')), '"Discard it" throws it away');
+    } finally {
+      win.Dialog = double;
+      const back = doc.getElementById('section-back-btn');
+      if (back && !doc.getElementById('view-report-section').classList.contains('hidden')) back.click();
+      await wait(200);
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  // ---------- v226 D226: diary, office records, input checks, demo honesty ----------
+  // Every name, phone and email here is made up. Nothing is sent: booking
+  // notices are stubbed, questions are answered no unless a test says so.
+  const d226Time = (s) => String(s || '').replace(/[  ]/g, ' ').trim();
+  const d226Shown = (win, node) => !!node && node.getClientRects().length > 0 && win.getComputedStyle(node).display !== 'none' && win.getComputedStyle(node).visibility !== 'hidden';
+
+  test('Change time (v226 D226, OFF-1): an 11pm or a 10:15 booking opens on its own start, and changing only the day or the length keeps it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realConfirm = win.confirm;
+    const realOffer = win.BookingNotice && win.BookingNotice.offer;
+    let offered = 0;
+    win.confirm = () => false;
+    if (win.BookingNotice) win.BookingNotice.offer = async () => { offered++; };
+    const late = await win.DB.addJob({ name: 'D226 Late Booking', address: '23 Night Owl Lane, Testville NSW 2999', scheduledAt: new Date(2027, 2, 14, 23, 0).getTime(), scheduledDurationMins: 180 });
+    const odd = await win.DB.addJob({ name: 'D226 Quarter Past', address: '10 Quarter Street, Testville NSW 2999', scheduledAt: new Date(2027, 2, 15, 10, 15).getTime(), scheduledDurationMins: 60 });
+    const sheetUp = () => doc.querySelector('.booking-edit [data-action="booking-edit-save"]');
+    const chosenText = () => { const s = doc.getElementById('booking-edit-time'); return d226Time(s.options[s.selectedIndex].textContent); };
+    try {
+      // 11pm: the list used to stop at 7pm, and opened on 7:00 pm.
+      await win.showJobViewById(late.id);
+      await waitFor(() => doc.getElementById('job-booking-change'), 'the booking card is on the job');
+      doc.getElementById('job-booking-change').click();
+      await waitFor(sheetUp, 'Change time is open');
+      assert(/^11:00 ?pm$/i.test(chosenText()), `the start reads the booking's own 11:00 pm (v225: the nearest on the list): ${chosenText()}`);
+      const times = Array.from(doc.getElementById('booking-edit-time').options).map((o) => Number(o.value));
+      assert(times.includes(20 * 60) && times.includes(22 * 60), 'the list runs into the evening (8pm and 10pm are there)');
+      assert(times.every((v, i) => !i || v > times[i - 1]), 'in order');
+      // Only the day changed.
+      const date = doc.getElementById('booking-edit-date');
+      date.value = '2027-03-16';
+      date.dispatchEvent(new win.Event('change', { bubbles: true }));
+      sheetUp().click();
+      await waitFor(async () => (await win.DB.getJob(late.id)).scheduledAt !== late.scheduledAt, 'the new day is saved');
+      const moved = new Date((await win.DB.getJob(late.id)).scheduledAt);
+      assertEqual(`${moved.getDate()} ${moved.getHours()}:${String(moved.getMinutes()).padStart(2, '0')}`, '16 23:00', 'the day moved and the start stayed at 11pm (v225: 7pm)');
+      assertEqual((await win.DB.getJob(late.id)).scheduledDurationMins, 180, 'the length is unchanged');
+
+      // 10:15: only the length changed.
+      await win.showJobViewById(odd.id);
+      await waitFor(() => doc.getElementById('job-booking-change') && !doc.querySelector('.booking-edit'), 'the next job');
+      doc.getElementById('job-booking-change').click();
+      await waitFor(sheetUp, 'Change time is open again');
+      assert(/^10:15 ?am$/i.test(chosenText()), `the start reads 10:15 am: ${chosenText()}`);
+      const before = offered;
+      const len = doc.getElementById('booking-edit-length');
+      len.value = '120';
+      len.dispatchEvent(new win.Event('change', { bubbles: true }));
+      sheetUp().click();
+      await waitFor(async () => (await win.DB.getJob(odd.id)).scheduledDurationMins === 120, 'the new length is saved');
+      assertEqual((await win.DB.getJob(odd.id)).scheduledAt, odd.scheduledAt, 'the start is exactly as it was (v225: 10:00)');
+      await wait(100);
+      assertEqual(offered, before, 'a new length alone is no news for the client: nothing is offered to send');
+    } finally {
+      win.confirm = realConfirm;
+      if (win.BookingNotice && realOffer) win.BookingNotice.offer = realOffer;
+      const be = doc.querySelector('.booking-edit');
+      if (be) be.remove();
+      await win.DB.deleteJob(late.id).catch(() => {});
+      await win.DB.deleteJob(odd.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('Contact import (v226 D226, BREAK-1): names in Chinese, Arabic, Greek and Russian letters are different people, and one is never filled onto another', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.ContactsImport;
+    assertEqual(CI.namesAgree('陈伟', '王芳'), false, '陈伟 and 王芳 are two people');
+    assertEqual(CI.namesAgree('陈伟', '陈伟'), true, 'the same name written the same is one');
+    assertEqual(CI.namesAgree('Ελένη Παππά', 'Νίκος Παππάς'), false, 'two Greek names are two people');
+    assertEqual(CI.namesAgree('Иван Петров', 'И Петров'), true, 'an initial still stands for its word, in any alphabet');
+    assertEqual(CI.namesAgree('', '王芳'), true, 'a row with no name still agrees with any');
+    assertEqual(CI.namesAgree('Mr', 'Ms'), false, 'two names that give nothing to compare are different');
+    assert(CI.nameKey('陈伟') && CI.nameKey('陈伟') !== CI.nameKey('王芳'), 'each has its own key');
+    const mine = (c) => /陈伟|王芳|محمد علي|Ελένη|Иван|김민준|이서연/.test(c.name || '');
+    let existing = null;
+    try {
+      // Five people who share one office phone.
+      await b214ToPreview(win, doc, b214File(win, 'd226-names.csv', b214Csv([
+        'Name,Phone,Email',
+        '陈伟,02 9876 5432,chen.wei.d226@example.test',
+        '王芳,02 9876 5432,wang.fang.d226@example.test',
+        'محمد علي,02 9876 5432,m.ali.d226@example.test',
+        'Ελένη Παππά,02 9876 5432,eleni.d226@example.test',
+        'Иван Петров,02 9876 5432,ivan.d226@example.test',
+      ])));
+      assertEqual(`${b214Count(doc, 'new')} new, ${b214Count(doc, 'repeat')} repeated`, '5 new, 0 repeated', 'five different people (v225: 1 new, 4 repeated)');
+      // A client already in Scope on that phone, with no email or address.
+      existing = await win.DB.addClient({ name: '김민준', phone: '02 9876 5432' });
+      await b214ToPreview(win, doc, b214File(win, 'd226-other.csv', b214Csv([
+        'Name,Phone,Email,Address',
+        '이서연,02 9876 5432,lee.seoyeon.d226@example.test,"5 Test Street, Testville NSW 2999"',
+      ])));
+      assertEqual(`${b214Count(doc, 'new')} ${b214Count(doc, 'match')}`, '1 0', 'a different person on the same phone is a new client (v225: "already in Scope")');
+      await b214Import(win, doc);
+      const after = await win.DB.getClient(existing.id);
+      assertEqual(`${after.email || ''}|${after.address || ''}`, '|', 'the client already in Scope keeps an empty email and address (v225: got the other person\'s)');
+      assert((await win.DB.getClients()).some((c) => c.name === '이서연' && c.email === 'lee.seoyeon.d226@example.test'), 'and the new person is their own client, with their own details');
+    } finally {
+      await b214Cleanup(win, mine);
+      if (existing) await win.DB.deleteClient(existing.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v226 D226, BREAK-5): Excel\'s ="0412 345 678" comes in as the phone number itself', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.ContactsImport;
+    assertEqual(CI.rowToClient(['Excel Person', '="0412 345 678"'], ['name', 'mobile']).client.phone, '0412 345 678', 'unwrapped (v225: ="0412 345 678")');
+    assertEqual(CI.rowToClient(['Excel Person', '="0298765432"'], ['name', 'phone']).client.phone, '0298765432', 'a landline too');
+    const mine = (c) => /^D226 Excel /.test(c.name || '');
+    try {
+      // Through the real chooser: the CSV writes the cell with its quotes doubled.
+      await b214ToPreview(win, doc, b214File(win, 'd226-excel.csv', b214Csv(['Name,Mobile', 'D226 Excel Phone,"=""0412 345 678"""'])));
+      await b214Import(win, doc);
+      const c = (await win.DB.getClients()).find(mine);
+      assertEqual(c && c.phone, '0412 345 678', 'saved as the number, so the phone link works');
+    } finally {
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Contact import (v226 D226, CODEA-1): "Undo this import" keeps a client with a call logged or a change since, says so, and keeps the call notes', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /^D226 Undo /.test(c.name || '');
+    const realConfirm = win.confirm;
+    const asked = [];
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'd226-undo.csv', b214Csv(['Name,Email', 'D226 Undo Rang,rang.d226@example.test', 'D226 Undo Edited,edited.d226@example.test', 'D226 Undo Untouched,untouched.d226@example.test'])));
+      await b214Import(win, doc);
+      const got = (await win.DB.getClients()).filter(mine);
+      const by = (n) => got.find((c) => c.name === `D226 Undo ${n}`);
+      const batch = by('Rang').importBatch;
+      // After the import: a call logged (Follow-ups), and a phone added.
+      await wait(2100);
+      const note = 'Rang, she wants a quote in March';
+      await win.DB.saveClient({ ...(await win.DB.getClient(by('Rang').id)), followUp: { log: [{ at: Date.now(), outcome: 'call_back', note }] } });
+      await win.DB.saveClient({ ...(await win.DB.getClient(by('Edited').id)), phone: '0491 570 977' });
+      win.confirm = (m) => { asked.push(String(m)); return true; };
+      const said = await catchToasts(win, async () => { assertEqual(await win.ContactsImportUI.undo(batch), true, 'undone'); });
+      assertEqual(asked.length, 1, 'it asks first');
+      assert(/Removes the 1 client this import added that have no jobs\./.test(asked[0]) && /2 clients have a call, a snooze or a change since and are kept\./.test(asked[0]),
+        `the question names what goes and what is kept: ${asked[0]}`);
+      assert(said.includes('1 client removed.'), `one removed: ${said.join(' / ')}`);
+      const left = (await win.DB.getClients()).filter(mine).map((c) => c.name).sort().join(',');
+      assertEqual(left, 'D226 Undo Edited,D226 Undo Rang', 'the untouched one is gone; the one rung and the one changed stay (v225: all three gone)');
+      const rang = (await win.DB.getClients()).find((c) => c.name === 'D226 Undo Rang');
+      assertEqual(((rang.followUp || {}).log || []).map((l) => l.note).join(), note, 'with the call notes');
+      // Pure: a snooze or a stop counts too; a job still counts as before.
+      const P = win.ContactsImport.undoPlan([
+        { id: 'a', importBatch: 'b', createdAt: 1, updatedAt: 1, followUp: { snoozedUntil: 5 } },
+        { id: 'b', importBatch: 'b', createdAt: 1, updatedAt: 1, followUp: { stoppedAt: 5 } },
+        { id: 'c', importBatch: 'b', createdAt: 1, updatedAt: 1 },
+        { id: 'd', importBatch: 'b', createdAt: 1, updatedAt: 1 },
+      ], [{ clientId: 'd' }], 'b', [], { savedUntil: 1 });
+      assertEqual(`${P.remove.map((c) => c.id)}|${P.keepWorked.map((c) => c.id)}|${P.keepJobs.map((c) => c.id)}`, 'c|a,b|d', 'snoozed and stopped are kept, the one with a job is kept, the untouched one goes');
+    } finally {
+      win.confirm = realConfirm;
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  test('Client card (v226 D226, CODEA-2): a job added but never booked is not a visit; it is "waiting to be booked"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const made = [];
+    let client = null;
+    try {
+      client = await win.DB.addClient({ name: 'D226 Marcus Webbe', phone: '0491 570 334' });
+      const addr = '12 Webbe Crescent, Testville NSW 2999';
+      const j = await win.DB.addJob({ name: 'D226 Marcus Webbe', address: addr, clientId: client.id });
+      made.push(j.id);
+      const s = win.Clients.summarise(client, [await win.DB.getJob(j.id)]);
+      assertEqual(`${s.properties[0].visits}|${s.properties[0].waiting}`, '0|1', 'no visit, one waiting');
+      await win.ClientsUI.openClient(client.id);
+      const line = () => {
+        const li = Array.from(doc.querySelectorAll('.report-section-item')).find((x) => x.textContent.includes(addr));
+        return li ? li.querySelector('.section-sub').textContent : '';
+      };
+      await waitFor(() => line(), 'the property is on the client card');
+      assert(!/visit/.test(line()), `no visit is claimed (v225: "1 visit · last …"): ${line()}`);
+      assert(/^1 job waiting to be booked$/.test(line()), `it says it is waiting to be booked: ${line()}`);
+      // Once it has happened, it is a visit.
+      await win.DB.updateJob(j.id, { status: 'completed', inspectionEndedAt: new Date(2026, 9, 20, 10).getTime() });
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => /visit/.test(line()), 'redrawn');
+      assert(/^1 visit · last 20 Oct 2026$/.test(line()), `a done job is a visit: ${line()}`);
+    } finally {
+      win.hideAllAppViews();
+      await atJobList(win, doc);
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      if (client) await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v226 D226, BREAK-2): on a PC, one click on Home leaves Import contacts, and opening it again carries on at step 3 with the file', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      await deskOn(win, doc);
+      await b214ToPreview(win, doc, b214File(win, 'd226-leave.csv', b214Csv(['Name,Email', 'D226 Leave One,leave.one.d226@example.test'])));
+      assertEqual(win.ContactsImportUI.state().step, 'preview', 'at step 3');
+      doc.getElementById('desk-home').click();
+      await waitFor(() => navView(doc) === 'view-home', 'one click on Home reaches Home (v225: three, each a step back)', 4000);
+      const s = win.ContactsImportUI.state();
+      assertEqual(`${s.step}|${s.fileName}`, 'preview|d226-leave.csv', 'the import was left as it was, file and all');
+      await win.ContactsImportUI.open();
+      await waitFor(() => !doc.getElementById('view-contacts-import').classList.contains('hidden') && doc.getElementById('contacts-import-counts'), 'opened again: step 3 is back');
+      assertEqual(b214Count(doc, 'new'), 1, 'with the file\'s row');
+    } finally {
+      await b214Cleanup(win, (c) => /^D226 Leave /.test(c.name || ''));
+      await deskOff(win, doc);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('Follow-up date (v226 D226, APPR-2): a date before the service date is said under the box and stops signing; a report signed before it is untouched', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.ReportSchemaUtils;
+    const job = await win.DB.addJob({ name: 'D226 Early Follow-up', jobType: 'pest_treatment' });
+    try {
+      await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', sections: { clientDetails: { inspectionDate: '2026-11-01' } } });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Recommendations & Follow-Up');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('[data-field-row="followUpRequired"] .yesno-btn'), 'the follow-up question');
+      Array.from(doc.querySelectorAll('[data-field-row="followUpRequired"] .yesno-btn')).find((b) => b.textContent.trim() === 'Yes').click();
+      await waitFor(() => doc.querySelector('[data-field-row="followUpDate"] input[type="date"]'), 'the date box shows');
+      const input = doc.querySelector('[data-field-row="followUpDate"] input[type="date"]');
+      assertEqual(input.min, '2026-11-01', 'the date wheel starts at the service date');
+      const note = () => doc.querySelector('[data-field-row="followUpDate"] .date-floor-note');
+      input.value = '2025-12-01';
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+      input.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => d226Shown(win, note()), 'a date last year is said under the box');
+      assert(/before the date of this visit/.test(note().textContent), `in words: ${note().textContent}`);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'saved');
+      const rep = await win.DB.getReport(job.id);
+      assertEqual(rep.sections.recommendations.followUpDate, '2025-12-01', 'kept as typed (it is the record)');
+      const schema = win.PEST_TREATMENT_SCHEMA;
+      const errs = U.reportValidationErrors(U.visibleSchema(schema, rep), rep.sections).filter((e) => e.fieldId === 'followUpDate');
+      assertEqual(errs.map((e) => e.kind).join(), 'beforeVisit', 'the check refuses it');
+      assert(/1 Dec 2025\) is before the date of this visit \(1 Nov 2026\)\. Check the year\./.test(errs[0].message), `in plain words: ${errs[0].message}`);
+      const q = win.FinishStep.questions(schema, rep).find((x) => x.missing.some((m) => m.fieldId === 'followUpDate' && m.kind === 'beforeVisit'));
+      assert(q, `the Finish step asks it again, so it cannot be signed like that: ${JSON.stringify(win.FinishStep.questions(schema, rep).map((x) => x.fieldId))}`);
+      // Put right: nothing to ask.
+      const fixed = { ...rep, sections: { ...rep.sections, recommendations: { ...rep.sections.recommendations, followUpDate: '2026-11-15' } } };
+      assert(!U.reportValidationErrors(U.visibleSchema(schema, fixed), fixed.sections).some((e) => e.fieldId === 'followUpDate'), 'a date after the service is fine');
+      // Signed before set 15: checks as it was signed, and is not told its questions changed.
+      const old = { ...rep, finalizedAt: Date.now() - 86400000, schemaVersion: 14 };
+      assert(!U.reportValidationErrors(U.visibleSchema(schema, old), old.sections).some((e) => e.fieldId === 'followUpDate'), 'a report signed under set 14 is untouched');
+      assertEqual(U.questionSetChangedFor('general_pest', 14, win.REPORT_SCHEMA_VERSION, old), false, 'and is not told its questions changed');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Block out time (v226 D226, BREAK-9 + OFF-3): the year 1901 or 2062 is refused, and an old date message goes once the dates are put right', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.Unavailability;
+    assert(/Check the year/.test(U.timesFrom({ fromDate: '1901-01-01', part: 'allDay' }).error || ''), '1901 is refused');
+    assert(/Check the year/.test(U.timesFrom({ fromDate: '2026-12-01', toDate: '2062-12-01', part: 'allDay' }).error || ''), 'a last day in 2062 is refused');
+    assert(!U.timesFrom({ fromDate: '2026-12-01', toDate: '2026-12-02', part: 'allDay' }).error, 'a real week is fine');
+    const before = U.all().length;
+    try {
+      await atJobList(win, doc);
+      U.open();
+      await waitFor(() => doc.getElementById('unavailability-panel'), 'Block out time is open');
+      const from = doc.getElementById('unavailability-from');
+      const to = doc.getElementById('unavailability-to');
+      const msg = doc.getElementById('unavailability-message');
+      const set = (input, v) => { input.value = v; input.dispatchEvent(new win.Event('input', { bubbles: true })); input.dispatchEvent(new win.Event('change', { bubbles: true })); };
+      set(from, '1901-01-01');
+      doc.getElementById('unavailability-save').click();
+      await waitFor(() => d226Shown(win, msg) && /Check the year/.test(msg.textContent), 'a typo in the year is refused, in words');
+      await wait(200);
+      assertEqual(U.all().length, before, 'and nothing is blocked out (v225: 1 Jan 1901 was)');
+      // OFF-3: the last day before the first, then put right.
+      set(from, '2026-11-20');
+      assert(!d226Shown(win, msg), 'changing a date takes the old message away');
+      set(to, '2026-11-18');
+      doc.getElementById('unavailability-save').click();
+      await waitFor(() => d226Shown(win, msg) && /last day is before the first/.test(msg.textContent), 'the last day before the first is said');
+      set(to, '2026-11-21');
+      assert(!d226Shown(win, msg), `fixed, the message goes (v225: it stayed): ${msg.textContent}`);
+      assertEqual(U.all().length, before, 'still nothing saved');
+    } finally {
+      const p = doc.getElementById('unavailability-panel');
+      if (p) p.remove();
+    }
+  });
+
+  test('Money (v226 D226, BREAK-3): an invoice due 30 Sept is 73 days overdue on 12 Dec, across the October clock change', async () => {
+    const win = frame.contentWindow;
+    const now = new Date(2026, 11, 12, 9, 0).getTime();
+    const inv = { id: 'd226-overdue', status: 'sent', dueDate: '2026-09-30', issueDate: '2026-09-16', lineItems: [{ description: 'Inspection', quantity: 1, unitAmountCents: 30000 }], createdAt: now - 90 * 86400000 };
+    const s = win.Reporting.summarise({ jobs: [], reports: [], invoices: [inv], now, period: 'all' });
+    const line = s.money.lists.overdue.find((l) => l.id === inv.id);
+    assert(line, 'it is overdue');
+    assertEqual(line.overdueDays, 73, 'counted in calendar days (v225 in Sydney: 72, a day short)');
+    assertEqual(line.overdueDays, win.Common.calendarDays(new Date(2026, 8, 30).getTime(), now), 'the same count as everywhere else in Scope');
+    const april = { ...inv, id: 'd226-overdue-2', dueDate: '2026-03-31' };
+    const s2 = win.Reporting.summarise({ jobs: [], reports: [], invoices: [april], now: new Date(2026, 3, 10, 9).getTime(), period: 'all' });
+    assertEqual(s2.money.lists.overdue[0].overdueDays, 10, 'and across the April change too');
+  });
+
+  test('Products (v226 D226, BREAK-4): an "Other rate" of 99999 mL / L fills in no concentrate and says it can\'t be right; above the label it says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.PestProducts;
+    assertEqual(P.mlPerLFrom('99999 mL / L'), null, 'more than a litre in each litre is not read');
+    assertEqual(P.mlPerLFrom('1000 mL / L'), 1000, 'neat concentrate is the most it can be');
+    assertEqual(P.mlPerLFrom('6 mL / L'), 6, 'an ordinary rate still reads');
+    const job = await win.DB.addJob({ name: 'D226 Rate Check', jobType: 'pest_treatment' });
+    try {
+      await openProductRow(win, doc, job, 'Chemicals / Products Used', 'Termidor SC');
+      const mix = productField(doc, 'Total mix applied *').querySelector('input');
+      const conc = productField(doc, 'Concentrate used *').querySelector('input');
+      setTextInput(win, mix, '8 L');
+      pickOption(win, productField(doc, 'Dilution rate').querySelector('select'), /^Other rate/);
+      const typed = productField(doc, 'Dilution rate').querySelector('input');
+      const warn = () => productField(doc, 'Dilution rate').querySelector('.product-rate-warn');
+      setTextInput(win, typed, '5 mL / L');
+      assertEqual(conc.value, '40 mL', 'a sane typed rate is worked out');
+      assert(!d226Shown(win, warn()), 'with nothing to say');
+      setTextInput(win, typed, '99999 mL / L');
+      assertEqual(conc.value, '', 'an impossible strength fills in nothing (v225: "799.99 L")');
+      assert(d226Shown(win, warn()) && /can't be right/.test(warn().textContent), `and says so under the box: ${warn() && warn().textContent}`);
+      setTextInput(win, typed, '20 mL / L');
+      assertEqual(conc.value, '160 mL', 'a strong but possible rate is still worked out');
+      assert(d226Shown(win, warn()) && /stronger than the label's highest rate/.test(warn().textContent), `and is called above the label: ${warn() && warn().textContent}`);
+      const box = warn().getBoundingClientRect();
+      const card = doc.querySelector('.product-card').getBoundingClientRect();
+      assert(box.width > 0 && box.right <= card.right + 1, 'the warning sits inside the card');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Settings (v226 D226, BREAK-7): an ABN with a letter, the wrong length or a failed check is questioned, starting on "Fix it"; a real one saves without a word', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.Org;
+    assertEqual(O.abnProblem('51 824 753 556'), '', 'a real ABN is fine, spaces and all');
+    assertEqual(O.abnProblem(''), '', 'blank is fine (it is optional)');
+    assertEqual(O.abnProblem('00 000 000 000'), '', 'the demo\'s 00 000 000 000 is allowed');
+    assert(/letters/.test(O.abnProblem('12 345 678 9O1')), 'a letter O for a zero is said');
+    assert(/has 9/.test(O.abnProblem('123 456 789')), 'nine numbers is said');
+    assert(/not a real ABN/.test(O.abnProblem('51 824 753 557')), 'one digit wrong fails the ATO check');
+    const real = { get: O.get, refresh: O.refresh, save: O.save };
+    const profile = { name: 'ABN Co Pty Ltd', tradingName: 'ABN Co', abn: '', licenceNumber: '', phone: '', email: '', address: '', website: '' };
+    let saved = null;
+    const double = win.Dialog;
+    const ask = () => Array.from(doc.querySelectorAll('body > .app-dialog')).find((d) => /Check the ABN/.test(d.textContent));
+    const saveBtn = () => Array.from(doc.querySelectorAll('#business-panel button')).find((b) => b.textContent === 'Save');
+    try {
+      O.refresh = async () => ({ ...profile });
+      O.get = () => ({ ...profile });
+      O.save = async (c) => { saved = c; return c; };
+      win.Dialog = win.__realDialog;
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-abn'), 'Settings is open');
+      setTextInput(win, doc.getElementById('business-abn'), '12 345 678 9O1');
+      saveBtn().click();
+      await waitFor(ask, 'the ABN is questioned before it is saved (v225: saved as typed)');
+      assert(/letters or other characters/.test(ask().textContent) && /every report and tax invoice/.test(ask().textContent), `in plain words: ${ask().textContent}`);
+      await waitFor(() => doc.activeElement && doc.activeElement.textContent === 'Fix it', 'starting on Fix it');
+      dialogButton(doc, 'Fix it').click();
+      await waitFor(() => !ask(), 'Fix it puts the question away');
+      assertEqual(saved, null, 'nothing saved');
+      assert(doc.getElementById('business-panel'), 'Settings stays open');
+      assertEqual(doc.getElementById('business-abn').value, '12 345 678 9O1', 'with what was typed');
+      setTextInput(win, doc.getElementById('business-abn'), '51 824 753 556');
+      saveBtn().click();
+      await waitFor(() => saved, 'a real ABN saves');
+      assert(!ask(), 'without a question');
+      assertEqual(saved.abn, '51 824 753 556', 'as typed');
+    } finally {
+      win.Dialog = double;
+      Object.assign(O, real);
+      const p = doc.getElementById('business-panel');
+      if (p) p.remove();
+      for (const d of doc.querySelectorAll('body > .app-dialog')) d.remove();
+    }
+  });
+
+  test('Invoice print (v226 D226, BREAK-8): a 300-character line with no spaces wraps, and the amounts stay on the page', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'D226 Long Line', address: '8 Wrap Street, Testville NSW 2999' });
+    const realOpen = win.open;
+    let written = '';
+    const host = document.createElement('iframe');
+    try {
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden') && doc.querySelector('#invoice-lines .invoice-line input[placeholder="0.00"]'), 'the invoice opens');
+      setTextInput(win, doc.getElementById('invoice-client-name'), 'Wrap Client');
+      const desc = Array.from(doc.querySelectorAll('#invoice-lines .product-card-field')).find((r) => r.querySelector('label') && r.querySelector('label').textContent === 'Description').querySelector('input');
+      const long = 'https://example.test/' + 'a1b2c3d4e5'.repeat(28);
+      setTextInput(win, desc, long);
+      setTextInput(win, doc.querySelector('#invoice-lines .invoice-line input[placeholder="0.00"]'), '1234.56');
+      win.open = () => ({ document: { write: (h) => { written += h; }, close: () => {}, querySelectorAll: () => [] }, print: () => {} });
+      doc.getElementById('invoice-print-btn').click();
+      await waitFor(() => written.length > 0, 'the print copy is written');
+      win.open = realOpen;
+      assert(written.includes(long), 'the long line is in the print copy');
+      // Drawn on an A4-wide page (794 px at 96 dpi), as it prints.
+      host.style.cssText = 'position:fixed;left:0;top:0;width:794px;height:1123px;border:0;visibility:hidden;';
+      document.body.appendChild(host);
+      host.contentDocument.open();
+      host.contentDocument.write(written);
+      host.contentDocument.close();
+      const hd = host.contentDocument;
+      await waitFor(() => hd.querySelector('.invoice-body table'), 'the page is drawn');
+      const page = hd.documentElement;
+      assert(page.scrollWidth <= page.clientWidth + 1, `nothing runs off the side: ${page.scrollWidth} > ${page.clientWidth} (v225)`);
+      const amount = hd.querySelectorAll('.invoice-body thead th')[3].getBoundingClientRect();
+      assert(amount.right <= page.clientWidth, `the Amount column is on the page: ${Math.round(amount.right)} <= ${page.clientWidth}`);
+      const cell = hd.querySelector('.invoice-body tbody tr td');
+      assert(cell.getBoundingClientRect().height > 40, 'the long line wraps onto more lines instead');
+      assert(/1,234\.56/.test(hd.querySelector('.invoice-body tbody tr td:last-child').textContent), 'and its amount prints');
+    } finally {
+      win.open = realOpen;
+      host.remove();
+      const back = doc.getElementById('invoice-back-btn');
+      if (back && !doc.getElementById('view-invoice').classList.contains('hidden')) { back.click(); await wait(300); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Demo (v226 D226, OWN-5 + OWN-8): "Reset demo" is a danger question that starts on Cancel; sample reports are signed on their own day with the business filled in', async () => {
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(/okLabel: 'Reset', danger: true/.test(demo), 'Reset demo asks as a danger question (so Enter does not wipe the trial)');
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    // The real dialog, asked the way demo.js asks it: Cancel has the focus.
+    const answer = win.__realDialog.confirm('Clear the demo data and start again?', { title: 'Reset demo', okLabel: 'Reset', danger: true });
+    await waitFor(() => doc.activeElement && doc.activeElement.textContent === 'Cancel', 'the question starts on Cancel');
+    doc.activeElement.click();
+    assertEqual(await answer, false, 'and Cancel keeps the demo');
+    // OWN-8: no signature dated "today" on a sample; the provider block from the business.
+    assert(!/signatureDate: localDate\(0\)/.test(demo), 'no sample is signed "today"');
+    assert(/sections\.inspector\.signatureDate = `\$\{f\.getFullYear\(\)\}/.test(demo), 'a signed sample is dated the day it was signed');
+    assert(/defaultValuesForSection\(s, window\.Org/.test(demo), 'the provider block is filled from the demo business');
+    // What defaultValuesForSection does with the demo business: a provider block, not blanks.
+    const U = win.ReportSchemaUtils;
+    const providerSection = win.REPORT_SCHEMA.find((s) => (s.fields || []).some((f) => f.orgField === 'providerName'));
+    assert(providerSection, 'a section carries the provider');
+    const filled = U.defaultValuesForSection(providerSection, { provider: () => ({ providerName: 'Sample Pest Co', providerPhone: '02 0000 0000' }), inspector: () => ({}) });
+    const field = providerSection.fields.find((f) => f.orgField === 'providerName');
+    assertEqual(filled[field.id], 'Sample Pest Co', 'filled from the business it is given');
+  });
+
+  test('Demo (v226 D226, OWN-9): renaming a technician on Team reaches the rest of the app and is kept until Reset demo', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const O = win.Org;
+    const had = win.IS_DEMO;
+    const alex = 'alex@samplepest.example';
+    try {
+      win.IS_DEMO = true;
+      T._demoReset();
+      await atJobList(win, doc);
+      await T.open();
+      await waitFor(() => doc.getElementById('team-edit-1'), 'Team is open');
+      doc.getElementById('team-edit-1').click();
+      await waitFor(() => doc.getElementById('team-name-1'), 'Alex\'s details');
+      setTextInput(win, doc.getElementById('team-name-1'), 'Alex Chen-Nguyen');
+      doc.getElementById('team-save-1').click();
+      await waitFor(() => /Alex Chen-Nguyen/.test(doc.querySelectorAll('.team-person')[1].textContent), 'the list shows the new name');
+      assertEqual(O.nameFor(alex), 'Alex Chen-Nguyen', 'the diary and jobs name him by it (v225: still Alex Chen)');
+      assert(O.team().some((p) => p.email === alex && p.name === 'Alex Chen-Nguyen'), 'and the assign list');
+      assertEqual((O.demoTeamKept()[alex] || {}).displayName, 'Alex Chen-Nguyen', 'kept on this device, so a reload keeps it');
+      doc.getElementById('team-close').click();
+      await waitFor(() => !doc.getElementById('team-panel'), 'Team closed');
+      T._demoReset();
+      assertEqual(O.nameFor(alex) === 'Alex Chen-Nguyen', false, 'Reset puts the sample name back');
+      assertEqual(JSON.stringify(O.demoTeamKept()), '{}', 'and keeps nothing');
+    } finally {
+      const left = doc.getElementById('team-panel');
+      if (left) left.remove();
+      T._demoReset();
+      win.IS_DEMO = had;
+    }
+  });
+
+  test('Demo (v226 D226, OFF-8): the demo looks nothing up online: no weather, map, aerial, slope or street lookups leave the page, and the sketch says why', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const G = win.Geo;
+    const had = { demo: win.IS_DEMO, fetch: win.fetch, Image: win.Image };
+    const outside = [];
+    const job = await win.DB.addJob({ name: 'D226 Demo Offline', address: '9 Sample Street, Sampleton NSW 2000', addressLat: -34.05, addressLng: 150.74, jobType: 'termite' });
+    try {
+      win.IS_DEMO = true;
+      win.fetch = (url, opts) => {
+        const u = String(url && url.url ? url.url : url);
+        if (/^https?:/i.test(u) && !u.startsWith(win.location.origin)) { outside.push(u); return Promise.reject(new TypeError('blocked in the test')); }
+        return had.fetch.call(win, url, opts);
+      };
+      win.Image = class extends had.Image {
+        set src(v) { if (/^https?:/i.test(String(v)) && !String(v).startsWith(win.location.origin)) outside.push(String(v)); super.src = v; }
+        get src() { return super.src; }
+      };
+      assertEqual(await G.fetchWeatherReading(-34.05, 150.74), null, 'no weather is looked up');
+      assertEqual((await G.fetchFootprint(-34.05, 150.74)).source, 'none', 'no outline or aerial photo');
+      assertEqual(await G.fetchAerialImage(-34.05, 150.74), null, 'no aerial photo');
+      assertEqual((await G.fetchAerialImages(-34.05, 150.74)).length, 0, 'none to trace');
+      assertEqual(await G.fetchSiteTopography(-34.05, 150.74), null, 'no slope');
+      assertEqual(await G.fetchFacadeOrientation(-34.05, 150.74), null, 'no street frontage');
+      // The sketch pad, as the demo shows it.
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Site Sketch');
+      const hint = () => (doc.querySelector('.sketch-field .empty-hint') || {}).textContent || '';
+      await waitFor(() => /demo does not load maps/.test(hint()), 'the pad says the demo loads no maps');
+      await wait(300);
+      assertEqual(outside.join(' '), '', 'nothing went to any outside service (v225: Open-Meteo, Overpass, NSW Spatial Services)');
+    } finally {
+      win.IS_DEMO = had.demo;
+      win.fetch = had.fetch;
+      win.Image = had.Image;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  // ---------- v226 F226: review findings on the v226 build ----------
+  // Every name carries "(v226". Nothing here sends anything, and nothing
+  // leaves the page.
+
+  test('Unsaved work (v226 F226, R1 + NEW-1 + RM226-1): work put off for later keeps its own time, and a box changed and saved since is never offered back over what was saved', async () => {
+    await reloadFrame();
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F226 Held Draft', jobType: 'termite' });
+    // Typed three hours ago, then the phone died: two boxes never saved.
+    const typedAt = Date.now() - 3 * 3600 * 1000;
+    await win.DB.saveSectionDraft(job.id, 'conducive', { treeAssessmentNotes: 'OLD DRAFT words', siteDrainage: 'Inadequate' }, typedAt);
+    const when = new Date(typedAt).toLocaleString([], { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' });
+    const double = win.Dialog;
+    const editor = () => doc.getElementById('view-report-section');
+    const openSection = () => Array.from(doc.querySelectorAll('#report-section-list .report-section-item'))
+      .find((el) => el.textContent.includes('Conducive Conditions')).click();
+    const putOff = async () => {
+      openSection();
+      await waitFor(() => dialogButton(doc, 'Restore it'), 'asked about the unsaved work');
+      const asked = doc.querySelector('.app-dialog').textContent;
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await waitFor(() => !doc.querySelector('.app-dialog'), 'Esc: decide later');
+      await waitFor(() => !editor().classList.contains('hidden') && editor().querySelector('[data-field-row="treeAssessmentNotes"] textarea'), 'the section is open');
+      return asked;
+    };
+    const backToReport = () => waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'back on the report');
+    try {
+      win.Dialog = win.__realDialog;
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      const firstAsked = await putOff();
+
+      // One of the two boxes is typed over and saved, after the typing was
+      // kept on the phone (a second after typing).
+      const ta = editor().querySelector('[data-field-row="treeAssessmentNotes"] textarea');
+      ta.value = 'NEW words saved by the person';
+      ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+      await waitFor(async () => (((await win.DB.getSectionDraft(job.id, 'conducive')) || {}).values || {}).treeAssessmentNotes === 'NEW words saved by the person', 'the typing is kept on the phone as it is typed');
+      doc.getElementById('section-save-btn').click();
+      await backToReport();
+      await waitFor(async () => (((await win.DB.getReport(job.id)) || {}).sections || {}).conducive
+        && (await win.DB.getReport(job.id)).sections.conducive.treeAssessmentNotes === 'NEW words saved by the person', 'the new words are saved in the report');
+      let held = null;
+      await waitFor(async () => { held = await win.DB.getSectionDraft(job.id, 'conducive'); return held && !('treeAssessmentNotes' in (held.values || {})); },
+        'the box just saved is no longer kept as unsaved work (v226 before this: the old words came back as "never saved")');
+      assertEqual(held.values.siteDrainage, 'Inadequate', 'the box not touched is still put aside for the person to decide');
+      assertEqual(held.savedAt, typedAt, 'with the time it was typed, not the time of the save');
+      assert(firstAsked.includes(when), `the first question named when it was typed (${when}): ${firstAsked.slice(0, 140)}`);
+
+      // Asked again with the old time, and Restore has only the untouched box.
+      const asked = await putOff();
+      assert(asked.includes(when), `asked again with its own time (${when}), not "just now": ${asked.slice(0, 140)}`);
+      assert(!/OLD DRAFT/.test(JSON.stringify((await win.DB.getSectionDraft(job.id, 'conducive')).values)), 'the old words are not offered back');
+
+      // Saved straight away this time (inside the 20 seconds): the last box
+      // put aside is changed and saved, so nothing is left to offer.
+      const sel = editor().querySelector('[data-field-row="siteDrainage"] select');
+      if (sel) {
+        sel.value = 'Adequate';
+        sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+      } else {
+        const btn = Array.from(editor().querySelectorAll('[data-field-row="siteDrainage"] button')).find((b) => b.textContent.trim() === 'Adequate');
+        assert(btn, 'siteDrainage can be answered');
+        btn.click();
+      }
+      doc.getElementById('section-save-btn').click();
+      await backToReport();
+      await waitFor(async () => !(await win.DB.getSectionDraft(job.id, 'conducive')), 'with every box put aside saved since, nothing is left to offer');
+      openSection();
+      await waitFor(() => !editor().classList.contains('hidden') && editor().querySelector('[data-field-row="treeAssessmentNotes"] textarea'), 'the section opens');
+      await wait(400);
+      assert(!dialogButton(doc, 'Restore it'), 'and opening it asks about no unsaved work');
+      assertEqual(editor().querySelector('[data-field-row="treeAssessmentNotes"] textarea').value, 'NEW words saved by the person', 'the saved words stand');
+    } finally {
+      win.Dialog = double;
+      while (doc.querySelector('.app-dialog')) {
+        doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(100);
+      }
+      const back = doc.getElementById('section-back-btn');
+      if (back && !doc.getElementById('view-report-section').classList.contains('hidden')) back.click();
+      await wait(200);
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Finish step (v226 F226, NEW-2): a second Next while the next question is still being drawn does nothing, and says nothing about a question nobody has read', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F226 Double Next', jobType: 'termite' });
+    const sections = fillRequired(win, win.REPORT_SCHEMA);
+    delete sections.findings.susceptibility;
+    await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: chosenBySomeone(win, win.REPORT_SCHEMA, sections), schemaVersion: win.REPORT_SCHEMA_VERSION - 1 });
+    let mo = null;
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('report-next-btn').classList.contains('hidden'), 'the report offers its questions one at a time');
+      doc.getElementById('report-next-btn').click();
+      await waitFor(() => finishRows(doc)[0] === 'agreementStatus', 'the client agreement first');
+      finishTap(doc, 'agreementStatus', 'No client agreement');
+      await waitFor(() => finishRows(doc).join() === 'agreementStatus,noAgreementReason', 'the reason box appears, so it waits for Next');
+      // The second tap of the double tap lands the moment the next question
+      // is on the screen, while the step that drew it is still finishing.
+      let second = 0;
+      const fields = doc.getElementById('report-section-fields');
+      mo = new win.MutationObserver(() => {
+        if (second || !fields.querySelector('[data-field-row="susceptibility"]')) return;
+        second = 1;
+        doc.getElementById('finish-next-btn').click();
+      });
+      mo.observe(fields, { childList: true, subtree: true });
+      const said = await c226Toasts(win, doc, async () => {
+        doc.getElementById('finish-next-btn').click();
+        await waitFor(() => finishRows(doc).includes('susceptibility') && second, 'the next question is drawn, and the second tap lands on it');
+        await wait(600);
+      });
+      mo.disconnect(); mo = null;
+      assert(!said.some((s) => /Needs an answer|Still needed/.test(s)), `nothing is said about the new question before it is read (v225/v226: "${said.join(' | ')}")`);
+      assert(!fields.querySelector('.field-missing'), 'and no row is marked as missing');
+      assert(finishRows(doc).includes('susceptibility'), 'the new question is still showing');
+      // A deliberate Next once it is read still does its job.
+      await waitFor(() => {
+        doc.getElementById('finish-next-btn').click();
+        const t = (doc.querySelector('.toast') || {}).textContent || '';
+        return /Needs an answer/.test(t);
+      }, 'a later Next is not held back: it says what is missing');
+    } finally {
+      if (mo) mo.disconnect();
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Job details (v226 F226, NEW-3): the "changed somewhere else" question reads right for "The notes"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F226 Notes Words', address: '3 Word St', notes: 'Gate code 1234' });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the details card');
+      doc.getElementById('job-details-edit-btn').click();
+      await waitFor(() => doc.getElementById('jd-notes'), 'the form');
+      await win.DB.updateJob(job.id, { notes: 'Gate code 9999' });
+      doc.getElementById('jd-notes').value = 'Gate code 1234, call first';
+      const said = await v222Answer(win, doc, 'Keep editing', false, () => doc.getElementById('jd-save').click());
+      assert(/(^|\n)The notes changed somewhere else after you opened this form\./.test(said), `plain words: ${said.slice(0, 120)}`);
+      assert(!/\bnotes was\b/i.test(said) && !/over it\?/.test(said), `no "The notes was" (${said.slice(0, 120)})`);
+      await waitFor(() => /Not saved/.test(doc.getElementById('jd-hint').textContent), 'the form says it was not saved');
+      const hint = doc.getElementById('jd-hint').textContent;
+      assert(!/\bnotes was\b/i.test(hint) && /The notes changed somewhere else/.test(hint), `the hint reads right too: ${hint}`);
+    } finally {
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('Job status (v226 F226, RM226-2): a started spray job reads "Treatment in progress" on the job and in the list; a termite job still reads "Inspection in progress"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const spray = await win.DB.addJob({ name: 'F226 Spray Underway', address: '5 Spray St', jobType: 'pest_treatment' });
+    const termite = await win.DB.addJob({ name: 'F226 Termite Underway', address: '6 Termite St', jobType: 'termite' });
+    await win.DB.updateJob(spray.id, { status: 'in_progress', inspectionStartedAt: Date.now() });
+    await win.DB.updateJob(termite.id, { status: 'in_progress', inspectionStartedAt: Date.now() });
+    const shown = (el) => (el.innerText || el.textContent || '').trim().toLowerCase();
+    try {
+      await win.showJobViewById(spray.id);
+      const badge = doc.getElementById('job-status-badge');
+      await waitFor(() => /treatment in progress/.test(shown(badge)), `the spray job's badge says treatment (was "${shown(badge)}")`);
+      await win.showJobViewById(termite.id);
+      await waitFor(() => shown(badge) === 'inspection in progress', `a termite job is still an inspection ("${shown(badge)}")`);
+      win.hideAllAppViews();
+      await win.showJobListView();
+      const rowOf = (name) => Array.from(doc.querySelectorAll('#job-list li')).find((li) => li.textContent.includes(name));
+      await waitFor(() => rowOf('F226 Spray Underway') && rowOf('F226 Termite Underway'), 'both jobs are in the list');
+      assert(/treatment in progress/.test(shown(rowOf('F226 Spray Underway').querySelector('.status-badge'))), 'the list says treatment for the spray job');
+      assert(/inspection in progress/.test(shown(rowOf('F226 Termite Underway').querySelector('.status-badge'))), 'and inspection for the termite job');
+    } finally {
+      win.hideAllAppViews();
+      await win.showJobListView();
+      await win.DB.deleteJob(spray.id).catch(() => {});
+      await win.DB.deleteJob(termite.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v226 F226, R2 + RM226-5): names that differ only in a vowel sign or a mark that is part of the letter are two people; Latin accents still match', async () => {
+    const C = frame.contentWindow.ContactsImport;
+    for (const [a, b] of [['राम', 'रमा'], ['सीता', 'सिता'], ['राम शर्मा', 'रमा शर्मा'], ['がく', 'かく'], ['สมชาย', 'สมชัย'], ['陈伟', '王芳']]) {
+      assert(!C.namesAgree(a, b), `${a} and ${b} are two different people`);
+      assert(C.nameKey(a) !== C.nameKey(b), `${a} and ${b} have different keys (${C.nameKey(a)} / ${C.nameKey(b)})`);
+    }
+    for (const [a, b] of [['Renée Dubois', 'Renee Dubois'], ['José Ñúñez', 'Jose Nunez'], ['Ελένη', 'Ελενη'], ['राम शर्मा', 'राम शर्मा'], ['がく', 'がく']]) {
+      assert(C.namesAgree(a, b), `${a} and ${b} are the same person`);
+    }
+    // Two people of one household on one phone stay two clients.
+    const tbl = { rows: [['राम शर्मा', '0412 000 111', '8 Same St, Testville NSW 2999'], ['रमा शर्मा', '0412 000 111', '8 Same St, Testville NSW 2999']] };
+    const p = C.plan(tbl, ['name', 'phone', 'address'], [], {});
+    assertEqual(p.counts.new, 2, `both import (${JSON.stringify(p.counts)})`);
+    assertEqual(p.counts.repeat, 0, 'neither is called a repeat of the other');
+  });
+
+  test('Contact import (v226 F226, R3): choosing the same file again still finds clients imported before this update from rows with only a name, and adds nobody twice', async () => {
+    const C = frame.contentWindow.ContactsImport;
+    // The fingerprint exactly as v225 made it for a row with a name and
+    // notes only (a-z and 0-9 kept, nothing else).
+    const fnv = (text) => {
+      let h = 0x811c9dc5;
+      const s = String(text || '');
+      for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+      return h.toString(16).padStart(8, '0');
+    };
+    const v225Ref = (name) => `row:${fnv([String(name).toLowerCase().replace(/[^a-z0-9]/g, ''), '', '', ''].join('|'))}`;
+    const tbl = { rows: [['Renée Dubois', 'Side gate code 1234'], ['José Ñúñez', 'Dog in yard'], ['Ann Lee', 'Plain'], ['陈伟', 'Back door']] };
+    const existing = tbl.rows.map((row, i) => ({ id: `f226-r3-${i}`, name: row[0], phone: '', email: '', address: '', notes: row[1], importRef: v225Ref(row[0]) }));
+    const p = C.plan(tbl, ['name', 'notes'], existing, {});
+    assertEqual(p.counts.match, 4, `every row is found again (v226 before this: Renée and José were added twice): ${p.items.map((i) => `${i.client.name}: ${i.status}`).join(' | ')}`);
+    assertEqual(p.counts.new, 0, 'nobody is new');
+    p.items.forEach((it, i) => assertEqual(it.match && it.match.id, `f226-r3-${i}`, `${it.client.name} is matched to their own client`));
+    // v225 gave every name outside a-z the same fingerprint: a different
+    // name with only a name is never matched to 陈伟 through it.
+    const other = C.plan({ rows: [['王芳', 'Front door']] }, ['name', 'notes'], existing, {});
+    assertEqual(other.items[0].status, 'new', '王芳 is not taken for 陈伟');
+  });
+
+  test('Walk tabs (v226 F226, RM226-3): at larger text the area names are whole, not "Outsi…", and the count is still apart', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    // A phone's screen (412 x 760), with the walk in its own panel as the
+    // camera screen draws it: .inspection-walk is a column that scrolls,
+    // and a tab row that scrolls sideways once collapsed to nothing in it.
+    const phone = doc.createElement('div');
+    phone.style.cssText = 'position:fixed;left:0;top:0;width:412px;height:760px;z-index:2147483000;background:#0b1220;color:#fff';
+    const box = doc.createElement('div');
+    box.className = 'inspection-walk';
+    phone.appendChild(box);
+    doc.body.appendChild(phone);
+    const root = doc.documentElement;
+    const size = root.style.fontSize;
+    const jobId = 'v226-f226-tabs-' + Date.now();
+    const walk = win.PhotoWalk.mount({
+      container: box, jobId, items, done: () => new Set(), setZone: () => {},
+      saveNotes: async () => true, saveAnswer: async () => true, saveResults: () => {},
+    });
+    const titles = { outside: 'Outside', subfloor: 'Subfloor', roof: 'Roof void', inside: 'Inside' };
+    try {
+      walk.start();
+      for (const pct of ['100%', '125%', '150%']) {
+        root.style.fontSize = pct;
+        await wait(80);
+        const tabs = Array.from(box.querySelectorAll('.walk-area'));
+        assert(tabs.length === 4, `${pct}: the four area tabs are drawn`);
+        for (const t of tabs) {
+          const name = t.querySelector('.walk-area-name');
+          assert(name, `${pct}: ${t.dataset.area} has its name`);
+          assertEqual(name.textContent, titles[t.dataset.area], `${pct}: the whole name is written`);
+          assert(name.scrollWidth <= name.clientWidth + 1 && name.scrollHeight <= name.clientHeight + 1, `${pct}: "${name.textContent}" is not cut short (${name.scrollWidth}x${name.scrollHeight} in ${name.clientWidth}x${name.clientHeight})`);
+          const nr = name.getBoundingClientRect();
+          const tr = t.getBoundingClientRect();
+          assert(nr.left >= tr.left - 1 && nr.right <= tr.right + 1 && nr.bottom <= tr.bottom + 1, `${pct}: ${t.dataset.area}'s name is inside its tab`);
+          assert(t.scrollWidth <= t.clientWidth + 1, `${pct}: nothing spills out of the ${t.dataset.area} tab`);
+          assert(tr.height >= 30 && tr.width >= 40, `${pct}: the ${t.dataset.area} tab is drawn at a size to tap (${Math.round(tr.width)}x${Math.round(tr.height)})`);
+          const hit = doc.elementFromPoint(tr.left + tr.width / 2, tr.top + Math.min(tr.height / 2, 12));
+          assert(hit && t.contains(hit), `${pct}: the ${t.dataset.area} tab is on top where it is drawn, not hidden`);
+          const left = t.querySelector('.walk-area-left');
+          const lr = left.getBoundingClientRect();
+          assert(lr.right <= tr.right + 1 && lr.bottom <= tr.bottom + 1, `${pct}: the count is inside the tab`);
+          assert(lr.top >= nr.bottom - 1 || lr.left >= nr.right - 1, `${pct}: the count does not sit on the name`);
+        }
+        if (pct === '100%') {
+          const row = box.querySelector('.walk-areas');
+          assert(row.scrollWidth <= row.clientWidth + 1, `at normal text all four tabs fit a phone's width (${row.scrollWidth} in ${row.clientWidth})`);
+        }
+      }
+    } finally {
+      root.style.fontSize = size;
+      walk.destroy();
+      phone.remove();
+      try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+    }
+  });
+
+  test('Site sketch (v226 F226, RM226-4): Undo with nothing to undo looks it (dimmed), and looks ready once there is a change', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'F226 Dim Undo', address: '1 Dim St, Melbourne VIC 3000', addressLat: -37.81, addressLng: 144.96, jobType: 'termite' });
+    const restore = b226Offline(win);
+    const realConfirm = win.confirm;
+    win.confirm = () => true;
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Site Sketch');
+      await waitFor(() => { const c = doc.querySelector('.sketch-canvas'); return c && c.getBoundingClientRect().width > 0; }, 'the pad is up');
+      const canvas = doc.querySelector('.sketch-canvas');
+      const buttons = () => Array.from(doc.querySelectorAll('.sketch-field .sketch-controls button'));
+      const undo = buttons().find((b) => /Undo/.test(b.textContent));
+      assert(undo && undo.disabled, 'Undo is there, with nothing to undo yet');
+      const ready = buttons().find((b) => !b.disabled && b !== undo);
+      assert(ready, 'a button beside it is ready to use');
+      const opacity = (b) => Number(win.getComputedStyle(b).opacity);
+      assert(opacity(undo) <= 0.6, `Undo is drawn dimmed while it can do nothing (opacity ${opacity(undo)}; v226 before this: 1, the same as the working buttons)`);
+      assert(opacity(ready) > 0.9, `the working buttons are not dimmed (${opacity(ready)})`);
+      b226Stroke(win, canvas, [0.2, 0.2], [0.6, 0.3]);
+      await waitFor(() => !undo.disabled, 'a stroke makes Undo ready');
+      assert(opacity(undo) > 0.9, `and then it looks ready (${opacity(undo)})`);
+      undo.click();
+      await waitFor(() => undo.disabled, 'Undo back to blank');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'Back goes to the report');
+    } finally {
+      restore();
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
 
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they

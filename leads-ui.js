@@ -149,6 +149,9 @@
       quotedText: current.quotedCents != null ? (current.quotedCents / 100).toFixed(2) : '',
       notes: current.notes,
     };
+    // v226 (NAV-4): as opened, so Back writes only what was changed here.
+    openedFields = leadFields(current);
+    openedReferral = '';
     renderer.setValues(values);
     renderer.renderSection(LEAD_SECTION);
     // Drawn first, filled in after: the form must be there to type into the
@@ -179,7 +182,10 @@
       refField.options = (await DB.getClients()).map((c) => ({ value: c.id, label: c.name || c.phone || c.email || 'Unnamed client' }));
       const ref = (await DB.getReferrals()).find((r) => r.referredLeadId === leadId && r.status !== 'void');
       if (!current || current.id !== leadId) return;
-      if (!values.referredByClientId && ref && ref.referrerClientId) values.referredByClientId = ref.referrerClientId;
+      if (!values.referredByClientId && ref && ref.referrerClientId) {
+        values.referredByClientId = ref.referrerClientId;
+        openedReferral = ref.referrerClientId; // v226 (NAV-4): as found, not a change
+      }
       const select = fieldsEl.querySelector('[data-field-row="referredByClientId"] select');
       if (!select) return;
       const keep = values.referredByClientId || '';
@@ -250,7 +256,40 @@
     } else if (cents != null && cents !== current.quotedCents) {
       toast(`Quoted ${money(cents)}`);
     }
-    current = await DB.saveLead(Object.assign({}, current, {
+    // v226 (NAV-4, bug hunt on v225): only what was changed on this screen
+    // is written, onto the enquiry as it is stored now. Back on an enquiry
+    // only read wrote the whole screen's copy back, so a phone number changed
+    // in another tab (or synced from another device) went back to the old
+    // one without a word, and it still said "Saved". Nothing changed and
+    // nothing else to record: nothing is written at all.
+    const onForm = formFields(cents);
+    const changed = {};
+    for (const k of Object.keys(onForm)) if (onForm[k] !== openedFields[k]) changed[k] = onForm[k];
+    const referralNow = values.source === 'Referral' && values.referredByClientId ? values.referredByClientId : '';
+    const referralChanged = !!referralNow && referralNow !== openedReferral;
+    lastPersistWrote = false;
+    if (!Object.keys(changed).length && !Object.keys(extra || {}).length) {
+      const stored = await DB.getLead(current.id).catch(() => null);
+      if (stored) current = stored;
+    } else {
+      const stored = await DB.getLead(current.id).catch(() => null);
+      current = await DB.saveLead(Object.assign({}, stored || current, changed, extra || {}));
+      openedFields = onForm;
+      lastPersistWrote = true;
+    }
+    // Writes nothing when the register already says so (referrals-ui.js).
+    if (referralNow && window.ReferralsUI) {
+      try { await window.ReferralsUI.recordForLead(current, referralNow); } catch (e) {
+        if (window.ErrorLog) window.ErrorLog.note(e, 'enquiry: record referral');
+      }
+    }
+    if (referralChanged) { openedReferral = referralNow; lastPersistWrote = true; }
+    return current;
+  }
+  // v226 (NAV-4): the screen's fields as they would be stored, and as they
+  // were when the enquiry was opened (or this screen last saved them).
+  function formFields(cents) {
+    return {
       name: values.name || '',
       phone: values.phone || '',
       email: values.email || '',
@@ -259,14 +298,24 @@
       source: values.source || '',
       notes: values.notes || '',
       quotedCents: Number.isInteger(cents) ? cents : null,
-    }, extra || {}));
-    if (values.source === 'Referral' && values.referredByClientId && window.ReferralsUI) {
-      try { await window.ReferralsUI.recordForLead(current, values.referredByClientId); } catch (e) {
-        if (window.ErrorLog) window.ErrorLog.note(e, 'enquiry: record referral');
-      }
-    }
-    return current;
+    };
   }
+  function leadFields(lead) {
+    const l = lead || {};
+    return {
+      name: l.name || '',
+      phone: l.phone || '',
+      email: l.email || '',
+      address: l.address || '',
+      jobType: l.jobType || 'termite',
+      source: l.source || '',
+      notes: l.notes || '',
+      quotedCents: Number.isInteger(l.quotedCents) ? l.quotedCents : null,
+    };
+  }
+  let openedFields = leadFields(null);
+  let openedReferral = '';
+  let lastPersistWrote = false;
 
   async function setStage(stage) {
     if (current.stage === stage) return;
@@ -462,7 +511,9 @@
       if (isBlankLead(current)) {
         await DB.deleteLead(current.id);
         current = null;
-      } else {
+      } else if (lastPersistWrote) {
+        // v226 (NAV-4): only when something was saved. Just reading an
+        // enquiry and going Back says nothing, because nothing was written.
         // There is no Save button on purpose; say that it saved (v164).
         // A name is cut for the toast: a 300-character one filled the screen.
         const shown = String(current.name || '').trim();

@@ -334,6 +334,7 @@
   const sectionSubtitleEl = document.getElementById('section-subtitle');
   const sectionFieldsEl = document.getElementById('report-section-fields');
   const sectionSaveBtn = document.getElementById('section-save-btn');
+  const SECTION_SAVE_LABEL = sectionSaveBtn ? sectionSaveBtn.textContent : 'Save & Back to Report';
 
   const viewArchive = document.getElementById('view-archive');
   const archiveBackBtn = document.getElementById('archive-back-btn');
@@ -1084,16 +1085,23 @@
     if (!report || report.finalizedAt || !report.sections) return [];
     // A report with no set stamped at all is from long before; left as it is.
     const stamped = report.schemaVersion == null || report.schemaVersion === '' ? NaN : Number(report.schemaVersion);
-    if (!(stamped < 14)) return [];
+    // v226: set 15 took the building questions' and the plan's durable
+    // notice starting answers away too, so a draft stamped before 15 is
+    // looked at as well. Only the answers each set took away (`before`).
+    if (!(stamped < 15)) return [];
     const log = Array.isArray(report.auditLog) ? report.auditLog : [];
+    const carried = (report.sections.carried && Array.isArray(report.sections.carried.fields)) ? report.sections.carried : null;
     const out = [];
     for (const section of schemaFor(job && job.jobType, report)) {
       const values = report.sections[section.id];
       if (!values || typeof values !== 'object') continue;
       for (const field of section.fields || []) {
         const fd = field.formerDefault;
-        if (!fd || Number(fd.before) !== 14 || values[field.id] !== fd.value) continue;
+        const before = fd ? Number(fd.before) : NaN;
+        if (!fd || !(before === 14 || before === 15) || !(stamped < before) || values[field.id] !== fd.value) continue;
         if (log.some((e) => e && e.fieldId === field.id && (!e.sectionId || e.sectionId === section.id))) continue;
+        // Brought across from last visit's signed report: a real answer.
+        if (carried && carried.sectionId === section.id && carried.fields.includes(field.id)) continue;
         out.push({ section, field });
       }
     }
@@ -2059,6 +2067,10 @@
     // v225: whether a fresh portal copy is due, and what it is compared by.
     portalCopyDecision: (o) => portalCopyDecision(o),
     portalPdfSig: (r) => portalPdfSig(r),
+    // v226 (CODEB-2): the copies still due on this device, and the check a
+    // sync runs for one of them (runPortalDue), read by the suite.
+    portalCopiesDue: () => Object.keys(readMap(PORTAL_DUE_KEY)),
+    refreshPortalCopy: (jobId) => refreshPortalCopy(jobId),
     valuesEqual: (a, b) => valuesEqual(a, b),
     // The open section's draft, kept now (v211, button-mash L6): "Update now"
     // waits for it before the page reloads. Nothing when no section is open.
@@ -2351,11 +2363,13 @@
     // Opens one section of a job's report, and runs `then` once it is saved
     // (v205: the client's agreement, asked at Start inspection, carries on
     // into the inspection). Backing out runs nothing.
-    async openSectionThen(jobId, sectionId, then) {
+    async openSectionThen(jobId, sectionId, then, opts) {
       await this.openReview(jobId);
       if (!currentReport || !findSection(sectionId)) return false;
       await openSectionEditor(sectionId);
       afterSectionSave = typeof then === 'function' ? then : null;
+      // v226 (VET-10): says where Save goes ("Save and start the inspection").
+      if (afterSectionSave && opts && opts.saveLabel) sectionSaveBtn.textContent = opts.saveLabel;
       return true;
     },
 
@@ -2633,6 +2647,9 @@
         return true;
       };
       let changed = put('clientDetails', 'weather', reading.text);
+      // v226 (APPR-3): which sentence the lookup wrote, so an accidental
+      // Start can take it back off (undoStartFill) while nobody changed it.
+      if (changed) report.sections.weatherLookup = { ...(report.sections.weatherLookup || {}), sentence: reading.text };
       if (job.jobType === 'pest_treatment' && !sentenceOnly) {
         const looked = {
           windSpeed: Number.isFinite(reading.windKmh) ? String(reading.windKmh) : '',
@@ -2649,6 +2666,34 @@
         }
       }
       if (!changed) return false;
+      await DB.saveReport(report);
+      if (currentJobId === jobId) currentReport = report;
+      return true;
+    },
+    // v226 (bug hunt APPR-3): Start was tapped by mistake. What Start filled
+    // in by itself (the start time, and the weather the lookup wrote) is
+    // taken back off, but only while it still holds exactly that: anything a
+    // person typed over it stays. A signed report is never touched. True if
+    // anything was taken off.
+    async undoStartFill(jobId, { time } = {}) {
+      const report = await DB.getReport(jobId).catch(() => null);
+      if (!report || report.finalizedAt || !report.sections) return false;
+      const client = { ...(report.sections.clientDetails || {}) };
+      const looked = report.sections.weatherLookup || null;
+      let changed = false;
+      if (time && client.inspectionTime === time) { delete client.inspectionTime; changed = true; }
+      if (looked && looked.sentence && client.weather === looked.sentence) { delete client.weather; changed = true; }
+      if (looked) {
+        const safety = { ...(report.sections.safety || {}) };
+        for (const fieldId of ['windSpeed', 'windDirection', 'temperature']) {
+          if (looked[fieldId] !== undefined && String(safety[fieldId]) === String(looked[fieldId])) { delete safety[fieldId]; changed = true; }
+        }
+        if (report.sections.safety) report.sections.safety = safety;
+        delete report.sections.weatherLookup;
+        changed = true;
+      }
+      if (!changed) return false;
+      report.sections.clientDetails = client;
       await DB.saveReport(report);
       if (currentJobId === jobId) currentReport = report;
       return true;
@@ -2686,12 +2731,21 @@
     // sections are what sync, so the office and a second phone see it. Not
     // audited tap by tap; the answers it leads to are. Calls are queued so two
     // quick taps cannot overwrite each other. Refused on a finalized report.
-    recordWalkState(jobId, walkState) {
+    // v226 (NAV-1, bug hunt on v225): `base` is what the walk on this tab
+    // last wrote. Given, only what changed on this tab since is written, onto
+    // the record as stored now: a tick made meanwhile in another tab, or on
+    // another phone and synced here, is kept, where the whole record used to
+    // be replaced with this tab's copy. Without `base`, the record is
+    // replaced as before.
+    recordWalkState(jobId, walkState, base) {
       const run = async () => {
         const report = await loadOrCreateReport(jobId);
         if (report.finalizedAt) return false;
-        const s = walkState || {};
         const before = report.sections.walkthrough || {};
+        const P = window.PhotoWalk;
+        const s = (base !== undefined && P && P.mergeThreeWay)
+          ? P.mergeThreeWay(base, walkState, before)
+          : (walkState || {});
         report.sections.walkthrough = {
           results: s.results || {},
           skipped: Array.isArray(s.skipped) ? s.skipped : [],
@@ -2869,6 +2923,11 @@
     const job = await DB.getJob(jobId);
     const report = await DB.getReport(jobId);
     if (!job || !report || !report.finalizedAt) return null;
+    // v226 (CODEB-2, bug hunt on v225): never a copy with photos left out.
+    // One made before a synced photo had come down replaced the client's
+    // copy without it, and noted as made it was never made again. It is
+    // kept as due instead, and made after a later sync brings the photo.
+    if (photosNotHere(job, report).length) { markPortalDue(jobId, true); return null; }
     portalUploading.add(jobId);
     try {
       const blob = await generateReportPdfBlob(job, report, opts);
@@ -3500,25 +3559,36 @@
         toast('Sign in and go online to check delivery status.');
         return;
       }
+      // v226 (CODEB-1): the report asked about, held; the answer is written
+      // onto a fresh copy of it, never onto a report opened meanwhile.
+      const report = currentReport;
+      const jobId = report.jobId;
+      const providerId = report.emailProviderId;
       emailStatusCheckBtn.disabled = true;
       emailStatusCheckBtn.textContent = 'Checking…';
       try {
         // v212: every address it went to, when it went to more than one, and
         // that list is about the latest send (v212 review: otherwise the
         // client's own email below is checked, as before).
-        const sends = window.SendSheet && window.SendSheet.currentSends ? window.SendSheet.currentSends(currentReport) : [];
+        const sends = window.SendSheet && window.SendSheet.currentSends ? window.SendSheet.currentSends(report) : [];
         if (sends.length > 1 && window.SendSheet) {
-          currentReport.emailSends = await window.SendSheet.checkSends(sends, (id) => window.EmailService.checkEmailStatus(id));
-          const mine = currentReport.emailSends.find((s) => s.id === currentReport.emailProviderId);
-          if (mine && mine.status) currentReport.emailStatus = mine.status;
-          await DB.saveReport(currentReport);
-          renderEmailStatus();
+          const checked = await window.SendSheet.checkSends(sends, (id) => window.EmailService.checkEmailStatus(id));
+          const mine = checked.find((s) => s.id === providerId);
+          const stamped = await stampReport(jobId, (r) => {
+            // Only while it is still about the same send.
+            if (r.emailProviderId !== providerId) return;
+            r.emailSends = checked;
+            if (mine && mine.status) r.emailStatus = mine.status;
+          });
+          if (stamped && stamped.shown) renderEmailStatus();
           return;
         }
-        const result = await window.EmailService.checkEmailStatus(currentReport.emailProviderId);
-        currentReport.emailStatus = result.status || currentReport.emailStatus;
-        await DB.saveReport(currentReport);
-        renderEmailStatus();
+        const result = await window.EmailService.checkEmailStatus(providerId);
+        const stamped = await stampReport(jobId, (r) => {
+          if (r.emailProviderId !== providerId) return;
+          r.emailStatus = result.status || r.emailStatus;
+        });
+        if (stamped && stamped.shown) renderEmailStatus();
       } catch (err) {
         if (window.ErrorLog) window.ErrorLog.note(err, 'report: email status check');
         toast('Could not check status: ' + aiErrorText(err));
@@ -4268,15 +4338,20 @@
         ok.className = 'btn btn-secondary full';
         ok.textContent = 'Mark as reviewed';
         ok.addEventListener('click', async () => {
+          // v226 (CODEB-1): the job this was tapped on, held across the save.
+          const reviewedJobId = currentJobId;
           // Names the submission it is for, so it still counts if this
           // phone's clock is behind the subcontractor's (subcontractor.js).
           appendAudit(currentReport, { event: 'reviewed', of: currentReport.finalizedAt });
           await DB.saveReport(currentReport);
           toast('Marked as reviewed');
-          renderSectionList();
+          if (currentJobId === reviewedJobId) renderSectionList();
           // v218 (B18): checked, so it is now the client's copy. The
           // subcontractor's phone no longer puts one on the client page.
-          uploadReportPdf(currentJobId).catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
+          // v226 (CODEB-2): through the same check as every other copy, so
+          // one is never made while a photo is still to come down to this
+          // device (it waits, and is made after a later sync).
+          refreshPortalCopy(reviewedJobId).catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
         });
         strip.append(back, ok);
       } else if (rs.state === 'returned') {
@@ -4333,6 +4408,7 @@
 
   finalizeBtn.addEventListener('click', async () => {
     if (finalizeBtn.disabled) return;
+    const signJobAtTap = currentJobId; // v226 (CODEB-1): see below
     const asSub = isSubUser();
     const subHost = asSub ? window.Subcontractor.hostName() : '';
     if (asSub) {
@@ -4409,26 +4485,59 @@
         console.warn('[report] could not keep the terms with the report:', e.message || e);
       }
     }
-    currentReport.finalizedAt = Date.now();
-    await DB.saveReport(currentReport);
-    let { dueAt, intervalMonths } = computeNextDueAt(currentJob, currentReport);
+    // v226 (bug hunt OWN-7): and the name, logo and colour it goes out
+    // under, so a reprint after the business changes them in Settings shows
+    // what was signed (ReportPrint.issuedBy). Kept under sections, like the
+    // terms, so it syncs; no schema has a section called this, so nothing
+    // prints it as a page. A very large logo is left out (the print then
+    // shows today's), to keep the report small enough to sync.
+    if (window.Org && currentReport.sections) {
+      try {
+        const logo = typeof window.Org.logo === 'function' ? String(window.Org.logo() || '') : '';
+        const got = typeof window.Org.get === 'function' ? window.Org.get() : {};
+        currentReport.sections.issuedBy = {
+          name: typeof window.Org.businessName === 'function' ? window.Org.businessName() || '' : '',
+          colour: (got && got.brandColour) || '',
+          ...(logo.length <= 200000 ? { logo } : {}),
+          at: Date.now(),
+        };
+      } catch (e) {
+        console.warn('[report] could not keep the business details with the report:', e.message || e);
+      }
+    }
+    // v226 (CODEB-1, bug hunt on v225): signed is the report this was
+    // tapped on. Up to 2.5 seconds pass above (the terms read fresh), and
+    // Back and another report could be opened meanwhile: that report would
+    // have been signed, and its job marked done. Not signed then; and from
+    // the save on, every step below uses the report and job signed, never
+    // whichever is open by then.
+    if (currentJobId !== signJobAtTap) {
+      toast('Not signed: another report was opened. Open this one and sign it again.');
+      return;
+    }
+    const signedReport = currentReport;
+    const signedJobId = currentJobId;
+    const signedJob = currentJob;
+    signedReport.finalizedAt = Date.now();
+    await DB.saveReport(signedReport);
+    let { dueAt, intervalMonths } = computeNextDueAt(signedJob, signedReport);
     // v207 review (group C): the same property's earlier visits that are
     // still waiting on a due date. See supersedeOlderDueDates.
-    const olderDue = dueAt ? await olderDueVisits(currentJobId, currentReport).catch(() => []) : [];
+    const olderDue = dueAt ? await olderDueVisits(signedJobId, signedReport).catch(() => []) : [];
     // A plan (a quote) does not replace a due date already standing for the
     // property: that earlier visit's date and reminder stay in charge, and
     // the property shows once in Follow-ups, not twice.
-    if (olderDue.length && currentReport.documentType === 'termite_action_plan') { dueAt = null; intervalMonths = null; }
+    if (olderDue.length && signedReport.documentType === 'termite_action_plan') { dueAt = null; intervalMonths = null; }
     // A recommended re-inspection interval IS a standing plan — the property
     // needs seeing again every N months whether or not anyone remembers to
     // rebook it. Adopting it here means the series continues by itself from
     // now on, without changing anything for a job that already has a plan.
     // v220: not a general pest service's yearly date. It is there for the
     // reminder emails, not to book the client every year by themselves.
-    const planUpdate = (!currentJob.recurrenceMonths && intervalMonths && currentJob.jobType !== 'pest_treatment')
+    const planUpdate = (!signedJob.recurrenceMonths && intervalMonths && signedJob.jobType !== 'pest_treatment')
       ? { recurrenceMonths: intervalMonths }
       : {};
-    await DB.updateJob(currentJobId, {
+    await DB.updateJob(signedJobId, {
       status: 'completed',
       nextDueAt: dueAt,
       reinspectionIntervalMonths: intervalMonths,
@@ -4437,7 +4546,7 @@
     // Not from a subcontractor's phone: the other visits are the business's
     // records, and the business signs the report off from its own.
     if (dueAt && olderDue.length && !asSub) {
-      try { await supersedeOlderDueDates(currentJobId, olderDue); } catch (e) {
+      try { await supersedeOlderDueDates(signedJobId, olderDue); } catch (e) {
         console.warn('[report] could not clear the earlier due date:', e.message || e);
       }
     }
@@ -4445,7 +4554,7 @@
     // N months"), put into Follow-ups for a person to send. It sends nothing,
     // and it is not added when this visit's own due date already covers it
     // (service-reminders.js). The business's, not a subcontractor's.
-    if (!asSub && window.ServiceReminders) await window.ServiceReminders.onFinished(currentJobId, currentReport);
+    if (!asSub && window.ServiceReminders) await window.ServiceReminders.onFinished(signedJobId, signedReport);
     // Nothing else happens here on purpose. A finalized report already sets
     // the due date and the existing backlog and rebook flow take it from
     // there — that works, and raising a second job now would show the same
@@ -4459,9 +4568,9 @@
     // A business trialling Scope is asked what it thought of this report
     // (tester.js). Not awaited: nothing about the report waits on it.
     if (window.Tester && window.Tester.active()) {
-      const docType = currentReport.documentType || 'timber_pest_inspection';
-      window.Tester.event('report_finalized', { jobId: currentJobId, documentType: docType });
-      window.Tester.askAfterReport({ jobId: currentJobId, documentType: docType, title: reportTitleFor(currentJob && currentJob.jobType, currentReport) });
+      const docType = signedReport.documentType || 'timber_pest_inspection';
+      window.Tester.event('report_finalized', { jobId: signedJobId, documentType: docType });
+      window.Tester.askAfterReport({ jobId: signedJobId, documentType: docType, title: reportTitleFor(signedJob && signedJob.jobType, signedReport) });
     }
     // The PDF goes to storage so the client portal has something to serve.
     // The server has never held one: it is rendered here in the browser and
@@ -4472,15 +4581,19 @@
     // technician standing in a driveway with one bar has finalized their
     // report; whether a copy reached a bucket is not their problem, and the
     // next finalize or amendment will try again.
-    const finalisedJobId = currentJobId;
-    uploadReportPdf(finalisedJobId)
-      // Then the copy into the client's SharePoint folder, which reads that
-      // PDF from storage (sharepoint.js; silent until SharePoint is set up).
-      .then((path) => { if (path && window.SharePoint && !asSub) window.SharePoint.copyJobQuietly(finalisedJobId); })
+    // v226 (CODEB-2): through the portal copy's own check, as every other
+    // copy is: drawn quietly (nothing covers the screen just signed), never
+    // with a photo that has not come down to this device (it waits, and is
+    // made after a later sync), and kept as due with no signal. It also puts
+    // the copy in the client's SharePoint folder, which reads that PDF from
+    // storage (sharepoint.js; silent until SharePoint is set up). Never from
+    // a subcontractor's phone (portalCopyDecision).
+    const finalisedJobId = signedJobId;
+    refreshPortalCopy(finalisedJobId)
       .catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
-    renderSectionList();
-    if (window.refreshJobViewStatus) await window.refreshJobViewStatus(currentJobId);
-    offerForemanFollowUpTask(currentJobId);
+    if (currentJobId === signedJobId) renderSectionList();
+    if (window.refreshJobViewStatus) await window.refreshJobViewStatus(signedJobId);
+    offerForemanFollowUpTask(signedJobId);
   });
 
   // When is this property next due? Termite reports carry a recommended
@@ -4976,6 +5089,23 @@
   // The checks before it wait (the subcontractor question, downloading
   // photos), and a second tap in that time ran them all again: two downloads,
   // two questions. Cleared as the sheet opens (emailReportNow).
+  // v226 (CODEB-1, bug hunt on v225): what comes back after a wait (an email
+  // sent, a delivery checked) is written onto a fresh copy of THAT job's
+  // report as stored now, never onto whichever report is open by then, and
+  // never over what was saved meanwhile. If it is still the one open, the
+  // screen takes the saved copy, so a later save there keeps the stamp.
+  // Resolves { saved, shown } (shown: still open here), or null when the
+  // report is gone.
+  async function stampReport(jobId, change) {
+    const fresh = await DB.getReport(jobId);
+    if (!fresh) return null;
+    change(fresh);
+    const saved = await DB.saveReport(fresh);
+    const shown = currentJobId === jobId && !!currentReport && currentReport.jobId === jobId;
+    if (shown) currentReport = saved;
+    return { saved, shown };
+  }
+
   let reportSendBusy = false;
   async function emailReport(jobId) {
     if (reportSending) { toast('Already sending the report…'); return; }
@@ -5017,14 +5147,28 @@
       toast('Not sent: the report was closed before it was ready. Open it and tap Send again.');
       return;
     }
+    // v226 (CODEB-1, bug hunt on v225): the report being sent is the one open
+    // NOW, held from here on. Everything after this waits (the sheet, the
+    // PDF, the email server), and meanwhile Back and another report could be
+    // opened: report B was stamped as emailed with A's client address on it,
+    // and A stayed unsent. Every later step reads `report`, never whichever
+    // report is open by then.
+    let report = currentReport;
     try {
       const job = await DB.getJob(jobId);
-      const cdNow = (currentReport && currentReport.sections && currentReport.sections.clientDetails) || {};
+      const cdNow = (report && report.sections && report.sections.clientDetails) || {};
       // The checks are done: from here the send sheet keeps itself to one,
       // and a Send tapped again just after it is put away opens it again.
       reportSendBusy = false;
-      const who = await askWhoToSend(job, reportTitleFor(job.jobType, currentReport), cdNow.propertyAddress || job.address || '');
+      const who = await askWhoToSend(job, reportTitleFor(job.jobType, report), cdNow.propertyAddress || job.address || '');
       if (!who || !who.to) return;
+      if (currentJobId !== jobId) {
+        toast('Not sent: another report was opened. Open this one and tap Send again.');
+        return;
+      }
+      // The same report, as this screen holds it now (a photo filed or a
+      // sync while the sheet was up hands the screen a newer copy of it).
+      if (currentReport && currentReport.jobId === jobId) report = currentReport;
       const recipientEmail = who.to;
       reportSending = true;
 
@@ -5040,14 +5184,14 @@
       }, 3000);
       let sendResult;
       try {
-        const pdfBlob = await generateReportPdfBlob(job, currentReport);
-        const clientDetails = currentReport.sections.clientDetails || {};
+        const pdfBlob = await generateReportPdfBlob(job, report);
+        const clientDetails = report.sections.clientDetails || {};
         sendResult = await window.EmailService.sendReportEmail({
           recipientEmail: recipientEmail.trim(),
           recipientName: clientDetails.clientName || job.name,
           jobName: job.name,
           jobType: job.jobType,
-          documentTitle: reportTitleFor(job.jobType, currentReport),
+          documentTitle: reportTitleFor(job.jobType, report),
           // v207 (Formitize comparison): the property and the service date
           // go in the subject and the PDF's name, so an agent with twenty of
           // these can tell them apart (supabase/functions/_shared/report-email-names.js).
@@ -5075,22 +5219,25 @@
       // client's (what every older screen and sync reads); emailSends (v212)
       // is one line per address it went to.
       if (out.clientId) {
-        currentReport.emailProviderId = out.clientId;
-        currentReport.emailedAt = Date.now();
-        currentReport.emailStatus = 'sent';
-        currentReport.emailSends = out.sends.map((s) => ({ ...s, status: 'sent' }));
-        // Sending a subcontractor's report to the client is the business
-        // having reviewed it (v166).
-        const subReviewedNow = jobIsSubcontractors(job) && !!currentReport.finalizedAt;
-        if (subReviewedNow) {
-          appendAudit(currentReport, { event: 'reviewed', of: currentReport.finalizedAt, via: 'sent to the client' });
-        }
-        await DB.saveReport(currentReport);
+        // v226 (CODEB-1): stamped on a fresh copy of the report that was
+        // sent (by its job), and drawn again only if it is still the one open.
+        const stamped = await stampReport(jobId, (r) => {
+          r.emailProviderId = out.clientId;
+          r.emailedAt = Date.now();
+          r.emailStatus = 'sent';
+          r.emailSends = out.sends.map((s) => ({ ...s, status: 'sent' }));
+          // Sending a subcontractor's report to the client is the business
+          // having reviewed it (v166).
+          const subReviewedNow = jobIsSubcontractors(job) && !!r.finalizedAt;
+          if (subReviewedNow) {
+            appendAudit(r, { event: 'reviewed', of: r.finalizedAt, via: 'sent to the client' });
+          }
+        });
         // v218 (B18): the business's copy for the client page, now it is
         // sent. v225: for every job, not only a subcontractor's: the client
         // just received this version, so their link shows it too.
         refreshPortalCopy(jobId).catch((err) => console.warn('[report] could not back up the report PDF:', err.message || err));
-        renderSectionList();
+        if (stamped && stamped.shown) renderSectionList();
       }
       // Kept on the job for the next send of it, or its invoice (v212).
       if (window.SendSheet) await window.SendSheet.rememberOnJob(job, who).catch(() => null);
@@ -5141,7 +5288,7 @@
     }
   }
 
-  reportExportBtn.addEventListener('click', () => exportPdf());
+  reportExportBtn.addEventListener('click', (e) => exportPdf(e));
 
   // ---------- Section editor ----------
   // Inspector Details defaults used to be a table in this file, keyed by
@@ -5299,6 +5446,22 @@
   // section without it, so just opening Treatment Details no longer asks
   // "Discard 2 unsaved changes?", and a restored draft never brings ticks
   // back without the line saying where they came from.
+  // v226 (bug hunt TAP-7): the name, licence and phone Scope fills into
+  // Inspector Details by itself are not the technician's changes while they
+  // are still as filled. Back asked "Discard 3 unsaved changes?" on a page
+  // nobody touched. Save still keeps them.
+  let inspectorPrefill = null; // { fieldId: value } filled when the page opened
+  function withoutUntouchedInspectorFill(values) {
+    if (!inspectorPrefill || currentSectionId !== 'inspector') return values;
+    const committed = (currentReport && currentReport.sections && currentReport.sections.inspector) || {};
+    const out = { ...values };
+    for (const [id, v] of Object.entries(inspectorPrefill)) {
+      if (out[id] !== v) continue; // changed by hand: a change
+      if (Object.prototype.hasOwnProperty.call(committed, id)) out[id] = committed[id]; else delete out[id];
+    }
+    return out;
+  }
+
   function withoutUntouchedTicks(values) {
     if (!productDerivedFieldIds.size) return values;
     const committed = (currentReport && currentReport.sections[currentSectionId]) || {};
@@ -5367,7 +5530,7 @@
           finishRun.busy = true;
           let saved = null;
           try { saved = await commitSection(); } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); }
-          if (!saved) { if (finishRun) finishRun.busy = false; return; }
+          if (!saved) { if (finishRun) finishStepEnds(); return; }
           finishRun = null;
           applyFinishChrome();
           if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
@@ -5477,12 +5640,46 @@
 
   let autosaveTimer = null;
   const AUTOSAVE_INTERVAL_MS = 20000;
+  // v226 (OFF-2): unsaved work found when the section opened, and neither
+  // restored nor discarded (Back, Esc or a tap outside the question): kept
+  // on the phone until the person decides. { jobId, sectionId, values }.
+  let heldDraft = null;
+  const heldDraftHere = () => (heldDraft && currentReport && heldDraft.jobId === currentReport.jobId
+    && heldDraft.sectionId === currentSectionId ? heldDraft : null);
+  // Leaving the section (saved, or Back): unsaved work kept for later stays
+  // on the phone for the next time, while it still differs from what is
+  // saved; otherwise there is nothing left to keep.
+  // v226 review (R1, NEW-1, RM226-1): `savedFieldIds` are the boxes the
+  // person changed and saved just now. Those are final: the old words kept
+  // for later are dropped for them, so Restore can never put them back over
+  // what was saved. Only boxes that still differ from what is saved stay,
+  // and they keep the time they were typed (it was "now" after every save,
+  // so old work read as "unsaved work from just now").
+  function leaveDraftBehind(jobId, sectionId, savedFieldIds) {
+    const held = heldDraft && heldDraft.jobId === jobId && heldDraft.sectionId === sectionId ? heldDraft : null;
+    heldDraft = null;
+    const section = findSection(sectionId);
+    const committed = currentReport && currentReport.jobId === jobId ? currentReport.sections[sectionId] : null;
+    if (held && section) {
+      const saved = new Set(savedFieldIds || []);
+      const rest = {};
+      for (const [fieldId, value] of Object.entries(held.values || {})) if (!saved.has(fieldId)) rest[fieldId] = value;
+      const still = {};
+      for (const c of diffSection(section, committed, { ...committed, ...rest })) {
+        if (c.fieldId in rest) still[c.fieldId] = rest[c.fieldId];
+      }
+      if (Object.keys(still).length) {
+        return DB.saveSectionDraft(jobId, sectionId, still, held.savedAt).catch(() => {});
+      }
+    }
+    return DB.deleteSectionDraft(jobId, sectionId).catch(() => {});
+  }
 
   async function autosaveDraftNow() {
     if (!currentReport || !currentSectionId) return;
     // v207 review: untouched ticks from today's products are not unsaved work,
     // nor is a client name or date filled in for signing.
-    const draft = draftableValues(withoutUnsignedPrefill(withoutUntouchedTicks(pendingSectionValues), { forDraft: true }));
+    const draft = draftableValues(withoutUntouchedInspectorFill(withoutUnsignedPrefill(withoutUntouchedTicks(pendingSectionValues), { forDraft: true })));
     if (!Object.keys(draft).length) return;
     // Nothing unsaved means nothing to preserve. Writing a draft identical to
     // what is already committed is not just wasted work: it is how a draft the
@@ -5492,8 +5689,18 @@
     // tick of the clock to mean anything.
     const section = findSection(currentSectionId);
     if (section && !draftDiffersFromCommitted(section, currentReport.sections[currentSectionId], draft)) return;
+    // v226 (OFF-2): unsaved work kept for later (see openSectionEditor) is
+    // kept under what is typed now: only the boxes changed now replace it.
+    let toKeep = draft;
+    const held = heldDraftHere();
+    if (held && section) {
+      toKeep = { ...held.values };
+      for (const c of diffSection(section, currentReport.sections[currentSectionId], { ...currentReport.sections[currentSectionId], ...draft })) {
+        if (c.fieldId in draft) toKeep[c.fieldId] = draft[c.fieldId];
+      }
+    }
     try {
-      await DB.saveSectionDraft(currentReport.jobId, currentSectionId, draft);
+      await DB.saveSectionDraft(currentReport.jobId, currentSectionId, toKeep);
     } catch (e) {
       // A failed autosave must never surface as an error interrupting an
       // inspection — it's a safety net under the real save flow, not a
@@ -5547,28 +5754,46 @@
     // Every way in except the Finish step itself is the whole section.
     if (!(opts && opts.finish)) finishRun = null;
     afterSectionSave = null;
+    sectionSaveBtn.textContent = SECTION_SAVE_LABEL;
     keepSignature = null;
     currentSectionId = sectionId;
     const section = findSection(sectionId);
     pendingSectionValues = cloneSectionValues(currentReport.sections[sectionId]);
     bindSectionValues();
 
+    heldDraft = null;
     const draft = await DB.getSectionDraft(currentReport.jobId, sectionId).catch(() => null);
-    if (draft && draft.values && draftDiffersFromCommitted(section, currentReport.sections[sectionId], draft.values)) {
+    // Put off once in this Finish step: the next question of the same
+    // section does not ask again (it is still offered the next time the
+    // section is opened on its own).
+    const putOff = draft && finishRun && finishRun.deferredDraft === `${currentReport.jobId}::${sectionId}::${draft.savedAt}`;
+    if (putOff && draft.values && draftDiffersFromCommitted(section, currentReport.sections[sectionId], draft.values)) {
+      heldDraft = { jobId: currentReport.jobId, sectionId, values: draft.values, savedAt: draft.savedAt };
+    } else if (draft && draft.values && draftDiffersFromCommitted(section, currentReport.sections[sectionId], draft.values)) {
       const when = new Date(draft.savedAt).toLocaleString([], { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' });
-      if (await askConfirm(
+      // v226 (OFF-2, bug hunt on v225): only "Discard it" throws the work
+      // away. Back, Esc or a tap outside the question used to count as
+      // Cancel, and deleted it for good; now they mean "decide later": the
+      // work is kept, and offered again the next time this section opens.
+      const choice = await askConfirm(
         `This section has unsaved work from ${when} that was never saved — the app closed or was interrupted before you finished. `
         + 'Restore it and pick up where you left off?',
-        { title: 'Unsaved work found', okLabel: 'Restore it' }
-      )) {
+        { title: 'Unsaved work found', okLabel: 'Restore it', cancelLabel: 'Discard it', dismissValue: null }
+      );
+      if (choice === true) {
         pendingSectionValues = { ...pendingSectionValues, ...draft.values };
         bindSectionValues();
-      } else {
+      } else if (choice === false) {
         await DB.deleteSectionDraft(currentReport.jobId, sectionId).catch(() => {});
+      } else {
+        heldDraft = { jobId: currentReport.jobId, sectionId, values: draft.values, savedAt: draft.savedAt };
+        if (finishRun) finishRun.deferredDraft = `${currentReport.jobId}::${sectionId}::${draft.savedAt}`;
+        toast('Your unsaved work is kept. It will be offered again next time you open this section.');
       }
     }
     startAutosave();
 
+    inspectorPrefill = null;
     if (sectionId === 'inspector') {
       // From the signed-in technician's own profile, not a lookup table in
       // this file. Adding a second technician used to mean a deploy.
@@ -5578,7 +5803,11 @@
           if (!value) continue;
           const current = pendingSectionValues[fieldId];
           const isEmpty = current === undefined || current === null || current === '';
-          if (isEmpty) pendingSectionValues[fieldId] = value;
+          if (isEmpty) {
+            pendingSectionValues[fieldId] = value;
+            // v226 (TAP-7): remembered, so Back does not call it a change.
+            (inspectorPrefill || (inspectorPrefill = {}))[fieldId] = value;
+          }
         }
       }
     }
@@ -5681,13 +5910,17 @@
       skip.id = 'finish-skip-btn';
       skip.className = 'btn btn-secondary';
       skip.textContent = 'Skip';
-      skip.addEventListener('click', () => { noteFinishTap(); finishNext({ skip: true }); });
+      // v226 review (NEW-2): while one step is still being saved and the
+      // next question drawn, Next, Skip and the arrow do nothing. The second
+      // tap of a double tap on Next ran Next again on the question just
+      // drawn, and said "Still needed" about it before it was read.
+      skip.addEventListener('click', () => { if (finishBusy()) return; noteFinishTap(); finishNext({ skip: true }); });
       const next = document.createElement('button');
       next.type = 'button';
       next.id = 'finish-next-btn';
       next.className = 'btn btn-primary';
       next.textContent = 'Next';
-      next.addEventListener('click', () => { noteFinishTap(); finishNext(); });
+      next.addEventListener('click', () => { if (finishBusy()) return; noteFinishTap(); finishNext(); });
       bar.append(skip, next);
       sectionSaveBtn.parentNode.appendChild(bar);
     }
@@ -5747,6 +5980,24 @@
   // When the tap that moves the step on was made (an answer, Next, Skip or
   // the arrow back), for the guard below.
   function noteFinishTap() { if (finishRun) finishRun.tapAt = Date.now(); }
+  // v226 review (NEW-2): a step (save, then draw the next question) is under
+  // way. Never for long: cleared once the question is drawn, or the step
+  // stops; and a step that somehow never ends is not waited on for ever.
+  const FINISH_BUSY_MAX_MS = 8000;
+  function finishBusy() {
+    if (!finishRun || !finishRun.busy) return false;
+    if (!finishRun.busyAt) finishRun.busyAt = Date.now();
+    return Date.now() - finishRun.busyAt < FINISH_BUSY_MAX_MS;
+  }
+  function finishStepStarts() {
+    if (!finishRun) return;
+    finishRun.busy = true;
+    finishRun.busyAt = Date.now();
+  }
+  function finishStepEnds(run) {
+    const r = run || finishRun;
+    if (r) { r.busy = false; r.busyAt = 0; }
+  }
 
   async function finishShow(sectionId, fieldId) {
     if (!finishRun) return;
@@ -5754,8 +6005,16 @@
     const tapAt = finishRun.tapAt || 0;
     finishRun.tapAt = 0;
     finishRun.fieldId = fieldId;
-    finishRun.busy = false;
-    await openSectionEditor(sectionId, { finish: true });
+    finishStepStarts();
+    // Guarded from the tap as the new question starts to be drawn, as well
+    // as once it is (below): it appears part-way through.
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard(tapAt ? { since: tapAt } : undefined);
+    const run = finishRun;
+    try {
+      await openSectionEditor(sectionId, { finish: true });
+    } finally {
+      finishStepEnds(run);
+    }
     // v211 (button-mash run): the next Yes / No is drawn where the last one
     // was, so the second tap of a slow double tap on "No" answered the next
     // question "No" unseen ("Was a termite nest found?"). Armed as it is drawn,
@@ -5773,6 +6032,18 @@
   // answered yet (the client is not here to sign).
   async function finishNext({ skip } = {}) {
     if (!finishRun || !window.FinishStep) return;
+    // (The taps check finishBusy before this; a one-tap answer marks the
+    // step busy itself and calls this a moment later.)
+    finishStepStarts();
+    try {
+      await finishNextStep({ skip });
+    } finally {
+      // Whatever way the step ended (a missing answer, a failed save, the
+      // next question drawn, the step left), it is not under way any more.
+      if (finishRun) finishStepEnds();
+    }
+  }
+  async function finishNextStep({ skip } = {}) {
     const section = findSection(currentSectionId);
     const here = { sectionId: currentSectionId, fieldId: finishRun.fieldId };
     // v207 review: Skip saved the ticks from today's products (and any AI
@@ -5781,7 +6052,7 @@
     if (skip) dropUncheckedFills();
     const errors = window.FinishStep.screenErrors(section, pendingSectionValues, here.fieldId, checkContext());
     if (errors.length && !skip) {
-      finishRun.busy = false;
+      finishStepEnds();
       // v198: a question already ends in "?", so no full stop after it
       // ("…this property?. Or tap Skip.").
       // v205 (usability audit): every missing answer is named, not "and 2
@@ -5806,7 +6077,7 @@
     let saved = null;
     try { saved = await commitSection(); } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); }
     if (!saved || !finishRun) {
-      if (finishRun) finishRun.busy = false;
+      if (finishRun) finishStepEnds();
       // The screen shows what is now held, if Skip took a tick back out.
       if (skip && finishRun) renderCurrentSectionFields();
       return;
@@ -5823,6 +6094,16 @@
   // The header arrow in the Finish step: the question before this one, with
   // what was typed here kept. From the first question it leaves the step.
   async function finishBack() {
+    if (!finishRun) return;
+    if (finishBusy()) return;
+    finishStepStarts();
+    try {
+      await finishBackStep();
+    } finally {
+      if (finishRun) finishStepEnds();
+    }
+  }
+  async function finishBackStep() {
     // v207 review: going back is not an answer either (see finishNext).
     if (finishRun) dropUncheckedFills();
     let saved = null;
@@ -6071,6 +6352,13 @@
   const formRenderer = window.FormRender.create({
     values: pendingSectionValues,
     container: sectionFieldsEl,
+    // v226 (APPR-2): a follow-up or next-visit date starts from this visit's
+    // date, and one before it is said under the box (report-schema.js
+    // refuses it at signing).
+    dateFloor: () => {
+      const cd = currentReport && currentReport.sections ? currentReport.sections.clientDetails : null;
+      return cd && cd.inspectionDate ? String(cd.inspectionDate) : '';
+    },
 
     // A static line whose wording depends on another answer (v153): the
     // inspection type follows the Standard the report is written to.
@@ -6412,6 +6700,29 @@
   // v207 (Formitize comparison, group C): 'Inaccessible', for a station that
   // could not be reached (a car parked over it, a locked gate).
   const STATION_STATUS = ['No activity', 'Termite activity', 'Bait taken', 'Bait exhausted', 'Damaged', 'Missing', 'Buried', 'Inaccessible'];
+  // v226 (bug hunt VET-5): "Found" held one value, so tapping "Bait taken"
+  // after "Termite activity" quietly dropped the activity. On termite
+  // stations a row now holds every result that applies, written as
+  // "Termite activity, Bait taken". "No activity", "Missing" and
+  // "Inaccessible" stand alone; taken and exhausted are one or the other.
+  // Rodent stations (a field's own statusOptions) keep one value.
+  const STATION_ALONE = ['No activity', 'Missing', 'Inaccessible'];
+  const STATION_ONE_OF = [['Bait taken', 'Bait exhausted']];
+  function stationResults(status) {
+    return String(status || '').split(',').map((v) => v.trim()).filter(Boolean);
+  }
+  function pickStationResult(status, option, order) {
+    let list = stationResults(status);
+    if (list.includes(option)) list = list.filter((v) => v !== option);
+    else if (STATION_ALONE.includes(option)) list = [option];
+    else {
+      const group = STATION_ONE_OF.find((g) => g.includes(option)) || [];
+      list = list.filter((v) => !STATION_ALONE.includes(v) && !group.includes(v));
+      list.push(option);
+    }
+    const rank = (v) => (order.indexOf(v) === -1 ? order.length : order.indexOf(v));
+    return list.sort((a, b) => rank(a) - rank(b)).join(', ');
+  }
   const STATION_ACTION = ['Nothing required', 'Bait replenished', 'Bait replaced', 'Station repaired', 'Station replaced', 'Station relocated', 'Cleared of debris'];
   // v207 (group C): one-tap places for the station's location box.
   const STATION_PLACES = ['Front', 'Rear', 'Left side', 'Right side', 'Garage'];
@@ -6431,7 +6742,8 @@
     const clearStatus = statusOptions[0];
     const nothingDone = actionOptions[0];
 
-    function chipRow(labelText, options, current, onPick) {
+    const manyResults = !field.statusOptions;
+    function chipRow(labelText, options, current, onPick, many) {
       const row = document.createElement('div');
       row.className = 'station-chip-row';
       row.appendChild(Object.assign(document.createElement('span'), {
@@ -6442,7 +6754,9 @@
       for (const option of options) {
         const chip = document.createElement('button');
         chip.type = 'button';
-        chip.className = 'station-chip' + (current === option ? ' active' : '');
+        const on = many ? stationResults(current).includes(option) : current === option;
+        chip.className = 'station-chip' + (on ? ' active' : '');
+        if (many) chip.setAttribute('aria-pressed', on ? 'true' : 'false');
         chip.textContent = option;
         chip.addEventListener('click', () => onPick(option));
         chips.appendChild(chip);
@@ -6540,10 +6854,10 @@
         whereRow.append(where, places);
         card.appendChild(whereRow);
 
-        card.appendChild(chipRow('Found', statusOptions, station.status, (v) => {
-          station.status = v;
+        card.appendChild(chipRow(manyResults ? 'Found (tap all that apply)' : 'Found', statusOptions, station.status, (v) => {
+          station.status = manyResults ? pickStationResult(station.status, v, statusOptions) : v;
           redraw();
-        }));
+        }, manyResults));
         card.appendChild(chipRow('Did', actionOptions, station.action, (v) => {
           station.action = v;
           redraw();
@@ -6826,7 +7140,13 @@
         pickRow.appendChild(Object.assign(document.createElement('label'), { textContent: 'Product *' }));
         const select = document.createElement('select');
         select.appendChild(Object.assign(document.createElement('option'), { value: '', textContent: 'Choose a product…' }));
-        for (const p of (window.PEST_PRODUCTS || [])) {
+        // v226 (VET-12): a termite document's list offers termite products
+        // only (`termiteProducts` on the field), plus whatever this row
+        // already holds, so a record made before still shows its product.
+        const PP = window.PestProducts;
+        const catalogue = (window.PEST_PRODUCTS || []).filter((p) => !field.termiteProducts || !PP || !PP.isTermiteProduct
+          || PP.isTermiteProduct(p) || p.name === product.productName);
+        for (const p of catalogue) {
           const opt = document.createElement('option');
           opt.value = p.name;
           opt.textContent = window.PestProducts.productLabel(p);
@@ -6999,9 +7319,22 @@
             }
             refill();
           });
-          typedBox.addEventListener('input', () => { product.dilutionRate = typedBox.value; refill(); });
+          // v226 (BREAK-4): a typed strength that can't be right, or is above
+          // the label's highest rate, is said under the box. It stays as
+          // typed (it is the record), but an impossible one fills nothing in.
+          const rateNote = document.createElement('p');
+          rateNote.className = 'field-note field-note-warn product-rate-warn hidden';
+          const checkRate = () => {
+            const w = !typedBox.classList.contains('hidden') && P.rateWarning ? P.rateWarning(typedBox.value, rates) : '';
+            rateNote.textContent = w;
+            rateNote.classList.toggle('hidden', !w);
+          };
+          typedBox.addEventListener('input', () => { product.dilutionRate = typedBox.value; refill(); checkRate(); });
+          pick.addEventListener('change', checkRate);
           row.appendChild(pick);
           row.appendChild(typedBox);
+          row.appendChild(rateNote);
+          checkRate();
           card.appendChild(row);
         }
 
@@ -7096,13 +7429,25 @@
       if (!files.length) return;
       const sectionValues = pendingSectionValues;
       const prepared = [];
+      // v226 (bug hunt TAP-2): a file Scope cannot read as a photo (a text
+      // file, a HEIC picture on a Windows PC) is not kept. It was, as a
+      // broken picture that counted as the required photo and printed in
+      // the PDF as the evidence. The inspection screen has refused these
+      // since v211.
+      let refused = 0;
       for (const file of files) {
-        prepared.push(window.PhotoPrep ? await window.PhotoPrep.prepare(file) : file);
+        const checked = window.PhotoPrep && window.PhotoPrep.prepareChecked
+          ? await window.PhotoPrep.prepareChecked(file)
+          : { blob: window.PhotoPrep ? await window.PhotoPrep.prepare(file) : file, readable: true };
+        if (!checked.readable) { refused += 1; continue; }
+        prepared.push(checked.blob);
       }
       if (sectionValues !== pendingSectionValues) {
         toast('Those photos were not added: the section was closed while they were being prepared. Add them again.');
         return;
       }
+      if (refused && window.PhotoPrep && window.PhotoPrep.refusedMessage) toast(window.PhotoPrep.refusedMessage(refused, files.length));
+      if (!prepared.length) return;
       for (const blob of prepared) photos.push({ id: DB.uid(), blob });
       pendingSectionValues[field.id] = photos;
       redrawGrid();
@@ -7629,6 +7974,25 @@
     // quietly. An unexplained amendment to a signed-off compliance report is
     // exactly what an insurer will ask about.
     let reason = '';
+    // v226 (bug hunt OWN-1): an amendment corrects an answer; it cannot take
+    // one away. Clearing the signature and giving a reason left a report that
+    // still said "Signed and finalized", offered Send, and printed with no
+    // signature. A signature, or any answer the report needs, can be
+    // replaced but not emptied.
+    if (currentReport.finalizedAt && changes.length && section) {
+      const blank = (v) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+      const before = currentReport.sections[currentSectionId] || {};
+      const emptied = changes.map((c) => section.fields.find((f) => f.id === c.fieldId)).filter((f) => f
+        && !blank(before[f.id]) && blank(pendingSectionValues[f.id])
+        && (f.type === 'signature' || (f.required && isFieldVisible(f, pendingSectionValues))));
+      if (emptied.length) {
+        const sig = emptied.find((f) => f.type === 'signature');
+        toast(sig
+          ? 'A signed report keeps its signature. Draw the new signature before saving.'
+          : `A signed report can't have "${emptied[0].label}" left empty. Put the right answer in before saving.`);
+        return null;
+      }
+    }
     if (currentReport.finalizedAt && changes.length) {
       const summary = changes.slice(0, 3).map((c) => c.label).join(', ');
       reason = (await askPrompt(
@@ -7700,7 +8064,9 @@
     }
     await DB.saveReport(currentReport);
     stopAutosave();
-    DB.deleteSectionDraft(currentReport.jobId, currentSectionId).catch(() => {});
+    // v226 (OFF-2): unsaved work kept for later stays, while it still differs,
+    // except in the boxes just changed and saved (review R1, NEW-1).
+    await leaveDraftBehind(currentReport.jobId, currentSectionId, changes.map((c) => c.fieldId));
     keepSignatureIfAsked();
     await carryContactToJob(pendingSectionValues);
     return { section, changes, reason, sectionsBefore, registerWords };
@@ -7757,6 +8123,10 @@
     if (afterSectionSave) {
       const then = afterSectionSave;
       afterSectionSave = null;
+      sectionSaveBtn.textContent = SECTION_SAVE_LABEL;
+      // v226 (VET-10): the job screen and the camera take the button's place
+      // under the finger, as the list does below.
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
       hide(viewReportSection);
       try { await then(); } catch (e) { if (window.ErrorLog) window.ErrorLog.note(e, 'after a section save'); }
       return;
@@ -7849,7 +8219,7 @@
     // v207 review: ticks from today's products nobody touched are not
     // changes to discard (withoutUntouchedTicks).
     // v207: nor is a client name or date filled in for a signature not given.
-    const changes = diffSection(section, currentReport.sections[currentSectionId], withoutUnsignedPrefill(withoutUntouchedTicks(pendingSectionValues)));
+    const changes = diffSection(section, currentReport.sections[currentSectionId], withoutUntouchedInspectorFill(withoutUnsignedPrefill(withoutUntouchedTicks(pendingSectionValues))));
     if (changes.length && !await askConfirm(
       `Discard ${changes.length} unsaved change${changes.length === 1 ? '' : 's'} to this section? `
       + 'Tap Cancel to go back and use "Save & Back to Report" instead.',
@@ -7861,9 +8231,12 @@
     // the autosafety-net draft should go with it, not reappear as a
     // "restore your unsaved work?" prompt the next time this section opens.
     stopAutosave();
-    DB.deleteSectionDraft(currentReport.jobId, currentSectionId).catch(() => {});
+    // v226 (OFF-2): the changes just discarded go; unsaved work kept for
+    // later from an earlier visit (the question answered with Back) stays.
+    leaveDraftBehind(currentReport.jobId, currentSectionId);
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     afterSectionSave = null; // backed out: nothing to carry on to
+    sectionSaveBtn.textContent = SECTION_SAVE_LABEL;
     hide(viewReportSection);
     show(viewReport);
   });
@@ -7875,12 +8248,24 @@
   // shows the same words; see renderFixedTerms).
   window.ReportPrint.init({ reportTitleFor, schemaFor, visibleSchema, isFieldVisible, trackUrl, fmtAuditTime });
   const generateReportPdfBlob = (job, report, opts) => window.ReportPrint.generatePdfBlob(job, report, opts);
-  async function exportPdf() {
+  // v226 (APPR-4): a double-click on ⤓ opened two print windows. One per
+  // moment: a second real press within 1.5 s of the first does nothing (a
+  // script's click, the tests', is never held back).
+  let exportedAt = 0;
+  async function exportPdf(e) {
+    if (e && e.isTrusted) {
+      if (Date.now() - exportedAt < 1500) return;
+      exportedAt = Date.now();
+    }
     // v218 (B18): a subcontractor never makes the client's copy. It comes
     // from the business once they have checked the report. The button is
     // hidden for them (styles.css); this is for any other way in.
     if (isSubUser()) { toast(window.ReportPrint.subRefusal()); return; }
+    // v226 (CODEB-1): the report tapped on, held across the job lookup, so
+    // the two printed together are always the same job's.
+    const report = currentReport;
     const job = await DB.getJob(currentJobId);
-    window.ReportPrint.openPrintWindow(job, currentReport);
+    if (!report || !job || report.jobId !== job.id) return;
+    window.ReportPrint.openPrintWindow(job, report);
   }
 })();

@@ -559,19 +559,31 @@
   const moreSheet = document.getElementById('more-sheet');
   const moreBtn = document.getElementById('open-more-btn');
   if (moreSheet && moreBtn) {
+    let moreOpenedAt = 0;
     moreBtn.addEventListener('click', () => {
       // Business figures are the owner's (v209): a technician now holds the
       // invoices of their own jobs, and must not be shown money totals.
       const figures = document.getElementById('open-business-btn');
       if (figures) figures.classList.toggle('hidden', !isAdminUser() || isSubUser());
       moreSheet.classList.remove('hidden');
+      // v226 (TAP-6): the sheet opens under the finger. The second tap of a
+      // double tap on More opened Help on a phone, and on a PC the second
+      // click landed on the dimmed area and shut it again at once.
+      moreOpenedAt = Date.now();
+      if (window.Dialog && window.Dialog.armOpenGuard) window.Dialog.armOpenGuard(moreSheet);
     });
-    const closeMore = () => moreSheet.classList.add('hidden');
+    const closeMore = () => {
+      moreSheet.classList.add('hidden');
+      // The screen behind is under the finger again (a double tap on Close
+      // opened the Diary).
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+    };
     const closeBtn = document.getElementById('more-close-btn');
     if (closeBtn) closeBtn.addEventListener('click', closeMore);
     // Tapping the dimmed area behind it closes it, which is what everyone
-    // expects of a sheet and costs one line.
-    moreSheet.addEventListener('click', (e) => { if (e.target === moreSheet) closeMore(); });
+    // expects of a sheet and costs one line. Not in the first moment after
+    // it opened (v226): that is the second click of the one that opened it.
+    moreSheet.addEventListener('click', (e) => { if (e.target === moreSheet && !(e.isTrusted && Date.now() - moreOpenedAt < 400)) closeMore(); });
   }
 
   // ---------- Auth / sync UI ----------
@@ -1458,6 +1470,9 @@
   // three-yearly retic refill, as well as the 3, 6 and 12 there were.
   const PLAN_INTERVALS = [1, 2, 3, 4, 6, 12, 36];
   // "every month", "every 2 months", "every 3 years".
+  // v226 (APPR-5): the job's way back into its visit, one wording for the
+  // button, the Leave question and its toast.
+  const continueLabel = (job) => (job && job.jobType === 'pest_treatment' ? '📷 Add more photos' : '▶ Continue inspection');
   const planWords = (n) => (n === 1 ? 'every month' : n % 12 === 0 && n > 12 ? `every ${n / 12} years` : `every ${n} months`);
   // v210 review: no brackets, so "Every 3 years" fits one line at 360.
   const planChoiceLabel = (n) => (n === 12 ? 'Every year' : n === 36 ? 'Every 3 years'
@@ -1532,7 +1547,11 @@
       // v207 review: in plain words for any interval ("every month", "every
       // 9 months"); "1-monthly" and "9-monthly" read oddly.
       const n = Number(job.recurrenceMonths);
-      planText.textContent = `🔁 On a plan: ${planWords(n)}. The next visit is raised automatically.`;
+      // v226 (APPR-1): only says "raised" when it is. A finished job whose
+      // report set a due date comes back through Follow-ups instead.
+      planText.textContent = (job.status === 'completed' && job.nextDueAt)
+        ? `🔁 On a plan: ${planWords(n)}. Next due ${fmtDate(job.nextDueAt)}: it will show in Follow-ups to book.`
+        : `🔁 On a plan: ${planWords(n)}. The next visit is raised automatically.`;
       planBtn.textContent = 'Stop plan';
     } else {
       // Says what the due date (if any) will do, so it does not read as the
@@ -1607,13 +1626,26 @@
     } else {
       const months = await choosePlanInterval();
       if (!months || !PLAN_INTERVALS.includes(months)) return;
-      await DB.updateJob(jobId, { recurrenceMonths: months });
+      // v226 (bug hunt APPR-1): on a finished job the plan takes over from
+      // the due date its report set (the yearly date, or the report's own
+      // interval), as a job signed while on a plan has none (report.js
+      // computeNextDueAt). That date stopped the next visit being raised, so
+      // "Every 3 months" left the client off the books until the yearly
+      // date. A follow-up treatment date is kept: it is the next visit.
+      const before = await DB.getJob(jobId);
+      const planTakesOver = before && before.status === 'completed' && before.nextDueAt && before.reinspectionIntervalMonths;
+      await DB.updateJob(jobId, planTakesOver
+        ? { recurrenceMonths: months, nextDueAt: null, reinspectionIntervalMonths: null }
+        : { recurrenceMonths: months });
       const words = planWords(months);
-      toast(`${words.charAt(0).toUpperCase()}${words.slice(1)} from now on`);
       // A job already finished gets its next visit straight away; one still
       // in progress raises it when it completes.
       const updated = await DB.getJob(jobId);
-      if (updated && updated.status === 'completed') await DB.ensureNextOccurrence(updated);
+      let raised = null;
+      if (updated && updated.status === 'completed') raised = await DB.ensureNextOccurrence(updated);
+      toast(raised && raised.nextDueAt
+        ? `${words.charAt(0).toUpperCase()}${words.slice(1)} from now on. Next visit due ${fmtDate(raised.nextDueAt)}.`
+        : `${words.charAt(0).toUpperCase()}${words.slice(1)} from now on`);
     }
     if (currentJobId === jobId) await showJobView(jobId);
   }
@@ -1644,6 +1676,80 @@
       if (on) m[jobId] = Date.now(); else delete m[jobId];
       localStorage.setItem(LEFT_KEY, JSON.stringify(m));
     } catch (e) { /* storage blocked: the job says Recover, as before */ }
+  }
+
+  // v226 (bug hunt APPR-3): whether anything has been recorded on a job's
+  // visit yet: a photo, a tick or answer on the walk, or an answer a person
+  // gave in the report. Start fills the start time and the weather by
+  // itself; those are not counted. Unsure (a read fails) counts as recorded.
+  async function somethingRecorded(jobId, captures) {
+    try {
+      const caps = captures || await DB.getCaptures(jobId);
+      if (caps.length) return true;
+      const report = await DB.getReport(jobId);
+      if (!report) return false;
+      if (report.finalizedAt) return true;
+      const walk = (report.sections && report.sections.walkthrough) || {};
+      const has = (o) => !!o && typeof o === 'object' && Object.keys(o).length > 0;
+      if (has(walk.results) || has(walk.answers) || (Array.isArray(walk.skipped) && walk.skipped.length) || walk.notesSaved) return true;
+      return (report.auditLog || []).some((e) => e && e.event === 'field-changed');
+    } catch (e) {
+      return true;
+    }
+  }
+
+  // v226 (bug hunt APPR-3): the way back from a Start tapped by mistake.
+  // Offered only while nothing has been recorded: the job goes back to not
+  // started, and what Start filled in by itself comes off the report.
+  let notStartedBtn = null;
+  function notStartedButton() {
+    if (notStartedBtn) return notStartedBtn;
+    const resume = resumeInspectionButton();
+    if (!resume || !resume.parentNode) return null;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'not-started-btn';
+    b.className = 'btn btn-outline full hidden';
+    b.textContent = 'Not started after all';
+    b.addEventListener('click', () => undoAccidentalStart());
+    resume.parentNode.insertBefore(b, resume.nextSibling);
+    notStartedBtn = b;
+    return b;
+  }
+  let undoingStart = false;
+  async function undoAccidentalStart() {
+    const jobId = currentJobId;
+    if (!jobId || undoingStart) return;
+    undoingStart = true;
+    try {
+      const job = await DB.getJob(jobId);
+      if (!job || job.status !== 'in_progress' || inspectionActiveJobId === jobId) return;
+      if (await somethingRecorded(jobId)) {
+        toast('Something has been recorded on this visit, so it stays started.');
+        return;
+      }
+      const ok = await askConfirm('Nothing has been recorded on this visit yet. It goes back to not started, and the start time comes off.',
+        { title: 'Put the job back to not started?', okLabel: 'Not started', cancelLabel: 'Keep it started' });
+      if (!ok || currentJobId !== jobId) return;
+      // Read again: a photo may have come in from another phone meanwhile.
+      if (await somethingRecorded(jobId)) {
+        toast('Something has been recorded on this visit, so it stays started.');
+        return;
+      }
+      if (window.ReportUI && window.ReportUI.undoStartFill && job.inspectionStartedAt) {
+        await window.ReportUI.undoStartFill(jobId, { time: new Date(job.inspectionStartedAt).toTimeString().slice(0, 5) });
+      }
+      await DB.updateJob(jobId, { status: 'new', inspectionStartedAt: null });
+      markLeftOnPurpose(jobId, false);
+      try { localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* the walk simply starts where it was */ }
+      if (currentJobId === jobId) await showJobView(jobId);
+      toast('Back to not started.');
+    } catch (err) {
+      if (window.ErrorLog) window.ErrorLog.note(err, 'job: not started after all');
+      toast(DB.describeSaveFailure(err, 'The job'));
+    } finally {
+      undoingStart = false;
+    }
   }
 
   function resumeInspectionButton() {
@@ -1797,7 +1903,7 @@
 
   function renderInspectionControls(job) {
     renderDueCallout(job).catch((err) => console.warn('[app] next visit prompt:', err && err.message ? err.message : err));
-    jobStatusBadge.textContent = DB.JOB_STATUS_LABELS[job.status] || 'New';
+    jobStatusBadge.textContent = DB.jobStatusLabel(job);
     jobStatusBadge.className = 'status-badge status-' + (job.status || 'new');
 
     const isRecording = !!inspectionActiveJobId && inspectionActiveJobId === job.id;
@@ -1844,7 +1950,17 @@
       resume.classList.toggle('hidden', !canResume);
       resume.classList.toggle('btn-primary', canResume && leftHere);
       resume.classList.toggle('btn-outline', !(canResume && leftHere));
-      if (canResume) resume.textContent = job.jobType === 'pest_treatment' ? '📷 Add more photos' : '▶ Continue inspection';
+      if (canResume) resume.textContent = continueLabel(job);
+    }
+    // v226 (APPR-3): "Not started after all", while nothing is recorded.
+    const notStarted = notStartedButton();
+    if (notStarted) {
+      notStarted.classList.add('hidden');
+      if (!isRecording && job.status === 'in_progress') {
+        somethingRecorded(job.id).then((recorded) => {
+          if (!recorded && currentJobId === job.id && !isRecording) notStarted.classList.remove('hidden');
+        });
+      }
     }
 
     if (job.status === 'review' || job.status === 'completed') {
@@ -2145,7 +2261,7 @@
       `;
       // A job with no name (an old import, or a synced row) must still be tappable.
       li.querySelector('.job-item-name').textContent = job.name || job.address || 'Unnamed job';
-      li.querySelector('.status-badge').textContent = DB.JOB_STATUS_LABELS[job.status] || 'New';
+      li.querySelector('.status-badge').textContent = DB.jobStatusLabel(job);
       // v210: the service it was booked as, with its diary colour. A job made
       // before services keeps the label it always had.
       const serviceName = window.Services ? window.Services.labelFor(job) : '';
@@ -3716,6 +3832,8 @@
     startInspectionInProgress = true;
     // Coming back to an inspection whose report is already open (v178).
     let resuming = false;
+    // v226 (APPR-3): or one left in progress with something recorded on it.
+    let keepStart = false;
 
     const originalLabel = startLabel(currentJobType, currentJobForm);
     const resetButton = () => {
@@ -3746,10 +3864,13 @@
       if (!signNow) agreementWaived.add(startJobId);
       if (signNow) {
         resetButton();
+        // v226 (VET-10): the button says where it goes. "Save & Back to
+        // Report" opened the camera.
+        const goesTo = originalLabel.replace(/^▶\s*/, '').replace(/^Start (inspection|treatment)$/, (m, what) => `Start the ${what}`);
         await window.ReportUI.openSectionThen(startJobId, 'agreement', async () => {
           await showJobView(startJobId);
           if (currentJobId === startJobId) await startInspection();
-        });
+        }, { saveLabel: 'Save and ' + goesTo.charAt(0).toLowerCase() + goesTo.slice(1) });
         return;
       }
     }
@@ -3779,6 +3900,21 @@
       inspectionChecklistDone = new Set(already.filter((c) => c.zone).map((c) => c.zone));
       const jobForChecklist = await DB.getJob(startJobId);
       resuming = !!jobForChecklist && jobForChecklist.status === 'review';
+      // v226 (bug hunt APPR-3): an inspection left with "Leave for now" and
+      // carried on later keeps the time it was first started, as one in
+      // review does, once anything was recorded on it. With nothing recorded
+      // the first Start was a slip: this is the real start, and what that
+      // tap filled in by itself (its start time, its weather) is taken off
+      // so it is filled again now. Before, the report printed the slip's
+      // time and the job a later one.
+      if (!resuming && jobForChecklist && jobForChecklist.status === 'in_progress') {
+        if (await somethingRecorded(startJobId, already)) {
+          keepStart = true;
+        } else if (window.ReportUI && window.ReportUI.undoStartFill && jobForChecklist.inspectionStartedAt) {
+          await window.ReportUI.undoStartFill(startJobId, { time: new Date(jobForChecklist.inspectionStartedAt).toTimeString().slice(0, 5) })
+            .catch((err) => console.warn('[inspection] could not clear the earlier start:', err.message || err));
+        }
+      }
       resumedFrom = resuming ? { jobId: startJobId, photos: already.filter((c) => c.photoBlob).length } : null;
       const jobCategoryForChecklist = window.ReportUI && window.ReportUI.getJobCategory
         ? await window.ReportUI.getJobCategory(startJobId).catch(() => null)
@@ -3813,9 +3949,11 @@
           // The report's copy of the walk (v143): another phone's ticks, or
           // this one's after its storage was cleared.
           remote: existingReport && existingReport.sections ? existingReport.sections.walkthrough : null,
-          saveResults: async (walkState) => {
+          // v226 (NAV-1): with what this tab last wrote, so another tab's
+          // ticks made meanwhile are kept (ReportUI.recordWalkState).
+          saveResults: async (walkState, base) => {
             if (!(window.ReportUI && window.ReportUI.recordWalkState)) return;
-            try { await window.ReportUI.recordWalkState(startJobId, walkState); }
+            try { await window.ReportUI.recordWalkState(startJobId, walkState, base); }
             catch (err) { if (window.ErrorLog) window.ErrorLog.note(err, 'photo walk: results'); }
           },
           // A photo taken before Issue was tapped, moved onto the item it
@@ -3899,7 +4037,7 @@
     // A job that is being come back to stays in review, and keeps the time it
     // was first started: its photos are timed against that. Nothing to recover
     // either, if the app is closed half way: the walk saves as it goes.
-    if (!resuming) await DB.updateJob(jobIdForStart, { status: 'in_progress', inspectionStartedAt });
+    if (!resuming && !keepStart) await DB.updateJob(jobIdForStart, { status: 'in_progress', inspectionStartedAt });
     const job = await DB.getJob(jobIdForStart);
     renderInspectionControls(job);
     if (photoWalk) {
@@ -3915,13 +4053,13 @@
     // overwrite something the technician already entered).
     let startTimeIn = Promise.resolve();
     if (window.ReportUI) {
-      const hhmm = new Date((resuming && job && job.inspectionStartedAt) || inspectionStartedAt).toTimeString().slice(0, 5);
+      const hhmm = new Date(((resuming || keepStart) && job && job.inspectionStartedAt) || inspectionStartedAt).toTimeString().slice(0, 5);
       startTimeIn = window.ReportUI.prefillFieldValue(jobIdForStart, 'clientDetails', 'inspectionTime', hhmm)
         .catch((err) => console.warn('[inspection] could not prefill inspection time:', err.message || err));
     }
     // After the start time is in (v207): both can be the save that creates
     // the report, and two of those at once keep only one.
-    startTimeIn.then(() => prefillWeatherAtStart(job, jobIdForStart, { resuming }))
+    startTimeIn.then(() => prefillWeatherAtStart(job, jobIdForStart, { resuming: resuming || keepStart }))
       .catch((err) => console.warn('[inspection] could not prefill weather:', err.message || err));
   }
 
@@ -4286,9 +4424,15 @@
     if (leavingInspection || !inspectionModal || inspectionModal.classList.contains('hidden')) return false;
     leavingInspection = true;
     try {
+      // v226 (bug hunt APPR-5): in the words of the button the job shows
+      // (continueLabel). A spray job has "Add more photos", not "Continue
+      // inspection".
+      const leavingJob = await DB.getJob(inspectionActiveJobId || currentJobId).catch(() => null);
+      const what = leavingJob && leavingJob.jobType === 'pest_treatment' ? 'treatment' : 'inspection';
+      const button = continueLabel(leavingJob || {}).replace(/^\S+\s+/, '');
       const ok = await askConfirm(
-        'The photos and answers so far are kept. Tap Continue inspection on the job to carry on from this step.',
-        { title: 'Leave the inspection for now?', okLabel: 'Leave for now', cancelLabel: 'Stay' },
+        `The photos and answers so far are kept. Tap ${button} on the job to carry on from this step.`,
+        { title: `Leave the ${what} for now?`, okLabel: 'Leave for now', cancelLabel: 'Stay' },
       );
       if (!ok || inspectionModal.classList.contains('hidden')) return false;
       const jobId = inspectionActiveJobId || currentJobId;
@@ -4296,7 +4440,7 @@
       // v211: left on purpose, so the job offers Continue, not "Recover".
       if (jobId) markLeftOnPurpose(jobId, true);
       if (jobId) await showJobView(jobId);
-      toast('Inspection left for now. Your photos are kept.');
+      toast(`${what.charAt(0).toUpperCase()}${what.slice(1)} left for now. Your photos are kept.`);
       return true;
     } finally {
       leavingInspection = false;
@@ -4386,7 +4530,8 @@
     hint.className = 'business-hint';
     hint.textContent = 'These appear on every report and invoice you issue. '
       + 'Changing them here changes what new documents say — reports already '
-      + 'finalized keep the details they were signed with.';
+      + 'finalized keep the details they were signed with. (The name, logo and '
+      + 'colour at the top of a report are kept for reports signed from this update on.)';
     card.appendChild(hint);
 
     const inputs = {};
@@ -4788,6 +4933,15 @@
         Object.assign(changes, officeSection.value());
       }
       if (!changes.name) { toast('A registered business name is required.'); save.disabled = false; return; }
+      // v226 (BREAK-7): an ABN that can't be right is questioned before it
+      // goes on every tax invoice. "Fix it" is the safe answer.
+      const abnWrong = changes.abn !== String(current.abn || '').trim() && window.Org.abnProblem
+        ? window.Org.abnProblem(changes.abn) : '';
+      if (abnWrong) {
+        const keep = await window.Common.askConfirm(`${abnWrong} It prints on every report and tax invoice. Save it anyway?`,
+          { title: 'Check the ABN', okLabel: 'Save anyway', cancelLabel: 'Fix it', danger: true });
+        if (!keep) { save.disabled = false; inputs.abn.focus(); return; }
+      }
       try {
         await window.Org.save(changes);
         toast('Settings saved');

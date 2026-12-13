@@ -372,6 +372,8 @@
       if (!visits) parts.push(`${p.bookings} ${p.bookings === 1 ? 'booking' : 'bookings'}`);
       parts.push(`next ${fmtDate(p.nextAt)}`);
     }
+    // v226 (CODEA-2): jobs added but not booked yet are said as such.
+    if (p.waiting) parts.push(`${p.waiting} ${p.waiting === 1 ? 'job' : 'jobs'} waiting to be booked`);
     return parts.length ? parts.join(' · ') : 'No visits yet';
   }
 
@@ -601,7 +603,8 @@
     // v210: the service it was booked as, when it was (services.js).
     const what = (window.Services && window.Services.labelFor(job))
       || (job.jobType === 'pest_treatment' ? 'Pest treatment' : 'Termite inspection');
-    const status = (DB.JOB_STATUS_LABELS && DB.JOB_STATUS_LABELS[job.status]) || job.status || '';
+    // v226 (review RM226-2): a started spray job reads "Treatment In Progress".
+    const status = (DB.JOB_STATUS_LABELS && DB.JOB_STATUS_LABELS[job.status] ? DB.jobStatusLabel(job) : '') || job.status || '';
     let when = '';
     if (job.inspectionEndedAt) when = `done ${fmtDate(job.inspectionEndedAt)}`;
     else if (job.scheduledAt && job.status !== 'completed') when = `booked ${fmtDate(job.scheduledAt)}`;

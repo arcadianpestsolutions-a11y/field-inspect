@@ -17,7 +17,7 @@
 // ORIGINAL file is kept: a photo too big is a nuisance, a photo lost is not
 // acceptable.
 //
-// EXPOSES: window.PhotoPrep = { prepare, prepareChecked, MAX_EDGE, QUALITY }
+// EXPOSES: window.PhotoPrep = { prepare, prepareChecked, refusedMessage, MAX_EDGE, QUALITY }
 
 (() => {
   'use strict';
@@ -80,5 +80,16 @@
     return (await prepareChecked(file, opts)).blob;
   }
 
-  window.PhotoPrep = { prepare, prepareChecked, MAX_EDGE, QUALITY };
+  // v226 (bug hunt TAP-2): what to say when files were not kept, in the
+  // inspection screen's words, for every place photos come in.
+  function refusedMessage(refused, total) {
+    if (!refused) return '';
+    if (refused === total) {
+      return total === 1 ? 'That file is not a photo Scope can read, so it was not kept. Take the photo again.'
+        : 'Those files are not photos Scope can read, so none was kept. Take the photo again.';
+    }
+    return `${refused} of those files ${refused === 1 ? 'is not a photo' : 'are not photos'} Scope can read, so ${refused === 1 ? 'it was' : 'they were'} not kept.`;
+  }
+
+  window.PhotoPrep = { prepare, prepareChecked, refusedMessage, MAX_EDGE, QUALITY };
 })();

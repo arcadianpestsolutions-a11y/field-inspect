@@ -159,8 +159,11 @@
       issueDate: inv.issueDate || '',
       paidMethod: inv.paidMethod || '',
       dueDate: inv.dueDate || '',
+      // v226 (BREAK-3): whole calendar days between two local midnights,
+      // rounded: across the October clock change a day is 23 hours, and
+      // Math.floor made a 30 Sept invoice one day less overdue in December.
       overdueDays: state === 'sent' && due !== null && due < startOfDay(new Date(now)).getTime()
-        ? Math.floor((startOfDay(new Date(now)).getTime() - due) / 86400000) : 0,
+        ? Math.round((startOfDay(new Date(now)).getTime() - startOfDay(new Date(due)).getTime()) / 86400000) : 0,
       createdAt: inv.createdAt || 0,
     };
   }

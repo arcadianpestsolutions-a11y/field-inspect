@@ -199,37 +199,44 @@ const REPORT_SCHEMA = [
         options: ['Falls to the North', 'Falls to the South', 'Falls to the East', 'Falls to the West',
           'Falls to the North East', 'Falls to the South East', 'Falls to the South West', 'Falls to the North West', 'Relatively Flat'],
       },
+      // v226 (bug hunt VET-4): the five building questions below had
+      // starting answers ("Detached house, Single Storey, Brick Veneer...")
+      // that the one-at-a-time Finish step never asked, so a two-storey
+      // weatherboard house printed as a single-storey brick one. From set
+      // 15 they start blank and are asked; last visit's answers still come
+      // across (CARRIED_PROPERTY_FIELDS in report.js). A report signed
+      // before set 15 keeps what it holds and is not asked anything.
       {
         id: 'structureType', label: 'Type of Structure', type: 'select', required: true, aiFillable: true,
         // v207: Villa and Flat, as Tal's Formitize form offered.
         options: ['Detached house', 'Semi-detached house', 'Townhouse', 'Unit/Apartment', 'Duplex', 'Villa', 'Flat', 'Commercial premises'],
-        default: 'Detached house',
+        formerDefault: { value: 'Detached house', before: 15 },
       },
       {
-        id: 'structureHeight', label: 'Height of Structure', type: 'select', aiFillable: true,
+        id: 'structureHeight', label: 'Height of Structure', type: 'select', aiFillable: true, required: true, requiredSince: 15,
         // v207: split level, common on sloping blocks.
         options: ['Single Storey', 'Double Storey', 'Triple Storey or more', 'Split Level'],
-        default: 'Single Storey',
+        formerDefault: { value: 'Single Storey', before: 15 },
       },
       {
         id: 'wallConstruction', label: 'Wall Construction', type: 'select', required: true, aiFillable: true,
         // 'Cladding' and 'Stone' added in v139: Cladding was the second most
         // common answer in Tal's last 60 Formitize inspections (14 of 60).
         options: ['Brick Veneer', 'Full Brick', 'Weatherboard', 'Cladding', 'Fibro/Asbestos Cement', 'Concrete/Block', 'Stone', 'Mixed/Other'],
-        default: 'Brick Veneer',
+        formerDefault: { value: 'Brick Veneer', before: 15 },
       },
       {
         id: 'floorType', label: 'Floor Type', type: 'select', required: true, aiFillable: true,
         // v207 (Formitize comparison): infill slab, a construction with a
         // known higher termite risk that Tal could choose in Formitize.
         options: ['Timber Floor', 'Concrete Slab', 'Infill Concrete Slab', 'Suspended Concrete', 'Mixed Timber/Concrete'],
-        default: 'Concrete Slab',
+        formerDefault: { value: 'Concrete Slab', before: 15 },
       },
       {
-        id: 'roofConstruction', label: 'Roof Frame / Covering', type: 'select', aiFillable: true,
+        id: 'roofConstruction', label: 'Roof Frame / Covering', type: 'select', aiFillable: true, required: true, requiredSince: 15,
         options: ['Timber Truss — Cement Tile', 'Timber Truss — Terracotta Tile', 'Timber Truss — Metal/Colorbond',
           'Steel Truss — Metal/Colorbond', 'Timber Frame — Tile', 'Other/Mixed'],
-        default: 'Timber Truss — Cement Tile',
+        formerDefault: { value: 'Timber Truss — Cement Tile', before: 15 },
       },
       // v218 (30-user test): no starting answer, and asked (one tap each).
       // Furnished and occupied are how the house was on the day, not a
@@ -619,7 +626,7 @@ const REPORT_SCHEMA = [
       },
       // v207 (Formitize comparison, group C): a proposal, so only the
       // product (and an optional note) is asked, as on the Action Plan.
-      { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true },
+      { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true, termiteProducts: true },
       {
         id: 'untreatableAreas', label: 'Areas that cannot be treated, and why',
         type: 'textarea', aiFillable: true,
@@ -917,6 +924,16 @@ function nothingToQuote(field, ctx) {
 
 // `ctx` (v215, optional): { sections } - the whole report's answers, for a
 // question whose check depends on another page (the plan's quoted amount).
+// "2026-11-01" as "1 Nov 2026" (v226).
+function isoDayWords(iso) {
+  const r = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+  if (!r) return String(iso || '');
+  return new Date(+r[1], +r[2] - 1, +r[3]).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+// v226 (APPR-2): the order check on `future` dates began with set 15.
+const FUTURE_ORDER_SINCE = 15;
+
 function fieldValidationErrors(field, values, ctx) {
   const errors = [];
   if (!isFieldVisible(field, values)) return errors;
@@ -978,6 +995,24 @@ function fieldValidationErrors(field, values, ctx) {
   }
   if (blank) return errors;
 
+  // v226 (APPR-2): a date ahead by nature (`future`: a follow-up, a next
+  // visit due, a quote's valid-until) cannot be before the date of this
+  // visit. Last year picked by mistake on the date wheel was accepted,
+  // printed, and the job was a year overdue the day it was done. Read from
+  // the whole report (`ctx.sections`); not used on a report signed before
+  // set 15 (`_noOrderCheck`, resolveSection).
+  if (field.type === 'date' && field.future && !field._noOrderCheck && ctx && ctx.sections) {
+    const from = String(((ctx.sections.clientDetails || {}).inspectionDate) || '');
+    const v = String(value);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(from) && /^\d{4}-\d{2}-\d{2}$/.test(v) && v < from) {
+      errors.push({
+        fieldId: field.id, label: field.label, kind: 'beforeVisit',
+        message: `${field.label} (${isoDayWords(v)}) is before the date of this visit (${isoDayWords(from)}). Check the year.`,
+      });
+      return errors;
+    }
+  }
+
   // v218 (30-user test, B07): `rowsCheck: { section, field, status, when }`.
   // An answer the rows on another page say is wrong: "No termite activity in
   // any station" while a station row says "Termite activity". It cannot be
@@ -986,15 +1021,23 @@ function fieldValidationErrors(field, values, ctx) {
   if (field.rowsCheck && ctx && ctx.sections && value === field.rowsCheck.when) {
     const rc = field.rowsCheck;
     const rows = (ctx.sections[rc.section] || {})[rc.field];
+    // v226 (VET-5): a row can hold more than one result, written as
+    // "Termite activity, Bait taken"; each one is read.
+    let matched = '';
     const hits = (Array.isArray(rows) ? rows : [])
-      .map((r, i) => (r && Array.isArray(rc.status) && rc.status.includes(String(r.status || '').trim())
-        ? (String(r.stationNumber || '').trim() || String(i + 1)) : null))
+      .map((r, i) => {
+        if (!r || !Array.isArray(rc.status)) return null;
+        const found = String(r.status || '').split(',').map((v) => v.trim()).find((v) => rc.status.includes(v));
+        if (!found) return null;
+        if (!matched) matched = found;
+        return String(r.stationNumber || '').trim() || String(i + 1);
+      })
       .filter((n) => n !== null);
     if (hits.length) {
       const which = hits.length === 1 ? `Station ${hits[0]} is` : `Stations ${hits.slice(0, -1).join(', ')} and ${hits[hits.length - 1]} are`;
       errors.push({
         fieldId: field.id, label: field.label, kind: 'contradicts',
-        message: `${which} marked "${rc.status[0]}", so this answer cannot be "${rc.when}". Change this answer, or what was found at the station.`,
+        message: `${which} marked "${matched || rc.status[0]}", so this answer cannot be "${rc.when}". Change this answer, or what was found at the station.`,
       });
       return errors;
     }
@@ -1238,7 +1281,18 @@ function defaultValuesForSection(section, org) {
 //       prints and checks as it was signed and is not told its questions
 //       changed (SCHEMA_CHANGED_DOCUMENTS[14] is empty). A test walks every schema
 //       ("Starting answers ... descriptions only").
-const SCHEMA_VERSION = 14;
+//  15 — v226 (bug hunt on v225). Inspection: the five building questions
+//       (type, height, walls, floor, roof) lost their starting answers and
+//       are asked; height and roof became required for it (`requiredSince`).
+//       Action plan: "A durable notice will be installed" lost its starting
+//       "Yes". Monitoring record: a station row marked "Bait taken" or "Bait
+//       exhausted" also stops "No termite activity in any station"
+//       (`rowsCheck.statusSince`), and a station row can hold more than one
+//       result ("Termite activity, Bait taken"). All of it is gated by the
+//       signature like set 14 (SCHEMA_CHANGED_DOCUMENTS[15] is empty).
+//       The product lists on termite documents offer termite products only
+//       (`termiteProducts`); a row already holding another keeps it.
+const SCHEMA_VERSION = 15;
 
 // v212: which documents each question set changed, from 12 on. A signed
 // report is told its questions changed only when its own document's did, so
@@ -1253,6 +1307,9 @@ const SCHEMA_CHANGED_DOCUMENTS = {
   // formerLabel), and only added choices. A signed report's questions read as
   // they did, so for a signed report no document's questions changed.
   14: [],
+  // v226: set 15 took starting answers away and widened one check, all off
+  // on a report signed before it. Same as 14 for a signed report.
+  15: [],
 };
 // v212 review: within a document, the records a set changed. Set 12 changed
 // the service record's Refill page only, so a station visit (bait stations,
@@ -1362,6 +1419,15 @@ function resolveSection(section, record) {
     if (f.requiredSince && signedUnder < Number(f.requiredSince)) { const c = copy(); c.required = false; c._requiredOff = true; }
     if (f.showIfSince && f.showIf && signedUnder < Number(f.showIfSince)) copy().showIf = undefined;
     if (f.rowsCheck && f.rowsCheck.since && signedUnder < Number(f.rowsCheck.since)) copy().rowsCheck = undefined;
+    // v226: `rowsCheck.statusSince: { value: N }`: a row result that began
+    // counting with set N. Not counted on a report signed before it.
+    else if (f.rowsCheck && f.rowsCheck.statusSince && Array.isArray(f.rowsCheck.status)) {
+      const keep = f.rowsCheck.status.filter((v) => !(f.rowsCheck.statusSince[v] && signedUnder < Number(f.rowsCheck.statusSince[v])));
+      if (keep.length !== f.rowsCheck.status.length) copy().rowsCheck = { ...f.rowsCheck, status: keep };
+    }
+    // v226 (APPR-2): a future date before the visit's own is refused from
+    // set 15; a report signed before it checks as it was signed.
+    if (f.future && f.type === 'date' && signedUnder < FUTURE_ORDER_SINCE) copy()._noOrderCheck = true;
     return out;
   });
   return changed ? { ...section, fields } : section;

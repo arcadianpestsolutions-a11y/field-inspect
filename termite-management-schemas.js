@@ -185,7 +185,7 @@
         // v207 (Formitize comparison, group C): `proposed` rows ask only for
         // the product and an optional note. The concentrate used and the mix
         // applied are not known for work that has not been done.
-        { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true },
+        { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true, termiteProducts: true },
         { id: 'estimatedDuration', label: 'Estimated time on site', type: 'text', required: true, quickPicks: ['Half a day', '1 day', '2 days'] },
         // v9, AS 3660.2 cl 4.3.5: the plan SHALL give the expected time on
         // site, the number of visits, and any works or changes required
@@ -238,7 +238,10 @@
         // happen; the Certificate of Installation then records where it went.
         {
           id: 'durableNoticeCommitted', label: 'A durable notice will be installed on completion',
-          type: 'yesno', required: true, default: 'Yes',
+          // v226 (OFF-7): no starting "Yes". It printed as the business's
+          // promise when nobody had said so; now it is asked. A plan signed
+          // before set 15 keeps its "Yes".
+          type: 'yesno', required: true, formerDefault: { value: 'Yes', before: 15 },
         },
       ],
     },
@@ -428,7 +431,7 @@
           id: 'singleOrIntegrated', since: 10, label: 'Single system or integrated system?', type: 'select', required: true,
           options: ['Single system', 'Integrated system (more than one component)'],
         },
-        { id: 'productsUsed', label: 'Products installed', type: 'productList', required: true },
+        { id: 'productsUsed', label: 'Products installed', type: 'productList', required: true, termiteProducts: true },
         // v9, cl 5.9 (a)(i) and 5.10 (c): the service life on the product
         // label, the area treated in m² and the perimeter / linear runs in m.
         // The product rows record dilution and total volume; these are the
@@ -735,7 +738,7 @@
           help: 'For example: 12 of 12.', formerLabel: { label: 'Fill points refilled (for example: 12 of 12)', before: 12 },
           workedOutFrom: 'refillFillPoints',
         },
-        { id: 'refillProducts', label: 'Product used', type: 'productList', required: true },
+        { id: 'refillProducts', label: 'Product used', type: 'productList', required: true, termiteProducts: true },
         // v212: a number of litres (worked out from the rows when there are
         // rows; typed when there are none). An answer that was words still
         // shows and prints as written.
@@ -804,7 +807,12 @@
         {
           id: 'activityFound', label: 'Termite activity found in any station?', type: 'yesno',
           required: true, aiFillable: true,
-          rowsCheck: { section: 'stations', field: 'stationRecords', status: ['Termite activity'], when: 'No', since: 14 },
+          // v226 (VET-5): bait taken or eaten out is termites feeding, so those
+          // rows stop "No" too, on a record started from set 15.
+          rowsCheck: {
+            section: 'stations', field: 'stationRecords', status: ['Termite activity', 'Bait taken', 'Bait exhausted'], when: 'No', since: 14,
+            statusSince: { 'Bait taken': 15, 'Bait exhausted': 15 },
+          },
         },
         {
           id: 'activityDetail', label: 'Which stations, and what was observed', type: 'textarea',
@@ -826,7 +834,7 @@
         {
           id: 'baitReplenished', label: 'Bait replenished or replaced?', type: 'yesno', required: true,
         },
-        { id: 'productsUsed', label: 'Product used this visit', type: 'productList' },
+        { id: 'productsUsed', label: 'Product used this visit', type: 'productList', termiteProducts: true },
         // v218: no starting answer. Whether it was done is the technician's to say.
         {
           id: 'structureChecked', label: 'Structure visually checked for new activity?', type: 'yesno',

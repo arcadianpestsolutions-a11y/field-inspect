@@ -213,6 +213,14 @@ const JOB_STATUS_LABELS = {
   review: 'Report Review',
   completed: 'Completed',
 };
+// v226 (review RM226-2): a started spray job is a treatment, as its Leave
+// question and its "Add more photos" button already say; a termite job is
+// an inspection, as before.
+function jobStatusLabel(job) {
+  const status = job && job.status;
+  if (status === 'in_progress' && job.jobType === 'pest_treatment') return 'Treatment In Progress';
+  return JOB_STATUS_LABELS[status] || 'New';
+}
 
 // v218 (B32): how long a new job is when nobody said: its service's usual
 // length (services.js), or an hour for a job with no service, or on a page
@@ -249,6 +257,7 @@ const DB = {
   uid,
   JOB_STATUSES,
   JOB_STATUS_LABELS,
+  jobStatusLabel,
   // How many writes a store has had on this page (see storeWrites). Only its
   // moving matters, never its value.
   writeCount: (store) => storeWrites[store] || 0,
@@ -1666,9 +1675,11 @@ const DB = {
   // exists), never audited, and deliberately separate from `reports` so an
   // autosave tick can never be the thing that writes to the document a
   // signed-off report's audit trail is supposed to be watching.
-  async saveSectionDraft(jobId, sectionId, values) {
+  // `savedAt` (v226 review R1): work put aside keeps the time it was typed.
+  async saveSectionDraft(jobId, sectionId, values, savedAt) {
     const store = await tx('sectionDrafts', 'readwrite');
-    await reqToPromise(store.put({ id: `${jobId}::${sectionId}`, jobId, sectionId, values, savedAt: Date.now() }));
+    const at = Number(savedAt) > 0 ? Number(savedAt) : Date.now();
+    await reqToPromise(store.put({ id: `${jobId}::${sectionId}`, jobId, sectionId, values, savedAt: at }));
   },
 
   async getSectionDraft(jobId, sectionId) {

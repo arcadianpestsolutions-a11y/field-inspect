@@ -669,6 +669,9 @@
       const memo = () => ({
         fileName: st.fileName, at: startedAt, rows: fresh.counts.rows,
         made: (before.made || 0) + st.result.made, filled: (before.filled || 0) + st.result.filled,
+        // v226 (CODEA-1): when this import last saved its clients; a change
+        // after this is the office's, and Undo keeps that client.
+        savedUntil: Date.now(),
       });
       await goTo('progress');
       const S = window.Sync;
@@ -802,12 +805,17 @@
         if (!r.ok) { toast('Scope\'s cloud could not be checked just now, so nothing was removed. Try again in a moment.'); return false; }
         withJobsThere = Array.from(r.ids || []);
       }
-      const u = CI.undoPlan(clients, jobs, batchId, withJobsThere);
+      const u = CI.undoPlan(clients, jobs, batchId, withJobsThere, { savedUntil: Number((readMemory()[batchId] || {}).savedUntil) || 0 });
+      const keepJobs = u.keepJobs || u.keep;
+      const keepWorked = u.keepWorked || [];
       if (!u.remove.length) {
-        toast(u.keep.length ? 'Every client from this import has a job now, so they are kept.' : 'Nothing from this import is left to remove.');
+        toast(u.keep.length ? 'Every client from this import has a job, a call or a change since, so they are kept.' : 'Nothing from this import is left to remove.');
         return false;
       }
-      const kept = u.keep.length ? ` ${plural(u.keep.length, 'client has', 'clients have')} a job since and ${u.keep.length === 1 ? 'is' : 'are'} kept.` : '';
+      // v226 (CODEA-1): clients worked on since (a call, a snooze, a change)
+      // are kept, and the question says how many.
+      let kept = keepJobs.length ? ` ${plural(keepJobs.length, 'client has', 'clients have')} a job since and ${keepJobs.length === 1 ? 'is' : 'are'} kept.` : '';
+      if (keepWorked.length) kept += ` ${plural(keepWorked.length, 'client has', 'clients have')} a call, a snooze or a change since and ${keepWorked.length === 1 ? 'is' : 'are'} kept.`;
       const ok = await askConfirm(
         `Removes the ${plural(u.remove.length, 'client')} this import added that have no jobs.${kept} Details it added to clients already in Scope stay. Nothing is sent to anyone.`,
         { title: 'Undo this import?', okLabel: `Remove ${plural(u.remove.length, 'client')}`, danger: true },

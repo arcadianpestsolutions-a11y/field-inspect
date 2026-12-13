@@ -590,18 +590,21 @@
           up.disabled = i === 0;
           // Nothing past the ends, even if a click reaches an arrow that is
           // off (a script's click does; v211 review).
-          up.addEventListener('click', () => { if (i <= 0 || i >= working.length) return; [working[i - 1], working[i]] = [working[i], working[i - 1]]; dirty = true; draw(); refocus(i - 1, 'up'); });
+          up.addEventListener('click', () => { if (i <= 0 || i >= working.length) return; [working[i - 1], working[i]] = [working[i], working[i - 1]]; dirty = true; draw(); refocus(i - 1, 'up'); armGuard(); });
           const down = el('button', 'icon-btn services-down', '↓');
           down.type = 'button';
           down.setAttribute('aria-label', `Move ${s.name} down`);
           down.disabled = i === working.length - 1;
-          down.addEventListener('click', () => { if (i < 0 || i >= working.length - 1) return; [working[i + 1], working[i]] = [working[i], working[i + 1]]; dirty = true; draw(); refocus(i + 1, 'down'); });
+          down.addEventListener('click', () => { if (i < 0 || i >= working.length - 1) return; [working[i + 1], working[i]] = [working[i], working[i + 1]]; dirty = true; draw(); refocus(i + 1, 'down'); armGuard(); });
           move.append(up, down);
           li.appendChild(move);
         }
         listEl.appendChild(li);
       });
     }
+    // v226 (OFF-5): the rows move under the finger, so the second tap of a
+    // double tap on ↓ pressed the neighbour's ↓ and put it straight back.
+    function armGuard() { if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard(); }
     // v210 review: focus stays on the same arrow of the row that moved, so a
     // row can be moved several places (or by keyboard) without finding it
     // again. At the top or bottom, where that arrow is off, the other one.

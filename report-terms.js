@@ -378,8 +378,12 @@
     function drawPreview() {
       const t = normalise(box.value);
       let html;
-      if (current === 'certificate_bait' && !t) html = builtinHtml('certificate');
-      else if (t && squash(t) === squash(scopeText(current))) html = builtinHtml(current);
+      if (current === 'certificate_bait' && !t) {
+        // v226 (bug hunt CODEA-3): blank prints the certificate text, which
+        // is the business's own when it has written one, not always Scope's.
+        const cert = normalise(working.certificate || '');
+        html = cert && squash(cert) !== squash(scopeText('certificate')) ? paragraphs(cert) : builtinHtml('certificate');
+      } else if (t && squash(t) === squash(scopeText(current))) html = builtinHtml(current);
       else html = paragraphs(t);
       preview.innerHTML = html || '<p class="empty-hint">Nothing to show.</p>';
     }

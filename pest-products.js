@@ -75,7 +75,7 @@
   // the label. v220: Prothor and Biflex Ultra Low have since been read off
   // their labels (both concentrates); the two dusts are still unchecked.
   const PEST_PRODUCTS = [
-    { name: 'Abide Termite Bait', active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
+    { name: 'Abide Termite Bait', termite: true, active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
     { name: 'Advion Ant Gel', active: 'Indoxacarb 0.5 g/kg', form: 'gel' },
     { name: 'Advion Cockroach Gel AEPMA', active: 'Indoxacarb 6 g/kg', form: 'gel' },
     // Label: https://elabels.apvma.gov.au/64594ELBL.pdf (termites only; the
@@ -177,11 +177,11 @@
         ...FIPRONIL_600_TERMITE,
       ],
     },
-    { name: 'Fipforce Dust', active: '', form: 'dust', labelUnchecked: true },
+    { name: 'Fipforce Dust', termite: true, active: '', form: 'dust', labelUnchecked: true },
     { name: 'Generation First Strike Soft Baits', active: 'Difethialone 0.025 g/kg', form: 'rodenticide' },
     { name: 'Goliath Cockroach Gel', active: 'Fipronil 0.5 g/kg', form: 'gel' },
     { name: 'Goliath Liquid Ant Bait', active: 'Fipronil 0.6 g/L', form: 'bait' },
-    { name: 'Magnathor Dust', active: '', form: 'dust', labelUnchecked: true },
+    { name: 'Magnathor Dust', termite: true, active: '', form: 'dust', labelUnchecked: true },
     { name: 'Maxforce Gold Cockroach Gel', active: 'Fipronil 0.3 g/kg', form: 'gel' },
     { name: 'Maxforce Quantum Liquid Ant Bait', active: 'Imidacloprid 0.3 g/L', form: 'bait' },
     { name: 'Maxforce White Cockroach Gel', active: 'Imidacloprid 21.5 g/kg', form: 'gel' },
@@ -191,7 +191,7 @@
       name: 'Maxxthor', active: 'Bifenthrin 100 g/L', form: 'concentrate', apvma: '60113/61349',
       rates: BIFENTHRIN_100_RATES('ants, cockroaches, flies, mosquitoes, biting midges, fleas, ticks (not paralysis tick)'),
     },
-    { name: 'Nemesis Termite Bait', active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
+    { name: 'Nemesis Termite Bait', termite: true, active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
     // Label: https://elabels.apvma.gov.au/49098ELBL.pdf (termites only)
     {
       name: 'Premise 200 SC', active: 'Imidacloprid 200 g/L', form: 'concentrate', apvma: '49098/148461',
@@ -202,8 +202,8 @@
       name: 'Prothor', active: 'Imidacloprid 200 g/L', form: 'concentrate', apvma: '60558/56005',
       rates: IMIDACLOPRID_200_TERMITE,
     },
-    { name: 'Requiem Termite Bait', active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
-    { name: 'Sentricon Always Active', active: 'Hexaflumuron 5 g/kg', form: 'bait' },
+    { name: 'Requiem Termite Bait', termite: true, active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
+    { name: 'Sentricon Always Active', termite: true, active: 'Hexaflumuron 5 g/kg', form: 'bait' },
     { name: 'Stardust Pro', active: 'Permethrin 40:60 20 g/kg, Triflumuron 5 g/kg', form: 'dust' },
     // No product called "Starycide Pro" is registered: this is Starycide
     // Insect Growth Regulator (triflumuron 48 g/L). The name is kept so past
@@ -223,9 +223,9 @@
         R(10, 1, 'pest', 'ants, cockroaches, spiders, fleas, bed bugs, silverfish, flies, wasps, ticks (not paralysis tick): indoors and outdoor perimeter'),
       ],
     },
-    { name: 'Termatrix Termite Bait', active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
-    { name: 'Termidor Dry', active: 'Fipronil 5 g/kg', form: 'dust' },
-    { name: 'Termidor Foam Termiticide & Insecticide', active: 'Fipronil 0.05 g/kg', form: 'foam' },
+    { name: 'Termatrix Termite Bait', termite: true, active: 'Chlorfluazuron 1.0 g/kg', form: 'bait' },
+    { name: 'Termidor Dry', termite: true, active: 'Fipronil 5 g/kg', form: 'dust' },
+    { name: 'Termidor Foam Termiticide & Insecticide', termite: true, active: 'Fipronil 0.05 g/kg', form: 'foam' },
     // Label: https://pest-control.basf.com.au/sites/basf.com.au/files/2025-03/Termidor%20HE%20Label_%20FINAL%2080820_142592_2025.pdf
     {
       name: 'Termidor HE Residual Termiticide', active: 'Fipronil 96 g/L', form: 'concentrate', apvma: '80820/146381',
@@ -257,7 +257,7 @@
         ...FIPRONIL_600_TERMITE,
       ],
     },
-    { name: 'Trelona Termite Bait', active: 'Novaluron 5 g/kg', form: 'bait' },
+    { name: 'Trelona Termite Bait', termite: true, active: 'Novaluron 5 g/kg', form: 'bait' },
     // Ultrathor X. Label:
     // https://cdn.shopify.com/s/files/1/0561/5720/8620/files/A-AU-CHEUL1000_1017_8.01_03_24_Ultrathor_Leaflet_EAU-v16_pt.pdf
     {
@@ -301,6 +301,17 @@
   function needsConcentrate(productName) {
     const product = PEST_PRODUCTS.find((p) => p.name === productName);
     return !!product && product.form === 'concentrate';
+  }
+
+  // v226 (bug hunt VET-12): whether a product is for termites, so a termite
+  // document's product list does not offer ant and cockroach gels (a plan,
+  // a certificate and a service record are legal records). Termite if its
+  // label rates include a termite use, or it is marked `termite` (the
+  // termite baits, dusts and foam, which carry no rates here).
+  function isTermiteProduct(product) {
+    const p = typeof product === 'string' ? PEST_PRODUCTS.find((x) => x.name === product) : product;
+    if (!p) return false;
+    return !!p.termite || (Array.isArray(p.rates) && p.rates.some((r) => r && r.use === 'termite'));
   }
 
   // What the picklist shows: name and chemistry together, so the technician
@@ -404,7 +415,35 @@
     if (!m) return null;
     const amount = parseFloat(m[1]) * (/^l$/i.test(m[2]) ? 1000 : 1);
     const per = m[3] ? parseFloat(m[3]) : 1;
-    return amount > 0 && per > 0 ? amount / per : null;
+    // v226 (BREAK-4): more than a litre of concentrate in each litre of mix
+    // is not a strength (99999 mL / L filled in "799.99 L" of concentrate).
+    // Not read, so nothing is worked out from it.
+    if (!(amount > 0 && per > 0)) return null;
+    const rate = amount / per;
+    return rate > MAX_ML_PER_L ? null : rate;
+  }
+  const MAX_ML_PER_L = 1000;
+
+  // v226 (BREAK-4): what to say under a typed strength. '' when it is
+  // within the label, or is not a strength Scope reads ("as per label");
+  // otherwise a plain warning. `rates` is the
+  // label's (ratesFor), so "above the label" is only said when it has some.
+  function rateWarning(text, rates) {
+    const t = String(text == null ? '' : text).trim();
+    if (!t) return '';
+    const m = t.match(/^(\d+(?:\.\d+)?|\.\d+)\s*(ml|l)\s*(?:\/|per|in)\s*(\d+(?:\.\d+)?)?\s*(?:l|litres?|liters?)$/i);
+    if (m) {
+      const amount = parseFloat(m[1]) * (/^l$/i.test(m[2]) ? 1000 : 1);
+      const per = m[3] ? parseFloat(m[3]) : 1;
+      if (amount > 0 && per > 0 && amount / per > MAX_ML_PER_L) {
+        return 'That strength can\'t be right: it is more than 1 L of concentrate in each litre of mix. Check the numbers.';
+      }
+    }
+    const ml = mlPerLFrom(t);
+    if (ml == null) return '';
+    const top = (rates || []).reduce((best, r) => (r && r.mlPerL > best ? r.mlPerL : best), 0);
+    if (top > 0 && ml > top + 1e-9) return 'This is stronger than the label\'s highest rate. Check it against the label before you use it.';
+    return '';
   }
 
   // The concentrate in a mix: concentrateFor('8 L', 6) is "48 mL", and
@@ -423,7 +462,7 @@
 
   window.PEST_PRODUCTS = PEST_PRODUCTS;
   window.PestProducts = {
-    isReadyToUse, activeFor, productLabel, READY_TO_USE, treatmentFromProducts, isListed, needsConcentrate,
-    ratesFor, defaultRate, concentrateFor, litresFrom, mlPerLFrom,
+    isReadyToUse, activeFor, productLabel, READY_TO_USE, treatmentFromProducts, isListed, needsConcentrate, isTermiteProduct,
+    ratesFor, defaultRate, concentrateFor, litresFrom, mlPerLFrom, rateWarning, MAX_ML_PER_L,
   };
 })();

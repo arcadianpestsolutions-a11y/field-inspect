@@ -18,6 +18,15 @@
 (() => {
   'use strict';
 
+  // v226 (OFF-8): the demo looks nothing up online. Its made-up
+  // properties' coordinates went to Open-Meteo, Overpass, NSW Spatial
+  // Services and Esri, and offline those lookups failed. In the demo the
+  // weather, the map outline, the aerial photo, the fall of the land and
+  // the facade are left for the person to fill in, and the sketch pad and
+  // the demo banner say so. (Address suggestions in the demo already come
+  // from the demo's own jobs.) The real app is unchanged.
+  const demoNoLookups = () => !!window.IS_DEMO;
+
   function pickClosestWay(elements, lat, lng) {
     const ways = elements.filter((el) => el.type === 'way' && Array.isArray(el.geometry) && el.geometry.length >= 3);
     if (!ways.length) return null;
@@ -214,14 +223,21 @@
     sheet.width = cols * 256;
     sheet.height = rows * 256;
     const sheetCtx = sheet.getContext('2d');
+    // White first (v226, VET-2): a JPEG has no see-through pixels, so an
+    // empty square came out black, and with no signal the whole sketch
+    // was a black box that hid the outline drawn on it, on screen and in
+    // the PDF.
+    sheetCtx.fillStyle = '#fff';
+    sheetCtx.fillRect(0, 0, sheet.width, sheet.height);
 
+    let loaded = 0;
     const tiles = [];
     for (let tx = tx0; tx <= tx1; tx++) {
       for (let ty = ty0; ty <= ty1; ty++) {
         const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${tx}`;
         tiles.push(
           loadImage(url)
-            .then((img) => sheetCtx.drawImage(img, (tx - tx0) * 256, (ty - ty0) * 256))
+            .then((img) => { sheetCtx.drawImage(img, (tx - tx0) * 256, (ty - ty0) * 256); loaded++; })
             // One missing tile shouldn't cost the whole backdrop — leave
             // that square blank and keep the rest.
             .catch(() => {})
@@ -229,11 +245,17 @@
       }
     }
     await Promise.all(tiles);
+    // No tile came back (no signal): there is no photo, so say so rather
+    // than hand back a blank picture to lay over the plain grid.
+    if (!loaded) return null;
 
     const out = document.createElement('canvas');
     out.width = AERIAL_W;
     out.height = AERIAL_H;
-    out.getContext('2d').drawImage(
+    const outCtx = out.getContext('2d');
+    outCtx.fillStyle = '#fff';
+    outCtx.fillRect(0, 0, AERIAL_W, AERIAL_H);
+    outCtx.drawImage(
       sheet,
       (x0 - tx0) * 256, (y0 - ty0) * 256, (x1 - x0) * 256, (y1 - y0) * 256,
       0, 0, AERIAL_W, AERIAL_H
@@ -273,6 +295,7 @@
   }
 
   async function fetchAerialImage(lat, lng) {
+    if (demoNoLookups()) return null;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
     return (await nswAerialDataUrl(lat, lng)) || (await esriAerialDataUrl(lat, lng));
   }
@@ -285,6 +308,7 @@
   // bad trace, so giving the model two looks at the same roof lets it read
   // corners out of whichever image happens to show them.
   async function fetchAerialImages(lat, lng) {
+    if (demoNoLookups()) return [];
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return [];
     const [nsw, esri] = await Promise.all([
       nswAerialDataUrl(lat, lng),
@@ -311,6 +335,7 @@
   //   { source: 'satellite', imageUrl }
   //   { source: 'none' }
   async function fetchFootprint(lat, lng) {
+    if (demoNoLookups()) return { source: 'none', demo: true };
     try {
       const overpassQuery = `[out:json][timeout:15];way["building"](around:60,${lat},${lng});out geom;`;
 
@@ -567,6 +592,7 @@
   // Returns { topography, drop, confident } or null when the data won't
   // support an answer. `drop` is metres of fall across the sampled ring.
   async function fetchSiteTopography(lat, lng) {
+    if (demoNoLookups()) return null;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
     const d = TOPO_RADIUS_DEG;
     const dLng = d / Math.cos((lat * Math.PI) / 180);
@@ -670,6 +696,7 @@
   // Service ways are matched only as a last resort: they are driveways and
   // rear lanes, and the nearest one is often closer than the actual street.
   async function fetchFacadeOrientation(lat, lng) {
+    if (demoNoLookups()) return null;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
 
     async function nearestRoad(filter) {
@@ -779,6 +806,7 @@
   // a pest treatment's wind speed (km/h), wind direction (8-point compass)
   // and temperature (°C), which used to be typed by hand. null on failure.
   async function fetchWeatherReading(lat, lng) {
+    if (demoNoLookups()) return null;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
     try {
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current_weather=true`;
@@ -826,5 +854,6 @@
     fetchCurrentWeather,
     fetchWeatherReading,
     compassPoint,
+    demoNoLookups,
   };
 })();

@@ -411,8 +411,11 @@
     const U = window.ReportSchemaUtils;
     const P = window.ReportPrint;
     const std = (U && U.inspectionStandard) ? U.inspectionStandard(report) : null;
-    const org = window.Org ? window.Org.provider() : {};
-    const logo = window.Org && window.Org.logo ? window.HtmlSafe.imageSrc(window.Org.logo()) : '';
+    // v226 (OWN-7): a signed report's own name and logo (ReportPrint.issuedBy).
+    const issued = P && P.issuedBy ? P.issuedBy(report) : null;
+    const org = { ...(window.Org ? window.Org.provider() : {}), ...(issued && report.finalizedAt && issued.name ? { providerName: issued.name } : {}) };
+    const logo = issued ? (issued.logo ? window.HtmlSafe.imageSrc(issued.logo) : '')
+      : (window.Org && window.Org.logo ? window.HtmlSafe.imageSrc(window.Org.logo()) : '');
     const client = sec(report, 'clientDetails');
     const prop = sec(report, 'property');
     const f = sec(report, 'findings');
@@ -725,6 +728,13 @@
 
   // The whole document for its own window. `preview` adds the yellow bar
   // saying it is not what clients get yet.
+  // v226 (OWN-7): a signed report in the colour it was signed in.
+  function brandVarsFor(report) {
+    const P = window.ReportPrint;
+    if (P && P.issuedBy) return P.issuedBy(report).vars;
+    return window.Org && window.Org.brandVars ? window.Org.brandVars() : '';
+  }
+
   function pageHtml(job, report, o) {
     const opts = o || {};
     const client = sec(report, 'clientDetails');
@@ -733,7 +743,7 @@
     return `<!DOCTYPE html><html lang="en-AU"><head><meta charset="utf-8">`
       + `<meta name="viewport" content="width=device-width, initial-scale=1">`
       + `<title>${escapeHtml(titleFor(report))}</title><style>${STYLE}${PAGE_STYLE}${pageRule(addressFor(job, report), fmtDate(client.inspectionDate))}</style></head><body>`
-      + `<div class="cr-root" style="${window.Org && window.Org.brandVars ? window.Org.brandVars() : ''}">${bar}<div class="sheet">${buildHtml(job, report, { captions: opts.captions })}</div></div></body></html>`;
+      + `<div class="cr-root" style="${brandVarsFor(report)}">${bar}<div class="sheet">${buildHtml(job, report, { captions: opts.captions })}</div></div></body></html>`;
   }
 
   // Opens the report in its own window, the way Export does. Opened first,
@@ -801,7 +811,7 @@
     style.textContent = STYLE;
     const root = document.createElement('div');
     root.className = 'cr-root cr-pdf';
-    root.style.cssText = `width:${PDF_WIDTH}px;margin:0;background:#fff;${window.Org && window.Org.brandVars ? window.Org.brandVars() : ''}`;
+    root.style.cssText = `width:${PDF_WIDTH}px;margin:0;background:#fff;${brandVarsFor(report)}`;
     root.innerHTML = `<div class="sheet">${buildHtml(job, report, { captions, trackedUrls })}</div>`;
     overlay.append(style, root);
     document.body.appendChild(overlay);

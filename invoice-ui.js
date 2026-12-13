@@ -310,6 +310,9 @@
   // that needs signal; email and Xero need it anyway.
   async function ensureNumberNow() {
     if (!current) return false;
+    // v226 (NAV-3): a new one not kept yet is kept first, so a number taken
+    // from the counter always belongs to an invoice that exists.
+    if (isUnsavedNew()) await save();
     if (current.number) return true;
     const numbered = await I.numberInvoice(current);
     if (numbered && numbered.number) {
@@ -1167,18 +1170,32 @@
   // was saved somewhere else meanwhile, then this screen's copy.
   async function store(opts) {
     const wasPaid = !!(current && current.paidAt);
+    const firstKeep = isUnsavedNew();
     showTaken(await takeStored(), wasPaid);
     ownSaves += 1;
     try { current = await DB.saveInvoice(current, opts); } finally { ownSaves -= 1; }
     base = copyOf(current);
     writes += 1;
+    // v226 (NAV-3): kept now, so it takes its number now (with the shared
+    // counter; on the device's own count it already has one).
+    if (firstKeep) {
+      unsavedNewId = null;
+      if (!current.number) I.numberInvoice(current).catch(() => {});
+    }
     return current;
   }
 
-  // A new invoice is written to the database the moment it's opened (see
-  // InvoiceUI.open below), so unlike a report section this is never really
-  // "unsaved" in the sense of not existing anywhere — but every line item
-  // typed after that point lives only in `current` until Save or Back is
+  // v226 (NAV-3, bug hunt on v225): a new invoice is NOT written the moment
+  // its screen opens any more. Opening "tap to invoice" or Create Invoice
+  // just to look, then Back, kept a numbered draft: it used a number and
+  // raised the Money totals. It is kept (and numbered) the first time
+  // something is changed, saved, printed, emailed or marked paid; left
+  // untouched, nothing is left behind.
+  let unsavedNewId = null;
+  const isUnsavedNew = () => !!unsavedNewId && !!current && current.id === unsavedNewId;
+  const untouchedNew = () => isUnsavedNew() && !!base && sameValue(current, base);
+
+  // Every line item typed lives only in `current` until Save or Back is
   // tapped, same gap as reports had: a phone lock or a call coming in mid
   // invoice loses whatever was typed since the last tap, with nothing to
   // recover it. Same fix, same cadence.
@@ -1293,11 +1310,14 @@
       changing = null;
     } else if (lockedButChanged()) {
       toast(LOCKED_SENT);
+    } else if (untouchedNew()) {
+      // v226 (NAV-3): only looked at. Nothing is kept, no number is used.
     } else {
       const wasChanging = changingThis(current);
       await save();
       if (wasChanging) sentChangeSaved();
     }
+    unsavedNewId = null;
     changing = null;
     stopAutosave();
     hide(view);
@@ -1343,6 +1363,10 @@
     if (!ok) return;
 
     await save();
+    // v226 (CODEB-1): the invoice being sent to Xero, held across the waits
+    // below; one opened meanwhile is never the one marked as sent.
+    const inv = current;
+    const stillOpen = () => !!current && current.id === inv.id;
     xeroBtn.disabled = true;
     xeroBtn.textContent = 'Sending to Xero…';
     try {
@@ -1351,12 +1375,12 @@
       // so this version has to be there first.
       const w = I.access ? I.access() : { admin: true };
       if (!w.admin && window.Sync && typeof window.Sync.pushInvoice === 'function') {
-        const pushed = await window.Sync.pushInvoice(current);
+        const pushed = await window.Sync.pushInvoice(inv);
         const r = pushed && pushed.result;
         if (r === 'renumbered') {
           // Its number changed on the way (sync.js says so): look again first.
-          const stored = await DB.getInvoice(current.id).catch(() => null);
-          if (stored && stored.number) { current.number = stored.number; renderSubtitle(); }
+          const stored = await DB.getInvoice(inv.id).catch(() => null);
+          if (stored && stored.number && stillOpen()) { current.number = stored.number; renderSubtitle(); }
           return;
         }
         if (r !== 'stored') {
@@ -1364,13 +1388,22 @@
           return;
         }
       }
-      const result = await window.Xero.createInvoice(current);
-      current.xeroInvoiceId = result.xeroInvoiceId;
-      current.xeroStatus = result.xeroStatus;
-      current.status = 'sent';
-      await store();
-      renderPaid(); // v218 (B02): sent, so it locks now
-      toast(`Draft created in Xero (${result.xeroInvoiceNumber || current.number})`);
+      const result = await window.Xero.createInvoice(inv);
+      const stampXero = (target) => {
+        target.xeroInvoiceId = result.xeroInvoiceId;
+        target.xeroStatus = result.xeroStatus;
+        target.status = 'sent';
+      };
+      if (stillOpen()) {
+        stampXero(current);
+        await store();
+        renderPaid(); // v218 (B02): sent, so it locks now
+      } else {
+        const fresh = await DB.getInvoice(inv.id).catch(() => null);
+        stampXero(fresh || inv);
+        await DB.saveInvoice(fresh || inv);
+      }
+      toast(`Draft created in Xero (${result.xeroInvoiceNumber || inv.number})`);
     } catch (err) {
       if (window.ErrorLog) window.ErrorLog.note(err, 'invoice: send to Xero');
       toast('Xero: ' + (err.message || err));
@@ -1435,21 +1468,27 @@
     const to = who.to;
 
     await save();
+    // v226 (CODEB-1, bug hunt on v225): the invoice being sent, held from
+    // here. The PDF, the Square link (up to 20 seconds) and the email server
+    // all take a while, and meanwhile another invoice could be opened: it
+    // would have been the one marked as emailed. Every step below reads
+    // `inv`, never whichever invoice is open by then.
+    const inv = current;
     invoiceSending = true;
     emailBtn.disabled = true;
     const originalLabel = emailBtn.textContent;
     emailBtn.textContent = 'Sending…';
     try {
-      const pdfBlob = await generateInvoicePdfBlob();
+      const pdfBlob = await generateInvoicePdfBlob(inv);
       // What else goes with the email (v209 hook: the Square copy's "Pay
       // online" link, part B). Nothing registered: nothing extra.
       // The Square copy is made first when the business copies invoices to
       // Square, so the email can carry its link: up to 20 seconds.
-      const extras = await I.emailExtras(current, window.SquareCopy && window.SquareCopy.on() ? 20000 : undefined);
+      const extras = await I.emailExtras(inv, window.SquareCopy && window.SquareCopy.on() ? 20000 : undefined);
       const sendResult = await window.EmailService.sendReportEmail({
         recipientEmail: to,
-        recipientName: current.clientName,
-        jobName: `${current.number}`,
+        recipientName: inv.clientName,
+        jobName: `${inv.number}`,
         documentKind: 'invoice',
         taxInvoice: totals.gstRegistered,
         pdfBlob,
@@ -1467,22 +1506,38 @@
       // Same reasoning as report.js's emailReport: the id Resend hands back
       // is the only way to ever ask "did this arrive" later, via
       // check-email-status. emailProviderId stays the client's.
+      let sentCopy = inv;
       if (out.clientId) {
-        current.emailProviderId = out.clientId;
-        current.emailedAt = Date.now();
-        current.emailStatus = 'sent';
-        current.emailSends = out.sends.map((s) => ({ ...s, status: 'sent' }));
-        // Emailed is sent: it is owed from now on (v157). It stayed a draft,
-        // so it never showed as outstanding or on the client's page.
-        current.status = 'sent';
-        current = await save();
-        renderEmailStatus();
-        renderPaid(); // v218 (B02): sent, so it locks now
+        const stamp = (target) => {
+          target.emailProviderId = out.clientId;
+          target.emailedAt = Date.now();
+          target.emailStatus = 'sent';
+          target.emailSends = out.sends.map((s) => ({ ...s, status: 'sent' }));
+          // Emailed is sent: it is owed from now on (v157). It stayed a draft,
+          // so it never showed as outstanding or on the client's page.
+          target.status = 'sent';
+        };
+        if (current && current.id === inv.id) {
+          // Still the one open: as before, through the screen's own save
+          // (which takes in anything saved elsewhere meanwhile first).
+          stamp(current);
+          current = await save();
+          sentCopy = current;
+          renderEmailStatus();
+          renderPaid(); // v218 (B02): sent, so it locks now
+        } else {
+          // v226 (CODEB-1): another invoice is open now. The one sent is
+          // stamped on a fresh copy of it as stored, and the open one is
+          // left alone.
+          const fresh = await DB.getInvoice(inv.id).catch(() => null);
+          stamp(fresh || inv);
+          sentCopy = await DB.saveInvoice(fresh || inv);
+        }
       }
       if (window.SendSheet && who.job) await window.SendSheet.rememberOnJob(who.job, who).catch(() => null);
       // The sent invoice also goes in the client's SharePoint folder
       // (sharepoint.js; silent until SharePoint is set up).
-      if (window.SharePoint) window.SharePoint.copyInvoiceQuietly(current, pdfBlob);
+      if (window.SharePoint) window.SharePoint.copyInvoiceQuietly(sentCopy, pdfBlob);
       if (window.SendSheet) await window.SendSheet.tell('invoice', out);
       else toast('Invoice emailed to ' + to);
     } catch (err) {
@@ -1514,13 +1569,22 @@
     .paid-stamp{display:inline-block;margin:10px 0 2px;padding:4px 14px;border:3px solid #1e7a3c;color:#1e7a3c;font-weight:bold;font-size:22px;letter-spacing:.12em;border-radius:6px;transform:rotate(-4deg);}
     .paid-line{color:#1e7a3c;font-size:14px;font-weight:bold;}
     .totals .balance{font-weight:bold;font-size:15px;}
+    .invoice-body table{table-layout:fixed;}
+    .invoice-body th.num{width:17%;}
+    .invoice-body th.num.qty{width:10%;}
+    .invoice-body td,.invoice-body .meta>div{overflow-wrap:anywhere;word-break:break-word;min-width:0;}
     @media print{.no-print{display:none;}}
   `;
+  // v226 (BREAK-8): the line table has set column widths and long words
+  // wrap. A pasted link or a long product code in a line widened the table
+  // until the amounts fell off the printed page.
 
   // "2026-11-17" as "17 Nov 2026" on the printed copy.
   const printDay = (iso) => (/^\d{4}-\d{2}-\d{2}$/.test(iso || '') ? fmtDay(new Date(iso + 'T00:00:00')) : (iso || ''));
 
-  function buildInvoiceHtml() {
+  // v226 (CODEB-1): of a given invoice (the one being sent), or the open one.
+  function buildInvoiceHtml(inv) { return buildInvoiceHtmlFor(inv || current); }
+  function buildInvoiceHtmlFor(current) {
     const totals = I.computeTotals(current);
     // A tax invoice has to say who issued it and their ABN (ATO). A business
     // that is not registered for GST must not call it a tax invoice at all.
@@ -1574,7 +1638,7 @@
         </div>
       </div>
       <table>
-        <thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr></thead>
+        <thead><tr><th>Description</th><th class="num qty">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       <div class="totals">
@@ -1587,9 +1651,29 @@
     </div>`;
   }
 
-  printBtn.addEventListener('click', () => {
+  // v226 (APPR-4): a double-click opened two print windows. One per moment
+  // (a real click; a script's, the tests', is never held back).
+  let printedAt = 0;
+  printBtn.addEventListener('click', async (e) => {
+    if (e && e.isTrusted) {
+      if (Date.now() - printedAt < 1500) return;
+      printedAt = Date.now();
+    }
     const w = window.open('', '_blank');
     if (!w) { toast('Allow pop-ups to print the invoice'); return; }
+    // v226 (NAV-3): a new invoice not kept yet is kept, with its number,
+    // before it is printed: a printed number must be one Scope has used.
+    if (isUnsavedNew()) {
+      try {
+        await save();
+        if (!current.number) {
+          const numbered = await I.numberInvoice(current).catch(() => null);
+          if (numbered && numbered.number) { current.number = numbered.number; renderSubtitle(); }
+        }
+      } catch (err) {
+        if (window.ErrorLog) window.ErrorLog.note(err, 'invoice: keep before printing');
+      }
+    }
     w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(current.number || 'Invoice')}</title>
       <style>${INVOICE_STYLE}</style></head><body>
       <p><button type="button" class="no-print" data-print>Print / Save as PDF</button></p>
@@ -1600,7 +1684,10 @@
 
   // Same on-screen-overlay approach report.js uses — html2canvas captures from
   // real viewport position, so an off-screen element rasterizes blank.
-  async function generateInvoicePdfBlob() {
+  // v226 (CODEB-1): `inv`, the invoice being sent, held by the caller; the
+  // open invoice when none is given.
+  async function generateInvoicePdfBlob(inv) {
+    const invoice = inv || current;
     await window.Common.ensureHtml2pdf();
     const overlay = window.Common.pdfSheet();
     const container = document.createElement('div');
@@ -1610,14 +1697,14 @@
     style.textContent = INVOICE_STYLE;
     container.appendChild(style);
     const content = document.createElement('div');
-    content.innerHTML = buildInvoiceHtml();
+    content.innerHTML = buildInvoiceHtml(invoice);
     container.appendChild(content);
     overlay.appendChild(container);
     document.body.appendChild(overlay);
     try {
       await window.Common.settled(container);
       return await window.html2pdf()
-        .set({ margin: 10, filename: (current.number || 'Invoice') + '.pdf', html2canvas: { scale: 2 }, jsPDF: { unit: 'pt', format: 'a4' } })
+        .set({ margin: 10, filename: (invoice.number || 'Invoice') + '.pdf', html2canvas: { scale: 2 }, jsPDF: { unit: 'pt', format: 'a4' } })
         .from(container)
         .outputPdf('blob');
     } finally {
@@ -1680,7 +1767,8 @@
     stopAutosave();
     hide(view);
     returnTo = null;
-    toast(`${no} This invoice is kept on this phone.`);
+    toast(untouchedNew() ? no : `${no} This invoice is kept on this phone.`);
+    unsavedNewId = null;
     if (returnToJobId && window.showJobViewById) window.showJobViewById(returnToJobId);
     else if (window.showJobListView) window.showJobListView();
   });
@@ -1694,7 +1782,9 @@
     show(view);
     startAutosave();
     // One opened without its number (made with no signal) asks for it now.
-    if (current && !current.number) I.numberInvoice(current).catch(() => {});
+    // v226 (NAV-3): not a new one only being looked at: it takes its number
+    // when it is first kept (store).
+    if (current && !current.number && !isUnsavedNew()) I.numberInvoice(current).catch(() => {});
   }
 
   // ---------- opening a job's invoice ----------
@@ -1707,6 +1797,7 @@
     if (no) { toast(no); return; }
     returnToJobId = jobId;
     base = null; // another invoice from here on; showView reads it afresh
+    unsavedNewId = null;
     const existing = await DB.getInvoicesForJob(jobId);
     if (existing.length) {
       current = existing[0];
@@ -1715,19 +1806,21 @@
       // v218 (B23): with the numbers of deleted invoices, so none is used twice.
       const all = await DB.getAllInvoices();
       current = I.buildDraftInvoice(job, report, I.withRetired ? I.withRetired(all) : all);
-      // Saved first, and the screen shown straight away (v209 review: it
-      // waited on the business's counter, and with weak signal nothing
-      // happened for as long as that took). Its number comes from the
-      // counter just after (showView), or later with no signal; never this
-      // device's own count where the counter exists.
-      current = await DB.saveInvoice(current);
+      // v226 (NAV-3): shown straight away and NOT kept yet: it is written
+      // (and numbered from the business's counter, never this device's own
+      // count where the counter exists) the first time it is changed or
+      // saved (store). Only looked at, nothing is left behind.
+      unsavedNewId = current.id;
       // "Credit to their next service": a referral credit this client has
       // earned goes on the first invoice made for them after it was earned.
-      if (window.ReferralsUI) {
+      // Shown on it now; the credit is marked used when the invoice is kept
+      // (save: ReferralsUI.reconcileInvoice), so a look uses nothing up.
+      if (window.ReferralsUI && window.ReferralsUI.availableFor && window.Referrals && window.Referrals.creditLine) {
         try {
-          const applied = await window.ReferralsUI.applyTo(current);
+          const applied = await window.ReferralsUI.availableFor(current);
+          const gstRegistered = current.gstRegistered !== false;
+          for (const ref of applied) current.lineItems.push(window.Referrals.creditLine(ref, { gstRegistered, uid: DB.uid }));
           if (applied.length) {
-            current = await DB.saveInvoice(current);
             toast(applied.length === 1
               ? `Referral credit added: ${window.Referrals && window.Referrals.dollars ? window.Referrals.dollars(applied[0].amountCents) : '$50'} off for referring ${applied[0].referredName || 'someone'}.`
               : `${applied.length} referral credits added.`);
@@ -1768,6 +1861,7 @@
       returnTo = returnFrom(opts);
       returnToJobId = inv.jobId || null;
       base = null;
+      unsavedNewId = null;
       current = inv;
       showView();
     },

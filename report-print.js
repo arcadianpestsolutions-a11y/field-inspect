@@ -330,6 +330,28 @@
   // missing (v222), if provided, collects every photo the document would
   // print but this device does not hold (no picture yet): what the send
   // checks before a report goes out (photosLeftOut below).
+  // v226 (bug hunt OWN-7): the business a document goes out under. A report
+  // signed from v226 keeps the name, logo and colour it was signed with
+  // (report.js stamps sections.issuedBy at sign-off), so renaming the
+  // business or changing its colour later does not change a reprint. A
+  // report signed before v226 has no stamp and shows today's, as it always
+  // did. { name, logo, vars } with vars the colour as CSS variables.
+  function issuedBy(report) {
+    const O = window.Org;
+    const live = {
+      name: (O && typeof O.businessName === 'function' && O.businessName()) || '',
+      logo: (O && typeof O.logo === 'function' && O.logo()) || '',
+      vars: (O && typeof O.brandVars === 'function' && O.brandVars()) || '',
+    };
+    const stamp = report && report.finalizedAt && report.sections && report.sections.issuedBy;
+    if (!stamp || typeof stamp !== 'object') return live;
+    return {
+      name: typeof stamp.name === 'string' && stamp.name ? stamp.name : live.name,
+      logo: typeof stamp.logo === 'string' ? stamp.logo : live.logo,
+      vars: window.Brand && typeof window.Brand.cssVars === 'function' ? window.Brand.cssVars(stamp.colour || undefined) : live.vars,
+    };
+  }
+
   function buildReportBodyHtml(job, report, trackedUrls, missing) {
     const isPestTreatment = job && job.jobType === 'pest_treatment';
     // v153: a regular inspection is written to AS 3660.2; a pre-purchase one
@@ -341,13 +363,16 @@
       : (std ? std.coverLine : 'In Accordance with AS 3660.2-2017');
     // The business's own logo above its name (v166). For a subcontractor this
     // is the host's: the report goes out under the business the client hired.
-    const logo = window.Org && window.Org.logo ? HtmlSafe.imageSrc(window.Org.logo()) : '';
+    // v226 (OWN-7): a signed report shows the name, logo and colour it was
+    // signed under (issuedBy), not today's.
+    const issued = issuedBy(report);
+    const logo = issued.logo ? HtmlSafe.imageSrc(issued.logo) : '';
     // The brand colour (v196) rides on this wrapper as CSS variables, so the
     // same style sheet draws every business in its own colour. Closed at the
     // end of this function.
-    const brandVars = window.Org && window.Org.brandVars ? window.Org.brandVars() : '';
+    const brandVars = issued.vars;
     const head = sectionHeadStyle();
-    let html =`<div class="report-body" style="${brandVars}">${logo ? `<img class="brand-logo" src="${logo}" alt="">` : ''}<div class="brand">${escapeHtml((window.Org && window.Org.businessName()) || "")}</div>
+    let html =`<div class="report-body" style="${brandVars}">${logo ? `<img class="brand-logo" src="${logo}" alt="">` : ''}<div class="brand">${escapeHtml(issued.name || "")}</div>
       <h1>${escapeHtml(reportTitleFor(job && job.jobType, report))}</h1>
       <p>${standardLine}<br>${escapeHtml(job ? job.address : '')}</p>`;
 
@@ -863,6 +888,7 @@
 
   window.ReportPrint = {
     init,
+    issuedBy,
     photosLeftOut,
     buildBodyHtml: (job, report, trackedUrls) => buildReportBodyHtml(job, report, trackedUrls),
     buildWalkHtml,

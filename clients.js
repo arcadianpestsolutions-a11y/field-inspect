@@ -96,7 +96,7 @@
       if (!addr) continue;
       const key = addr.toLowerCase().replace(/\b(st|street|rd|road|ave|avenue|cres|crescent|pl|place|dr|drive)\b\.?/g, '')
         .replace(/[^a-z0-9]/g, '');
-      if (!seen.has(key)) seen.set(key, { address: addr, jobs: 0, lastAt: 0, visits: 0, lastVisitAt: 0, bookings: 0, nextAt: 0 });
+      if (!seen.has(key)) seen.set(key, { address: addr, jobs: 0, lastAt: 0, visits: 0, lastVisitAt: 0, bookings: 0, nextAt: 0, waiting: 0 });
       const entry = seen.get(key);
       entry.jobs++;
       const at = job.inspectionEndedAt || job.scheduledAt || job.createdAt || 0;
@@ -105,6 +105,11 @@
       if (!done && job.scheduledAt && job.scheduledAt > now) {
         entry.bookings++;
         if (!entry.nextAt || job.scheduledAt < entry.nextAt) entry.nextAt = job.scheduledAt;
+      } else if (!done && !(typeof job.scheduledAt === 'number' && job.scheduledAt > 0)) {
+        // v226 (CODEA-2): a job only added, never booked or done, is not a
+        // visit. It was counted as one, dated the day it was added, so the
+        // card said "1 visit · last 12 Dec" for a visit that never happened.
+        entry.waiting++;
       } else {
         entry.visits++;
         if (at > entry.lastVisitAt) entry.lastVisitAt = at;

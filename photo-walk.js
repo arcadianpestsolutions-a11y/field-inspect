@@ -158,6 +158,52 @@
     return out;
   }
 
+  // v226 (NAV-1, bug hunt on v225): two tabs (or two phones) on one walk.
+  // Each tab wrote its whole copy of the walk, so a tick made in the other
+  // tab was wiped by the next tick here. `base` is what this tab last wrote
+  // (or found when the walk opened); `local` is this tab now; `remote` is
+  // what is stored now. What this tab changed since `base` is taken from it,
+  // a tick taken off included; everything else is kept as stored, so the
+  // other tab's ticks (and its own taken-off ones) stay. If both changed the
+  // same spot, the later tap wins, as in mergeStates.
+  function mergeThreeWay(base, local, remote) {
+    const b = cleanState(base);
+    const l = cleanState(local);
+    const out = cleanState(remote);
+    const same = (x, y) => JSON.stringify(x === undefined ? null : x) === JSON.stringify(y === undefined ? null : y);
+    const ids = new Set([...Object.keys(b.results), ...Object.keys(l.results)]);
+    for (const id of ids) {
+      if (same(l.results[id], b.results[id])) continue; // not changed here
+      const theirs = out.results[id];
+      const theyChanged = !same(theirs, b.results[id]);
+      if (!l.results[id]) {
+        // Taken off here: gone, unless the other tab has tapped it since.
+        if (theyChanged && theirs && theirs.at > ((b.results[id] && b.results[id].at) || 0)) continue;
+        delete out.results[id];
+      } else if (!(theyChanged && theirs && theirs.at > l.results[id].at)) {
+        out.results[id] = l.results[id];
+      }
+    }
+    for (const id of new Set([...b.skipped, ...l.skipped])) {
+      const was = b.skipped.includes(id);
+      const now = l.skipped.includes(id);
+      if (was === now) continue;
+      if (now && !out.skipped.includes(id)) out.skipped.push(id);
+      if (!now) out.skipped = out.skipped.filter((x) => x !== id);
+    }
+    // A spot marked "not here" here holds no tick, and one ticked here is
+    // no longer "not here".
+    for (const id of l.skipped) if (!b.skipped.includes(id) && !l.results[id]) delete out.results[id];
+    out.skipped = out.skipped.filter((id) => !out.results[id]);
+    for (const area of new Set([...Object.keys(b.answers), ...Object.keys(l.answers)])) {
+      if (same(l.answers[area], b.answers[area])) continue;
+      if (l.answers[area] === undefined) delete out.answers[area]; else out.answers[area] = l.answers[area];
+    }
+    if (l.notesSaved !== b.notesSaved) out.notesSaved = l.notesSaved;
+    if (!same(l.notes, b.notes)) out.notes = l.notes;
+    return out;
+  }
+
   // v207 (Formitize comparison): a spot that may not be at this property
   // (photo-checklists.js `maybeAbsent`: a water tank, bait stations, a hot
   // water unit...) is left blank by "Rest are OK", and blank does not hold
@@ -353,11 +399,40 @@
     // clear of the sticky bar) or 'open' (the first row still to answer).
     let scrollAfter = null;
 
+    // v226 (bug hunt VET-3): the banner goes after 6 s, but not while a box
+    // on the walk is being typed in. Its redraw closed the keyboard part
+    // way through a sentence; it waits until the typing is done.
+    function clearBannerSoon() {
+      clearTimeout(bannerTimer);
+      const tick = () => {
+        const a = document.activeElement;
+        if (a && container.contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName)) { bannerTimer = setTimeout(tick, 2000); return; }
+        banner = '';
+        render();
+      };
+      bannerTimer = setTimeout(tick, 6000);
+    }
+
     function say(text) {
       banner = text;
-      clearTimeout(bannerTimer);
-      bannerTimer = setTimeout(() => { banner = ''; render(); }, 6000);
+      clearBannerSoon();
     }
+
+    // v226 (bug hunt VET-3): a note typed in an Issue box lived only in
+    // memory until Done or the box was left, so a phone that closed the app
+    // in the background lost it. It is kept on the phone as it is typed
+    // (after a short pause), and written everywhere when the app is hidden
+    // or closed.
+    let draftUnsent = false;
+    let draftSaveTimer = null;
+    function queueDraftSave() {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = setTimeout(() => commitDraft({ localOnly: true }), 400);
+    }
+    const onHidden = () => { if (document.visibilityState === 'hidden') { clearTimeout(draftSaveTimer); commitDraft(); } };
+    const onPageHide = () => { clearTimeout(draftSaveTimer); commitDraft(); };
+    document.addEventListener('visibilitychange', onHidden);
+    window.addEventListener('pagehide', onPageHide);
 
     // Moves the loose photo onto this item, if there is one and the item has
     // none yet. Resolves true when it did.
@@ -513,12 +588,39 @@
 
     function tipFor(id) { const t = tips[id]; return t && !t.wait ? t : null; }
 
+    // v226 (NAV-1): what this tab last gave the report (at first, what the
+    // report held when the walk opened). Passed with each save, so the
+    // report keeps what another tab or phone ticked meanwhile and takes only
+    // what was changed here (mergeThreeWay).
+    let lastSent = remote ? cleanState(remote) : blankState();
     function persist() {
       saveState(jobId, state);
       if (saveResults) {
-        try { Promise.resolve(saveResults(cleanState(state))).catch(() => {}); } catch (e) { /* the phone's copy is the one that matters on site */ }
+        const sent = cleanState(state);
+        const base = lastSent;
+        lastSent = sent;
+        try { Promise.resolve(saveResults(sent, base)).catch(() => {}); } catch (e) { /* the phone's copy is the one that matters on site */ }
       }
     }
+    // v226 (NAV-1): another tab on this phone ticking the same walk writes
+    // the same place on the phone; what it ticked is shown here too (the
+    // later tap wins a spot), so this screen is not a step behind it. Its
+    // take-offs reach the report through mergeThreeWay; nothing is taken off
+    // this screen by another tab.
+    const onStorage = (e) => {
+      if (!e || e.key !== KEY(jobId) || !e.newValue) return;
+      let other = null;
+      try { other = JSON.parse(e.newValue); } catch (err) { return; }
+      const keep = steps[index];
+      state = mergeStates(state, other);
+      rebuild(keep);
+      // Not redrawn under a box being typed in (it would close the keyboard);
+      // the next redraw shows it.
+      const a = document.activeElement;
+      if (a && container.contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName)) return;
+      render();
+    };
+    window.addEventListener('storage', onStorage);
 
     function zoneFor(step) {
       if (step.kind === 'photo') return step.item.label;
@@ -537,6 +639,12 @@
       if (!quiet) { banner = ''; clearTimeout(bannerTimer); }
       setZone(zoneFor(steps[index]));
       render();
+      // v226 (VET-1): every new step, not only one reached by an answer. A
+      // double tap on Next after the subfloor photo answered the roof void
+      // question drawn under the finger, and the report printed it. Only
+      // after a tap just now (a step the walk moves to by itself has no
+      // finger on it).
+      if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
     }
 
     function next() { go(index + 1); }
@@ -616,7 +724,9 @@
 
     // Whatever is typed or ticked in the open issue box of a tick list is
     // written to the answer. Called before anything redraws or moves on.
-    function commitDraft() {
+    // v226 (VET-3): { localOnly } keeps it on this phone only (as it is
+    // typed); the next full commit sends it on to the report.
+    function commitDraft({ localOnly } = {}) {
       if (!draft || !noteOpenFor || draft.id !== noteOpenFor) return;
       const cur = state.results[draft.id];
       if (!cur || cur.r === 'nophoto') return;
@@ -624,13 +734,18 @@
       if (!step || step.kind !== 'checks') return;
       const same = (cur.note || '') === draft.note.trim() && (cur.kinds || []).join() === draft.kinds.join()
         && (cur.noPhoto || '') === (draft.noPhoto || '').trim();
-      if (same) return;
+      if (same) {
+        if (!localOnly && draftUnsent) { draftUnsent = false; persist(); }
+        return;
+      }
       const ai = cur.ai;
       state.results[draft.id] = { r: cur.r, at: Date.now() };
       if (draft.note.trim()) state.results[draft.id].note = draft.note.trim().slice(0, 300);
       if (cur.r === 'issue' && draft.kinds.length) state.results[draft.id].kinds = draft.kinds.slice();
       if ((draft.noPhoto || '').trim()) state.results[draft.id].noPhoto = draft.noPhoto.trim().slice(0, 300);
       if (ai) state.results[draft.id].ai = ai;
+      if (localOnly) { draftUnsent = true; saveState(jobId, state); return; }
+      draftUnsent = false;
       persist();
     }
 
@@ -640,8 +755,13 @@
         const mine = steps.filter((s) => s.area === area.id);
         if (!mine.length) continue;
         const left = mine.filter((s) => !stepComplete(s, doneSet, state)).length;
-        const b = btn(area.title + (left ? ' ' + left : ' ✓'), 'walk-area' + (step.area === area.id ? ' current' : '') + (left ? '' : ' clear'),
+        // v226 (VET-7): the name and what is left to do apart. "Roof void 2"
+        // read as two roof voids, and at larger text it spilled out of its
+        // tab. The name shortens with "…"; the count is a small badge.
+        const b = btn('', 'walk-area' + (step.area === area.id ? ' current' : '') + (left ? '' : ' clear'),
           () => goArea(area.id));
+        b.appendChild(el('span', 'walk-area-name', area.title));
+        b.appendChild(el('span', 'walk-area-left' + (left ? '' : ' walk-area-done'), left ? String(left) : '✓'));
         b.dataset.area = area.id;
         b.setAttribute('aria-label', area.title + (left ? `: ${left} still to do` : ': all done'));
         row.appendChild(b);
@@ -858,7 +978,7 @@
               input.maxLength = 300;
               input.placeholder = 'What is wrong? (optional)';
               input.value = draft.note;
-              input.addEventListener('input', () => { if (draft) draft.note = input.value; });
+              input.addEventListener('input', () => { if (draft) { draft.note = input.value; queueDraftSave(); } });
               input.addEventListener('change', () => commitDraft());
               wrap.appendChild(input);
             }
@@ -869,7 +989,7 @@
               why.maxLength = 300;
               why.placeholder = 'Can’t photograph it? Say why';
               why.value = draft.noPhoto;
-              why.addEventListener('input', () => { if (draft) draft.noPhoto = why.value; });
+              why.addEventListener('input', () => { if (draft) { draft.noPhoto = why.value; queueDraftSave(); } });
               why.addEventListener('change', () => { commitDraft(); render(); });
               wrap.appendChild(why);
             }
@@ -1025,8 +1145,7 @@
         const step = steps[index];
         const nextName = step.kind === 'photo' ? step.item.label : step.areaTitle;
         banner = '✓ Front photo saved. Next: ' + nextName + '.';
-        clearTimeout(bannerTimer);
-        bannerTimer = setTimeout(() => { banner = ''; render(); }, 6000);
+        clearBannerSoon();
         render();
         return nextName;
       },
@@ -1092,9 +1211,14 @@
       current() { return steps[index]; },
       state() { return cleanState(state); },
       // Finishing the inspection with an issue box open keeps what was typed.
-      destroy() { commitDraft(); clearTimeout(bannerTimer); loose = null; picking = false; container.innerHTML = ''; container.classList.add('hidden'); },
+      destroy() {
+        clearTimeout(draftSaveTimer);
+        document.removeEventListener('visibilitychange', onHidden);
+        window.removeEventListener('pagehide', onPageHide);
+        window.removeEventListener('storage', onStorage);
+        commitDraft(); clearTimeout(bannerTimer); loose = null; picking = false; container.innerHTML = ''; container.classList.add('hidden'); },
     };
   }
 
-  window.PhotoWalk = { isGuided, buildSteps, firstOpenIndex, outstanding, needsPhoto, mergeStates, loadState, saveState, mount, AREAS, INSIDE_NOTES, INSIDE_ZONE };
+  window.PhotoWalk = { isGuided, buildSteps, firstOpenIndex, outstanding, needsPhoto, mergeStates, mergeThreeWay, loadState, saveState, mount, AREAS, INSIDE_NOTES, INSIDE_ZONE };
 })();

@@ -301,10 +301,27 @@
 
   // Works out the times from the sheet's answers. Pure, so the suite can
   // check every combination without drawing anything.
-  function timesFrom({ fromDate, toDate, part, startTime, endTime, repeatWeekly }) {
+  // v226 (BREAK-9): a year typed wrong (1901, 2062) is refused, with the
+  // same range a booking has (booking-edit.js checkWhen: a year back to
+  // three ahead). It blocked out the wrong year, and the real day stayed
+  // open for bookings.
+  function yearLooksWrong(d, nowMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const BE = window.BookingEdit;
+    if (BE && typeof BE.checkWhen === 'function') {
+      const c = BE.checkWhen(d.getTime(), now);
+      return c && c.refuse ? c.refuse : '';
+    }
+    const soonest = new Date(now); soonest.setFullYear(soonest.getFullYear() - 1);
+    const latest = new Date(now); latest.setFullYear(latest.getFullYear() + 3);
+    return d < soonest || d > latest ? `${d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' })} does not look right. Check the year.` : '';
+  }
+  function timesFrom({ fromDate, toDate, part, startTime, endTime, repeatWeekly, now }) {
     const d1 = parseDate(fromDate);
     const d2 = parseDate(toDate || fromDate) || d1;
     if (!d1) return { error: 'Choose the day.' };
+    const wrongYear = yearLooksWrong(d1, now) || yearLooksWrong(d2, now);
+    if (wrongYear) return { error: wrongYear };
     if (d2 < d1) return { error: 'The last day is before the first.' };
     if (repeatWeekly && isoDate(d2) !== isoDate(d1)) return { error: 'A weekly block is one day: choose the same first and last day.' };
     const day = (d, mins) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, mins).getTime();
@@ -343,6 +360,12 @@
     const msg = el('p', { class: 'business-hint unavailability-message hidden', id: 'unavailability-message', role: 'status' });
     card.appendChild(msg);
     const say = (t) => { msg.textContent = t || ''; msg.classList.toggle('hidden', !t); };
+    // v226 (OFF-3): a message about the last try goes once anything is
+    // changed ("The last day is before the first." stayed after the dates
+    // were put right).
+    const clearSay = () => { if (msg.textContent) say(''); };
+    card.addEventListener('input', clearSay);
+    card.addEventListener('change', clearSay);
 
     // Who
     const people = peopleOptions();
@@ -358,7 +381,7 @@
     toInput.value = isoDate(start);
     fromInput.addEventListener('change', () => { if (!toInput.value || toInput.value < fromInput.value) toInput.value = fromInput.value; });
     const quick = el('div', { class: 'unavailability-quick' });
-    const setDays = (a, b) => { fromInput.value = isoDate(a); toInput.value = isoDate(b); };
+    const setDays = (a, b) => { fromInput.value = isoDate(a); toInput.value = isoDate(b); clearSay(); };
     const t = new Date();
     const mk = (label, fn, id) => { const b = el('button', { type: 'button', class: 'btn btn-outline unavailability-chip', text: label, id }); b.addEventListener('click', fn); return b; };
     quick.append(
@@ -382,6 +405,7 @@
     const partBtns = [['allDay', 'All day'], ['morning', 'Morning'], ['afternoon', 'Afternoon'], ['custom', 'Set hours']].map(([v, label]) => {
       const b = el('button', { type: 'button', class: 'choice-button unavailability-part', 'data-part': v, role: 'radio', 'aria-checked': v === part ? 'true' : 'false', text: label });
       b.addEventListener('click', () => {
+        clearSay();
         part = v;
         partBtns.forEach((x) => { x.classList.toggle('active', x.dataset.part === v); x.setAttribute('aria-checked', x.dataset.part === v ? 'true' : 'false'); });
         custom.classList.toggle('hidden', v !== 'custom');

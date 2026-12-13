@@ -60,6 +60,9 @@
     // Called whenever a value changes through a control here. Report.js uses
     // it to run the job-category prefill; most hosts will not need it.
     const onFieldChange = typeof o.onFieldChange === 'function' ? o.onFieldChange : null;
+    // v226 (APPR-2): field -> 'YYYY-MM-DD', the earliest a `future` date can
+    // be (the visit's own date). A host that passes nothing gets no floor.
+    const dateFloor = typeof o.dateFloor === 'function' ? o.dateFloor : null;
     // Ready-made wording for a comment box (comment-templates.js). The host
     // passes either a lookup, field -> [{ label, text }], or (v142) an object
     // that can also add, remove and restore: { list, add, remove,
@@ -413,10 +416,20 @@
         const files = Array.from(input.files || []);
         input.value = '';
         if (!files.length) return;
+        // v226 (bug hunt TAP-2): a file that is not a photo Scope can read
+        // is not kept (photo-prep.js prepareChecked), as on the report form.
+        let refused = 0;
+        let kept = 0;
         for (const file of files) {
-          const blob = window.PhotoPrep ? await window.PhotoPrep.prepare(file) : file;
-          photos.push({ id: newId(), blob });
+          const checked = window.PhotoPrep && window.PhotoPrep.prepareChecked
+            ? await window.PhotoPrep.prepareChecked(file)
+            : { blob: window.PhotoPrep ? await window.PhotoPrep.prepare(file) : file, readable: true };
+          if (!checked.readable) { refused += 1; continue; }
+          photos.push({ id: newId(), blob: checked.blob });
+          kept += 1;
         }
+        if (refused && window.PhotoPrep && window.PhotoPrep.refusedMessage) say(window.PhotoPrep.refusedMessage(refused, files.length));
+        if (!kept) return;
         setValue(field, photos);
         redraw();
       }
@@ -561,6 +574,26 @@
         // the schema marks `future: true` (a due date, a valid-until).
         if (!field.future) row.appendChild(stampChip(field, input, 'Today', localToday));
         row.appendChild(input);
+        // v226 (APPR-2): a `future` date can't be before the visit's own date
+        // (the host says which, `dateFloor`). The date wheel starts there,
+        // and an earlier date typed in is said under the box straight away.
+        // The Finish step will not sign it (report-schema.js).
+        const floor = field.future && !field._noOrderCheck && dateFloor ? String(dateFloor(field) || '') : '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(floor)) {
+          input.min = floor;
+          const note = document.createElement('p');
+          note.className = 'field-note field-note-warn date-floor-note hidden';
+          const check = () => {
+            const v = String(input.value || '');
+            const early = /^\d{4}-\d{2}-\d{2}$/.test(v) && v < floor;
+            note.textContent = early ? 'This date is before the date of this visit. Check the year.' : '';
+            note.classList.toggle('hidden', !early);
+          };
+          input.addEventListener('input', check);
+          input.addEventListener('change', check);
+          row.appendChild(note);
+          check();
+        }
       } else if (field.type === 'time') {
         const input = document.createElement('input');
         input.type = 'time';

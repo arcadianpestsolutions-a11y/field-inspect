@@ -126,10 +126,24 @@
     }
   }
 
+  // v226 (BREAK-2): screens the bar leaves straight away, without pressing
+  // their Back. Import contacts' Back steps back one step at a time on the
+  // same screen (so the bar waited, timed out, and took three clicks), and
+  // its last Back threw the file away. Left directly, the screen notes the
+  // time and opening it again within half an hour carries on where it was.
+  // While an import is saving, its Back is still pressed: it asks first.
+  function leavesDirectly(v) {
+    if (v !== 'view-contacts-import') return false;
+    const ui = window.ContactsImportUI;
+    const s = ui && typeof ui.state === 'function' ? ui.state() : null;
+    return !(s && s.running);
+  }
+
   async function leaveScreen() {
     for (let i = 0; i < 8; i++) {
       const v = currentView();
       if (!v || TOP_VIEWS.has(v)) return true;
+      if (leavesDirectly(v)) return true;
       const back = Array.from(document.querySelectorAll(`#${v} button[id$="back-btn"]`)).find(visible);
       if (!back) return true;
       back.click();

@@ -57,6 +57,13 @@
         // line and the welcome card's mobiles step can be seen.
         { userId: 'demo-alex', email: 'alex@samplepest.example', role: 'technician', displayName: 'Alex Chen', phone: '', licenceNumber: 'DEMO-0004', permissions: {} },
       ];
+      // v226 (OWN-9): details changed on this screen in the demo are kept
+      // until "Reset demo" (org.js setDemoTeamMember).
+      const kept = window.Org && window.Org.demoTeamKept ? window.Org.demoTeamKept() : {};
+      for (const r of demoTeam) {
+        const k = kept[r.email];
+        if (k && typeof k === 'object') Object.assign(r, { displayName: k.displayName || r.displayName, phone: k.phone || '', licenceNumber: k.licenceNumber || '' });
+      }
     }
     return demoTeam;
   }
@@ -174,6 +181,9 @@
       if (!target) throw new Error('That person is not on your team.');
       if (!canEdit(target)) throw new Error('Only the business owner can change someone else\'s details.');
       Object.assign(target, clean);
+      // v226 (OWN-9): the new name reaches the diary, the jobs and new
+      // reports, and is kept on this device (the demo has no server).
+      if (window.Org && window.Org.setDemoTeamMember) window.Org.setDemoTeamMember(target.email, clean);
       return { ...target };
     }
     const { data, error } = await client().rpc('team_member_save', {
@@ -371,6 +381,7 @@
     });
 
     const redraw = async () => {
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
       list.innerHTML = '';
       list.appendChild(el('li', { class: 'empty-hint', text: 'Loading…' }));
       let rows;
@@ -386,6 +397,10 @@
       rows.sort((a, b) => (b.userId === myId()) - (a.userId === myId()) || shownName(a).localeCompare(shownName(b)));
       if (!rows.length) list.appendChild(el('li', { class: 'empty-hint', text: 'Nobody on the team yet.' }));
       rows.forEach((row, i) => list.appendChild(personCard(row, i, redraw)));
+      // v226 (OWN-2): the list is drawn where the form was, so the second
+      // click of a double-click on Save landed on a permission row (the
+      // whole row is its switch's label) and turned it off unseen.
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     };
     await redraw();
   }
@@ -425,7 +440,7 @@
 
   window.TeamUI = {
     open, check, isMobile, refreshMenu, setPermission, mobilesDone,
-    _demoReset: () => { demoTeam = null; },
+    _demoReset: () => { demoTeam = null; if (window.Org && window.Org.clearDemoTeam) window.Org.clearDemoTeam(); },
     // The suite only: a stand-in client (null puts the made-up team back).
     _useClient: (c) => { testClient = c || null; },
   };

@@ -124,6 +124,24 @@
     return out;
   }
 
+  // v226 (OFF-4): the boxes this form is about to write (`mine`, from
+  // changesFor) that were also changed in the stored job since the form
+  // opened on `opened`, and differ from what this form would write. Each as
+  // { label, now } in plain words.
+  const CLASH_LABELS = { name: 'The client name', address: 'The address', clientPhone: 'The phone', clientEmail: 'The email', notes: 'The notes' };
+  function clashesFor(opened, stored, mine) {
+    const o = opened || {};
+    const s = stored || {};
+    const out = [];
+    for (const key of Object.keys(CLASH_LABELS)) {
+      if (!(key in (mine || {}))) continue;
+      const was = str(o[key]);
+      const now = str(s[key]);
+      if (now !== was && now !== str(mine[key])) out.push({ label: CLASH_LABELS[key], now: now || '(empty)' });
+    }
+    return out;
+  }
+
   // Job and client details drifting apart (break-it run, 28 Nov 2026): a
   // phone fixed on the job stayed wrong on the client record, so the next job
   // booked for them started from the old one. The job keeps its own copy on
@@ -260,7 +278,11 @@
       return row;
     }
 
+    // v226 (sweep for the ghost second tap): the card and the form take each
+    // other's place under the finger (Edit details, Save, Cancel).
+    const armGuard = () => { if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard(); };
     function showView(current) {
+      if (openForm) armGuard();
       openForm = null;
       view.textContent = '';
       view.appendChild(line('Phone', current.clientPhone, telHref(current.clientPhone), 'Call'));
@@ -296,6 +318,7 @@
     }
 
     function showForm(current, opts) {
+      armGuard();
       form.textContent = '';
       const parts = [];
       parts.push(...field('jd-name', 'Client name (who the report and invoice are for)', str(current.name), { attrs: { type: 'text', maxlength: String(LIMITS.name), autocapitalize: 'words' } }));
@@ -341,15 +364,42 @@
         ...(withExtra ? { extra: form.querySelector('#jd-extra').value } : {}),
       });
       let saving = false;
+      // v226 (OFF-4): set when the person chose to keep editing rather than
+      // save over a change made elsewhere, so Back does not ask again.
+      let keptEditing = false;
       // Returns true once saved (or there was nothing to save).
       async function saveTyped() {
         if (saving) return false; // a double tap must not write twice
+        keptEditing = false;
         const values = typed();
         const problem = validate(values);
         if (problem) { note.textContent = problem; return false; }
         saving = true; save.disabled = true;
         try {
-          const next = await window.DB.updateJob(current.id, changesFor(current, values));
+          const mine = changesFor(current, values);
+          // v226 (OFF-4, bug hunt on v225): the job as stored now. A box
+          // changed here that was also changed somewhere else since this form
+          // opened (another tab, a sync from the office) is asked about,
+          // naming what is there now; before, the last save won and the
+          // other notes were gone without a word. Boxes not changed here are
+          // never written (changesFor), so they keep whatever is newer.
+          const stored = await window.DB.getJob(current.id).catch(() => null);
+          const clash = stored ? clashesFor(current, stored, mine) : [];
+          if (clash.length) {
+            const ask = window.Common && window.Common.askConfirm;
+            const said = clash.map((c) => `${c.label} now: "${c.now.length > 120 ? c.now.slice(0, 119).trimEnd() + '…' : c.now}"`).join('\n');
+            // v226 (review NEW-3): worded so it reads right for any label
+            // ("The notes was changed" did not): "changed", never "was"/"were".
+            const named = clash.map((c) => c.label).join(' and ');
+            const yes = ask ? await ask(`${named} changed somewhere else after you opened this form.\n\n${said}\n\nSave yours over what is there now?`,
+              { title: 'Changed somewhere else', okLabel: 'Save mine', cancelLabel: 'Keep editing', startOnCancel: true }) : false;
+            if (!yes) {
+              keptEditing = true;
+              note.textContent = `Not saved. ${named} changed somewhere else after you opened this form. Check what is there now before saving.`;
+              return false;
+            }
+          }
+          const next = await window.DB.updateJob(current.id, mine);
           if (!next) {
             const gone = new Error('This job was deleted, so those changes were not saved.');
             gone.code = 'JOB_DELETED';
@@ -396,9 +446,13 @@
           const problem = validateField(typed());
           const ask = window.Common && window.Common.askConfirm;
           if (!problem) {
+            // v226 (NAV-5): no toast of its own here. The save already says
+            // "Details saved" (app.js onSaved); this said it a second time.
             const ok = await saveTyped();
-            if (ok && window.Common && window.Common.toast) window.Common.toast('Job details saved');
             if (ok) return true;
+            // Kept editing rather than save over a change made elsewhere
+            // (OFF-4): stays on the form, without a second question.
+            if (keptEditing) return false;
             // The save itself failed (the job was deleted on another screen,
             // the phone is out of room): asked, the same as a box that cannot
             // be saved, rather than Back doing nothing (v211 review, R2).

@@ -157,6 +157,49 @@
       if (mode === 'corners') drawCornerHandles();
     }
 
+    // ---------- Undo (v226, VET-8) ----------
+    // One stray stroke used to mean Clear, which took everything with it.
+    // Each change the technician makes first keeps a copy of how the pad
+    // was: their own lines, the markers, the outline and what was saved.
+    // Undo puts the last copy back. Kept to the last 15 changes, as each
+    // copy of the drawing layer is about half a megabyte.
+    const UNDO_LIMIT = 15;
+    const undoStack = [];
+    let undoBtn = null;
+    function updateUndo() {
+      if (undoBtn) undoBtn.disabled = !undoStack.length;
+    }
+    function remember() {
+      undoStack.push({
+        ink: inkCtx.getImageData(0, 0, ink.width, ink.height),
+        markers: markers.map((m) => ({ ...m })),
+        building: buildingPolygon ? buildingPolygon.map((p) => p.slice()) : null,
+        freehand: hasFreehandWork,
+        saved: values()[field.id],
+        savedData: values().sketchData,
+      });
+      if (undoStack.length > UNDO_LIMIT) undoStack.shift();
+      updateUndo();
+    }
+    function undo() {
+      const snap = undoStack.pop();
+      updateUndo();
+      if (!snap) return;
+      inkCtx.putImageData(snap.ink, 0, 0);
+      markers = snap.markers;
+      buildingPolygon = snap.building;
+      hasFreehandWork = snap.freehand;
+      if (mode === 'corners' && !buildingPolygon) mode = 'draw';
+      redrawBase();
+      if (!snap.saved) {
+        // Back to before anything was drawn: nothing is saved, as before.
+        values()[field.id] = snap.saved;
+        values().sketchData = snap.savedData;
+      } else {
+        saveSnapshot();
+      }
+    }
+
     // Every redraw goes through here so the saved snapshot never drifts out
     // of sync with what's on screen. Handles are a transient editing aid, so
     // the snapshot is taken without them.
@@ -207,6 +250,11 @@
       }
       try {
         const footprint = await window.Geo.fetchFootprint(coords.lat, coords.lng);
+        // v226 (OFF-8): the demo looks nothing up online, and says so.
+        if (footprint && footprint.demo) {
+          sayHint('empty-hint', 'The demo does not load maps or aerial photos (it looks nothing up online). Draw the outline by hand.');
+          return;
+        }
         const polygon = footprint.polygon;
         const usable = Array.isArray(polygon) && polygon.length >= 3;
 
@@ -219,6 +267,9 @@
         } else if (footprint.source === 'satellite' && footprint.imageUrl) {
           if (!(await setBackdropImage(footprint.imageUrl))) return;
         } else {
+          // Nothing came back: often no signal at the property (v226,
+          // VET-2). The pad stays a plain white grid that draws and prints.
+          sayHint('empty-hint', 'No map outline or aerial photo could be loaded (no signal, or nothing mapped here). Draw the outline by hand.');
           return;
         }
 
@@ -259,6 +310,7 @@
         btn.addEventListener('click', () => {
           const img = new Image();
           img.onload = () => {
+            remember();
             inkCtx.drawImage(img, 0, 0, canvas.width, canvas.height);
             hasFreehandWork = true;
             // The markers come back live, under ids of their own, so they
@@ -326,6 +378,7 @@
       const p = pos(e);
       const idx = cornerAt(p);
       const now = Date.now();
+      if (idx >= 0 || edgeAt(p) >= 0) remember();
 
       if (idx >= 0) {
         // Double-tap a corner to delete it (never below a triangle).
@@ -382,6 +435,7 @@
         askPrompt('Label for this spot (e.g. Kitchen, High moisture, Damage):', '',
           { title: 'Label this spot', okLabel: 'Add label' }).then((text) => {
           if (!text) return;
+          remember();
           inkCtx.fillStyle = '#c0552a';
           inkCtx.beginPath();
           inkCtx.arc(p.x, p.y, 4, 0, Math.PI * 2);
@@ -393,6 +447,7 @@
         });
         return;
       }
+      if (mode === 'draw') remember();
       drawing = true;
       const p = pos(e);
       inkCtx.beginPath();
@@ -475,6 +530,7 @@
       // drawing with no way back.
       if (hasFreehandWork && !(await askConfirm('Your lines and labels go. Markers and the outline stay.',
         { title: 'Clear the drawing?', okLabel: 'Clear', cancelLabel: 'Keep it', danger: true }))) return;
+      if (hasFreehandWork) remember();
       inkCtx.clearRect(0, 0, ink.width, ink.height);
       hasFreehandWork = false;
       commit();
@@ -530,6 +586,7 @@
     squareBtn.textContent = '📏 Square Up';
     squareBtn.addEventListener('click', () => {
       if (!buildingPolygon) { toast('No outline to square up yet.'); return; }
+      remember();
       buildingPolygon = squareUp(buildingPolygon);
       commit();
       hint.textContent = 'Corners squared to right angles. Adjust Corners if any wall moved the wrong way.';
@@ -566,6 +623,7 @@
         // Show the photo underneath the outline so the technician can see
         // what was traced and judge it, rather than trusting a bare shape.
         if (!backdropImage && traced.imageUrl) await setBackdropImage(traced.imageUrl);
+        remember();
         buildingPolygon = traced.polygon;
         setMode('corners');
         commit();
@@ -583,8 +641,17 @@
       }
     });
 
+    undoBtn = document.createElement('button');
+    undoBtn.type = 'button';
+    undoBtn.className = 'btn btn-secondary sketch-undo-btn';
+    undoBtn.textContent = '↶ Undo';
+    undoBtn.setAttribute('aria-label', 'Undo the last change to the sketch');
+    undoBtn.addEventListener('click', undo);
+    updateUndo();
+
     controls.appendChild(drawBtn);
     controls.appendChild(labelBtn);
+    controls.appendChild(undoBtn);
     controls.appendChild(clearBtn);
     wrap.appendChild(controls);
 
@@ -903,6 +970,7 @@
     gpsDoneBtn.addEventListener('click', () => {
       const fitted = cornersToPolygon(gpsCorners);
       if (!fitted) { toast('Mark at least 3 corners first.'); return; }
+      remember();
       buildingPolygon = squareUp(fitted.polygon);
       gpsCorners = [];
       updateGpsUi();
@@ -948,12 +1016,14 @@
           { title: spec.short + (typeof m.n === 'number' ? ' ' + m.n : ''), okLabel: 'Save note' }
         );
         if (answer === null) return;
+        remember();
         if (answer.trim().toUpperCase() === 'DELETE') markers.splice(hit, 1);
         else m.note = answer.trim();
         commit();
         return;
       }
       const spec = STAMPS[stampKind];
+      remember();
       markers.push({
         id: DB.uid(),
         kind: stampKind,

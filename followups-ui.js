@@ -155,6 +155,10 @@
 
     const list = document.getElementById('followups-list');
     list.textContent = '';
+    // v226 (sweep for the ghost second tap): a card that is snoozed, logged
+    // or offboarded goes, and the next one moves up under the finger (its
+    // Call or Book); only after a tap just now, never on a sync's redraw.
+    if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
     const shown = groups[tab] || [];
     if (!shown.length) {
       list.appendChild(el('p', 'empty-hint', {

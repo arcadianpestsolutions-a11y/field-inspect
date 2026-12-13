@@ -446,7 +446,9 @@
     const U = window.ReportSchemaUtils;
     const sections = {};
     for (const s of schema) {
-      const values = U.defaultValuesForSection(s);
+      // v226 (OWN-8): the provider block from the demo's business, as a real
+      // new report gets it (report.js passes Org). It printed blank.
+      const values = U.defaultValuesForSection(s, window.Org || undefined);
       const answers = (opts && opts.noAnswers) ? {} : (DEMO_ANSWERS[s.id] || {});
       for (const f of s.fields || []) {
         if (answers[f.id] === undefined || values[f.id] !== undefined) continue;
@@ -493,7 +495,10 @@
       inspectorLicence: who.licence,
       inspectorPhone: who.phone,
       inspectorSignature: signature,
-      signatureDate: localDate(0),
+      // v226 (OWN-8): the day of the visit, not the day the demo was opened
+      // (a sample signed in 2025 showed a 2026 signature date). A signed
+      // sample's is its signing day (set where it is seeded).
+      signatureDate: localDate((spec && spec.dayOffset) || 0),
     };
   }
 
@@ -1263,6 +1268,12 @@
           ? Math.max(atLocal(spec.dayOffset || 0, (spec.hour || 8) + 2), visitEndsAt(spec) + 30 * 60000)
           : undefined;
         const sections = REPORTS[spec.report](spec, media, { seeded, finalizedAt });
+        // v226 (OWN-8): a signed sample's signature date is the day it was
+        // signed.
+        if (finalizedAt && sections.inspector && sections.inspector.signatureDate) {
+          const f = new Date(finalizedAt);
+          sections.inspector.signatureDate = `${f.getFullYear()}-${window.Common.pad2(f.getMonth() + 1)}-${window.Common.pad2(f.getDate())}`;
+        }
         const report = {
           jobId: job.id,
           sections,
@@ -1382,7 +1393,8 @@
     const strong = document.createElement('strong');
     strong.textContent = 'DEMO';
     text.appendChild(strong);
-    text.appendChild(document.createTextNode(' · Sample data only. Nothing here is real and nothing is saved to the cloud.'));
+    // v226 (OFF-8): and nothing is looked up online (geo.js demoNoLookups).
+    text.appendChild(document.createTextNode(' · Sample data only. Nothing is real, saved to the cloud or looked up online.'));
     bar.appendChild(text);
 
     const reset = document.createElement('button');
@@ -1391,7 +1403,9 @@
     reset.addEventListener('click', async () => {
       const { askConfirm } = window.Common;
       if (!await askConfirm('Clear the demo data and start again?',
-        { title: 'Reset demo', okLabel: 'Reset' })) return;
+        // v226 (OWN-5): danger, so the question starts on Cancel: one
+        // press of Enter used to wipe the trial.
+        { title: 'Reset demo', okLabel: 'Reset', danger: true })) return;
       if (DB.clearDemoData) await DB.clearDemoData();
       else {
         for (const j of await (DB.__allJobs ? DB.__allJobs() : DB.getJobs())) await DB.deleteJob(j.id);

@@ -149,6 +149,38 @@
   // The demo has a made-up team of two (v200), so assigning a job and
   // blocking out someone's time can be tried.
   let roster = window.IS_DEMO ? { 'sam@samplepest.example': 'Sam Rivera', 'alex@samplepest.example': 'Alex Chen' } : read(ROSTER_KEY, {});
+  // v226 (OWN-9): a demo team member's details changed on the Team screen
+  // reach the diary, the jobs and new reports, and are kept on this device
+  // until "Reset demo". The rename used to say Saved and go nowhere, and was
+  // lost on a reload. Its own key, never the real roster.
+  const DEMO_TEAM_KEY = 'scope.demo.team.v1' + (window.IS_TEST ? ':test' : '');
+  function demoTeamKept() {
+    try {
+      const v = JSON.parse(localStorage.getItem(DEMO_TEAM_KEY) || '{}');
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    } catch (e) { return {}; }
+  }
+  const DEMO_ME_EMAIL = 'sam@samplepest.example';
+  // What a demo change replaced, so clearDemoTeam puts it back exactly.
+  const demoTouched = new Map();
+  let demoMeBefore = null;
+  function applyDemoTeam(kept) {
+    for (const [email, d] of Object.entries(kept || {})) {
+      if (!d || typeof d !== 'object') continue;
+      const key = String(email).toLowerCase();
+      if (d.displayName && Object.prototype.hasOwnProperty.call(roster, key)) roster[key] = d.displayName;
+    }
+  }
+  if (window.IS_DEMO) {
+    applyDemoTeam(demoTeamKept());
+    // The demo's own person (Sam), unless it is opened as the subcontractor.
+    const mine = demoTeamKept()[DEMO_ME_EMAIL];
+    if (mine && !/[?&]as=sub(&|$)/.test(window.location.search || '')) {
+      if (mine.displayName) me.displayName = mine.displayName;
+      if (typeof mine.phone === 'string') me.phone = mine.phone;
+      if (typeof mine.licenceNumber === 'string') me.licenceNumber = mine.licenceNumber;
+    }
+  }
   let subs = [];
   // v198: the demo's sample subcontractor, so the business's view labels
   // the two sample jobs assigned to them (demo.js) as a subcontractor's.
@@ -171,10 +203,28 @@
     return org.tradingName || org.name || '';
   }
 
+  // v226 (BREAK-7): what is wrong with an ABN as typed, in words, or '' when
+  // it is fine (or blank: it is optional). 11 digits, spaces allowed, that
+  // pass the ATO's check (take 1 from the first digit, weight each digit
+  // 10, 1, 3, 5 ... 19, and the total divides by 89). The demo's
+  // 00 000 000 000 is allowed. A typo used to print on every tax invoice.
+  function abnProblem(text) {
+    const raw = String(text == null ? '' : text).trim();
+    if (!raw) return '';
+    if (/[^\d\s]/.test(raw)) return 'An ABN is 11 numbers. This one has letters or other characters in it.';
+    const d = raw.replace(/\s/g, '');
+    if (d.length !== 11) return `An ABN is 11 numbers. This one has ${d.length}.`;
+    if (/^0{11}$/.test(d)) return '';
+    const W = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+    const sum = d.split('').reduce((s, c, i) => s + (Number(c) - (i === 0 ? 1 : 0)) * W[i], 0);
+    return sum % 89 === 0 ? '' : 'Those 11 numbers are not a real ABN: one is probably mistyped.';
+  }
+
   window.Org = {
     get: () => ({ ...org }),
     me: () => ({ ...me }),
     businessName,
+    abnProblem,
 
     // Never blank: an unrecognised login shows as its email address, because
     // "someone" is always more use than nothing on a shared job list.
@@ -216,6 +266,49 @@
     // v218 (B38): forgets the demo's kept Settings ("Reset demo").
     clearDemoSettings() {
       try { localStorage.removeItem(DEMO_KEPT_KEY); } catch (e) { /* nothing kept */ }
+      window.Org.clearDemoTeam();
+    },
+    // v226 (OWN-9): the demo team's own names again ("Reset demo", and the
+    // suite between tests).
+    clearDemoTeam() {
+      try { localStorage.removeItem(DEMO_TEAM_KEY); } catch (e) { /* nothing kept */ }
+      for (const [key, was] of demoTouched) {
+        if (was === undefined) delete roster[key]; else roster[key] = was;
+      }
+      demoTouched.clear();
+      if (demoMeBefore) { me = demoMeBefore; demoMeBefore = null; }
+      if (window.IS_DEMO) {
+        roster['sam@samplepest.example'] = 'Sam Rivera';
+        roster['alex@samplepest.example'] = 'Alex Chen';
+        me = { ...DEMO_ME };
+      }
+    },
+    // v226 (OWN-9): the demo's Team screen saved a person's details. Demo
+    // only; the real app reads the team from the server.
+    demoTeamKept: () => (window.IS_DEMO ? demoTeamKept() : {}),
+    setDemoTeamMember(email, details) {
+      if (!window.IS_DEMO || !email) return false;
+      const key = String(email).toLowerCase();
+      const d = {
+        displayName: String((details && details.displayName) || '').trim(),
+        phone: String((details && details.phone) || '').trim(),
+        licenceNumber: String((details && details.licenceNumber) || '').trim(),
+      };
+      try {
+        const all = demoTeamKept();
+        all[key] = d;
+        localStorage.setItem(DEMO_TEAM_KEY, JSON.stringify(all));
+      } catch (e) { /* this visit only */ }
+      if (d.displayName) {
+        if (!demoTouched.has(key)) demoTouched.set(key, Object.prototype.hasOwnProperty.call(roster, key) ? roster[key] : undefined);
+        roster[key] = d.displayName;
+      }
+      if (key === DEMO_ME_EMAIL && !/[?&]as=sub(&|$)/.test(window.location.search || '')) {
+        if (!demoMeBefore) demoMeBefore = { ...me };
+        me = { ...me, displayName: d.displayName || me.displayName, phone: d.phone, licenceNumber: d.licenceNumber };
+      }
+      document.dispatchEvent(new Event('scope-org'));
+      return true;
     },
     // The suite only: what the demo keeps, and the key it keeps it under.
     _demoKept: () => ({ key: DEMO_KEPT_KEY, value: demoKept() }),

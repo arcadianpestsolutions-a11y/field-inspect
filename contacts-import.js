@@ -261,7 +261,10 @@
   }
 
   // ---------- Tidying a row's values ----------
-  const clean = (v) => String(v == null ? '' : v).replace(/ /g, ' ').replace(/[ \t]+/g, ' ').trim();
+  // v226 (BREAK-5): Excel's way of keeping a leading zero, ="0412 345 678",
+  // is unwrapped to what is inside the quotes.
+  const clean = (v) => String(v == null ? '' : v).replace(/ /g, ' ').replace(/[ \t]+/g, ' ').trim()
+    .replace(/^="([^"]*)"$/, (all, inner) => inner.trim());
   const cap = (v, n) => (v.length > n ? v.slice(0, n).trim() : v);
 
   // Australian numbers as one string of digits for matching: "0412 345 678",
@@ -299,10 +302,26 @@
     court: 'ct', close: 'cl', parade: 'pde', highway: 'hwy', lane: 'ln', terrace: 'tce', boulevard: 'bvd', blvd: 'bvd',
     circuit: 'cct', way: 'wy', grove: 'gr', square: 'sq', esplanade: 'esp', parkway: 'pwy',
   };
+  // v226 (review R2): only the accents of Latin, Greek and Cyrillic letters
+  // (U+0300 to U+036F) are dropped, so "Renée" is "Renee". Every other mark
+  // is part of the letter: a Hindi vowel sign, a Thai tone mark, Japanese
+  // dakuten. Dropping them all made राम and रमा one name.
+  const noMarks = (s) => { try { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC'); } catch (e) { return s; } };
   const STATE_WORDS = /\b(nsw|vic|qld|sa|wa|tas|act|nt|new south wales|victoria|queensland|australia)\b/g;
-  const placeKey = (addr) => String(addr || '').toLowerCase().replace(STATE_WORDS, ' ')
+  // v226 (BREAK-1): letters of every alphabet count (an address written in
+  // Chinese came out as its numbers alone, so "12 X Road" matched "12 Y Road").
+  const placeKey = (addr) => noMarks(String(addr || '').toLowerCase()).replace(STATE_WORDS, ' ')
+    .split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean).map((w) => STREET_TYPES[w] || w).join('');
+  // v226 (BREAK-1): names and keys keep letters and numbers of every
+  // alphabet. They used to keep a-z and 0-9 only, so 陈伟, 王芳 and Ελένη
+  // all came out empty and "agreed" with each other.
+  const nameKey = (name) => noMarks(String(name || '').toLowerCase()).replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+  // v226 (review R3): the keys as v225 made them (a-z and 0-9 only). A
+  // client imported before this update carries a fingerprint made from
+  // these, and the same file chosen again must still find them.
+  const oldPlaceKey = (addr) => String(addr || '').toLowerCase().replace(STATE_WORDS, ' ')
     .split(/[^a-z0-9]+/).filter(Boolean).map((w) => STREET_TYPES[w] || w).join('');
-  const nameKey = (name) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const oldNameKey = (name) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
   // v214 review: whether two names can be the same client. A phone or an
   // email alone said "same client" for a whole agency's tenants, and filled
@@ -312,14 +331,17 @@
   // "Callum Hale" and "Marcus Webb" do not.
   const NAME_NOISE = new Set(['mr', 'mrs', 'ms', 'miss', 'dr', 'the', 'and', 'pty', 'ltd', 'co', 'inc']);
   function nameWords(name) {
-    let s = String(name || '').toLowerCase();
-    try { s = s.normalize('NFD').replace(/[̀-ͯ]/g, ''); } catch (e) { /* as it is */ }
-    return s.split(/[^a-z0-9]+/).filter((w) => w && !NAME_NOISE.has(w));
+    return noMarks(String(name || '').toLowerCase()).split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w && !NAME_NOISE.has(w));
   }
   function namesAgree(a, b) {
+    // A blank name agrees with any (a row with only a phone or email).
+    if (!String(a || '').trim() || !String(b || '').trim()) return true;
     const A = nameWords(a);
     const B = nameWords(b);
-    if (!A.length || !B.length) return true;
+    // v226 (BREAK-1): two written names that give nothing to compare ("Mr",
+    // "???") are the same only if they are written the same; they used to
+    // count as agreeing, and one person's details went onto another.
+    if (!A.length || !B.length) { const ka = nameKey(a); return !!ka && ka === nameKey(b); }
     // Every word of one is in the other ("A. Quill" and "Ada Quill" agree,
     // either way round); an initial stands for a word it starts.
     const fits = (S, L) => { const all = new Set(L); return S.every((w) => all.has(w) || (w.length === 1 && L.some((x) => x[0] === w))); };
@@ -397,6 +419,16 @@
     const s = String(text || '');
     for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
     return h.toString(16).padStart(8, '0');
+  }
+
+  // v226 (review R3): a row's fingerprint made with v225's keys (see
+  // oldNameKey). Only for a fingerprint, never a number from the old system.
+  function oldRowRef(r) {
+    const c = r && r.client;
+    if (!c || !/^row:/.test(String(c.importRef || ''))) return '';
+    const parts = [oldNameKey(c.name), oldPlaceKey(c.address), phoneKey(c.phone), emailKey(c.email)];
+    if (r.fileRef) parts.push(r.fileRef);
+    return `row:${fingerprint(parts.join('|'))}`;
   }
 
   function rowToClient(row, mapping) {
@@ -506,10 +538,19 @@
   // client who has the same phone or email (imported as their own client,
   // and said so), or null. Two clients already in Scope are never merged: a
   // row matches one client at most.
-  function find(idx, c) {
+  // `oldRef` (v226, review R3): the row's fingerprint as v225 made it, when
+  // that differs. It finds a client imported before this update from a row
+  // with only a name, and only when the names agree (v225's keys dropped
+  // every letter outside a-z, so 陈伟 and 王芳 had the same one).
+  function find(idx, c, oldRef) {
     const k = keysOf(c);
     let shares = null;
     for (const how of ORDER) {
+      if (how === 'nameAddr' && oldRef && oldRef !== k.ref) {
+        const was = idx.ref.get(oldRef);
+        const same = was && was.find((x) => namesAgree(x.name, c.name));
+        if (same) return { match: same, how: 'ref' };
+      }
       const list = k[how] ? idx[how].get(k[how]) : null;
       if (!list || !list.length) continue;
       if (!NEEDS_NAME.has(how)) return { match: list[0], how };
@@ -603,7 +644,7 @@
       const rawDue = r.client.nextDueAt;
       item.rawDue = rawDue;
       add(idxFile,{ ...r.client, __line: item.line, __fileRef: r.fileRef });
-      const inScope = find(idxScope, r.client);
+      const inScope = find(idxScope, r.client, oldRowRef(r));
       if (inScope && inScope.match) {
         item.status = 'match'; item.match = inScope.match; item.how = inScope.how;
       } else {
@@ -683,13 +724,34 @@
   // to clients that were already in Scope.
   // v214 review: `alsoWithJobs` is the clients the server says have a job
   // (made on another phone and not on this device yet): kept too.
-  function undoPlan(clients, jobs, batchId, alsoWithJobs) {
+  // v226 (CODEA-1): a client the office has worked on since is kept too: a
+  // call logged, a snooze or a stop on Follow-ups, let go (archived), or
+  // changed after the import saved it. Undo used to remove them with their
+  // call notes, without a word. `opts.savedUntil` is when this device's
+  // import last saved a batch (a change after it is the office's); without
+  // it, a change more than EDIT_GAP after the client was made counts.
+  const EDIT_GAP = 30 * 60 * 1000;
+  function workedOnSince(c, savedUntil) {
+    const f = c.followUp && typeof c.followUp === 'object' ? c.followUp : null;
+    if (f && ((Array.isArray(f.log) && f.log.length) || f.snoozedUntil || f.stoppedAt)) return true;
+    if (c.archivedAt) return true;
+    const up = Number(c.updatedAt) || 0;
+    if (typeof savedUntil === 'number' && savedUntil > 0) return up > savedUntil + 2000;
+    return up > (Number(c.createdAt) || 0) + EDIT_GAP;
+  }
+  function undoPlan(clients, jobs, batchId, alsoWithJobs, opts) {
+    const o = opts || {};
     const withJobs = new Set((jobs || []).map((j) => j && j.clientId).filter(Boolean));
     for (const id of alsoWithJobs || []) if (id) withJobs.add(id);
     const mine = (clients || []).filter((c) => c && batchId && c.importBatch === batchId);
+    const keepJobs = mine.filter((c) => withJobs.has(c.id));
+    const keepWorked = mine.filter((c) => !withJobs.has(c.id) && workedOnSince(c, o.savedUntil));
+    const kept = new Set(keepJobs.concat(keepWorked));
     return {
-      remove: mine.filter((c) => !withJobs.has(c.id)),
-      keep: mine.filter((c) => withJobs.has(c.id)),
+      remove: mine.filter((c) => !kept.has(c)),
+      keep: keepJobs.concat(keepWorked),
+      keepJobs,
+      keepWorked,
     };
   }
 

@@ -111,17 +111,24 @@
     date.type = 'date';
     date.id = 'booking-edit-date';
     date.value = `${base.getFullYear()}-${pad(base.getMonth() + 1)}-${pad(base.getDate())}`;
+    const openedDay = date.value;
     dateLabel.appendChild(date);
 
-    const times = [];
-    for (let m = 6 * 60; m <= 19 * 60; m += 30) {
-      const d = new Date(2000, 0, 1, Math.floor(m / 60), m % 60);
-      times.push([m, d.toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' })]);
-    }
+    // v226 (OFF-1): the list used to stop at 7pm on the half-hour, and a job
+    // at 11pm or 10:15 opened with the "nearest" time already chosen, so
+    // changing only the day or the length quietly saved a different start.
+    // The list now runs 5am to 10pm, and the booking's own start is always
+    // in it (sorted in, like a length the list does not have) and chosen.
+    const timeLabelFor = (m) => new Date(2000, 0, 1, Math.floor(m / 60), m % 60)
+      .toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' });
     const startMins = base.getHours() * 60 + base.getMinutes();
-    const nearest = times.reduce((a, t) => (Math.abs(t[0] - startMins) < Math.abs(a[0] - startMins) ? t : a), times[0])[0];
+    const mins0 = [];
+    for (let m = 5 * 60; m <= 22 * 60; m += 30) mins0.push(m);
+    if (!mins0.includes(startMins)) mins0.push(startMins);
+    mins0.sort((a, b) => a - b);
+    const times = mins0.map((m) => [m, timeLabelFor(m)]);
     const timeLabel = el('label', 'tester-feedback-label', 'Start');
-    const time = select('booking-edit-time', times, nearest);
+    const time = select('booking-edit-time', times, startMins);
     timeLabel.appendChild(time);
 
     const lens = LENGTHS.includes(cur) ? LENGTHS : LENGTHS.concat([cur]).sort((a, b) => a - b);
@@ -154,7 +161,10 @@
       if (!date.value) { err.textContent = 'Pick a day.'; return; }
       const [y, mo, d] = date.value.split('-').map(Number);
       const m = Number(time.value);
-      const when = new Date(y, mo - 1, d, Math.floor(m / 60), m % 60, 0, 0).getTime();
+      let when = new Date(y, mo - 1, d, Math.floor(m / 60), m % 60, 0, 0).getTime();
+      // Day and start left as they opened: keep the booking's own time to
+      // the millisecond, so only what the person changed changes.
+      if (date.value === openedDay && m === startMins) when = base.getTime();
       const mins = Number(len.value) || 60;
       // The day's sanity (confirmWhen) is asked inside Scheduler.confirmNoOverlap,
       // which every onSave goes through (noClash), so it is not asked here too.

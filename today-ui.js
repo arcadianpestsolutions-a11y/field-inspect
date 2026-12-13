@@ -517,9 +517,13 @@
     if (panel && panel.offsetParent !== null) render();
   });
   // v217: "Ask for it" becomes "Asked the owner", and back after a Cancel.
+  // v226 (APPR-7, bug hunt on v225): drawn again whenever Today is showing,
+  // not only while its "waiting" list is. A request approved after that list
+  // had gone (the job given to you) did not show in "Your day" until you
+  // changed tabs.
   document.addEventListener('scope-job-requests', () => {
     const panel = document.getElementById('today-panel');
-    if (panel && panel.offsetParent !== null && panel.querySelector('#today-waiting')) render();
+    if (panel && panel.offsetParent !== null) render();
   });
 
   // While the screen is open, keep "next up" and "past its time" current.
