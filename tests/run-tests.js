@@ -46783,7 +46783,18 @@
         // "Details saved" toast follows; slower CI browsers took longer than
         // a fixed wait. Wait for the first one, then give a second one time
         // to appear.
-        await waitFor(() => heard.some((s) => /saved/i.test(s)), 'it says "Details saved"', 5000);
+        try {
+          await waitFor(() => heard.some((s) => /saved/i.test(s)), 'it says "Details saved"', 5000);
+        } catch (e) {
+          // What the screen showed instead, so a failure on another browser
+          // says why without its log.
+          const t = doc.getElementById('toast');
+          const errs = (win.ErrorLog && win.ErrorLog.list ? win.ErrorLog.list() : []).slice(-4).map((x) => x.message).join(' / ');
+          const view = Array.from(doc.querySelectorAll('.view')).filter((v) => v.offsetParent !== null).map((v) => v.id).join(',');
+          throw new Error(`no "Details saved" (heard: ${heard.join(' | ')}; toast now: "${t && t.textContent}" ${t && t.className}; ` +
+            `form open: ${!!doc.getElementById('jd-notes')}; card: ${!!doc.getElementById('job-details-card')}; views: ${view}; ` +
+            `dialog: ${(doc.querySelector('.app-dialog') || {}).textContent || 'none'}; errors: ${errs || 'none'})`);
+        }
         await wait(800);
       });
       const saves = said.filter((s) => /saved/i.test(s));
