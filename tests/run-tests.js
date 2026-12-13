@@ -46778,12 +46778,23 @@
     const job = await win.DB.addJob({ name: 'C226 One Toast', address: '1 Toast St' });
     const asks = [];
     const realAsk = win.Common && win.Common.askConfirm;
+    let restoreUpdate = null;
     try {
       await win.showJobViewById(job.id);
       await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the details card');
       doc.getElementById('job-details-edit-btn').click();
       await waitFor(() => doc.getElementById('jd-notes'), 'the form');
       doc.getElementById('jd-notes').value = 'Side gate';
+      const writes = [];
+      const realUpdate = win.DB.updateJob;
+      win.DB.updateJob = async function (id, changes) {
+        const st = String((new Error()).stack || '').split('\n').slice(2, 6).map((l) => l.trim().replace(/https?:\/\/[^/]+\//, '')).join(' < ');
+        const r = await realUpdate.call(this, id, changes);
+        writes.push(`${id === job.id ? 'this job' : 'OTHER job ' + id}: ${Object.keys(changes || {}).join(',')} -> ${r ? 'ok' : 'null'} [${st}]`);
+        return r;
+      };
+      restoreUpdate = () => { win.DB.updateJob = realUpdate; };
+      const cards = doc.querySelectorAll('#job-details-card').length;
       if (realAsk) win.Common.askConfirm = (m, o) => { asks.push(String(m).slice(0, 120)); return realAsk(m, o); };
       const said = await c226Toasts(win, doc, async (heard) => {
         doc.getElementById('back-btn').click();
@@ -46803,13 +46814,15 @@
           const view = Array.from(doc.querySelectorAll('.view')).filter((v) => v.offsetParent !== null).map((v) => v.id).join(',');
           throw new Error(`no "Details saved" (heard: ${heard.join(' | ')}; toast now: "${t && t.textContent}" ${t && t.className}; ` +
             `form open: ${!!doc.getElementById('jd-notes')}; card: ${!!doc.getElementById('job-details-card')}; views: ${view}; ` +
-            `dialog: ${(doc.querySelector('.app-dialog') || {}).textContent || 'none'}; asked: ${asks.join(' | ') || 'nothing'}; errors: ${errs || 'none'})`);
+            `dialog: ${(doc.querySelector('.app-dialog') || {}).textContent || 'none'}; asked: ${asks.join(' | ') || 'nothing'}; cards before: ${cards}; ` +
+            `writes: ${writes.join(' || ') || 'none'}; errors: ${errs || 'none'})`);
         }
         await wait(800);
       });
       const saves = said.filter((s) => /saved/i.test(s));
       assertEqual(saves.length, 1, `one "saved" message, not two (${said.join(' | ')})`);
     } finally {
+      if (restoreUpdate) restoreUpdate();
       if (realAsk) win.Common.askConfirm = realAsk;
       win.hideAllAppViews();
       await win.showJobListView();
