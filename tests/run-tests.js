@@ -46770,14 +46770,14 @@
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const job = await win.DB.addJob({ name: 'C226 One Toast', address: '1 Toast St' });
+    const asks = [];
+    const realAsk = win.Common && win.Common.askConfirm;
     try {
       await win.showJobViewById(job.id);
       await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the details card');
       doc.getElementById('job-details-edit-btn').click();
       await waitFor(() => doc.getElementById('jd-notes'), 'the form');
       doc.getElementById('jd-notes').value = 'Side gate';
-      const asks = [];
-      const realAsk = win.Common && win.Common.askConfirm;
       if (realAsk) win.Common.askConfirm = (m, o) => { asks.push(String(m).slice(0, 120)); return realAsk(m, o); };
       const said = await c226Toasts(win, doc, async (heard) => {
         doc.getElementById('back-btn').click();
