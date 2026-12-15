@@ -4078,26 +4078,34 @@
     // pest inspection starts (AS 3660.2; AS 4349.3), and at the end of the
     // walk the client may well have gone. Asked once, with a way past: a
     // client not on site is recorded on the agreement screen itself.
+    //
+    // v229 (Option A, Tal 15 Dec 2026: "go with option A"): no "Before you
+    // start" box in between. The agreement opens by itself, with the
+    // inspection type already picked from the booking where the booking
+    // says it (shown on the sheet, one tap to change). A client who is not
+    // there is recorded on the sheet ("No client agreement"). Saving it goes
+    // on into the walk, signed or not, as "Start anyway" did: the sheet has
+    // been put in front of the technician, and the report still asks for a
+    // missing signature before it is signed. Back leaves the job as it was,
+    // and Start opens the sheet again.
     if (await agreementStillToSign(startJobId) && window.ReportUI && window.ReportUI.openSectionThen) {
-      const signNow = await askConfirm(
-        'The client has not signed the inspection agreement yet. Scope and access limits are agreed before the inspection starts. Have them sign it now, while they are here?',
-        // Back, Esc or a tap outside is neither answer (v211): it used to count
-        // as "Start anyway", and the job went in progress with no agreement.
-        { title: 'Before you start', okLabel: 'Sign it now', cancelLabel: 'Start anyway', dismissValue: null }
-      );
-      if (signNow === null || currentJobId !== startJobId) { resetButton(); return; }
-      if (!signNow) agreementWaived.add(startJobId);
-      if (signNow) {
-        resetButton();
-        // v226 (VET-10): the button says where it goes. "Save & Back to
-        // Report" opened the camera.
-        const goesTo = originalLabel.replace(/^▶\s*/, '').replace(/^Start (inspection|treatment)$/, (m, what) => `Start the ${what}`);
-        await window.ReportUI.openSectionThen(startJobId, 'agreement', async () => {
-          await showJobView(startJobId);
-          if (currentJobId === startJobId) await startInspection();
-        }, { saveLabel: 'Save and ' + goesTo.charAt(0).toLowerCase() + goesTo.slice(1) });
-        return;
+      if (currentJobId !== startJobId) { resetButton(); return; }
+      if (window.ReportUI.pickInspectionTypeFromBooking) {
+        await window.ReportUI.pickInspectionTypeFromBooking(startJobId)
+          .catch((err) => console.warn('[inspection] could not pick the inspection type:', err.message || err));
       }
+      // v226 (VET-10): the button says where it goes. "Save & Back to
+      // Report" opened the camera.
+      const goesTo = originalLabel.replace(/^▶\s*/, '').replace(/^Start (inspection|treatment)$/, (m, what) => `Start the ${what}`);
+      await window.ReportUI.openSectionThen(startJobId, 'agreement', async () => {
+        agreementWaived.add(startJobId);
+        await showJobView(startJobId);
+        if (currentJobId === startJobId) await startInspection();
+      }, { saveLabel: 'Save and ' + goesTo.charAt(0).toLowerCase() + goesTo.slice(1), offerType: true })
+        .catch((err) => { console.warn('[inspection] could not open the agreement:', err.message || err); toast('Could not open the agreement. Try Start again.'); });
+      // Held until the sheet is up, so a second tap of Start cannot open it twice.
+      resetButton();
+      return;
     }
 
     // An inspection is a series of deliberate photographs, not a recording.
@@ -4157,7 +4165,12 @@
         ? (window.ReportUI.documentTypeOf(null, jobForChecklist) || {}).id || null
         : null;
       const documentTypeForChecklist = existingReport ? existingReport.documentType : bookedDocumentType;
-      inspectionChecklistItems = (window.PhotoChecklists ? window.PhotoChecklists.forJob(jobForChecklist, jobCategoryForChecklist, documentTypeForChecklist) : [])
+      // v229: a walk keeps the list it began on, whether that is on this
+      // phone or in the report (PhotoChecklists.walkSet).
+      const walkSetForChecklist = window.PhotoChecklists && window.PhotoChecklists.walkSet
+        ? window.PhotoChecklists.walkSet(window.PhotoWalk ? window.PhotoWalk.loadState(startJobId) : null, existingReport)
+        : undefined;
+      inspectionChecklistItems = (window.PhotoChecklists ? window.PhotoChecklists.forJob(jobForChecklist, jobCategoryForChecklist, documentTypeForChecklist, walkSetForChecklist) : [])
         .filter((item) => item.id !== 'frontElevation');
       renderInspectionChecklist();
       if (inspectionWalkEl && window.PhotoWalk && window.PhotoWalk.isGuided(inspectionChecklistItems)) {
@@ -4171,6 +4184,13 @@
           // has nothing left, so the brightest thing on the screen is never
           // the way out of a walk that is one area in.
           onProgress: (left) => { if (inspectionFinishBtn) inspectionFinishBtn.classList.toggle('finish-early', left > 0); },
+          // v229 (Option A): Inside's Save, with nothing else left to do,
+          // goes straight on, as "Finish and open report" does, but to
+          // check and sign (finishInspection's `checkAndSign`).
+          finish: () => {
+            if (inspectionActiveJobId !== startJobId || currentJobId !== startJobId) return;
+            return finishInspection({ checkAndSign: true });
+          },
           // The report's copy of the walk (v143): another phone's ticks, or
           // this one's after its storage was cleared.
           remote: existingReport && existingReport.sections ? existingReport.sections.walkthrough : null,
@@ -4464,16 +4484,56 @@
     // The portrait warning is the message left on screen (v180): it was
     // shown first and covered at once by "Front photo saved".
     const nextName = photoWalk ? photoWalk.frontSaved() : '';
-    if (portrait) toast('Front photo saved, but it is portrait. Turn the phone sideways and tap Take photo again: the next photo replaces it.');
+    const house = houseScreenWanted(jobId);
+    if (portrait) toast(`Front photo saved, but it is portrait. Turn the phone sideways and tap ${house ? 'Retake' : 'Take photo again'}: the next photo replaces it.`);
+    else if (house) toast('Front photo saved. Check the house details under it, then Looks right.');
     else if (photoWalk) toast('Front photo saved. Next: ' + nextName + '.');
     else toast('Front photo saved. Now work through the property.');
     // Reading it is best-effort and must not hold up the walkthrough.
     draftPropertyFromFrontPhoto(jobId, blob);
+    if (house) showHouseScreen(jobId, blob, nextName);
+  }
+
+  // ---------- The house (v229, Option A) ----------
+  // Tal, 15 Dec 2026: "go with option A". The front photo's screen goes on
+  // to the house details as chips under the photo (ReportUI.openHouseScreen),
+  // chosen already from last visit or the AI's read of this photo, so they
+  // are not asked one at a time after the walk. Only on a timber pest
+  // inspection walked on the v229 list: a walk begun before keeps its own
+  // way. The suite starts inspections in dozens of places; only the tests
+  // about this screen switch it on.
+  function houseScreenWanted(jobId) {
+    if (window.IS_TEST && !window.HOUSE_SCREEN_IN_TEST) return false;
+    if (!photoWalk || !window.ReportUI || !window.ReportUI.openHouseScreen || inspectionActiveJobId !== jobId) return false;
+    return inspectionChecklistItems.some((item) => Number(item.checklistSet) >= 2);
+  }
+  async function showHouseScreen(jobId, blob, nextName) {
+    let result = 'none';
+    try {
+      result = await window.ReportUI.openHouseScreen(jobId, { container: inspectionModal, photoBlob: blob });
+    } catch (err) {
+      console.warn('[inspection] the house details did not open:', err.message || err);
+      return;
+    }
+    if (inspectionActiveJobId !== jobId) return;
+    if (result === 'retake') {
+      // The next photo replaces the cover, and the house screen comes back with it.
+      showFrontPhotoPrompt(true);
+      pendingShot = shotForNow();
+      if (inspectionCameraInput) inspectionCameraInput.click();
+    } else if (result === 'done') {
+      toast('House details saved. Next: ' + (nextName || 'the walk') + '.');
+    }
   }
 
   let finishInspectionInProgress = false;
 
-  async function finishInspection() {
+  // { checkAndSign } (v229): the walk ended itself (Inside's Save with
+  // nothing left to do). HOOK for the one-page "Check and sign" (Option A):
+  // when ReportUI.openCheckAndSign exists it opens that; until then the
+  // report opens, as "Finish and open report" does.
+  async function finishInspection(opts) {
+    const checkAndSign = !!(opts && opts.checkAndSign === true);
     // Guard against double-taps and make sure a tap is NEVER silently
     // swallowed — "I tapped Finish and nothing happened" is what this
     // function's whole shape exists to prevent.
@@ -4596,7 +4656,8 @@
         : 'Opening the report. No photos were taken.');
 
       try {
-        await ReportUI.openReview(jobIdAtStart);
+        if (checkAndSign && typeof ReportUI.openCheckAndSign === 'function') await ReportUI.openCheckAndSign(jobIdAtStart);
+        else await ReportUI.openReview(jobIdAtStart);
         if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
       } catch (err) {
         console.error('[inspection] openReview failed:', err);
@@ -4626,8 +4687,25 @@
     await startInspection();
     return true;
   };
-  finishInspectionBtn.addEventListener('click', finishInspection);
-  inspectionFinishBtn.addEventListener('click', finishInspection);
+  // v229 (Option A): Start on Today's card for a timber pest inspection
+  // starts it, with no second "Start inspection" on the job's screen. The
+  // job's screen is opened first (it is where the inspection closes back
+  // to), and only a job whose screen offers Start inspection right now is
+  // started: anything else (a spray, a certificate, a job this person may
+  // not start) stays on the job's screen, as before.
+  window.startInspectionFor = async function (jobId) {
+    if (!jobId) return false;
+    await showJobView(jobId);
+    if (currentJobId !== jobId) return false;
+    const job = await DB.getJob(jobId);
+    if (!job || job.status !== 'new' || currentJobType === 'pest_treatment' || currentJobForm !== 'timber_pest_inspection') return false;
+    if (!startInspectionBtn || startInspectionBtn.disabled || startInspectionBtn.classList.contains('hidden') || !startInspectionBtn.getClientRects().length) return false;
+    await startInspection();
+    return true;
+  };
+  // Not passed the click itself: finishInspection's argument is its options.
+  finishInspectionBtn.addEventListener('click', () => finishInspection());
+  inspectionFinishBtn.addEventListener('click', () => finishInspection());
 
   // A way out that is not "Finish" (v186). The break-it test found the front-
   // photo step had only Take photo, Gallery and Finish: Back said "finish or
@@ -4674,6 +4752,8 @@
   // Both ways out of the inspection screen (Finish, Leave for now) clear
   // the same things; one place, so the next piece of state is cleared on both.
   function closeInspectionModal() {
+    // v229: the house details, if still open, go with the inspection.
+    if (window.ReportUI && window.ReportUI.closeHouseScreen) window.ReportUI.closeHouseScreen();
     clearInterval(inspectionTimerInterval);
     inspectionActiveJobId = null;
     pendingShot = null;

@@ -37,10 +37,10 @@
       'Tap New Job. Only the client\'s name is needed; choose the kind of job and add the address if you have it.',
       'Today lists today\'s booked jobs in time order, with Call and Directions on each.',
       'Jobs lists every job; the coloured badge shows where each one is up to.',
-      'Tap a job to open it.',
+      'Tap a job to open it. Start on a termite inspection in Today starts it straight away.',
     ] },
     { id: 'job', title: 'A job', points: [
-      'Start inspection opens the walk-through. If the client has not signed the agreement yet, you are asked first.',
+      'Start inspection opens the walk-through. If the client has not signed the agreement yet, it opens first, with the inspection type picked from the booking.',
       'The 👤 name at the top assigns the job to someone on your team; they get a text or an email.',
       'Booking, the repeat plan and messages to the client are folded into one line on the job screen: tap it to open them.',
       // v219 (Tal: a technician deletes a photo until the report is signed).
@@ -48,12 +48,18 @@
     ] },
     { id: 'walk', title: 'The walk-through', points: [
       'It starts with a photo of the front of the property: that becomes the report cover.',
-      'Each area is one screen. Tap Issue where something is wrong and the camera opens for the photo, then tap Rest are OK.',
+      // v229 (Option A): the house details on the photo's screen.
+      'Under the front photo, the house details are chips, already chosen from last visit or the photo where Scope knows them. Change anything that is different, then tap Looks right.',
+      'Each area is one screen. Tap Issue where something is wrong and the camera opens for the photo, then tap Rest are OK: it ticks the rest and moves on to the next area.',
+      'Rows under "Only if here" need no tap: leave them blank when the house has none.',
       'Found something first? Take the photo, then tap what it shows.',
       'Leave for now keeps every photo and answer; Start inspection carries on from where you stopped.',
     ] },
     { id: 'report', title: 'Finishing and sending the report', points: [
-      'Finish and open report lists what is still unanswered. "Answer them one at a time" asks each question on its own screen.',
+      // v229 (Option A): one page at the end of a termite inspection.
+      'At the end of a termite inspection, Check and sign is one page: what the walk filled in (tap a line to change it), your answers as chips, and Sign. Anything still needed is in red.',
+      '"None found" is one tap for live termites, a nest, termite damage, borers and decay. Tap it only when none was found anywhere.',
+      'On other reports, Finish and open report lists what is still unanswered. "Answer them one at a time" asks each question on its own screen.',
       'Skip anything you cannot answer yet. Sign and finish appears once the rest are done.',
       'Tick "Keep my signature on this phone" once, and next time signing is one tap.',
       'Once signed, "Send the report to the client" is at the top of the report.',
@@ -81,7 +87,7 @@
   ];
 
   const VIEW_TOPIC = {
-    'view-joblist': 'jobs', 'view-job': 'job', 'view-report': 'report', 'view-report-section': 'report',
+    'view-joblist': 'jobs', 'view-job': 'job', 'view-report': 'report', 'view-report-section': 'report', 'view-check-sign': 'report',
     'view-scheduler': 'diary', 'view-leads': 'enquiries', 'view-invoice': 'invoice', 'view-home': 'home',
   };
   // On a PC there is a mouse, not a finger: "Click", not "Tap" (usability

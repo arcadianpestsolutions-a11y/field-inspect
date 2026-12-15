@@ -60,38 +60,116 @@
   // subfloor (a slab) and nothing was ticked for it. Written by the roll-up
   // (walk-rollup.js), so it never replaces an answer the technician chose,
   // and a subfloor after all takes back only that "Not applicable".
+  //
+  // v229 (Option A "Tidy the walk", Tal 15 Dec 2026: "go with option A"):
+  // the walk has a second list. A walk keeps the list it began with, so a
+  // report started before v229 keeps its rows and prints exactly as it did
+  // (walkSet below). The same `since` idea as above, keyed on when the walk
+  // began rather than on the question set a report was signed under:
+  //   `walkSince: 2`  only on walks begun from v229
+  //   `walkUntil: 2`  only on walks begun before v229
+  //   `walkChanges`   { 2: {...} } what is different about the row from v229
+  // What changed in list 2, and why:
+  //   - Slab Edge and Garden Beds are one row. They were two rows about the
+  //     same strip of ground, and a report could say the slab edge was clear
+  //     beside "mulch over the slab edge" under Garden Beds.
+  //   - Stored Goods and Built Against the House are one row; so are Ground
+  //     Levels and Downpipes & Gutters. Fewer rows, the same questions.
+  //   - A merged row's Issue asks which (`issueKinds`, the "What is it?"
+  //     chips) and `parts` says which report question each answer goes to
+  //     (walk-rollup.js). Its photo prints the approved sentence of each
+  //     kind picked (`text`), so nothing new is written for the client.
+  //   - Subfloor Vents is walked with the subfloor, where the other
+  //     ventilation row is, instead of outside before anyone knows there is
+  //     a subfloor.
+  //   - "Only if here" rows (`onlyIfHere`: hot water, air con, water tank,
+  //     sheds, bait stations, the attached garage) never hold up the walk
+  //     and print nothing when left alone (Tal's decision via the main
+  //     session: nothing, not "not present"). The attached garage printed
+  //     "No issue was seen in the attached garage" on houses with none.
+  //   - The meter box's "Notice found" answers previous treatment as well
+  //     (a durable notice is evidence of one); its "No notice" says nothing
+  //     about previous treatment (drill holes or stations still could).
+  //   - Insulation, Sarking & Ducting: the OK no longer claims "Nothing
+  //     covered the roof timbers" (insulation nearly always does), and an
+  //     Issue there is a roof void obstruction in Areas We Were Unable to
+  //     Inspect (`obstruction`, walk-rollup.js).
   const TERMITE_CHECKLIST = [
     { id: 'frontElevation', label: 'Front Elevation', area: 'outside' }, // handled by the existing front-photo prompt at Start Inspection
     { id: 'meterBox', label: 'Meter Box', area: 'outside', schemaSection: 'findings', schemaField: 'durableNoticePhotos',
       hint: 'Open it and photograph the inside of the door. The termite durable notice is usually there.',
-      okLabel: 'Notice found', issueLabel: 'No notice', photoWhen: 'ok', rollup: { set: ['findings', 'durableNoticeFound'], ok: 'Yes', issue: 'No' } },
+      okLabel: 'Notice found', issueLabel: 'No notice', photoWhen: 'ok', rollup: { set: ['findings', 'durableNoticeFound'], ok: 'Yes', issue: 'No' },
+      // v229: no `issue` on the second part: "No notice" leaves previous
+      // treatment to the technician. `list` adds this row's own entry to the
+      // description, and takes back only that entry.
+      walkChanges: { 2: { parts: [
+        { set: ['findings', 'durableNoticeFound'], ok: 'Yes', issue: 'No' },
+        { set: ['findings', 'priorTreatmentEvidence'], ok: 'Yes', list: ['findings', 'priorTreatmentDescription', 'Treatment sticker in meter box'] },
+      ] } } },
+    // v229: replaces Slab Edge and Garden Beds on a new walk. The slab edge
+    // answer counts a garden bed as covering it (that is what a bed against
+    // the wall does to a slab edge); with no kind picked it still says the
+    // edge is not clear, never that it is. On a timber floor with a subfloor
+    // there is no slab edge, so the slab answer comes only from "slab edge
+    // covered" being picked (a slab extension). Garden beds need the kind
+    // picked: an unexplained Issue leaves that question for the technician.
+    { id: 'slabEdgeBeds', label: 'Slab Edge & Garden Beds', area: 'outside', walkSince: 2, ...CONDUCIVE,
+      hint: 'Each side of the house. Issue if soil, paving, render, garden beds or mulch cover the slab edge or are built up against the walls.',
+      issueKinds: [
+        { id: 'slab', label: 'Slab edge covered (soil, paving, render)' },
+        { id: 'beds', label: 'Garden beds, mulch or plants against the walls' },
+      ],
+      parts: [
+        { set: ['conducive', 'slabEdgeComplies'], ok: 'Yes', issue: 'No', details: 'slabEdgeDetails', notHere: 'Not applicable - no slab', noSlabOnTimberFloor: true,
+          kinds: ['slab', 'beds'], unspecified: 'issue', onlyKindOnTimberFloor: 'slab', notHereOpenOnSlab: true },
+        { set: ['conducive', 'gardenBedsAgainstWall'], ok: 'No', issue: 'Yes', details: 'gardenBedsDetails', notHereIsOk: true,
+          kinds: ['beds'], unspecified: 'open' },
+      ] },
     // v207: `notHere` is what N/A writes (Formitize could say there are no
     // weep holes, or no slab); `noSlabOnTimberFloor` writes the slab edge's
     // "no slab" answer by itself on a house the walk found has a subfloor and
     // the report calls a timber floor, unless the slab edge was tapped OK or
     // Issue (an OK from "Rest are OK" does not count on a timber floor).
-    { id: 'slabEdge', label: 'Slab Edge', area: 'outside', ...CONDUCIVE, maybeAbsent: { subfloor: ['yes', 'blocked'] }, sweptAwayWhen: { floorType: ['Timber Floor'] },
+    { id: 'slabEdge', label: 'Slab Edge', area: 'outside', walkUntil: 2, ...CONDUCIVE, maybeAbsent: { subfloor: ['yes', 'blocked'] }, sweptAwayWhen: { floorType: ['Timber Floor'] },
       hint: 'Each side of the house. Issue if the slab edge is covered by soil, paving, render or garden beds.',
       rollup: { set: ['conducive', 'slabEdgeComplies'], ok: 'Yes', issue: 'No', details: 'slabEdgeDetails', notHere: 'Not applicable - no slab', noSlabOnTimberFloor: true } },
     { id: 'weepHoles', label: 'Weep Holes', area: 'outside', ...CONDUCIVE,
       hint: 'Issue if weep holes are blocked, buried or bridged.',
       rollup: { set: ['conducive', 'weepHolesClear'], ok: 'Yes', issue: 'No', details: 'weepHoleDetails', notHere: 'No weep holes' } },
-    { id: 'hotWater', label: 'Hot Water System', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
+    { id: 'hotWater', label: 'Hot Water System', area: 'outside', ...CONDUCIVE, maybeAbsent: true, walkChanges: { 2: { onlyIfHere: true } },
       hint: 'The relief valve overflow, and where it drains to.',
       rollup: { leak: 'Hot Water Service relief valve' } },
-    { id: 'airCon', label: 'Air Con Unit', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
+    { id: 'airCon', label: 'Air Con Unit', area: 'outside', ...CONDUCIVE, maybeAbsent: true, walkChanges: { 2: { onlyIfHere: true } },
       hint: 'The outdoor unit and where its drain drips. Water against a wall draws termites.',
       rollup: { leak: 'Air conditioning overflow' } },
     { id: 'outsideTaps', label: 'Outside Taps', area: 'outside', ...CONDUCIVE,
       hint: 'Leaking taps, and whether there is a drain underneath.',
       rollup: { leak: 'Taps' } },
-    { id: 'downpipes', label: 'Downpipes & Gutters', area: 'outside', ...CONDUCIVE,
+    // v229: replaces Downpipes & Gutters and Ground Levels & Drainage on a
+    // new walk. Each answer comes only from what is picked under "Which?":
+    // site drainage from "Ground levels", a leak from "Downpipe or gutter",
+    // as in the wet areas (walk-rollup.js), so neither is claimed on a guess.
+    // v229 fix (R1-2): an Issue with nothing picked used to make site
+    // drainage "Inadequate", printing "site drainage appears to be generally
+    // inadequate" for what may have been one leaking gutter. It now leaves
+    // the question open, and Check and sign asks it.
+    { id: 'drainageGutters', label: 'Ground Levels, Downpipes & Gutters', area: 'outside', walkSince: 2, ...CONDUCIVE,
+      hint: 'Ground falling toward the house, ponding or paving against the walls. Downpipes not connected to stormwater, or leaking gutters.',
+      issueKinds: [
+        { id: 'ground', label: 'Ground levels, paving or ponding' },
+        { id: 'downpipes', label: 'Downpipe or gutter leaking or discharging against the house' },
+      ],
+      parts: [
+        { set: ['conducive', 'siteDrainage'], ok: 'Adequate', issue: 'Inadequate', details: 'siteDrainageDetails', kinds: ['ground'], unspecified: 'open' },
+        { leak: 'Down Pipes', kinds: ['downpipes'], unspecified: 'open' },
+      ] },
+    { id: 'downpipes', label: 'Downpipes & Gutters', area: 'outside', walkUntil: 2, ...CONDUCIVE,
       hint: 'Downpipes connected to stormwater, not draining against the house. Leaking gutters.',
       rollup: { leak: 'Down Pipes' } },
-    { id: 'waterTank', label: 'Water Tank', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
+    { id: 'waterTank', label: 'Water Tank', area: 'outside', ...CONDUCIVE, maybeAbsent: true, walkChanges: { 2: { onlyIfHere: true } },
       hint: 'The tank and where its overflow drains to.',
       rollup: { set: ['conducive', 'tankDrainageWorkNeeded'], ok: 'No', issue: 'Yes', details: 'tankDetails', present: ['conducive', 'waterTankPresent'] } },
-    { id: 'siteDrainage', label: 'Ground Levels & Drainage', area: 'outside', ...CONDUCIVE,
+    { id: 'siteDrainage', label: 'Ground Levels & Drainage', area: 'outside', walkUntil: 2, ...CONDUCIVE,
       hint: 'Ground falling toward the house, ponding, or paving built up against the walls.',
       rollup: { set: ['conducive', 'siteDrainage'], ok: 'Adequate', issue: 'Inadequate', details: 'siteDrainageDetails' } },
     // v177: AS 3660.2 cl 3.4.4 names garden beds and plants against the
@@ -103,10 +181,10 @@
     // before then never had them on its list, so its print leaves them out
     // (report-print.js) instead of saying "Not recorded".
     // This one is the step v143 folded away, back under its own label.
-    { id: 'gardenBeds', label: 'Garden Beds Against Walls', area: 'outside', since: 10, ...CONDUCIVE,
+    { id: 'gardenBeds', label: 'Garden Beds Against Walls', area: 'outside', since: 10, walkUntil: 2, ...CONDUCIVE,
       hint: 'Garden beds, mulch, raised soil or plants against the walls.',
       rollup: { set: ['conducive', 'gardenBedsAgainstWall'], ok: 'No', issue: 'Yes', details: 'gardenBedsDetails', notHereIsOk: true } },
-    { id: 'subfloorVents', label: 'Subfloor Vents', area: 'outside', ...CONDUCIVE, maybeAbsent: { subfloor: ['no'] },
+    { id: 'subfloorVents', label: 'Subfloor Vents', area: 'outside', walkUntil: 2, ...CONDUCIVE, maybeAbsent: { subfloor: ['no'] },
       hint: 'Vents in the outside walls. Issue if they are blocked, buried or too few.',
       rollup: { set: ['conducive', 'ventilation'], ok: 'Adequate', issue: 'Inadequate', details: 'ventilationDetails', noSubfloor: 'Not applicable' } },
     { id: 'trees', label: 'Trees & Stumps', area: 'outside', schemaSection: 'conducive', schemaField: 'treePhotos',
@@ -121,15 +199,28 @@
     { id: 'decksPosts', label: 'Decks, Pergolas & Posts', area: 'outside', ...CONDUCIVE,
       hint: 'Decks, pergolas and verandah posts, especially any timber in or on the ground.',
       rollup: { timber: true } },
-    { id: 'bridging', label: 'Built Against the House', area: 'outside', since: 10, ...CONDUCIVE,
+    // v229: replaces Built Against the House and Stored Goods Against Walls
+    // on a new walk. Both are things against the wall that hide termite
+    // entry; the Issue says which, and only what is picked is a "Yes".
+    { id: 'againstWalls', label: 'Stored Goods & Built Against the House', area: 'outside', walkSince: 2, ...CONDUCIVE,
+      hint: 'Timber, firewood or belongings stacked against the house. Steps, decks, pergolas, hot water or air con units with no clear gap of about 25 mm to the wall.',
+      issueKinds: [
+        { id: 'stored', label: 'Timber or belongings stored against the walls' },
+        { id: 'bridging', label: 'Something built against the house with no gap' },
+      ],
+      parts: [
+        { set: ['conducive', 'storedTimberFound'], ok: 'No', issue: 'Yes', details: 'storedTimberDetails', notHereIsOk: true, kinds: ['stored'], unspecified: 'open' },
+        { set: ['conducive', 'bridgingFound'], ok: 'No', issue: 'Yes', details: 'bridgingDetails', notHereIsOk: true, kinds: ['bridging'], unspecified: 'open' },
+      ] },
+    { id: 'bridging', label: 'Built Against the House', area: 'outside', since: 10, walkUntil: 2, ...CONDUCIVE,
       hint: 'Steps, decks, pergolas, hot water or air con units with no clear gap of about 25 mm to the wall.',
       rollup: { set: ['conducive', 'bridgingFound'], ok: 'No', issue: 'Yes', details: 'bridgingDetails', notHereIsOk: true } },
-    { id: 'sheds', label: 'Sheds & Detached Garage', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
+    { id: 'sheds', label: 'Sheds & Detached Garage', area: 'outside', ...CONDUCIVE, maybeAbsent: true, walkChanges: { 2: { onlyIfHere: true } },
       hint: 'Sheds, cubbies and a detached garage: damage, and timber stored inside.',
       rollup: { timber: true } },
-    { id: 'baitStations', label: 'Bait / Monitoring Stations', area: 'outside', ...CONDUCIVE, maybeAbsent: true,
+    { id: 'baitStations', label: 'Bait / Monitoring Stations', area: 'outside', ...CONDUCIVE, maybeAbsent: true, walkChanges: { 2: { onlyIfHere: true } },
       hint: 'Any termite stations in the ground or on the walls, and their condition.' },
-    { id: 'storedGoods', label: 'Stored Goods Against Walls', area: 'outside', ...ACCESS,
+    { id: 'storedGoods', label: 'Stored Goods Against Walls', area: 'outside', walkUntil: 2, ...ACCESS,
       hint: 'Timber, firewood or belongings stacked against the house. One photo can show several.',
       rollup: { set: ['conducive', 'storedTimberFound'], ok: 'No', issue: 'Yes', details: 'storedTimberDetails', notHereIsOk: true } },
     { id: 'surroundings', label: 'Surroundings', area: 'outside', ...CONDUCIVE,
@@ -151,6 +242,11 @@
     { id: 'subfloorVentilation', label: 'Subfloor Ventilation', area: 'subfloor', ...CONDUCIVE,
       hint: 'Airflow from one side to the other. Issue if vents are blocked or the air is stale and damp.',
       rollup: { set: ['conducive', 'ventilation'], ok: 'Adequate', issue: 'Inadequate', details: 'ventilationDetails', noSubfloor: 'Not applicable' } },
+    // v229: walked with the subfloor on a new walk (it was outside, asked
+    // before anyone knew whether there was a subfloor).
+    { id: 'subfloorVents', label: 'Subfloor Vents', area: 'subfloor', walkSince: 2, ...CONDUCIVE,
+      hint: 'Vents in the outside walls. Issue if they are blocked, buried or too few.',
+      rollup: { set: ['conducive', 'ventilation'], ok: 'Adequate', issue: 'Inadequate', details: 'ventilationDetails', noSubfloor: 'Not applicable' } },
     { id: 'subfloorPlumbing', label: 'Plumbing Under Wet Areas', area: 'subfloor', ...CONDUCIVE,
       hint: 'Pipes under the bathroom, kitchen and laundry. Issue if anything is leaking.',
       rollup: { leak: 'Plumbing under floor' } },
@@ -166,7 +262,20 @@
       hint: 'Rafters, battens, trusses and top plates. Get close to any damage or mud leads.',
       rollup: { timber: true } },
     { id: 'roofObstructions', label: 'Insulation, Sarking & Ducting', area: 'roof', schemaSection: 'access', schemaField: 'obstructionPhotos',
-      hint: 'Whatever covers the timbers. One photo can show several obstructions.' },
+      hint: 'Whatever covers the timbers. One photo can show several obstructions.',
+      // v229: an Issue is a roof void obstruction (Areas We Were Unable to
+      // Inspect), with what covered the timbers when it is picked. The
+      // values are options of access.roofVoidObstructions; a test keeps
+      // them equal.
+      walkChanges: { 2: {
+        hint: 'Issue if insulation, sarking or ducting stopped you seeing the timbers. One photo can show several.',
+        issueKinds: [
+          { id: 'insulation', label: 'Insulation', value: 'Insulation' },
+          { id: 'sarking', label: 'Sarking', value: 'Sarking' },
+          { id: 'ducting', label: 'Ducting', value: 'Air conditioning ducting' },
+        ],
+        obstruction: { area: 'Roof Void', list: ['access', 'roofVoidObstructions'] },
+      } } },
     { id: 'roofEdges', label: 'Roof Void Outer Edges', area: 'roof', ...ACCESS,
       hint: 'Toward the eaves, where clearance runs out.' },
     { id: 'roofLeaks', label: 'Roof Leak Signs', area: 'roof', ...CONDUCIVE,
@@ -193,7 +302,9 @@
       hint: 'Moisture reading on the other side of showers and baths.',
       rollup: { set: ['conducive', 'highMoistureFound'], ok: 'No', issue: 'Yes', details: 'moistureDetails', photos: 'moisturePhotos' } },
     { id: 'inGarage', label: 'Attached Garage', area: 'inside', tick: true, ...ACCESS,
-      hint: 'Slab edge, and goods stored against the walls.' },
+      hint: 'Slab edge, and goods stored against the walls.',
+      // v229: most houses have none, and "All OK" printed that it was checked.
+      walkChanges: { 2: { maybeAbsent: true, onlyIfHere: true } } },
     { id: 'inMould', label: 'Mould', area: 'inside', tick: true, ...CONDUCIVE,
       hint: 'Issue if mould growth was seen anywhere inside.',
       rollup: { set: ['conducive', 'mouldFound'], ok: 'No', issue: 'Yes', details: 'mouldDetails' } },
@@ -251,6 +362,16 @@
     inWetWalls: 'Moisture readings on the walls behind the wet areas were normal.',
     inGarage: 'No issue was seen in the attached garage.',
     inMould: 'No mould growth was seen inside.',
+    // v229, the merged rows of a new walk: what both old sentences said,
+    // without claiming a slab edge on a house that has none.
+    slabEdgeBeds: 'No soil, paving, render, garden beds or mulch was built up against the walls or over the slab edge where inspected.',
+    againstWalls: 'Nothing was stored against the outside walls, and structures and fittings beside the building had a clear gap to the wall, where inspected.',
+    drainageGutters: 'The ground fell away from the building, no ponding was seen, and downpipes and gutters appeared connected and were not discharging against the building.',
+  };
+  // v229: the roof void's OK on a new walk. "Nothing covered the roof
+  // timbers" printed on nearly every house, where insulation does.
+  const OK_TEXT_V229 = {
+    roofObstructions: 'The roof timbers were inspected where insulation and sarking allowed.',
   };
   // And for an Issue with no note typed (v156): found printing a bare
   // "Issue." in the client's report. What the Issue means for that item, in
@@ -297,10 +418,83 @@
     inWetWalls: 'An elevated moisture reading was found on a wall behind a wet area.',
     inGarage: 'An issue was found in the attached garage.',
     inMould: 'Mould growth was seen inside, an indicator of elevated moisture.',
+    // v229: a merged row's Issue with no kind picked. With kinds picked,
+    // the old rows' own sentences print instead (`text` below).
+    slabEdgeBeds: 'Soil, paving, render, garden beds or mulch was built up against the walls or over the slab edge in places, hiding termite entry from view.',
+    againstWalls: 'Goods were stored against the outside walls, or something was built against the building with no clear gap, which can hide termite entry.',
+    drainageGutters: 'Ground levels, drainage, downpipes or gutters directed water toward the building in places.',
   };
+  // v229: each kind of a merged row prints the approved sentence of the row
+  // it came from.
+  const KIND_TEXT_FROM = {
+    slabEdgeBeds: { slab: 'slabEdge', beds: 'gardenBeds' },
+    againstWalls: { stored: 'storedGoods', bridging: 'bridging' },
+    drainageGutters: { ground: 'siteDrainage', downpipes: 'downpipes' },
+  };
+  // v229 fix (R1-1): on a timber floor with a subfloor there is no slab
+  // edge (the slab answer prints "Not applicable - no slab"), so an OK on
+  // the merged row prints the garden beds' own approved sentence instead of
+  // one that says the slab edge was looked at (report-print.js).
+  const OK_TEXT_NO_SLAB = { slabEdgeBeds: 'gardenBeds' };
   for (const item of TERMITE_CHECKLIST) {
     if (OK_TEXT[item.id]) item.okText = OK_TEXT[item.id];
+    if (OK_TEXT_NO_SLAB[item.id]) item.okTextNoSlab = OK_TEXT[OK_TEXT_NO_SLAB[item.id]];
     if (ISSUE_TEXT[item.id]) item.issueText = ISSUE_TEXT[item.id];
+    const from = KIND_TEXT_FROM[item.id];
+    if (from && item.issueKinds) item.issueKinds = item.issueKinds.map((k) => (from[k.id] ? { ...k, text: ISSUE_TEXT[from[k.id]] } : k));
+  }
+  const V229 = (TERMITE_CHECKLIST.find((i) => i.id === 'roofObstructions') || {}).walkChanges;
+  if (V229 && V229[2]) V229[2].okText = OK_TEXT_V229.roofObstructions;
+
+  // v229: which list a walk uses. 1 is the list before v229, 2 from v229.
+  // A walk is stamped with its list when it begins (photo-walk.js `set`,
+  // kept in the report's sections.walkthrough). One with no stamp that has
+  // already begun was begun before v229: it keeps list 1, so its rows, its
+  // answers and its print stay exactly as they were. One not begun yet
+  // starts on the newest list.
+  const WALK_SET = 2;
+  const SET_ITEMS = {};
+  function checklistFor(set) {
+    if (SET_ITEMS[set]) return SET_ITEMS[set];
+    const out = [];
+    for (const item of TERMITE_CHECKLIST) {
+      if (item.walkSince && set < item.walkSince) continue;
+      if (item.walkUntil && set >= item.walkUntil) continue;
+      const copy = { ...item, checklistSet: set };
+      for (const v of Object.keys(item.walkChanges || {}).map(Number).sort((a, b) => a - b)) {
+        if (v <= set) Object.assign(copy, item.walkChanges[v]);
+      }
+      delete copy.walkChanges;
+      out.push(copy);
+    }
+    SET_ITEMS[set] = out;
+    return out;
+  }
+  // Ids that only list 2 has: a walk that lost its stamp still says which
+  // list it was walked on.
+  const ONLY_IN_2 = new Set(TERMITE_CHECKLIST.filter((i) => i.walkSince === 2).map((i) => i.id).filter((id) => id !== 'subfloorVents'));
+  function walkBegun(w) {
+    if (!w || typeof w !== 'object') return false;
+    const has = (o) => !!o && typeof o === 'object' && Object.keys(o).length > 0;
+    return has(w.results) || has(w.answers) || (Array.isArray(w.skipped) && w.skipped.length > 0) || !!w.notesSaved;
+  }
+  // Each source is a list number, a report, or a walk record (this phone's
+  // or the report's). A stamp wins; then any begun record decides.
+  function walkSet(...sources) {
+    const walks = [];
+    for (const src of sources) {
+      if (typeof src === 'number' && src >= 1) return Math.min(Math.floor(src), WALK_SET);
+      if (!src || typeof src !== 'object') continue;
+      walks.push(src.sections && typeof src.sections === 'object' ? src.sections.walkthrough : src);
+    }
+    for (const w of walks) {
+      const n = w && Number(w.set);
+      if (Number.isInteger(n) && n >= 1) return Math.min(n, WALK_SET);
+    }
+    const begun = walks.filter(walkBegun);
+    if (!begun.length) return WALK_SET;
+    const ids = (w) => [...Object.keys(w.results || {}), ...(Array.isArray(w.skipped) ? w.skipped : [])];
+    return begun.some((w) => ids(w).some((id) => ONLY_IN_2.has(id))) ? 2 : 1;
   }
 
   // A termite job's single report can represent any one of four document
@@ -376,7 +570,10 @@
   // documentType is optional and defaults to the standard inspection —
   // every existing caller that doesn't know or care which document is
   // active keeps working exactly as before.
-  function forJob(job, jobCategory, documentType) {
+  // v229: `walk` says which list a timber pest inspection walk uses (see
+  // walkSet): a list number, the report, or a walk record. Left out, it is
+  // the newest list, the one a walk not begun yet starts on.
+  function forJob(job, jobCategory, documentType, walk) {
     if (!job) return [];
     if (job.jobType === 'termite') {
       if (documentType === 'termite_certificate') return TERMITE_CERTIFICATE_CHECKLIST;
@@ -388,7 +585,7 @@
         return TERMITE_SERVICE_RECORD_CHECKLIST;
       }
       if (documentType === 'termite_action_plan') return [];
-      return TERMITE_CHECKLIST;
+      return checklistFor(walkSet(walk));
     }
     if (job.jobType === 'pest_treatment') return PEST_CHECKLISTS[jobCategory] || PEST_DEFAULT_CHECKLIST;
     return [];
@@ -420,5 +617,5 @@
     return matchesRule(rule, { ...(answers || {}), ...(facts || {}) });
   }
 
-  window.PhotoChecklists = { forJob, maybeAbsent, sweptAway };
+  window.PhotoChecklists = { forJob, maybeAbsent, sweptAway, walkSet, walkBegun, WALK_SET };
 })();

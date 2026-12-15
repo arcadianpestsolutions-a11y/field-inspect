@@ -67,6 +67,11 @@
   // timber only: it is what the AI is asked about.
   function askKindsFor(item) {
     if (isWet(item)) return { ask: WET_ASK, kinds: WET_KINDS };
+    // v229: a merged row (Slab Edge & Garden Beds...) and the roof void's
+    // insulation row ask which, from their own list (photo-checklists.js).
+    if (item && Array.isArray(item.issueKinds) && item.issueKinds.length) {
+      return { ask: 'Which? Tick any that apply.', kinds: item.issueKinds };
+    }
     const kinds = kindsFor(item);
     return { ask: 'What is it? Tick any that apply.', kinds };
   }
@@ -82,11 +87,50 @@
     return 'open';
   }
 
+  // v229: what one part of a merged row (photo-checklists.js `parts`) makes
+  // of the row's verdict. An Issue counts for a part when one of its kinds
+  // was picked; when only other kinds were picked, the technician has said
+  // what the Issue was, so this part is OK; with none picked it is the
+  // part's `unspecified` ('issue', or 'open': left for the technician).
+  // `onlyKindOnTimberFloor`: on a house the walk found has a subfloor and
+  // the report calls a timber floor, there is no slab edge, so the part
+  // takes the row only when that kind was picked (a slab extension).
+  // `notHereOpenOnSlab`: N/A on the row cannot mean "no slab" on a house
+  // known to be on a slab, so it leaves the slab question open.
+  function partVerdict(part, v, result, answers, facts) {
+    if (v === null) return null;
+    const kinds = (result && Array.isArray(result.kinds)) ? result.kinds : [];
+    const own = Array.isArray(part.kinds) ? part.kinds : [];
+    const a = answers || {};
+    const f = facts || {};
+    if (part.onlyKindOnTimberFloor && f.floorType === 'Timber Floor' && (a.subfloor === 'yes' || a.subfloor === 'blocked')
+      && !kinds.includes(part.onlyKindOnTimberFloor)) return null;
+    if (v === 'nothere' && part.notHereOpenOnSlab && (a.subfloor === 'no' || /slab/i.test(String(f.floorType || '')))) return 'open';
+    // A part with no kinds of its own (the meter box's) takes the row as it is.
+    if (v !== 'issue' || !own.length) return v;
+    if (!kinds.length) return part.unspecified === 'issue' ? 'issue' : 'open';
+    return kinds.some((k) => own.includes(k)) ? 'issue' : 'ok';
+  }
+
   // Where an Issue's photos belong, instead of the spot's general photo field:
   // the field whose photo the rules make mandatory.
   // `opts.legacyWet` (v218): see wetVerdictFor.
   function photoTargets(item, result, opts) {
     const fallback = item.schemaField ? [{ section: item.schemaSection, field: item.schemaField }] : [];
+    // v229: a merged row files its Issue photo where each part it counts
+    // for wants one (a downpipe leak: the water leak photos), and in the
+    // row's own field for a part with no photo of its own.
+    if (Array.isArray(item.parts) && result && result.r === 'issue') {
+      const out = [];
+      const add = (t) => { if (t && !out.some((o) => o.section === t.section && o.field === t.field)) out.push(t); };
+      for (const part of item.parts) {
+        if (partVerdict(part, 'issue', result, null, null) !== 'issue') continue;
+        if (part.leak) add({ section: 'conducive', field: 'waterLeakPhotos' });
+        else if (part.photos && part.set) add({ section: part.set[0], field: part.photos });
+        else for (const t of fallback) add(t);
+      }
+      return out.length ? out : fallback;
+    }
     const r = item.rollup;
     if (!r || !result || result.r !== 'issue') return fallback;
     if (isWet(item)) {
@@ -166,7 +210,22 @@
       if (mineNow.length) nextWrote[key] = mineNow;
       if (!same(before, to)) changes.push({ sectionId: s, fieldId: f, to: to.length ? to : undefined });
     }
+    // v229: a merged row answers several questions, one `part` each. Each
+    // part is walked below as a spot of its own (the row's id, so the row's
+    // tick, note and kinds), with the part as its roll-up.
+    const spots = [];
+    for (const item of items) {
+      if (Array.isArray(item.parts) && item.parts.length) {
+        for (const part of item.parts) spots.push({ ...item, rollup: part, part });
+      } else {
+        spots.push(item);
+      }
+    }
     function verdict(item) {
+      const v = rowVerdict(item);
+      return item.part ? partVerdict(item.part, v, results[item.id], answers, facts) : v;
+    }
+    function rowVerdict(item) {
       if (!active.has(item.id)) return null;
       // v207 (Formitize comparison): a spot that may not be at this property
       // (a water tank, a hot water unit) and was not ticked says nothing at
@@ -186,7 +245,7 @@
 
     // ---- one question per group of spots ----
     const groups = new Map();
-    for (const item of items) {
+    for (const item of spots) {
       const r = item.rollup;
       if (!r || !r.set) continue;
       const key = r.set.join('.');
@@ -195,7 +254,7 @@
     }
     // v218 (B10): a wet area's Issue marked as a high moisture reading
     // answers the moisture question too (with its note and its photo).
-    const wetSpots = items.filter(isWet);
+    const wetSpots = spots.filter(isWet);
     if (wetSpots.length) {
       const key = MOISTURE_ROLLUP.set.join('.');
       if (!groups.has(key)) groups.set(key, { rollup: MOISTURE_ROLLUP, items: [] });
@@ -232,7 +291,9 @@
       // bathroom) is kept, an Issue tapped on the vents still says
       // "Inadequate", and a subfloor after all takes back only this N/A.
       const slab = !!rollup.noSubfloor && answers.subfloor === 'no';
-      if (issues.length) write(s, f, rollup.issue);
+      // v229: a part with no `issue` answer (previous treatment from the
+      // meter box) says nothing when the row is an Issue ("No notice").
+      if (issues.length) { if (rollup.issue !== undefined) write(s, f, rollup.issue); else release(s, f); }
       else if (anyOk && !anyOpen) write(s, f, rollup.ok);
       else if (rollup.notHere && (allNotHere || timberNoSlab)) write(s, f, rollup.notHere);
       else if (slab) write(s, f, rollup.noSubfloor);
@@ -240,6 +301,15 @@
       if (rollup.details) {
         const text = issues.map(noteLine).filter(Boolean).join('\n');
         if (text) write(s, rollup.details, text); else release(s, rollup.details);
+      }
+      // v229: `list` [section, field, entry]: the row's own entry in a tick
+      // list (the meter box's "Treatment sticker in meter box"), there while
+      // the question holds the row's OK answer, and only this entry taken
+      // back. Never added beside an answer the technician gave otherwise.
+      if (rollup.list) {
+        const [ls, lf, entry] = rollup.list;
+        const okNow = !issues.length && anyOk && !anyOpen && same(valueAfter(s, f), rollup.ok);
+        writeList(ls, lf, okNow ? [entry] : []);
       }
       // "Is there one at all?" (a water tank): a verdict means yes, Not here no.
       if (rollup.present) {
@@ -257,7 +327,7 @@
       const v = verdict(i);
       return isWet(i) && v === 'issue' ? wetVerdictFor(i, results[i.id], 'leak', legacyWet) : v;
     };
-    const leakSpots = items.filter((i) => i.rollup && i.rollup.leak).map((i) => [i, leakVerdict(i)]).filter(([, v]) => v !== null);
+    const leakSpots = spots.filter((i) => i.rollup && i.rollup.leak).map((i) => [i, leakVerdict(i)]).filter(([, v]) => v !== null);
     if (leakSpots.length) {
       const leaking = leakSpots.filter(([, v]) => v === 'issue').map(([i]) => i);
       const anyOk = leakSpots.some(([, v]) => v === 'ok');
@@ -272,7 +342,7 @@
 
     // ---- timber pests: a Yes is the technician's; a No is never inferred ----
     for (const kind of KINDS) {
-      const hits = items.filter((i) => i.rollup && i.rollup.timber && verdict(i) === 'issue'
+      const hits = spots.filter((i) => i.rollup && i.rollup.timber && verdict(i) === 'issue'
         && (results[i.id].kinds || []).includes(kind.id));
       if (hits.length) write(kind.section, kind.found, 'Yes');
       else release(kind.section, kind.found);
@@ -283,8 +353,68 @@
       }
     }
 
+    // ---- v229: what the walk itself says, on a walk begun from v229 ----
+    // A walk begun before v229 (list 1) is left exactly as it was.
+    const set = Math.max(0, ...items.map((i) => Number(i && i.checklistSet) || 0));
+    if (set >= 2) {
+      // An Issue on what covered the roof timbers is an obstruction of the
+      // roof void: it goes into Areas We Were Unable to Inspect (hindered
+      // areas, and what it was when picked). "Was there an obstruction?" is
+      // Yes then; it is only taken back while nothing else is listed there.
+      const obsItems = items.filter((i) => i.obstruction);
+      if (obsItems.length) {
+        const hit = obsItems.filter((i) => verdict(i) === 'issue');
+        writeList('access', 'hinderedAreas', Array.from(new Set(hit.map((i) => i.obstruction.area).filter(Boolean))));
+        const lists = new Map();
+        for (const i of obsItems) {
+          const key = (i.obstruction.list || []).join('.');
+          if (!key) continue;
+          if (!lists.has(key)) lists.set(key, { list: i.obstruction.list, values: [] });
+          if (!hit.includes(i)) continue;
+          const picked = (results[i.id].kinds || []);
+          for (const k of (i.issueKinds || [])) if (picked.includes(k.id) && k.value) lists.get(key).values.push(k.value);
+        }
+        for (const { list, values } of lists.values()) writeList(list[0], list[1], Array.from(new Set(values)));
+        if (hit.length) write('access', 'hinderedObstructions', 'Yes');
+        else if (!othersListed()) release('access', 'hinderedObstructions');
+      }
+      // Restricted access: No when the subfloor and the roof void were each
+      // entered or are not there. Can't get in is a Yes with the area's line,
+      // which ReportUI.recordAccessAnswer writes itself (report.js).
+      const enteredOrNone = (v) => v === 'yes' || v === 'no';
+      if (enteredOrNone(answers.subfloor) && enteredOrNone(answers.roof)) write('access', 'restrictedAccess', 'No');
+      else release('access', 'restrictedAccess');
+      // The walk is a visual inspection: nothing was cut or drilled, unless
+      // the technician says so (it is never written over their answer), or
+      // this is a special inspection extended with invasive methods.
+      const purpose = String(anyField('specialInspectionPurpose') || '');
+      const begun = Object.keys(results).length > 0 || Object.keys(answers).length > 0 || skipped.size > 0 || !!(state && state.notesSaved);
+      if (begun && !/invasive/i.test(purpose)) write('access', 'invasivePerformed', 'No');
+      else release('access', 'invasivePerformed');
+    }
+
     return { changes, wrote: nextWrote };
+
+    // What a field holds once this run's changes are made.
+    function valueAfter(s, f) {
+      for (let i = changes.length - 1; i >= 0; i--) {
+        if (changes[i].sectionId === s && changes[i].fieldId === f) return changes[i].to;
+      }
+      return cur(s, f);
+    }
+    function anyField(id) {
+      for (const sec of Object.values(sections || {})) if (sec && typeof sec === 'object' && id in sec) return sec[id];
+      return undefined;
+    }
+    // Something other than the walk's own entries in the obstruction lists.
+    function othersListed() {
+      return ['hinderedAreas', 'interiorObstructions', 'exteriorObstructions', 'subfloorObstructions', 'roofVoidObstructions'].some((f) => {
+        const v = cur('access', f);
+        const own = Array.isArray(prev['access.' + f]) ? prev['access.' + f] : [];
+        return Array.isArray(v) && v.some((x) => !own.includes(x));
+      });
+    }
   }
 
-  window.WalkRollup = { KINDS, AREA_NAMES, compute, photoTargets, kindsFor, WET_KINDS, askKindsFor, isWet };
+  window.WalkRollup = { KINDS, AREA_NAMES, compute, photoTargets, kindsFor, WET_KINDS, askKindsFor, isWet, partVerdict };
 })();

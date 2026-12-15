@@ -5726,7 +5726,8 @@
     assert(ranks.every((r) => r >= 0), 'every step belongs to a known area');
     assert(ranks.every((r, k) => k === 0 || r >= ranks[k - 1]), 'outside first, then subfloor, then roof void, never back again');
     assert(visible.every((i) => i.hint && i.hint.length > 10), 'every photo step says what to capture');
-    for (const id of ['airCon', 'hotWater', 'waterTank', 'downpipes', 'outsideTaps', 'subfloorEntry', 'subfloorTimbers', 'roofVoidEntry', 'roofObstructions']) {
+    // v229: downpipes are one row with ground levels on a new walk.
+    for (const id of ['airCon', 'hotWater', 'waterTank', 'drainageGutters', 'outsideTaps', 'subfloorEntry', 'subfloorTimbers', 'roofVoidEntry', 'roofObstructions']) {
       assert(visible.some((i) => i.id === id), id + ' is asked for');
     }
     assert(!visible.some((i) => i.area === 'inside' && !i.tick), 'nothing inside is a photo step: the rooms are ticks');
@@ -5740,7 +5741,9 @@
     }
     // v177: garden beds are a step again (AS 3660.2 cl 3.4.4), under the label
     // their old photos were filed with, so those still file into the report.
-    const beds = items.find((i) => i.label === 'Garden Beds Against Walls');
+    // v229: a walk begun before v229 keeps it (list 1); a new one has Slab
+    // Edge & Garden Beds.
+    const beds = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', 1).find((i) => i.label === 'Garden Beds Against Walls');
     assert(beds && !beds.hidden && beds.id === 'gardenBeds' && beds.schemaField === 'conducivePhotos', 'garden beds against the walls is asked for again, under its old label');
     const legacy = items.find((i) => i.label === 'Kitchen / Bathroom');
     assert(legacy && legacy.hidden && legacy.schemaField === 'conducivePhotos',
@@ -5772,7 +5775,7 @@
 
     // Which answers need a photo behind them.
     const meter = items.find((i) => i.id === 'meterBox');
-    const slabEdge = items.find((i) => i.id === 'slabEdge');
+    const slabEdge = items.find((i) => i.id === 'slabEdgeBeds'); // v229: merged row
     assert(!PW.needsPhoto(slabEdge, { r: 'ok' }), 'an OK needs no photo');
     assert(PW.needsPhoto(slabEdge, { r: 'issue' }), 'an Issue does');
     assert(!PW.needsPhoto(slabEdge, { r: 'issue', noPhoto: 'Too dark under the deck' }), 'unless a reason says why it could not be taken');
@@ -5904,7 +5907,9 @@
   test('Walk roll-up: an Issue answers the question, all clear answers it the other way, and a typed answer is never overwritten', () => {
     const win = frame.contentWindow;
     const R = win.WalkRollup;
-    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    // v229: list 1, the walk as it was before v229, which a report whose walk
+    // began before v229 keeps (the new list has its own v229 tests).
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', 1).filter((i) => i.id !== 'frontElevation');
     const activeIds = items.filter((i) => !i.hidden).map((i) => i.id);
     const defaults = { 'conducive.siteDrainage': 'Adequate', 'conducive.ventilation': 'Adequate', 'conducive.weepHolesClear': 'Yes' };
     const run = (state, sections, wrote) => R.compute({ items, activeIds, state, sections, defaults, wrote });
@@ -5962,7 +5967,9 @@
     const win = frame.contentWindow;
     const R = win.WalkRollup;
     const C = win.PhotoChecklists;
-    const items = C.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    // v229: list 1, the walk as it was before v229, which a report whose walk
+    // began before v229 keeps (the new list has its own v229 tests).
+    const items = C.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', 1).filter((i) => i.id !== 'frontElevation');
     const byId = (id) => items.find((i) => i.id === id);
     const outside = items.filter((i) => i.area === 'outside' && !i.hidden).map((i) => i.id);
     const run = (state, sections) => R.compute({ items, activeIds: outside, state, sections: sections || {}, defaults: {}, wrote: {} });
@@ -6018,7 +6025,9 @@
   test('Walk roll-up (v207 review): a slab never overwrites a chosen answer, an Issue on the vents still counts, and an old report\'s untouched default can still be replaced', () => {
     const win = frame.contentWindow;
     const R = win.WalkRollup;
-    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    // v229: list 1, the walk as it was before v229, which a report whose walk
+    // began before v229 keeps (the new list has its own v229 tests).
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', 1).filter((i) => i.id !== 'frontElevation');
     const outside = items.filter((i) => i.area === 'outside' && !i.hidden).map((i) => i.id);
     const subfloor = items.filter((i) => i.area === 'subfloor' && !i.hidden).map((i) => i.id);
     const run = (activeIds, state, sections, wrote, formerDefaults) => R.compute({ items, activeIds, state, sections: sections || {}, defaults: {}, wrote: wrote || {}, formerDefaults });
@@ -6122,19 +6131,21 @@
       assert(box.querySelector('[data-kind="workings"]').classList.contains('chosen-issue'), 'and so does the kind that was ticked');
       assert(/Photo saved under Trees & Stumps/.test(box.textContent), 'the box says the photo is in');
       assert(!row('trees').querySelector('[data-need="photo"]'), 'and the row no longer asks for one');
-      box.querySelector('[data-action="close-issue"]').click();
+      // v229: no Done box: a tap anywhere else on the walk closes it.
+      box.querySelector('.walk-title').click();
+      assert(!box.querySelector('.walk-issue'), 'a tap anywhere else closes the box (v229, no Done)');
       assertEqual(saved.results.trees.kinds.join(','), 'workings', 'the kind is saved with the issue');
       assertEqual(saved.results.trees.note, 'Mud leads on the stump', 'and the note');
       assertEqual(zone, '', 'closing the issue stops filing photos under it');
 
-      row('slabEdge').querySelector('[data-result="issue"]').click();
+      row('weepHoles').querySelector('[data-result="issue"]').click();
       assert(!box.querySelector('[data-kind]'), 'an item that is not timber is not asked what kind');
       const why = box.querySelector('.walk-nophoto-reason');
       why.value = 'Garden bed too overgrown to see';
       why.dispatchEvent(new win.Event('input', { bubbles: true }));
       why.dispatchEvent(new win.Event('change', { bubbles: true }));
-      assertEqual(saved.results.slabEdge.noPhoto, 'Garden bed too overgrown to see', 'a reason for no photo is saved with the issue');
-      assert(!row('slabEdge').querySelector('[data-need="photo"]'), 'and stands in for the photo');
+      assertEqual(saved.results.weepHoles.noPhoto, 'Garden bed too overgrown to see', 'a reason for no photo is saved with the issue');
+      assert(!row('weepHoles').querySelector('[data-need="photo"]'), 'and stands in for the photo');
 
       row('waterTank').querySelector('[data-result="nothere"]').click();
       assert(saved.skipped.includes('waterTank'), 'N/A marks an item as not at this property');
@@ -6160,7 +6171,9 @@
   test('Photo walk (v207, Formitize comparison): "Rest are OK" leaves a tank, stations, sheds, hot water and air con blank, and blank is never reported as checked', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
-    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    // v229: list 1, the walk as it was before v229, which a report whose walk
+    // began before v229 keeps (the new list has its own v229 tests).
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', 1).filter((i) => i.id !== 'frontElevation');
     const box = doc.createElement('div');
     doc.body.appendChild(box);
     const jobId = 'maybe-absent-' + Date.now();
@@ -6274,14 +6287,14 @@
       assertEqual(saved.results.weepHoles.r, 'issue', 'and marks it an Issue');
       assert(!row('weepHoles').querySelector('[data-need="photo"]'), 'so it does not ask for another');
       assert(/Weep Holes: marked Issue/.test(box.textContent), 'and says where it went');
-      box.querySelector('[data-action="close-issue"]').click();
+      box.querySelector('.walk-title').click(); // v229: no Done box
 
       // It is used once only, and not for an OK.
-      row('slabEdge').querySelector('[data-result="issue"]').click();
+      row('slabEdgeBeds').querySelector('[data-result="issue"]').click();
       await settle();
       assertEqual(refiled.length, 1, 'the next Issue does not get the same photo again');
-      assert(row('slabEdge').querySelector('[data-need="photo"]'), 'it asks for its own');
-      box.querySelector('[data-action="close-issue"]').click();
+      assert(row('slabEdgeBeds').querySelector('[data-need="photo"]'), 'it asks for its own');
+      box.querySelector('.walk-title').click(); // v229: no Done box
       walk.photoSaved({ fake: 'photo' }, 'cap-2');
       box.querySelector('[data-action="pick-general"]').click();
       row('hotWater').querySelector('[data-result="ok"]').click();
@@ -6385,7 +6398,8 @@
       walk.photoSaved({ fake: 'photo' });
       assertEqual(asked.join(','), 'trees', 'the photo of the issue is sent to be described');
       assert(box.querySelector('[data-tip="wait"]'), 'while it looks, the box says so');
-      assert(box.querySelector('[data-action="close-issue"]'), 'and nobody has to wait for it');
+      // v229: no Done box; the box says a tap anywhere else closes it.
+      assert(box.querySelector('[data-hint="close-issue"]') && !box.querySelector('[data-action="close-issue"]'), 'and nobody has to wait for it');
       reply.res({ verdict: 'issue', reason: 'Mud tubes on the stump.', note: 'Termite workings on the stump. Remove it.', kinds: ['workings', 'nonsense'] });
       await tick();
       assert(/AI suggests: Termite workings on the stump/.test(box.querySelector('[data-tip="issue"]').textContent), 'its wording is shown as a suggestion');
@@ -6396,19 +6410,19 @@
       assertEqual(box.querySelector('.walk-issue-note').value, 'Termite workings on the stump. Remove it.', '"Use this wording" fills the note, to edit');
       assert(box.querySelector('[data-kind="workings"]').classList.contains('chosen-issue'), 'and ticks the kind it named');
       assertEqual(saved.results.trees.kinds.join(','), 'workings', 'only a kind this item is asked about');
-      box.querySelector('[data-action="close-issue"]').click();
+      box.querySelector('.walk-title').click(); // v229: no Done box
 
       // The AI disagrees with the technician: it says so, and changes nothing.
-      row('slabEdge').querySelector('[data-result="issue"]').click();
-      done.add('Slab Edge');
+      row('slabEdgeBeds').querySelector('[data-result="issue"]').click();
+      done.add('Slab Edge & Garden Beds');
       walk.photoSaved({ fake: 'photo' });
       reply.res({ verdict: 'ok', reason: 'Bare concrete edge visible.', note: '', kinds: [] });
       await tick();
       assert(/could not see an issue/.test(box.querySelector('[data-tip="ok"]').textContent), 'a photo that does not show the problem is pointed out');
       assert(!box.querySelector('[data-action="use-tip"]'), 'with no wording to use');
-      assertEqual(saved.results.slabEdge.r, 'issue', 'the technician\'s Issue stands');
-      assertEqual(saved.results.slabEdge.ai, 'ok', 'and the disagreement is on record');
-      box.querySelector('[data-action="close-issue"]').click();
+      assertEqual(saved.results.slabEdgeBeds.r, 'issue', 'the technician\'s Issue stands');
+      assertEqual(saved.results.slabEdgeBeds.ai, 'ok', 'and the disagreement is on record');
+      box.querySelector('.walk-title').click(); // v229: no Done box
 
       // A failed check says nothing.
       row('weepHoles').querySelector('[data-result="issue"]').click();
@@ -6418,7 +6432,7 @@
       await tick();
       assert(!box.querySelector('[data-tip]'), 'a failed check says nothing');
       assert(!('ai' in saved.results.weepHoles), 'and records nothing');
-      box.querySelector('[data-action="close-issue"]').click();
+      box.querySelector('.walk-title').click(); // v229: no Done box
 
       // A photo with no issue open is nobody's to describe.
       const before = asked.length;
@@ -6665,7 +6679,9 @@
   // able to turn into a finding.
   test('Findings start blank (v207 review): in the order the phone saves a walk, and on a report started before v207', async () => {
     const win = frame.contentWindow;
-    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    // v229: list 1, the walk as it was before v229, which a report whose walk
+    // began before v229 keeps (the new list has its own v229 tests).
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', 1).filter((i) => i.id !== 'frontElevation');
     const results = {};
     for (const i of items) {
       if (i.area === 'outside' && !i.hidden && i.id !== 'meterBox' && !win.PhotoChecklists.maybeAbsent(i, {})) results[i.id] = { r: 'ok', at: 1, swept: true };
@@ -6822,33 +6838,35 @@
       const row = (id) => walk.querySelector(`.walk-check[data-item="${id}"]`);
       assertEqual(walk.querySelectorAll('[data-area]').length, 4, 'the four areas are buttons along the top (v143)');
       assert(walk.querySelectorAll('.walk-check').length >= 15, 'every outside item is a row');
-      assert(button(/^Next/).disabled, 'which cannot be passed until every row is dealt with');
+      // v229: no Next while there is something to sweep: Rest are OK finishes the area.
+      assert(!button(/^Next/) && walk.querySelector('[data-action="all-ok"]'), 'Rest are OK, not Next, while rows are open');
 
       // The durable notice was found: the one OK that needs a photo.
       row('meterBox').querySelector('[data-result="ok"]').click();
       assertEqual(zoneInput.value, 'Meter Box', 'a found notice files the next photo under the meter box');
       assert(row('meterBox').querySelector('[data-need="photo"]'), 'and says it needs one');
       await snap(win, doc);
-      await waitFor(() => /Photo saved under Meter Box/.test(walk.textContent), 'the photo lands on the item', 4000);
+      // v229: "Notice found" comes back ticked: with its photo in, its box closes by itself.
+      await waitFor(() => !row('meterBox').querySelector('[data-need="photo"]') && !walk.querySelector('[data-box="meterBox"]'), 'the photo lands on the item and the box closes', 4000);
+      assert(row('meterBox').querySelector('[data-result="ok"]').classList.contains('chosen-ok'), 'the notice is ticked as found');
       await waitFor(async () => {
         const r = await win.DB.getReport(job.id);
         return !!(r && r.sections.walkthrough && r.sections.walkthrough.results.meterBox
           && r.sections.walkthrough.results.meterBox.r === 'ok');
       }, 'the answer reaches the report', 3000);
-      walk.querySelector('[data-action="close-issue"]').click();
-      assertEqual(zoneInput.value, '', 'Done stops filing photos under it');
+      assertEqual(zoneInput.value, '', 'and photos stop being filed under it');
 
-      row('slabEdge').querySelector('[data-result="nothere"]').click();
+      row('slabEdgeBeds').querySelector('[data-result="nothere"]').click();
       row('weepHoles').querySelector('[data-result="issue"]').click();
       assertEqual(zoneInput.value, 'Weep Holes', 'an Issue files the next photo under that item');
-      walk.querySelector('[data-action="close-issue"]').click();
+      walk.querySelector('.walk-title').click(); // v229: no Done box
       walk.querySelector('[data-action="all-ok"]').click();
       assert(!button(/^Next/).disabled, 'Rest are OK ticks what is left');
       let st = win.PhotoWalk.loadState(job.id);
       assertEqual(st.results.weepHoles.r, 'issue', 'keeping the issue');
       // v207: the hot water unit may not be there, so the sweep leaves it blank.
       assertEqual(st.results.outsideTaps.r, 'ok', 'marking the others OK');
-      assert(st.skipped.includes('slabEdge') && !st.results.slabEdge, 'and leaving what is not here alone');
+      assert(st.skipped.includes('slabEdgeBeds') && !st.results.slabEdge, 'and leaving what is not here alone');
       assert(row('weepHoles').querySelector('[data-need="photo"]'), 'the issue still asks for its photo');
 
       // Out of order: straight to the inside, tick the rooms.
@@ -6856,7 +6874,7 @@
       assert(/Inside: tick each one/.test(walk.textContent), 'an area button jumps straight to that area');
       const rows = walk.querySelectorAll('.walk-check');
       assert(rows.length >= 6, 'each room and check is a row');
-      assert(button(/^Next/).disabled, 'which cannot be passed until every row is ticked');
+      assert(!button(/^Next/) && walk.querySelector('[data-action="all-ok"]'), 'with All OK, not Next, while rows are open (v229)');
       rows[0].querySelector('[data-result="issue"]').click();
       assertEqual(zoneInput.value, 'Bathrooms & Showers', 'an issue inside files the next photo under that room');
       assert(/Photograph it now/.test(walk.textContent), 'and says to photograph it');
@@ -7328,7 +7346,9 @@
   test('AS 3660.2 cl 3.4.4: the walk answers the garden bed, stored timber, timber in the ground and built-against questions', () => {
     const win = frame.contentWindow;
     const R = win.WalkRollup;
-    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    // v229: list 1, the walk as it was before v229, which a report whose walk
+    // began before v229 keeps (the new list has its own v229 tests).
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', 1).filter((i) => i.id !== 'frontElevation');
     const outside = items.filter((i) => i.area === 'outside' && !i.hidden).map((i) => i.id);
     const subfloor = items.filter((i) => i.area === 'subfloor' && !i.hidden).map((i) => i.id);
     for (const id of ['gardenBeds', 'timberInGround', 'bridging', 'storedGoods']) assert(outside.includes(id), `${id} is on the outside list`);
@@ -17438,7 +17458,7 @@
     assert(D.swallowsTap(tapAt(100, 100), later, null), 'armed by a screen: the next tap on the spot is dropped');
     assert(!D.swallowsTap(tapAt(100, 100), later + 1000, null), 'and a second later it is not');
     const src = await (await fetch('../report.js', { cache: 'reload' })).text();
-    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 9, 'Save & Back, the Back arrow, each finish-step question as it starts to be drawn (v226 review, NEW-2) and once it is (v211), the end of the finish step, a station card\'s or product card\'s ✕ (v212 review), "Work it out from Options and Prices" (v214 review) and the agreement\'s Save on the way into the inspection (v226) all arm it');
+    assertEqual((src.match(/Dialog\.armTapGuard\(/g) || []).length, 10, 'Save & Back, the Back arrow, each finish-step question as it starts to be drawn (v226 review, NEW-2) and once it is (v211), the end of the finish step, a station card\'s or product card\'s ✕ (v212 review), "Work it out from Options and Prices" (v214 review), the agreement\'s Save on the way into the inspection (v226) and Check and sign\'s arrow back to the report (v229) all arm it');
   });
 
   // ---------- v211: the ghost second tap, and the ways out of panels (button-mash run on v209) ----------
@@ -17762,46 +17782,42 @@
     await win.DB.deleteJob(job.id);
   });
 
-  test('Start inspection (v211): Back, Esc or a tap outside "Before you start" does nothing, and Start asks again', async () => {
+  // v229 (Option A): there is no "Before you start" box any more: Start
+  // opens the agreement itself. What v211 guarded still holds: leaving it
+  // without an answer starts nothing, and Start opens it again.
+  test('Start inspection (v211, v229): Back from the agreement Start opened starts nothing, and Start opens it again', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const modalOpen = () => !doc.getElementById('inspection-modal').classList.contains('hidden');
-    const asked = () => Array.from(doc.querySelectorAll('body > .app-dialog')).find((d) => /Before you start/.test(d.textContent));
+    const sheetOpen = () => !doc.getElementById('view-report-section').classList.contains('hidden') && !!doc.querySelector('#view-report-section [data-field-row="agreementStatus"]');
+    const boxAsked = () => Array.from(doc.querySelectorAll('body > .app-dialog')).some((d) => /Before you start/.test(d.textContent));
     const job = await win.DB.addJob({ name: 'Agreement Back Job', jobType: 'termite', address: '16 Agree St' });
-    const double = win.Dialog;
-    const rec = historyRecorder();
     win.AGREEMENT_PROMPT_IN_TEST = true;
-    win.Dialog = win.__realDialog;
-    win.NavHistory.setHistory(rec);
     try {
-      await win.showJobViewById(job.id);
-      await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the job');
-      const ways = [
-        ['Back', async () => { win.NavHistory.onPop(); }],
-        ['Esc', async () => { asked().dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); }],
-        ['a tap outside', async () => { await wait(450); asked().dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true })); }],
-      ];
-      for (const [way, act] of ways) {
+      for (const round of ['first', 'second']) {
+        await win.showJobViewById(job.id);
+        await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, `${round}: on the job`);
         doc.getElementById('start-inspection-btn').click();
-        await waitFor(asked, `${way}: "Before you start" is asked`);
-        await act();
-        await waitFor(() => !asked(), `${way}: the question goes`);
+        await waitFor(sheetOpen, `${round}: Start opens the agreement`);
+        assert(!boxAsked(), `${round}: with no "Before you start" box in between`);
+        assert(!modalOpen(), `${round}: the walk waits for it`);
+        await wait(600); // the sheet's own guard has run out
+        doc.getElementById('section-back-btn').click();
+        await waitFor(() => !sheetOpen(), `${round}: Back leaves it`);
         await wait(300);
-        assert(!modalOpen(), `${way}: the inspection does not start`);
-        assertEqual((await win.DB.getJob(job.id)).status, 'new', `${way}: the job is as it was`);
-        assert(!doc.getElementById('start-inspection-btn').disabled, `${way}: and Start can be tapped again`);
+        assert(!modalOpen(), `${round}: the inspection does not start`);
+        assertEqual((await win.DB.getJob(job.id)).status, 'new', `${round}: the job is as it was`);
       }
-      // "Start anyway" is still an answer.
+      // Saved without a signature it goes on, as "Start anyway" did.
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the job again');
       doc.getElementById('start-inspection-btn').click();
-      await waitFor(asked, 'asked again');
-      dialogButton(doc, 'Start anyway').click();
-      await waitFor(modalOpen, 'Start anyway: the walk opens', 8000);
+      await waitFor(sheetOpen, 'the agreement once more');
+      await wait(600);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(modalOpen, 'Save goes on into the walk', 8000);
     } finally {
       win.AGREEMENT_PROMPT_IN_TEST = false;
-      win.Dialog = double;
-      win.NavHistory.setHistory(null);
-      const q = asked();
-      if (q && q.__dismiss) q.__dismiss();
     }
     await closeInspection(win, doc, job);
   });
@@ -18270,7 +18286,9 @@
   test('Today screen: the buttons open the job without also firing the card', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
-    const real = await win.DB.addJob({ name: 'Open Me', address: '5 Open Rd', clientPhone: '0412 555 000', scheduledAt: liveAt(10) });
+    // v229: a spray, whose Start still opens the job. Start on a termite
+    // inspection starts it (tested in "Start (v229 B)").
+    const real = await win.DB.addJob({ name: 'Open Me', address: '5 Open Rd', clientPhone: '0412 555 000', scheduledAt: liveAt(10), jobType: 'pest_treatment' });
     win.localStorage.setItem('scope-home-tab', 'today');
     try {
       win.showJobListView();
@@ -21624,10 +21642,10 @@
     input.click = () => { opened++; };
     const row = (id) => doc.querySelector(`#inspection-walk .walk-check[data-item="${id}"]`);
     try {
-      row('slabEdge').querySelector('[data-result="issue"]').click();
+      row('slabEdgeBeds').querySelector('[data-result="issue"]').click();
       assertEqual(opened, 1, 'Issue opens the camera');
-      assertEqual(doc.getElementById('inspection-zone-input').value, 'Slab Edge', 'and the photo will be filed under that item');
-      assert(doc.querySelector('#inspection-walk .walk-issue[data-box="slabEdge"]'), 'with the box for what is wrong open underneath');
+      assertEqual(doc.getElementById('inspection-zone-input').value, 'Slab Edge & Garden Beds', 'and the photo will be filed under that item');
+      assert(doc.querySelector('#inspection-walk .walk-issue[data-box="slabEdgeBeds"]'), 'with the box for what is wrong open underneath');
       row('weepHoles').querySelector('[data-result="ok"]').click();
       assertEqual(opened, 1, 'OK does not');
       row('meterBox').querySelector('[data-result="ok"]').click();
@@ -21918,7 +21936,7 @@
       await waitFor(() => !modal.classList.contains('hidden') && modal.classList.contains('walk-mode') && !modal.classList.contains('front-pending') && row('meterBox'),
         'the walk reopens, and does not ask for the front photo again', 8000);
       assert(walk.querySelector('.walk-hint-left'), 'on the list that still has a row open');
-      assert(row('slabEdge').querySelector('.chosen-ok'), 'with what was ticked before still ticked');
+      assert(row('slabEdgeBeds').querySelector('.chosen-ok'), 'with what was ticked before still ticked');
       stored = await win.DB.getJob(job.id);
       assertEqual(stored.status, 'review', 'the job stays in review');
       assertEqual(stored.inspectionStartedAt, startedAt, 'and keeps the time it was first started');
@@ -21933,15 +21951,19 @@
       walk.querySelector('[data-answer="no"]').click();
       await waitFor(() => /Inside: tick each one/.test(walk.textContent), 'then the inside', 4000);
       assert(finish.classList.contains('finish-early'), 'still the quiet button with the inside to do');
+      // v229: All OK finishes the inside list and moves on by itself (no Next),
+      // and with nothing else left Save goes straight on (no "All areas done" stop).
       walk.querySelector('[data-action="all-ok"]').click();
-      button(/^Next/).click();
-      await waitFor(() => button(/Save, next/), 'what blocked the view');
-      button(/Save, next/).click();
-      await waitFor(() => /All areas done/.test(walk.textContent), 'the walk is finished', 4000);
-      assert(!finish.classList.contains('finish-early'), 'and now Finish and open report is the bright button');
+      await waitFor(() => walk.querySelector('[data-action="save-notes"]'), 'what blocked the view');
+      assertEqual(walk.querySelector('[data-action="save-notes"]').textContent, 'Save and finish ›', 'Save says it is the end of the walk');
 
       const photos = (await win.DB.getCaptures(job.id)).length;
-      finish.click();
+      walk.querySelector('[data-action="save-notes"]').click();
+      // v229 (C): the walk that ends itself goes on to Check and sign; its
+      // arrow is the way to the report underneath.
+      const checkSign = () => doc.getElementById('view-check-sign');
+      await waitFor(() => modal.classList.contains('hidden') && checkSign() && !checkSign().classList.contains('hidden'), 'on to Check and sign', 10000);
+      doc.getElementById('check-sign-back-btn').click();
       await waitFor(reportOpen, 'back on the report', 10000);
       await waitFor(() => /Walk-through complete/.test((doc.getElementById('walk-todo-title') || {}).textContent || ''), 'which says the walk is complete', 4000);
       assert(!doc.getElementById('walk-resume-btn'), 'with nothing left to go back for');
@@ -24067,35 +24089,37 @@
     assert(idx.includes('<script src="team-ui.js"></script>') && sw.includes("'./team-ui.js'"), 'the screen loads and is kept for offline');
   });
 
-  test('Start inspection (v205): an unsigned agreement is asked for first; Start anyway goes on, Sign it now carries on into the walk once saved', async () => {
+  test('Start inspection (v205, v229): an unsigned agreement opens first, by itself; saving it, signed or "No client agreement", carries on into the walk', async () => {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const modalOpen = () => !doc.getElementById('inspection-modal').classList.contains('hidden');
+    const sheetOpen = () => !doc.getElementById('view-report-section').classList.contains('hidden') && !!doc.querySelector('#view-report-section [data-field-row="agreementStatus"]');
     const a = await win.DB.addJob({ name: 'Agreement Later Job', jobType: 'termite', address: '1 Agree St' });
     const b = await win.DB.addJob({ name: 'Agreement Now Job', jobType: 'termite', address: '2 Agree St' });
     win.AGREEMENT_PROMPT_IN_TEST = true;
     try {
+      // Saved as it opened (not signed): the walk opens, as "Start anyway" did.
       await win.showJobViewById(a.id);
       await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the first job');
-      let answer = expectQuestion(win, doc, 'Start anyway', false);
       doc.getElementById('start-inspection-btn').click();
-      await answer();
-      await waitFor(modalOpen, 'Start anyway: the walk opens as before');
+      await waitFor(sheetOpen, 'v229: the agreement opens by itself, with no question first');
+      assert(!modalOpen(), 'and the walk waits for it');
+      await wait(600);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(modalOpen, 'saving it goes on into the walk', 8000);
       await closeInspection(win, doc, a);
 
       await win.showJobViewById(b.id);
       await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the second job');
-      answer = expectQuestion(win, doc, 'Sign it now', true);
       doc.getElementById('start-inspection-btn').click();
-      await answer();
-      await waitFor(() => !doc.getElementById('view-report-section').classList.contains('hidden') && doc.querySelector('[data-field-row="agreementStatus"]'), 'Sign it now: the agreement opens');
+      await waitFor(sheetOpen, 'the agreement opens');
       assert(!modalOpen(), 'and the walk waits for it');
       // The client is not here after all: recorded on the agreement itself.
       const row = doc.querySelector('[data-field-row="agreementStatus"]');
       const select = row.querySelector('select');
       if (select) { select.value = 'No client agreement'; select.dispatchEvent(new win.Event('change', { bubbles: true })); }
       else Array.from(row.querySelectorAll('button')).find((x) => x.textContent.trim() === 'No client agreement').click();
-      await wait(100);
+      await wait(600);
       doc.getElementById('section-save-btn').click();
       await waitFor(modalOpen, 'saving it carries straight on into the walk', 8000);
       const rep = await win.DB.getReport(b.id);
@@ -24550,7 +24574,7 @@
       assertEqual(saved.results.trees.r, 'issue', 'and leaves the issue that was there');
       assert(box.querySelector('.walk-issue') && box.querySelector('[data-kind]'), 'with its box open again, to tick what kind');
       assert(!box.querySelector('[data-action="undo-sweep"]'), 'and the Undo is gone once used');
-      box.querySelector('[data-action="close-issue"]').click();
+      box.querySelector('.walk-title').click(); // v229: no Done box
       box.querySelector('[data-action="all-ok"]').click();
       row('hotWater').querySelector('[data-result="issue"]').click();
       assert(!box.querySelector('[data-action="undo-sweep"]'), 'answering anything else ends the chance to undo');
@@ -24690,7 +24714,8 @@
     const report = await (await fetch('../report.js', { cache: 'reload' })).text();
     assert(report.includes("tick.checked = false;"), 'a signature is only kept on the phone when the technician ticks it');
     assert(report.includes('Recorded as not found:'), '"Confirm: none found" says what it recorded');
-    assert(report.includes("/[?!]$/.test(said) ? ' Or tap Skip.'"), 'no full stop after a question mark');
+    // v229: the Skip hint became a variable (one question from Check and sign has no Skip).
+    assert(report.includes("/[?!]$/.test(said) ? way : '.' + way") && report.includes("' Or tap Skip.'"), 'no full stop after a question mark');
     assert(report.includes("fieldId: 'highRiskAreas', to: 'Yes'"), 'a roof void or subfloor that could not be entered pre-answers the high risk question');
     assert(report.includes("show-agreement-terms"), 'the client can read the terms beside the pad');
     assert(report.includes('wrap.__syncRequired'), 'the photo-required line goes once there is a photo');
@@ -26546,10 +26571,12 @@
         await win.showJobViewById(insp.id);
         await waitFor(() => doc.getElementById('start-inspection-btn').getClientRects().length, 'on the inspection');
         assertEqual(doc.getElementById('start-inspection-btn').textContent, '▶ Start inspection', 'an inspection says Start inspection');
-        const answer = expectQuestion(win, doc, 'Start anyway', false);
+        // v229: the agreement opens by itself (no "Before you start" box); saving it goes on.
         doc.getElementById('start-inspection-btn').click();
-        await answer();
-        await waitFor(modalOpen, 'an inspection is still asked, and Start anyway goes on');
+        await waitFor(() => !doc.getElementById('view-report-section').classList.contains('hidden') && doc.querySelector('#view-report-section [data-field-row="agreementStatus"]'), 'an inspection still has its agreement first');
+        await wait(600);
+        doc.getElementById('section-save-btn').click();
+        await waitFor(modalOpen, 'and saving it goes on into the walk', 8000);
         await closeInspection(win, doc, insp);
       } catch (e) {
         win.hideAllAppViews();
@@ -34553,6 +34580,13 @@
       tap(v213bNamed(doc, mine).querySelector('.today-btn-primary'));
       await waitFor(() => navView(doc) === 'view-job' && doc.getElementById('job-title').textContent === 'V213B Ana Nine', 'her job opens');
       assertEqual(taps, 1, 'one tap, the same as v212');
+      // v229: Start on a termite inspection starts it, over the job: closed here.
+      const insp = doc.getElementById('inspection-modal');
+      await waitFor(() => !insp.classList.contains('hidden'), 'the inspection opens', 4000).catch(() => {});
+      if (!insp.classList.contains('hidden')) {
+        doc.getElementById('inspection-finish-btn').click();
+        await waitFor(() => insp.classList.contains('hidden'), 'the inspection closes', 10000);
+      }
     } finally {
       if (unTech) unTech();
       unName();
@@ -41485,7 +41519,7 @@
       assert(ask && /Leak or high moisture reading\?/.test(ask.textContent) && ask.getBoundingClientRect().height > 0, `the question is drawn: ${ask && ask.textContent}`);
       assertEqual(Array.from(box.querySelectorAll('[data-kind]')).map((b) => b.dataset.kind).join(), 'leak,moisture', 'with the two answers');
       box.querySelector('[data-kind="moisture"]').click();
-      box.querySelector('[data-action="close-issue"]').click();
+      box.querySelector('.walk-title').click(); // v229: no Done box
       assertEqual(saved.results.inBathrooms.kinds.join(), 'moisture', 'and the answer is kept with the issue');
     } finally {
       box.remove();
@@ -45465,12 +45499,10 @@
     const plain = saveBtn.textContent;
     win.AGREEMENT_PROMPT_IN_TEST = true;
     try {
-      // The real way in: Start inspection, "Sign it now".
+      // The real way in: Start inspection (v229: the agreement opens by itself).
       await win.showJobViewById(job.id);
       await waitFor(() => v226Shown(doc, 'view-job') && doc.getElementById('start-inspection-btn').getClientRects().length, 'the job is open');
-      const answered = expectQuestion(win, doc, 'Sign it now', true);
       doc.getElementById('start-inspection-btn').click();
-      await answered();
       await waitFor(() => v226Shown(doc, 'view-report-section'), 'the agreement opens');
       assertEqual(saveBtn.textContent, 'Save and start the inspection', 'the button says where it goes (v225: "Save & Back to Report", then the camera opened)');
       doc.getElementById('section-back-btn').click();
@@ -50209,6 +50241,1253 @@
     } finally {
       const panel = doc.getElementById('quick-text-panel');
       if (panel) { panel.remove(); if (panel.__resolve) panel.__resolve(null); }
+    }
+  });
+
+  // ---------- v229 builder A: the termite walk's second list and its roll-ups ----------
+  // Option A "Tidy the walk" (Tal, 15 Dec 2026: "go with option A"). A walk
+  // keeps the list it began on (PhotoChecklists.walkSet); a walk begun from
+  // v229 has merged rows, Only if here rows, and answers more of the report.
+
+  function v229Items(win, set) {
+    return win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection', set).filter((i) => i.id !== 'frontElevation');
+  }
+  function v229Run(win, { set = 2, results = {}, skipped = [], answers = {}, sections = {}, wrote = {}, active } = {}) {
+    const items = v229Items(win, set);
+    const activeIds = active || items.filter((i) => !i.hidden).map((i) => i.id);
+    return win.WalkRollup.compute({ items, activeIds, state: { results, skipped, answers }, sections, defaults: {}, wrote });
+  }
+  const v229To = (out, f) => { const c = out.changes.find((x) => x.fieldId === f); return c ? c.to : undefined; };
+  const v229Changed = (out, f) => out.changes.some((x) => x.fieldId === f);
+
+  test('Walk list (v229 A): a walk begun before v229 keeps its rows; a new one has the merged rows, the vents under the subfloor and Only if here rows', () => {
+    const win = frame.contentWindow;
+    const C = win.PhotoChecklists;
+    const ids = (set, area) => v229Items(win, set).filter((i) => !i.hidden && (!area || i.area === area)).map((i) => i.id);
+    const old = ids(1);
+    for (const id of ['slabEdge', 'gardenBeds', 'storedGoods', 'bridging', 'siteDrainage', 'downpipes']) assert(old.includes(id), `list 1 still has ${id}`);
+    assert(ids(1, 'outside').includes('subfloorVents'), 'list 1 walks the subfloor vents outside');
+    const now = ids(2);
+    for (const id of ['slabEdge', 'gardenBeds', 'storedGoods', 'bridging', 'siteDrainage', 'downpipes']) assert(!now.includes(id), `list 2 has no ${id} row of its own`);
+    for (const id of ['slabEdgeBeds', 'againstWalls', 'drainageGutters']) assert(now.includes(id), `list 2 has the merged row ${id}`);
+    assertEqual(ids(2, 'outside').length, 16, 'the outside is 16 rows, not 20');
+    assert(ids(2, 'subfloor').includes('subfloorVents') && !ids(2, 'outside').includes('subfloorVents'), 'the vents are walked with the subfloor');
+    const only = v229Items(win, 2).filter((i) => i.onlyIfHere).map((i) => i.id).sort();
+    assertEqual(only.join(','), ['airCon', 'baitStations', 'hotWater', 'inGarage', 'sheds', 'waterTank'].sort().join(','), 'the six Only if here rows');
+    for (const i of v229Items(win, 2).filter((x) => x.onlyIfHere)) assert(C.maybeAbsent(i, {}), `${i.id} never holds up the walk`);
+    assert(!C.maybeAbsent(v229Items(win, 1).find((i) => i.id === 'inGarage'), {}), 'a walk begun before v229 keeps the garage as it was');
+    const roof = (set) => v229Items(win, set).find((i) => i.id === 'roofObstructions');
+    assertEqual(roof(2).okText, 'The roof timbers were inspected where insulation and sarking allowed.', 'the new roof void OK sentence');
+    assertEqual(roof(1).okText, 'Nothing covered the roof timbers where inspected.', 'an old walk prints its old sentence');
+    // Labels are zones photos are filed under: never two the same.
+    const labels = v229Items(win, 2).map((i) => i.label);
+    assertEqual(new Set(labels).size, labels.length, 'every row of list 2 has its own label');
+    // Which list a walk is on.
+    assertEqual(C.walkSet(null), 2, 'a walk not begun starts on the newest list');
+    assertEqual(C.walkSet({ results: {}, skipped: [], answers: {} }), 2, 'and so does an empty record');
+    assertEqual(C.walkSet({ sections: { walkthrough: { results: { slabEdge: { r: 'ok', at: 1 } } } } }), 1, 'a report whose walk began before v229 keeps list 1');
+    assertEqual(C.walkSet({ results: {}, answers: { subfloor: 'no' } }), 1, 'an answer alone is a walk already begun');
+    assertEqual(C.walkSet({ results: { slabEdgeBeds: { r: 'ok', at: 1 } } }), 2, 'a record that lost its stamp is read by its rows');
+    assertEqual(C.walkSet({ set: 2, results: { meterBox: { r: 'ok', at: 1 } } }), 2, 'the stamp decides');
+    assertEqual(C.walkSet({ results: {} }, { set: 1, results: { meterBox: { r: 'ok', at: 1 } } }), 1, 'from either copy of the walk');
+    // Other documents are untouched.
+    assertEqual(C.forJob({ jobType: 'termite' }, null, 'termite_certificate', 2).map((i) => i.id).join(','), 'frontElevation,installedSystem,durableNotice', 'the certificate list is the same');
+    assert(C.forJob({ jobType: 'pest_treatment' }, 'Full General Pest', null, 2).every((i) => !i.checklistSet), 'general pest is the same');
+  });
+
+  test('Walk roll-up (v229 A): every part of a merged row answers a real question, and each kind is one the row offers', () => {
+    const win = frame.contentWindow;
+    const field = (s, f) => (win.REPORT_SCHEMA.find((x) => x.id === s).fields || []).find((x) => x.id === f);
+    let parts = 0;
+    for (const item of v229Items(win, 2)) {
+      for (const p of item.parts || []) {
+        parts++;
+        const kinds = (item.issueKinds || []).map((k) => k.id);
+        for (const k of p.kinds || []) assert(kinds.includes(k), `${item.id}: "${k}" is one of the row's kinds`);
+        if (p.set) {
+          const f = field(p.set[0], p.set[1]);
+          assert(f, `${item.id}: ${p.set.join('.')} is a field of the report`);
+          const options = f.type === 'yesno' ? ['Yes', 'No'] : f.options;
+          assert(options.includes(p.ok), `${item.id}: "${p.ok}" is an answer ${p.set[1]} offers`);
+          if (p.issue !== undefined) assert(options.includes(p.issue), `${item.id}: "${p.issue}" is an answer ${p.set[1]} offers`);
+          if (p.notHere) assert(options.includes(p.notHere), `${item.id}: "${p.notHere}" is an answer ${p.set[1]} offers`);
+          if (p.details) assert(field(p.set[0], p.details), `${item.id}: its details box exists`);
+          if (p.list) assert(field(p.list[0], p.list[1]).options.includes(p.list[2]), `${item.id}: "${p.list[2]}" is an option of ${p.list[1]}`);
+        }
+        if (p.leak) assert(field('conducive', 'waterLeakAreas').options.includes(p.leak), `${item.id}: "${p.leak}" is one of the leak areas`);
+      }
+      if (item.obstruction) {
+        const f = field(item.obstruction.list[0], item.obstruction.list[1]);
+        for (const k of item.issueKinds) assert(f.options.includes(k.value), `${item.id}: "${k.value}" is an option of ${f.id}`);
+        assert(field('access', 'hinderedAreas').options.includes(item.obstruction.area), `${item.id}: "${item.obstruction.area}" is a hindered area`);
+      }
+    }
+    assert(parts >= 7, 'the merged rows and the meter box each answer more than one question');
+    for (const id of ['slabEdgeBeds', 'againstWalls', 'drainageGutters', 'roofObstructions']) {
+      const item = v229Items(win, 2).find((i) => i.id === id);
+      const asked = win.WalkRollup.askKindsFor(item);
+      assertEqual(asked.kinds.map((k) => k.id).join(','), item.issueKinds.map((k) => k.id).join(','), `${id}: an Issue asks which`);
+    }
+  });
+
+  test('Walk roll-up (v229 A): the merged rows never print the slab edge as clear beside a slab edge or garden bed Issue', () => {
+    const win = frame.contentWindow;
+    // An Issue with nothing picked: the slab edge is not clear; garden beds are left to the technician.
+    let out = v229Run(win, { results: { slabEdgeBeds: { r: 'issue', at: 1, note: 'Mulch over the slab edge, north side' } } });
+    assertEqual(v229To(out, 'slabEdgeComplies'), 'No', 'an unexplained Issue says the slab edge is not clear');
+    assert(!v229Changed(out, 'gardenBedsAgainstWall'), 'and says nothing about garden beds until picked');
+    assertEqual(v229To(out, 'slabEdgeDetails'), 'Slab Edge & Garden Beds: Mulch over the slab edge, north side', 'with the note under it');
+    // Garden beds picked: both.
+    out = v229Run(win, { results: { slabEdgeBeds: { r: 'issue', at: 1, kinds: ['beds'], note: 'Mulch' } } });
+    assertEqual(v229To(out, 'slabEdgeComplies'), 'No', 'a garden bed against the wall covers the slab edge');
+    assertEqual(v229To(out, 'gardenBedsAgainstWall'), 'Yes', 'and is a garden bed against the wall');
+    assertEqual(v229To(out, 'gardenBedsDetails'), 'Slab Edge & Garden Beds: Mulch', 'with the note there too');
+    // Only the slab edge picked: garden beds are a No.
+    out = v229Run(win, { results: { slabEdgeBeds: { r: 'issue', at: 1, kinds: ['slab'] } } });
+    assertEqual(v229To(out, 'slabEdgeComplies'), 'No', 'render over the slab edge');
+    assertEqual(v229To(out, 'gardenBedsAgainstWall'), 'No', 'is not a garden bed');
+    // OK: clear and no beds.
+    out = v229Run(win, { results: { slabEdgeBeds: { r: 'ok', at: 1 } } });
+    assertEqual(v229To(out, 'slabEdgeComplies'), 'Yes', 'OK: the slab edge is clear');
+    assertEqual(v229To(out, 'gardenBedsAgainstWall'), 'No', 'and nothing is against the walls');
+    // A timber floor over a subfloor has no slab edge.
+    out = v229Run(win, { results: { slabEdgeBeds: { r: 'issue', at: 1, kinds: ['beds'] } }, answers: { subfloor: 'yes' }, sections: { property: { floorType: 'Timber Floor' } } });
+    assertEqual(v229To(out, 'slabEdgeComplies'), 'Not applicable - no slab', 'a timber floor has no slab edge to cover');
+    assertEqual(v229To(out, 'gardenBedsAgainstWall'), 'Yes', 'the garden bed is still reported');
+    out = v229Run(win, { results: { slabEdgeBeds: { r: 'issue', at: 1, kinds: ['slab'] } }, answers: { subfloor: 'yes' }, sections: { property: { floorType: 'Timber Floor' } } });
+    assertEqual(v229To(out, 'slabEdgeComplies'), 'No', 'unless the slab edge itself was picked (a slab extension)');
+    // N/A on a slab house is not "no slab".
+    out = v229Run(win, { results: {}, skipped: ['slabEdgeBeds'], answers: { subfloor: 'no' } });
+    assert(!v229Changed(out, 'slabEdgeComplies'), 'N/A on a slab house leaves the slab question to the technician');
+    assertEqual(v229To(out, 'gardenBedsAgainstWall'), 'No', 'and means no garden beds');
+    // Never over the technician's own answer.
+    out = v229Run(win, { results: { slabEdgeBeds: { r: 'issue', at: 1, kinds: ['beds'] } }, sections: { conducive: { gardenBedsAgainstWall: 'No', slabEdgeComplies: 'Yes' } } });
+    assert(!v229Changed(out, 'gardenBedsAgainstWall') && !v229Changed(out, 'slabEdgeComplies'), 'answers the technician chose are left alone');
+    // The photo of a merged Issue.
+    const item = (id) => v229Items(win, 2).find((i) => i.id === id);
+    const t = (id, result) => win.WalkRollup.photoTargets(item(id), result).map((x) => x.field).join(',');
+    assertEqual(t('slabEdgeBeds', { r: 'issue', kinds: ['beds'] }), 'conducivePhotos', 'a garden bed photo goes to the conducive photos');
+    assertEqual(t('drainageGutters', { r: 'issue', kinds: ['downpipes'] }), 'waterLeakPhotos', 'a leaking downpipe photo to the water leak photos');
+    assertEqual(t('drainageGutters', { r: 'issue', kinds: ['ground', 'downpipes'] }), 'conducivePhotos,waterLeakPhotos', 'both when both were picked');
+  });
+
+  test('Walk roll-up (v229 A): stored goods, built against and drainage answer only what was picked', () => {
+    const win = frame.contentWindow;
+    let out = v229Run(win, { results: { againstWalls: { r: 'issue', at: 1, kinds: ['stored'], note: 'Firewood on the east wall' } } });
+    assertEqual(v229To(out, 'storedTimberFound'), 'Yes', 'stored goods picked: stored timber Yes');
+    assertEqual(v229To(out, 'bridgingFound'), 'No', 'and nothing built against');
+    out = v229Run(win, { results: { againstWalls: { r: 'issue', at: 1 } } });
+    assert(!v229Changed(out, 'storedTimberFound') && !v229Changed(out, 'bridgingFound'), 'an unexplained Issue says neither');
+    out = v229Run(win, { results: { againstWalls: { r: 'ok', at: 1 } } });
+    assertEqual(v229To(out, 'bridgingFound'), 'No', 'OK: nothing built against');
+    // Drainage: the row's own question, and a leak only when picked.
+    // v229 fix (R1-2): an Issue with nothing picked used to be "Inadequate"
+    // site drainage, printed for what may have been one leaking gutter.
+    out = v229Run(win, { results: { drainageGutters: { r: 'issue', at: 1 } } });
+    assert(!v229Changed(out, 'siteDrainage'), 'an unexplained Issue leaves site drainage to the technician');
+    assert(v229To(out, 'waterLeaksFound') !== 'Yes', 'and is not a leak until picked');
+    out = v229Run(win, { results: { drainageGutters: { r: 'issue', at: 1, kinds: ['ground'] } } });
+    assertEqual(v229To(out, 'siteDrainage'), 'Inadequate', 'ground levels picked: water sent at the building');
+    out = v229Run(win, { results: { drainageGutters: { r: 'issue', at: 1, kinds: ['downpipes'], note: 'Downpipe off at the back' } } });
+    assertEqual(v229To(out, 'waterLeaksFound'), 'Yes', 'a downpipe picked is a water leak');
+    assertEqual(v229To(out, 'waterLeakAreas').join(','), 'Down Pipes', 'at the downpipes');
+    assertEqual(v229To(out, 'siteDrainage'), 'Adequate', 'and not a ground level problem');
+  });
+
+  test('Walk roll-up (v229 A): a found notice is previous treatment; restricted access, invasive and the roof void insulation come from the walk', () => {
+    const win = frame.contentWindow;
+    // The meter box.
+    let out = v229Run(win, { results: { meterBox: { r: 'ok', at: 1 } } });
+    assertEqual(v229To(out, 'durableNoticeFound'), 'Yes', 'Notice found: a durable notice');
+    assertEqual(v229To(out, 'priorTreatmentEvidence'), 'Yes', 'is evidence of a previous treatment');
+    assertEqual(v229To(out, 'priorTreatmentDescription').join(','), 'Treatment sticker in meter box', 'a sticker in the meter box');
+    const wrote = out.wrote;
+    out = v229Run(win, { results: { meterBox: { r: 'issue', at: 2 } }, wrote,
+      sections: { findings: { durableNoticeFound: 'Yes', priorTreatmentEvidence: 'Yes', priorTreatmentDescription: ['Treatment sticker in meter box', 'Drill holes in slab or paving'] } } });
+    assertEqual(v229To(out, 'durableNoticeFound'), 'No', 'No notice: none found');
+    assert(v229Changed(out, 'priorTreatmentEvidence') && v229To(out, 'priorTreatmentEvidence') === undefined, 'the walk takes back only its own Yes');
+    assertEqual(v229To(out, 'priorTreatmentDescription').join(','), 'Drill holes in slab or paving', 'and only its own entry');
+    out = v229Run(win, { results: { meterBox: { r: 'issue', at: 1 } } });
+    assert(!v229Changed(out, 'priorTreatmentEvidence'), '"No notice" never says there was no previous treatment');
+    out = v229Run(win, { results: { meterBox: { r: 'ok', at: 1 } }, sections: { findings: { priorTreatmentEvidence: 'No' } } });
+    assert(!v229Changed(out, 'priorTreatmentEvidence') && !v229Changed(out, 'priorTreatmentDescription'), 'a No the technician chose stays, with nothing added under it');
+
+    // Restricted access.
+    out = v229Run(win, { answers: { subfloor: 'yes', roof: 'yes' } });
+    assertEqual(v229To(out, 'restrictedAccess'), 'No', 'into the subfloor and the roof void: no restricted access');
+    out = v229Run(win, { answers: { subfloor: 'no', roof: 'yes' } });
+    assertEqual(v229To(out, 'restrictedAccess'), 'No', 'a slab has no subfloor to be kept out of');
+    out = v229Run(win, { answers: { subfloor: 'no' } });
+    assert(!v229Changed(out, 'restrictedAccess'), 'not until the roof void is answered');
+    out = v229Run(win, { answers: { subfloor: 'no', roof: 'blocked' }, sections: { access: { restrictedAccess: 'Yes' } }, wrote: { 'access.restrictedAccess': 'No' } });
+    assert(!v229Changed(out, 'restrictedAccess'), 'can\'t get in: the Yes the access answer wrote stays');
+    // Invasive.
+    out = v229Run(win, { results: { meterBox: { r: 'ok', at: 1 } } });
+    assertEqual(v229To(out, 'invasivePerformed'), 'No', 'the walk is a visual inspection: nothing cut or drilled');
+    out = v229Run(win, { results: { meterBox: { r: 'ok', at: 1 } }, sections: { access: { invasivePerformed: 'Yes' } } });
+    assert(!v229Changed(out, 'invasivePerformed'), 'a Yes the technician gave stays');
+    out = v229Run(win, { results: { meterBox: { r: 'ok', at: 1 } }, sections: { clientDetails: { specialInspectionPurpose: 'Extending the inspection with radar, thermal imaging or invasive methods' } } });
+    assert(!v229Changed(out, 'invasivePerformed'), 'a special inspection extended with invasive methods is asked');
+    out = v229Run(win, {});
+    assert(!v229Changed(out, 'invasivePerformed'), 'nothing before the walk begins');
+
+    // The roof void's insulation.
+    out = v229Run(win, { results: { roofObstructions: { r: 'issue', at: 1, kinds: ['insulation', 'sarking'] } } });
+    assertEqual(v229To(out, 'hinderedObstructions'), 'Yes', 'insulation over the timbers is an obstruction');
+    assertEqual(v229To(out, 'hinderedAreas').join(','), 'Roof Void', 'in the roof void');
+    assertEqual(v229To(out, 'roofVoidObstructions').join(','), 'Insulation,Sarking', 'by what was picked');
+    const roofWrote = out.wrote;
+    out = v229Run(win, { results: { roofObstructions: { r: 'ok', at: 2 } }, wrote: roofWrote,
+      sections: { access: { hinderedObstructions: 'Yes', hinderedAreas: ['The Interior', 'Roof Void'], interiorObstructions: ['Furniture'], roofVoidObstructions: ['Insulation', 'Sarking', 'Low Clearance'] } } });
+    assertEqual(v229To(out, 'hinderedAreas').join(','), 'The Interior', 'OK takes back only the walk\'s Roof Void');
+    assertEqual(v229To(out, 'roofVoidObstructions').join(','), 'Low Clearance', 'and only the walk\'s entries');
+    assert(!v229Changed(out, 'hinderedObstructions'), 'the inside is still obstructed, so the Yes stays');
+    out = v229Run(win, { results: { roofObstructions: { r: 'ok', at: 1 } } });
+    assert(!v229Changed(out, 'hinderedAreas') && !v229Changed(out, 'hinderedObstructions'), 'an OK adds nothing');
+
+    // A walk begun before v229 is left exactly as it was.
+    out = v229Run(win, { set: 1, results: { meterBox: { r: 'ok', at: 1 }, roofObstructions: { r: 'issue', at: 1 } }, answers: { subfloor: 'yes', roof: 'yes' } });
+    assertEqual(v229To(out, 'durableNoticeFound'), 'Yes', 'list 1 still answers the notice');
+    for (const f of ['priorTreatmentEvidence', 'restrictedAccess', 'invasivePerformed', 'hinderedObstructions', 'hinderedAreas', 'roofVoidObstructions']) {
+      assert(!v229Changed(out, f), `list 1 does not write ${f}`);
+    }
+  });
+
+  test('Walk (v229 A): the report keeps which list its walk began on, and a walk begun before v229 prints exactly as it did', async () => {
+    const win = frame.contentWindow;
+    const P = win.ReportPrint;
+    // A new walk: the phone stamps it, the report keeps the stamp, the roll-ups land, logged.
+    const job = await win.DB.addJob({ name: 'Set Two House', jobType: 'termite' });
+    await win.ReportUI.recordWalkState(job.id, { set: 2, results: { meterBox: { r: 'ok', at: 1 }, slabEdgeBeds: { r: 'issue', at: 2, kinds: ['beds'], note: 'Mulch' } }, skipped: [], answers: {} });
+    let report = await win.DB.getReport(job.id);
+    assertEqual(report.sections.walkthrough.set, 2, 'the report keeps the walk\'s list');
+    assertEqual(report.sections.findings.priorTreatmentEvidence, 'Yes', 'the notice answered previous treatment');
+    assertEqual(report.sections.conducive.slabEdgeComplies, 'No', 'the slab edge is not clear');
+    assertEqual(report.sections.conducive.gardenBedsAgainstWall, 'Yes', 'beside the garden bed');
+    assert(report.auditLog.some((e) => e.fieldId === 'priorTreatmentEvidence' && e.via === 'photo walk'), 'logged as the walk\'s');
+    // Another save without the stamp (an older copy of the walk) keeps it.
+    await win.ReportUI.recordWalkState(job.id, { results: { meterBox: { r: 'ok', at: 1 } }, skipped: [], answers: {} });
+    report = await win.DB.getReport(job.id);
+    assertEqual(report.sections.walkthrough.set, 2, 'the stamp is never lost');
+    // The subfloor answer first, on a walk not begun: still the new list.
+    const job3 = await win.DB.addJob({ name: 'Answer First House', jobType: 'termite' });
+    await win.ReportUI.recordAccessAnswer(job3.id, 'subfloor', 'no');
+    report = await win.DB.getReport(job3.id);
+    assertEqual(report.sections.walkthrough.set, 2, 'an answer given first is on the new list');
+
+    // Printed: the merged row with the sentence of the kind picked; the
+    // garage left alone prints nothing.
+    let part = P.buildWalkHtml(job, { ...report, sections: { ...report.sections, walkthrough: { set: 2, answers: { subfloor: 'no', roof: 'yes' }, skipped: [],
+      results: { slabEdgeBeds: { r: 'issue', at: 1, kinds: ['beds'], note: 'Mulch.' }, roofObstructions: { r: 'ok', at: 1 }, inKitchen: { r: 'ok', at: 1 } } } } });
+    assert(part.includes('<td>Slab Edge &amp; Garden Beds</td><td>Garden beds, mulch or plants were built up against the walls, hiding the inspection zone and holding moisture. Mulch.</td>'),
+      'the merged row prints the approved garden bed sentence and the note');
+    assert(part.includes('The roof timbers were inspected where insulation and sarking allowed.') && !part.includes('Nothing covered the roof timbers'), 'the roof void prints the new sentence');
+    assert(!part.includes('Attached Garage') && !part.includes('Hot Water System'), 'Only if here rows left alone print nothing');
+    assert(!/<td>Slab Edge<\/td>/.test(part), 'no separate slab edge row');
+
+    // A walk begun before v229 (no stamp): its own rows and sentences, unchanged.
+    const oldWalk = { results: { slabEdge: { r: 'ok', at: 1, swept: true }, gardenBeds: { r: 'issue', at: 1, note: 'Mulch over the slab edge' },
+      roofObstructions: { r: 'ok', at: 1 }, inGarage: { r: 'ok', at: 1, swept: true } }, skipped: [], answers: { subfloor: 'no', roof: 'yes' } };
+    const old = { jobId: 'old-229', documentType: 'timber_pest_inspection', sections: { walkthrough: oldWalk }, auditLog: [], finalizedAt: Date.now(), schemaVersion: win.REPORT_SCHEMA_VERSION };
+    part = P.buildWalkHtml({ id: 'old-229', jobType: 'termite' }, old);
+    assert(part.includes('<td>Slab Edge</td><td>The slab edge was visible and not covered by soil, paving or garden beds where inspected.</td>'), 'the old slab edge row prints as it did');
+    assert(part.includes('<td>Garden Beds Against Walls</td>') && part.includes('Nothing covered the roof timbers where inspected.'), 'with its other old rows and sentences');
+    assert(part.includes('<td>Attached Garage</td><td>No issue was seen in the attached garage.</td>'), 'and its garage row');
+    assert(!part.includes('Slab Edge &amp; Garden Beds'), 'none of the new rows');
+  });
+
+  // ---------- v229 B: the tidier walk (Option A, Tal 15 Dec 2026: "go with option A") ----------
+  // No Done box, "Only if here" rows that never hold the walk up, "Rest are
+  // OK" that moves on, Inside's Save that goes on to sign, and Start that
+  // starts (with the agreement opening by itself, its type picked from the
+  // booking). Each is read off what is drawn, tapped the way a person would.
+
+  function b229Mount(win, doc, extra) {
+    const items = win.PhotoChecklists.forJob({ jobType: 'termite' }, null, 'timber_pest_inspection').filter((i) => i.id !== 'frontElevation');
+    const box = doc.createElement('div');
+    box.style.cssText = 'position:fixed;inset:0;z-index:2147483000;overflow:auto;background:#0b1220;color:#e2e8f0;padding:8px';
+    doc.body.appendChild(box);
+    const jobId = 'b229-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    const done = new Set();
+    const out = { box, items, jobId, done, saved: null, zone: null, answers: [], finished: 0, camera: 0 };
+    out.walk = win.PhotoWalk.mount({
+      container: box, jobId, items, done: () => done,
+      setZone: (z) => { out.zone = z; },
+      saveNotes: async () => true,
+      saveAnswer: async (area, value) => { out.answers.push(`${area}=${value}`); return true; },
+      saveResults: (st) => { out.saved = st; },
+      takePhoto: () => { out.camera += 1; },
+      ...(extra || {}),
+    });
+    out.row = (id) => box.querySelector(`.walk-check[data-item="${id}"]`);
+    out.end = () => {
+      try { out.walk.destroy(); } catch (e) { /* already gone */ }
+      box.remove();
+      try { win.localStorage.removeItem('scope-photo-walk:' + jobId); } catch (e) { /* nothing to clean */ }
+    };
+    return out;
+  }
+
+  test('Walk (v229 B): no Done box: the next tap anywhere else closes the note box and keeps what was typed; "Notice found" comes back ticked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const w = b229Mount(win, doc);
+    const { box, row } = w;
+    try {
+      w.walk.start();
+      row('trees').querySelector('[data-result="issue"]').click();
+      assert(box.querySelector('[data-box="trees"]'), 'Issue opens the box for what is wrong');
+      assert(!box.querySelector('[data-action="close-issue"]') && !Array.from(box.querySelectorAll('button')).some((b) => b.textContent.trim() === 'Done'), 'with no Done button to tap');
+      assert(/Tap anywhere else to close/.test(box.querySelector('[data-hint="close-issue"]').textContent), 'it says how it closes');
+      // Taps inside the box leave it open.
+      box.querySelector('[data-kind="workings"]').click();
+      const note = box.querySelector('.walk-issue-note');
+      note.value = 'Mud leads on the stump';
+      note.dispatchEvent(new win.Event('input', { bubbles: true }));
+      note.click();
+      assert(box.querySelector('[data-box="trees"]'), 'a tap in the box keeps it open');
+      row('trees').querySelector('.walk-check-label').click();
+      assert(box.querySelector('[data-box="trees"]'), 'and so does a tap on its own row');
+      // A tap on another row's words closes it, and keeps what was typed.
+      row('fences').querySelector('.walk-check-label').click();
+      assert(!box.querySelector('.walk-issue'), 'a tap on another row closes the box');
+      assertEqual(w.saved.results.trees.note, 'Mud leads on the stump', 'keeping the note');
+      assertEqual(w.saved.results.trees.kinds.join(), 'workings', 'and the kind');
+      assertEqual(w.zone, '', 'and the next photo is no longer filed under it');
+
+      // N/A on another row closes it too.
+      row('weepHoles').querySelector('[data-result="issue"]').click();
+      assert(box.querySelector('[data-box="weepHoles"]'), 'another Issue, another box');
+      row('outsideTaps').querySelector('[data-result="nothere"]').click();
+      assert(!box.querySelector('.walk-issue'), 'N/A on another row closes it');
+
+      // A merged row asks which; closed with none picked, the row says so.
+      row('slabEdgeBeds').querySelector('[data-result="issue"]').click();
+      assertEqual(Array.from(box.querySelectorAll('[data-box="slabEdgeBeds"] [data-kind]')).map((b) => b.dataset.kind).join(), 'slab,beds', 'Slab Edge & Garden Beds asks which');
+      box.querySelector('.walk-title').click();
+      assert(!box.querySelector('.walk-issue'), 'a tap on the title closes it');
+      const which = row('slabEdgeBeds').querySelector('[data-need="which"]');
+      assert(which && which.getClientRects().length && /Say which/.test(which.textContent), 'the row asks which, on screen');
+      row('slabEdgeBeds').querySelector('[data-result="issue"]').click();
+      box.querySelector('[data-box="slabEdgeBeds"] [data-kind="beds"]').click();
+      box.querySelector('.walk-title').click();
+      assert(!row('slabEdgeBeds').querySelector('[data-need="which"]'), 'and stops once one is picked');
+      assertEqual(w.saved.results.slabEdgeBeds.kinds.join(), 'beds', 'which is kept');
+
+      // "Notice found": the camera, and back ticked, with no box left open.
+      const opened = w.camera;
+      row('meterBox').querySelector('[data-result="ok"]').click();
+      assertEqual(w.camera, opened + 1, '"Notice found" opens the camera');
+      assertEqual(w.zone, 'Meter Box', 'for a photo filed under the meter box');
+      w.done.add('Meter Box');
+      w.walk.photoSaved({ fake: 'notice' }, 'cap-notice');
+      assert(!box.querySelector('.walk-issue'), 'the photo in, the box closes by itself');
+      assert(row('meterBox').querySelector('[data-result="ok"]').classList.contains('chosen-ok') && !row('meterBox').querySelector('[data-need]'), 'the notice is ticked, with nothing left to do on it');
+      assertEqual(w.zone, '', 'and the next photo is nobody\'s until it is picked');
+      assert(!/What’s in this photo/.test(box.textContent), 'that photo was the notice\'s, so nothing asks what it shows');
+    } finally {
+      w.end();
+    }
+  });
+
+  test('Walk (v229 B): "Only if here" rows sit last, greyed under their heading, never hold the area up, and print nothing left alone', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const w = b229Mount(win, doc);
+    const { box, row } = w;
+    const job = await win.DB.addJob({ name: 'Only If Here House', jobType: 'termite' });
+    try {
+      w.walk.start();
+      const head = box.querySelector('[data-group="only-if-here"]');
+      assert(head && head.getClientRects().length && head.textContent === 'Only if here (no tap needed)', 'the outside list has the heading');
+      const rows = Array.from(box.querySelectorAll('.walk-check'));
+      const after = rows.filter((r) => head.compareDocumentPosition(r) & win.Node.DOCUMENT_POSITION_FOLLOWING).map((r) => r.dataset.item);
+      assertEqual(after.sort().join(), ['airCon', 'baitStations', 'hotWater', 'sheds', 'waterTank'].join(), 'with the five outside "only if here" rows under it, and nothing else');
+      assert(rows.slice(0, rows.length - 5).every((r) => !r.dataset.only), 'every other row comes first');
+      const grey = win.getComputedStyle(row('hotWater').querySelector('.walk-check-label')).color;
+      const plain = win.getComputedStyle(row('weepHoles').querySelector('.walk-check-label')).color;
+      assert(grey !== plain, `left blank they are drawn greyed (${grey} beside ${plain})`);
+      const okBtn = row('hotWater').querySelector('[data-result="ok"]');
+      assert(okBtn.getBoundingClientRect().height >= 40 && win.getComputedStyle(okBtn).opacity === '1', 'their buttons are full size and full strength, to tap one that is here');
+      assert(!/Tick only if it is here/.test(row('hotWater').textContent), 'the heading says it once, not every row');
+
+      // They never hold the area up.
+      row('meterBox').querySelector('[data-result="issue"]').click(); // "No notice"
+      box.querySelector('[data-action="all-ok"]').click();
+      for (const id of ['hotWater', 'airCon', 'waterTank', 'sheds', 'baitStations']) assert(!w.saved.results[id] && !w.saved.skipped.includes(id), `${id}: left blank`);
+      assertEqual(w.walk.current().kind, 'question', 'the outside is finished all the same');
+      assert(!win.PhotoWalk.outstanding(w.items, w.saved, new Set()).some((t) => t.area === 'outside'), 'with nothing outside still to do');
+
+      // Inside: the attached garage is one too.
+      box.querySelector('[data-area="inside"]').click();
+      const inHead = box.querySelector('[data-group="only-if-here"]');
+      assert(inHead && row('inGarage') && (inHead.compareDocumentPosition(row('inGarage')) & win.Node.DOCUMENT_POSITION_FOLLOWING), 'inside, the attached garage is under the heading');
+      box.querySelector('[data-action="all-ok"]').click();
+      assert(!w.saved.results.inGarage, '"All OK" leaves it blank');
+
+      // Printed: nothing for a row left alone; a row ticked on purpose prints as before.
+      const tjob = { id: job.id, jobType: 'termite' };
+      await win.ReportUI.recordWalkState(job.id, w.saved);
+      let html = win.ReportPrint.buildWalkHtml(tjob, await win.DB.getReport(job.id));
+      for (const label of ['Hot Water System', 'Air Con Unit', 'Water Tank', 'Sheds &amp; Detached Garage', 'Bait / Monitoring Stations', 'Attached Garage']) {
+        assert(!html.includes(label), `${label}: left alone, printed nowhere`);
+      }
+      assert(html.includes('Weep Holes') && html.includes('Kitchen'), 'the rows that were checked are printed');
+      box.querySelector('[data-area="outside"]').click();
+      row('hotWater').querySelector('[data-result="ok"]').click();
+      assert(!row('hotWater').classList.contains('walk-check-blank'), 'ticked, it is no longer greyed');
+      await win.ReportUI.recordWalkState(job.id, w.saved);
+      html = win.ReportPrint.buildWalkHtml(tjob, await win.DB.getReport(job.id));
+      assert(html.includes('Hot Water System'), 'and ticked on purpose it prints as checked');
+    } finally {
+      w.end();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Walk (v229 B): "Rest are OK" finishes the area and moves on, with Undo; the subfloor asks first and a slab goes straight on; Inside\'s Save finishes', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const w = b229Mount(win, doc, { finish: () => { w.finished += 1; } });
+    const { box, row } = w;
+    const buttons = () => Array.from(box.querySelectorAll('button')).filter((b) => b.getClientRects().length);
+    const nextBtn = () => buttons().find((b) => /^Next/.test(b.textContent.trim()));
+    try {
+      w.walk.start();
+      assert(!nextBtn(), 'no Next on a list with rows to sweep');
+      row('meterBox').querySelector('[data-result="issue"]').click(); // "No notice"
+      row('trees').querySelector('[data-result="issue"]').click();
+      box.querySelector('[data-kind="workings"]').click();
+      w.done.add('Trees & Stumps');
+      w.walk.photoSaved({ fake: 'tree' }, 'cap-tree');
+      await wait(700); // the guard from those taps has run out
+      // "Rest are OK" with the box open: it closes, ticks the rest, and the
+      // subfloor question is drawn; a second tap on that spot is dropped.
+      const g = await v226Ghost(win, doc, box.querySelector('[data-action="all-ok"]'), () => /Is there a subfloor\?/.test(box.textContent), 'Rest are OK');
+      v226Holds(g, 'the subfloor question');
+      assertEqual(w.walk.current().kind, 'question', 'Rest are OK moved on by itself');
+      assertEqual(w.walk.current().area, 'subfloor', 'to the subfloor, which asks its question first');
+      assertEqual(w.saved.results.outsideTaps.r, 'ok', 'having ticked the rest');
+      assertEqual(w.saved.results.trees.r, 'issue', 'leaving the Issue as it was');
+      assertEqual(w.saved.results.trees.kinds.join(), 'workings', 'with its kind');
+      assert(!w.answers.length, 'and nothing answered the subfloor question');
+
+      // The way back is on the new screen.
+      const undoLine = box.querySelector('.walk-undo');
+      assert(undoLine && /^✓ Outside: \d+ marked OK\./.test(undoLine.textContent), `the screen says what the sweep did: ${undoLine && undoLine.textContent}`);
+      box.querySelector('[data-action="undo-sweep"]').click();
+      assertEqual(w.walk.current().area, 'outside', 'Undo goes back to the outside');
+      assert(!w.saved.results.outsideTaps, 'taking the sweep back out');
+      assertEqual(w.saved.results.trees.r, 'issue', 'and leaving the Issue');
+      box.querySelector('[data-action="all-ok"]').click();
+      assertEqual(w.walk.current().area, 'subfloor', 'swept again, on to the subfloor');
+
+      // "No, it's a slab" goes straight on to the roof void.
+      box.querySelector('[data-answer="no"]').click();
+      await waitFor(() => /Is there a roof void\?/.test(box.textContent), 'a slab goes straight on');
+      assert(!row('subfloorVents'), 'no vents to tick on a slab (they are walked with the subfloor now)');
+      await wait(700);
+      box.querySelector('[data-answer="yes"]').click();
+      await waitFor(() => row('roofTimbers'), 'Yes, going in: the roof void list');
+      box.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => /Inside: tick each one/.test(box.textContent), 'All OK in the roof void goes on to the inside');
+      box.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => box.querySelector('[data-action="save-notes"]'), 'and the inside list on to what blocked the view');
+      const save = box.querySelector('[data-action="save-notes"]');
+      assertEqual(save.textContent, 'Save and finish ›', 'with nothing else to do, Save says it finishes');
+      save.click();
+      await waitFor(() => w.finished === 1, 'Inside\'s Save goes straight on to sign');
+      assert(w.saved.notesSaved, 'with the inside notes saved first');
+      assert(!win.PhotoWalk.outstanding(w.items, w.saved, w.done).length, 'and nothing left on the walk');
+    } finally {
+      w.end();
+    }
+  });
+
+  test('Walk (v229 B): a list ticked row by row still has Next, and Inside\'s Save with something left elsewhere lists it instead of finishing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const w = b229Mount(win, doc, { finish: () => { w.finished += 1; } });
+    const { box, row } = w;
+    const nextBtn = () => Array.from(box.querySelectorAll('button')).find((b) => /^Next/.test(b.textContent.trim()));
+    try {
+      w.walk.start();
+      box.querySelector('[data-area="inside"]').click();
+      const step = w.walk.current();
+      for (const item of step.items.filter((i) => !i.onlyIfHere)) row(item.id).querySelector('[data-result="ok"]').click();
+      assert(!box.querySelector('[data-action="all-ok"]'), 'nothing left to sweep');
+      assert(nextBtn() && !nextBtn().disabled, 'so Next is there to go on');
+      nextBtn().click();
+      const save = box.querySelector('[data-action="save-notes"]');
+      assertEqual(save.textContent, 'Save, next ›', 'the outside is not done, so Save does not say it finishes');
+      save.click();
+      await waitFor(() => /still to do/.test(box.textContent), 'it lists what is still to do');
+      assertEqual(w.finished, 0, 'and does not finish');
+    } finally {
+      w.end();
+    }
+  });
+
+  test('Start (v229 B): Today\'s Start on a termite inspection starts it; the agreement opens by itself with the type picked from the booking; a spray opens its job as before', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const REGULAR = 'Regular inspection (recommended at least every 12 months)';
+    const PRE = 'Pre-purchase / one-off inspection';
+    const modalOpen = () => !doc.getElementById('inspection-modal').classList.contains('hidden');
+    const sheetOpen = () => !doc.getElementById('view-report-section').classList.contains('hidden') && !!doc.querySelector('#view-report-section [data-field-row="agreementStatus"]');
+    const typeBtns = () => Array.from(doc.querySelectorAll('#agreement-type-choice .agreement-type-btn')).filter((b) => b.getClientRects().length);
+    const startOn = async (job) => {
+      await win.showJobListView();
+      await wait(700); // let the list's own refresh finish first, or it redraws over the injected job
+      await win.TodayUI.render([await win.DB.getJob(job.id)]);
+      const b = doc.querySelector(`#today-panel .today-item[data-job="${job.id}"] .today-btn-primary`);
+      assertEqual(b.textContent, 'Start', 'the card offers Start');
+      b.click();
+    };
+    const classification = win.REPORT_SCHEMA.find((sec) => sec.id === 'clientDetails').fields.find((f) => f.id === 'inspectionClassification');
+    assert(classification.options.includes(REGULAR) && classification.options.includes(PRE), 'the types picked are the report\'s own answers');
+    win.localStorage.setItem('scope-home-tab', 'today');
+    const made = [];
+    try {
+      // 1. No agreement asked (it is signed, or not needed): straight into the walk.
+      const plain = await win.DB.addJob({ name: 'V229 Today Start', address: '1 Start St', jobType: 'termite', scheduledAt: liveAt(10) });
+      made.push(plain.id);
+      await startOn(plain);
+      await waitFor(modalOpen, 'one tap on Start opens the inspection, with no second Start', 8000);
+      await waitFor(() => doc.getElementById('inspection-modal').classList.contains('front-pending'), 'on the front photo');
+      assertEqual(doc.getElementById('job-title').textContent, 'V229 Today Start', 'over the right job');
+      await waitFor(async () => (await win.DB.getJob(plain.id)).status === 'in_progress', 'which is now in progress');
+      doc.getElementById('inspection-finish-btn').click();
+      await waitFor(() => !modalOpen(), 'closed for the next part', 10000);
+      win.hideAllAppViews();
+
+      // 2. The agreement to sign: it opens by itself, the type picked from the booking.
+      win.AGREEMENT_PROMPT_IN_TEST = true;
+      // v229 fix (R1-3): the yearly renewal, which says Regular; the plain
+      // "Termite Inspection" service no longer does (see the next test).
+      const booked = await win.DB.addJob({ name: 'V229 Renewal House', address: '2 Start St', jobType: 'termite', scheduledAt: liveAt(11), serviceId: 'termite-renewal', serviceName: 'Termite System Renewal + Yearly Inspection' });
+      made.push(booked.id);
+      await startOn(booked);
+      await waitFor(sheetOpen, 'Start opens the agreement', 8000);
+      assert(!Array.from(doc.querySelectorAll('body > .app-dialog')).some((d) => /Before you start/.test(d.textContent)), 'with no "Before you start" box');
+      await waitFor(() => typeBtns().length === 3, 'the inspection types are on the sheet');
+      let chosen = typeBtns().filter((b) => b.getAttribute('aria-pressed') === 'true');
+      assertEqual(chosen.length, 1, 'one is picked');
+      assertEqual(chosen[0].textContent, '✓ ' + REGULAR, 'Regular, from the booking');
+      let rep = await win.DB.getReport(booked.id);
+      assertEqual(rep.sections.clientDetails.inspectionClassification, REGULAR, 'and it is in the report');
+      assert(rep.auditLog.some((e) => e.fieldId === 'inspectionClassification' && e.reason === 'Picked from the booking'), 'logged as picked from the booking');
+      assert(/AS 3660\.2/.test(doc.querySelector('#view-report-section [data-field-row="inspectionType"]').textContent), 'the type line follows it');
+      // One tap changes it, before the client signs.
+      await wait(600);
+      typeBtns().find((b) => b.textContent.includes(PRE)).click();
+      await waitFor(async () => ((await win.DB.getReport(booked.id)).sections.clientDetails || {}).inspectionClassification === PRE, 'a tap on another type changes it');
+      await waitFor(() => { const c = typeBtns().filter((b) => b.getAttribute('aria-pressed') === 'true'); return c.length === 1 && c[0].textContent === '✓ ' + PRE; }, 'and the sheet shows the new one picked');
+      assert(/AS 4349\.3/.test(doc.querySelector('#view-report-section [data-field-row="inspectionType"]').textContent), 'with its own type line');
+      rep = await win.DB.getReport(booked.id);
+      assert(rep.auditLog.some((e) => e.fieldId === 'inspectionClassification' && e.from === REGULAR && e.to === PRE), 'logged from one to the other');
+      await wait(600);
+      doc.getElementById('section-save-btn').click();
+      await waitFor(modalOpen, 'Save goes on into the walk', 8000);
+      doc.getElementById('inspection-finish-btn').click();
+      await waitFor(() => !modalOpen(), 'closed', 10000);
+      win.hideAllAppViews();
+
+      // 3. A booking that does not say: asked, nothing picked.
+      const special = await win.DB.addJob({ name: 'V229 Specialist House', address: '3 Start St', jobType: 'termite', scheduledAt: liveAt(12), serviceId: 'specialist-timber-pest', serviceName: 'Specialist Visual Timber Pest Inspection' });
+      made.push(special.id);
+      await startOn(special);
+      await waitFor(() => sheetOpen() && typeBtns().length === 3, 'the agreement opens, asking the type', 8000);
+      assert(typeBtns().every((b) => b.getAttribute('aria-pressed') === 'false' && !b.textContent.startsWith('✓')), 'with none picked for a specialist booking');
+      const specialReport = await win.DB.getReport(special.id);
+      assert(!(specialReport && (specialReport.sections.clientDetails || {}).inspectionClassification), 'and none in the report');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !sheetOpen(), 'Back leaves it');
+      assertEqual((await win.DB.getJob(special.id)).status, 'new', 'and the job is as it was');
+      win.AGREEMENT_PROMPT_IN_TEST = false;
+      win.hideAllAppViews();
+
+      // 4. A spray: Start opens its job, as before.
+      const spray = await win.DB.addJob({ name: 'V229 Spray Start', address: '4 Start St', jobType: 'pest_treatment', scheduledAt: liveAt(13) });
+      made.push(spray.id);
+      await startOn(spray);
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden') && doc.getElementById('job-title').textContent === 'V229 Spray Start', 'a spray\'s Start opens the job');
+      await wait(500);
+      assert(!modalOpen(), 'without starting it');
+      assertEqual((await win.DB.getJob(spray.id)).status, 'new', 'it is still to be started');
+    } finally {
+      win.AGREEMENT_PROMPT_IN_TEST = false;
+      if (modalOpen()) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => !modalOpen(), 'closed', 10000).catch(() => {}); }
+      win.localStorage.setItem('scope-home-tab', 'all');
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('Start (v229 B, v229 fix R1-3): the type is picked only where the booking says it, never over a choice, and never on a signed report', async () => {
+    const win = frame.contentWindow;
+    const REGULAR = 'Regular inspection (recommended at least every 12 months)';
+    const PRE = 'Pre-purchase / one-off inspection';
+    const cases = [
+      [{ name: 'V229 Notes Pre', notes: 'Buying next week. Wants a pre-purchase inspection.', serviceId: 'termite-inspection', serviceName: 'Termite Inspection' }, PRE, 'the notes say pre-purchase (over the service)'],
+      [{ name: 'V229 Renewal', serviceId: 'termite-renewal', serviceName: 'Termite System Renewal + Yearly Inspection' }, REGULAR, 'the yearly renewal'],
+      [{ name: 'V229 Repeat', recurringFromId: 'earlier-visit' }, REGULAR, 'a repeat visit'],
+      [{ name: 'V229 Custom Annual', serviceId: 'svc-own-annual', serviceName: 'Annual termite check' }, REGULAR, 'a business\'s own yearly service'],
+      [{ name: 'V229 Special', serviceId: 'specialist-timber-pest', serviceName: 'Specialist Visual Timber Pest Inspection' }, null, 'a specialist booking is asked'],
+      [{ name: 'V229 Nothing Said' }, null, 'a booking that says nothing is asked'],
+      // v229 fix (R1-3): the plain service is how a buyer is booked too, so
+      // it says nothing about the type on its own.
+      [{ name: 'Smith - 9 Elm St', serviceId: 'termite-inspection', serviceName: 'Termite Inspection' }, null, 'the plain Termite Inspection service is asked'],
+      [{ name: 'Smith - buyer\'s inspection before settlement', serviceId: 'termite-inspection', serviceName: 'Termite Inspection' }, null, 'a buyer booked on it is asked, never filed as Regular'],
+      [{ name: 'Jones - annual inspection', serviceId: 'termite-inspection', serviceName: 'Termite Inspection' }, REGULAR, 'unless the booking is named annual (or regular, yearly, renewal)'],
+    ];
+    const made = [];
+    try {
+      for (const [fields, want, why] of cases) {
+        const job = await win.DB.addJob({ address: '5 Pick St', jobType: 'termite', ...fields });
+        made.push(job.id);
+        const got = await win.ReportUI.pickInspectionTypeFromBooking(job.id);
+        assertEqual(got, want, why);
+        const rep = await win.DB.getReport(job.id);
+        assertEqual(((rep && rep.sections.clientDetails) || {}).inspectionClassification || null, want, `${why}: in the report`);
+      }
+      // A choice already made is kept.
+      const chose = await win.DB.addJob({ name: 'V229 Chosen', address: '6 Pick St', jobType: 'termite', serviceId: 'termite-renewal' });
+      made.push(chose.id);
+      await win.ReportUI.prefillFieldValue(chose.id, 'clientDetails', 'inspectionClassification', PRE);
+      assertEqual(await win.ReportUI.pickInspectionTypeFromBooking(chose.id), null, 'nothing is picked over a choice');
+      assertEqual((await win.DB.getReport(chose.id)).sections.clientDetails.inspectionClassification, PRE, 'the choice stands');
+      // A signed report is never changed.
+      const signed = await win.DB.addJob({ name: 'V229 Signed', address: '7 Pick St', jobType: 'termite', serviceId: 'termite-renewal' });
+      made.push(signed.id);
+      await win.DB.saveReport({ jobId: signed.id, documentType: 'timber_pest_inspection', finalizedAt: Date.now(), sections: {}, auditLog: [] });
+      assertEqual(await win.ReportUI.pickInspectionTypeFromBooking(signed.id), null, 'a signed report is left alone');
+      // A spray has no inspection type.
+      const spray = await win.DB.addJob({ name: 'V229 Pick Spray', address: '8 Pick St', jobType: 'pest_treatment', notes: 'pre-purchase' });
+      made.push(spray.id);
+      assertEqual(await win.ReportUI.pickInspectionTypeFromBooking(spray.id), null, 'a spray is left alone');
+    } finally {
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+    }
+  });
+
+  // =====================================================================
+  // v229 (Option A, Tal 15 Dec 2026: "go with option A"), builder C:
+  // The house screen, Check and sign, and the contradiction check.
+  // =====================================================================
+  const C229_SIG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+  test('Check and sign (v229 C): the page is worked out from the report: the walk\'s answers with why, None found, the chips, what else is needed, and the client\'s default', () => {
+    const win = frame.contentWindow;
+    const FS = win.FinishStep;
+    const schema = win.REPORT_SCHEMA;
+    const today = '2026-12-16';
+    const report = {
+      jobId: 'c229-model', documentType: 'timber_pest_inspection', schemaVersion: win.REPORT_SCHEMA_VERSION, auditLog: [],
+      sections: {
+        clientDetails: { inspectionDate: today },
+        agreement: { agreementStatus: 'Signed by the client', agreementSignature: C229_SIG, agreementAcceptedAt: today },
+        access: { restrictedAccess: 'No', invasivePerformed: 'No', hinderedObstructions: 'Yes', hinderedAreas: ['Roof Void'], roofVoidObstructions: ['Insulation'] },
+        findings: { durableNoticeFound: 'Yes', priorTreatmentEvidence: 'Yes', priorTreatmentDescription: ['Treatment sticker in meter box'], workingsFound: 'Yes', liveTermitesFound: 'Yes' },
+        conducive: { gardenBedsAgainstWall: 'Yes', waterLeaksFound: 'No', slabEdgeComplies: 'No' },
+        walkthrough: { set: 2, results: {}, answers: { subfloor: 'no', roof: 'yes' },
+          wrote: { 'access.restrictedAccess': 'No', 'access.invasivePerformed': 'No', 'findings.priorTreatmentEvidence': 'Yes', 'findings.durableNoticeFound': 'Yes', 'access.hinderedObstructions': 'Yes' } },
+      },
+    };
+    const m = FS.checkSign(schema, report, { today, keptSignature: true, inspector: { inspectorName: 'A. Smith', inspectorLicence: 'TECH-987' } });
+    const line = (f) => m.walkLines.find((l) => l.fieldId === f);
+    assertEqual(line('restrictedAccess').why, 'You got into the subfloor and the roof void, or there is none.', 'restricted access says why');
+    assertEqual(line('invasivePerformed').why, 'A visual inspection: nothing was cut, drilled or lifted.', 'invasive says why');
+    assertEqual(line('priorTreatmentEvidence').why, 'The durable notice in the meter box.', 'previous treatment points at the notice');
+    assertEqual(line('hinderedObstructions').value, 'Roof void: insulation', 'the obstruction says where and what');
+    const cond = m.walkLines.find((l) => l.label === 'Conducive conditions');
+    assert(cond && /garden beds/.test(cond.value) && /slab edge not clear/.test(cond.value) && !/water leaks/.test(cond.value), `conducive conditions found, in one line: ${cond && cond.value}`);
+    // An answer the technician chose themselves is not called the walk's.
+    const mine = JSON.parse(JSON.stringify(report));
+    mine.sections.access.restrictedAccess = 'No';
+    delete mine.sections.walkthrough.wrote['access.restrictedAccess'];
+    assertEqual(FS.checkSign(schema, mine, { today }).walkLines.find((l) => l.fieldId === 'restrictedAccess').why, 'Your answer.', 'not from the walk: said so');
+
+    // None found: the two found are not offered as "No"; the three open are.
+    assertEqual(m.noneFound.open.map((i) => i.fieldId).join(), 'nestFound,borersFound,fungalDecayFound', 'the open ones');
+    assertEqual(m.noneFound.sentence, 'No live termites were found at the time of inspection.', 'the protected sentence, word for word');
+    // The chips: workings found, so its damage potential is asked here; the
+    // interval sits under the susceptibility.
+    const row = (f) => m.rows.find((r) => r.fieldId === f);
+    assert(row('workingsDamagePotential'), 'damage potential of the old workings, because workings were found');
+    assertEqual(row('susceptibility').with.fieldId, 'reinspectionInterval', 'the interval under the susceptibility');
+    assertEqual(row('susceptibility').with.chips.map((c) => c.value).join('|'), '1 month|3 months|6 months|9 months|12 months', 'every 1, 3, 6, 9 or 12 months');
+    assertEqual(row('managementSystemStatus').chips.map((c) => c.label).join('|'), 'Adequate|None present|Not adequate|Failed or compromised', 'short words on the chips');
+    assert(row('treatmentRecommended').missing && row('susceptibility').missing, 'unanswered rows are marked missing');
+    // What else: the live termites' species and the rest of what goes with
+    // a find, exactly because something was found.
+    const live = m.also.find((a) => a.fieldId === 'liveTermitesFound');
+    assert(live && live.needs.some((n) => /species/i.test(n)), `the species is asked because live termites were found: ${JSON.stringify(m.also.map((a) => [a.fieldId, a.needs]))}`);
+    const noLive = JSON.parse(JSON.stringify(report));
+    noLive.sections.findings.liveTermitesFound = 'No';
+    assert(!FS.checkSign(schema, noLive, { today }).also.some((a) => a.fieldId === 'liveTermitesFound'), 'and not when none were');
+    // A yes or no left by the walk is one tap here.
+    const bridging = m.also.find((a) => a.fieldId === 'bridgingFound');
+    assert(bridging && bridging.chips && bridging.chips.map((c) => c.value).join() === 'Yes,No', 'a yes/no the walk left is chips');
+    // The signature: one tap with the kept one, else the signature screen.
+    assert(m.sign.oneTap && !m.sign.missing, 'one tap with a kept signature and a name and licence');
+    assert(FS.checkSign(schema, report, { today, keptSignature: false, inspector: {} }).sign.missing, 'without one, signing is still needed');
+
+    // The client's default (decision 15 Dec 2026).
+    assertEqual(FS.clientDefault(report, today), 'now', 'signed the agreement on site today: Signs now');
+    const remote = JSON.parse(JSON.stringify(report));
+    remote.auditLog = [{ event: 'client-agreement-applied' }];
+    assertEqual(FS.clientDefault(remote, today), 'away', 'signed through their own link before the visit: Not on site');
+    const none = JSON.parse(JSON.stringify(report));
+    none.sections.agreement = { agreementStatus: 'No client agreement' };
+    assertEqual(FS.clientDefault(none, today), 'away', 'no agreement: Not on site');
+    const earlier = JSON.parse(JSON.stringify(report));
+    earlier.sections.agreement.agreementAcceptedAt = '2026-11-01';
+    assertEqual(FS.clientDefault(earlier, today), 'away', 'signed on another day: Not on site');
+    const ackSigned = JSON.parse(JSON.stringify(none));
+    ackSigned.sections.acknowledgement = { clientSignature: C229_SIG };
+    assertEqual(FS.clientDefault(ackSigned, today), 'now', 'the client already signed the acknowledgement');
+  });
+
+  test('Contradictions (v229 C): the slab edge marked clear beside a slab edge or garden bed, "no obstruction" beside an insulation Issue, and "no previous treatment" beside a notice found, each with a fix', () => {
+    const win = frame.contentWindow;
+    const RA = win.ReportAssurance;
+    const base = () => ({ documentType: 'timber_pest_inspection', sections: { property: {}, conducive: {}, access: {}, findings: {}, walkthrough: { set: 2, results: {} } } });
+    assertEqual(RA.contradictions(base()).length, 0, 'nothing to say about a clean report');
+
+    const slab = base();
+    slab.sections.conducive.slabEdgeComplies = 'Yes';
+    slab.sections.walkthrough.results.slabEdgeBeds = { r: 'issue', kinds: ['beds'] };
+    let c = RA.contradictions(slab);
+    assertEqual(c.length, 1, 'the slab edge clear beside a garden bed Issue');
+    assertEqual(JSON.stringify(c[0].fixes), JSON.stringify([{ sectionId: 'conducive', fieldId: 'slabEdgeComplies', to: 'No' }]), 'fixed by making it No');
+    const oldWalk = base();
+    oldWalk.sections.conducive = { slabEdgeComplies: 'Yes', gardenBedsAgainstWall: 'Yes' };
+    assertEqual(RA.contradictions(oldWalk).length, 1, 'a garden bed answered Yes by hand, too');
+    const timber = base();
+    timber.sections.property.floorType = 'Timber Floor';
+    timber.sections.conducive = { slabEdgeComplies: 'Yes', gardenBedsAgainstWall: 'Yes' };
+    timber.sections.walkthrough.results.slabEdgeBeds = { r: 'issue', kinds: ['beds'] };
+    assertEqual(RA.contradictions(timber).length, 0, 'on a timber floor a garden bed says nothing about a slab edge');
+
+    const roof = base();
+    roof.sections.access = { hinderedObstructions: 'No', hinderedAreas: ['The Interior'] };
+    roof.sections.walkthrough.results.roofObstructions = { r: 'issue', kinds: ['insulation', 'ducting'] };
+    c = RA.contradictions(roof);
+    assertEqual(c.length, 1, '"no obstruction" beside an insulation Issue');
+    const to = (f) => (c[0].fixes.find((x) => x.fieldId === f) || {}).to;
+    assertEqual(to('hinderedObstructions'), 'Yes', 'fixed to Yes');
+    assertEqual(to('hinderedAreas').join(), 'The Interior,Roof Void', 'adds the roof void, keeping what was there');
+    assertEqual(to('roofVoidObstructions').join(), 'Insulation,Air conditioning ducting', 'and what covered the timbers');
+    const fieldOptions = (id) => win.REPORT_SCHEMA.find((s) => s.id === 'access').fields.find((f) => f.id === id).options;
+    assert(to('roofVoidObstructions').every((v) => fieldOptions('roofVoidObstructions').includes(v)) && to('hinderedAreas').every((v) => fieldOptions('hinderedAreas').includes(v)), 'only answers the form offers');
+
+    const notice = base();
+    notice.sections.findings = { priorTreatmentEvidence: 'No', durableNoticeFound: 'Yes' };
+    notice.sections.walkthrough.results.meterBox = { r: 'ok' };
+    c = RA.contradictions(notice);
+    assertEqual(c.length, 1, '"no previous treatment" beside a notice found');
+    assertEqual(c[0].fixes.map((x) => `${x.fieldId}=${x.to}`).join('; '), 'priorTreatmentEvidence=Yes; priorTreatmentDescription=Treatment sticker in meter box', 'fixed with the sticker as the evidence');
+    const opts = win.REPORT_SCHEMA.find((s) => s.id === 'findings').fields.find((f) => f.id === 'priorTreatmentDescription').options;
+    assert(opts.includes('Treatment sticker in meter box'), 'an answer the form offers');
+    assertEqual(RA.contradictions(notice, { jobType: 'pest_treatment' }).length, 0, 'never on a spray');
+  });
+
+  test('Check and sign (v229 C): the walk ends on one page: Card 1 says why, None found is one tap, what is missing is red and the first is shown, a contradiction is fixed in one tap, and Sign uses the kept signature', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Check Sign Job', address: '9 Check St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const walk = doc.getElementById('inspection-walk');
+    const view = () => doc.getElementById('view-check-sign');
+    const shown = () => !!view() && !view().classList.contains('hidden');
+    const realInspector = win.Org.inspector;
+    const realRead = win.AI && win.AI.analyzeInspectionPhotos;
+    const toastEl = doc.getElementById('toast');
+    const stored = () => win.DB.getReport(job.id);
+    try {
+      win.Org.inspector = () => ({ inspectorName: 'A. Smith', inspectorLicence: 'TECH-987' });
+      if (win.AI) win.AI.analyzeInspectionPhotos = async () => ({ draftFields: {}, fieldReasons: {}, frameNotes: [] });
+      assert(win.FinishStep.Signature.save(C229_SIG), 'a signature is kept on this phone');
+      // What is asked before the walk (the agreement at Start, the house
+      // screen after the front photo), answered here so the page is about
+      // what comes after the walk.
+      // (Saving one answer is what makes the report.)
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const r0 = await stored();
+      r0.sections.agreement = { ...(r0.sections.agreement || {}), agreementStatus: 'No client agreement' };
+      r0.sections.clientDetails = { ...r0.sections.clientDetails, weather: 'Fine', inspectionClassification: 'Regular inspection (recommended at least every 12 months)' };
+      r0.sections.property = { ...(r0.sections.property || {}), structureType: 'Detached house', structureHeight: 'Single Storey', wallConstruction: 'Brick Veneer',
+        roofConstruction: 'Timber Truss — Cement Tile', furnishingStatus: 'At the time of the inspection the property was fully furnished',
+        occupancyStatus: 'At the time of inspection the property was occupied' };
+      await win.DB.saveReport(r0);
+      win.hideAllAppViews();
+
+      // The walk, ended by itself: "No notice", the rest OK, a slab, the
+      // roof void entered, the inside OK, Save and finish.
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc);
+      await waitFor(() => !modal.classList.contains('front-pending') && walk.querySelector('.walk-check[data-item="meterBox"]'), 'the outside list is up');
+      walk.querySelector('.walk-check[data-item="meterBox"] [data-result="issue"]').click();
+      walk.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => /Is there a subfloor\?/.test(walk.textContent), 'the subfloor question');
+      walk.querySelector('[data-answer="no"]').click();
+      await waitFor(() => /Is there a roof void\?/.test(walk.textContent), 'the roof void question', 4000);
+      await wait(600);
+      walk.querySelector('[data-answer="yes"]').click();
+      await waitFor(() => walk.querySelector('.walk-check[data-item="roofTimbers"]'), 'the roof void list', 4000);
+      walk.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => /Inside: tick each one/.test(walk.textContent), 'the inside', 4000);
+      walk.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => walk.querySelector('[data-action="save-notes"]'), 'what blocked the view inside');
+      walk.querySelector('[data-action="save-notes"]').click();
+      await waitFor(() => modal.classList.contains('hidden') && shown(), 'the walk ends on Check and sign', 10000);
+      assert(!doc.querySelector('.app-dialog'), 'with no dialog in the way');
+      assertEqual(doc.getElementById('check-sign-title').textContent, 'Check and sign', 'its title');
+      assert(doc.getElementById('cs-walk') && doc.getElementById('cs-answers') && doc.getElementById('cs-sign'), 'three cards');
+
+      // Card 1: the walk's answers, each with why.
+      const lineText = (f) => { const b = view().querySelector(`.cs-line[data-line="${f}"]`); return b ? b.textContent : ''; };
+      assert(/Restricted access: No/.test(lineText('restrictedAccess')) && /You got into the subfloor and the roof void/.test(lineText('restrictedAccess')), `restricted access, and why: ${lineText('restrictedAccess')}`);
+      assert(/Invasive inspection carried out: No/.test(lineText('invasivePerformed')) && /nothing was cut, drilled or lifted/.test(lineText('invasivePerformed')), `invasive, and why: ${lineText('invasivePerformed')}`);
+      assert(/Durable notice: No/.test(lineText('durableNoticeFound')) && /None in the meter box/.test(lineText('durableNoticeFound')), `the notice: ${lineText('durableNoticeFound')}`);
+
+      // Nothing about timber pests is No yet, and None found is offered.
+      let rep = await stored();
+      assert(['liveTermitesFound', 'nestFound', 'workingsFound', 'borersFound'].every((f) => !rep.sections.findings[f]) && !rep.sections.conducive.fungalDecayFound, 'no timber pest question answered No by the walk');
+      const nf = view().querySelector('[data-row="none-found"]');
+      assert(nf.classList.contains('cs-missing') && /Needed/.test(nf.textContent), 'None found is marked as needed, in words as well as red');
+      assert(nf.textContent.includes('"No live termites were found at the time of inspection."'), 'and says the sentence it prints');
+      assert(!doc.getElementById('walk-confirm-none'), 'the report\'s own "Confirm: none found" is not offered as well');
+
+      // Sign with things missing: not signed; the first red one is shown.
+      toastEl.textContent = '';
+      doc.getElementById('cs-sign-btn').click();
+      await waitFor(() => /Not signed yet/.test(toastEl.textContent), 'Sign says it is not ready');
+      const first = view().querySelector('.cs-missing');
+      const fr = first.getBoundingClientRect();
+      assert(fr.bottom > 0 && fr.top < win.innerHeight, 'the first one still needed is scrolled into view');
+      assert(first.contains(doc.activeElement), 'and the focus is on it');
+      assert(!(await stored()).finalizedAt, 'nothing was signed');
+
+      // None found: one tap, five answers, logged as confirmed here.
+      doc.getElementById('cs-none-found').click();
+      await waitFor(async () => (await stored()).sections.findings.liveTermitesFound === 'No', 'None found records it');
+      rep = await stored();
+      assertEqual(['nestFound', 'workingsFound', 'borersFound'].map((f) => rep.sections.findings[f]).concat(rep.sections.conducive.fungalDecayFound).join(), 'No,No,No,No', 'all five, with one tap');
+      assert(rep.auditLog.some((e) => e.fieldId === 'liveTermitesFound' && e.reason === 'None found, confirmed on Check and sign'), 'the history says it was confirmed on this page');
+      await waitFor(() => !view().querySelector('[data-row="none-found"]').classList.contains('cs-missing'), 'no longer red');
+
+      // A contradiction (a garden bed noted by hand beside a slab edge the
+      // walk said was clear): red at the top, one tap to fix.
+      rep = await stored();
+      assertEqual(rep.sections.conducive.slabEdgeComplies, 'Yes', 'the walk said the slab edge was clear');
+      rep.sections.conducive.gardenBedsAgainstWall = 'Yes';
+      await win.DB.saveReport(rep);
+      await win.ReportUI.openCheckAndSign(job.id);
+      await waitFor(() => doc.getElementById('cs-clashes'), 'the page shows the answers that disagree');
+      assert(/garden beds or mulch/.test(doc.getElementById('cs-clashes').textContent), 'and says which');
+      doc.querySelector('#cs-clashes .cs-fix').click();
+      await waitFor(async () => (await stored()).sections.conducive.slabEdgeComplies === 'No' && !doc.getElementById('cs-clashes'), 'one tap puts it right');
+
+      // "I cut or drilled something": the question opens at Yes, and the
+      // arrow leaves it as it was.
+      view().querySelector('[data-cs-key="cut-drilled"]').click();
+      await waitFor(() => !doc.getElementById('view-report-section').classList.contains('hidden'), 'the invasive question opens on its own');
+      assertEqual(doc.getElementById('section-title').textContent, 'Check and sign', 'as part of Check and sign');
+      assert(doc.querySelector('[data-field-row="invasivePermission"]'), 'asking for the owner\'s permission');
+      assert(doc.getElementById('finish-skip-btn').classList.contains('hidden') && doc.getElementById('finish-next-btn').textContent === 'Save', 'Save, no Skip');
+      const discard = expectQuestion(win, doc, 'Discard', true);
+      doc.getElementById('section-back-btn').click();
+      await discard(); // Back asks before throwing the Yes away
+      await waitFor(shown, 'back on Check and sign');
+      assertEqual((await stored()).sections.access.invasivePerformed, 'No', 'still No');
+
+      // The chips, one tap each.
+      const tap = async (field, value) => {
+        const chip = view().querySelector(`[data-field="${field}"] .quick-pick[data-value="${CSS.escape(value)}"]`);
+        assert(chip, `a chip ${value} for ${field}`);
+        chip.click();
+        await waitFor(async () => { const r = await stored(); return Object.values(r.sections).some((s) => s && s[field] === value); }, `${field} saved as ${value}`);
+        await waitFor(() => { const c = view().querySelector(`[data-field="${field}"] .quick-pick[data-value="${CSS.escape(value)}"]`); return c && c.getAttribute('aria-pressed') === 'true'; }, `${field} drawn as chosen`);
+      };
+      await tap('treatmentRecommended', 'No');
+      await tap('managementSystemStatus', 'Adequate — no further works proposed');
+      await tap('highRiskAreas', 'No');
+      await tap('invasiveRecommended', 'No');
+      await tap('susceptibility', 'LOW');
+      await tap('reinspectionInterval', '12 months');
+      // Whatever else the walk left: its chips here, one tap each.
+      for (let guard = 0; guard < 12; guard++) {
+        const row = view().querySelector('.cs-also');
+        if (!row) break;
+        const chips = Array.from(row.querySelectorAll('.quick-pick'));
+        assert(chips.length, `everything still needed after this walk is one tap here: ${row.textContent}`);
+        const pick = chips.find((c) => c.dataset.value === 'No') || chips[0];
+        const key = row.dataset.also;
+        pick.click();
+        await waitFor(() => !view().querySelector(`.cs-also[data-also="${CSS.escape(key)}"]`), `${key} answered`);
+      }
+      // (The tick stays red: Sign was tried without it above.)
+      const redLeft = () => Array.from(view().querySelectorAll('.cs-missing')).filter((x) => x.dataset.row !== 'tick');
+      await waitFor(() => !redLeft().length, 'nothing red is left but the tick').catch((e) => { throw new Error(`${e.message}: ${redLeft().map((x) => x.textContent.slice(0, 60)).join(' | ')}`); });
+      assert(/Signs as A\. Smith, licence TECH-987/.test(doc.getElementById('cs-sign').textContent), 'it signs with the kept signature, saying whose');
+      const away = view().querySelector('[data-row="client"] .quick-pick[data-value="away"]');
+      assertEqual(away.getAttribute('aria-pressed'), 'true', 'no agreement signed on site: the client starts as Not on site');
+      assertEqual(view().scrollWidth <= view().clientWidth + 1, true, 'nothing wider than the screen');
+
+      // Sign without the tick: still not signed, and the tick is marked.
+      toastEl.textContent = '';
+      doc.getElementById('cs-sign-btn').click();
+      await waitFor(() => /tick "I personally inspected"/.test(toastEl.textContent), 'Sign asks for the tick');
+      assert(view().querySelector('[data-row="tick"]').classList.contains('cs-missing'), 'the tick is marked');
+      // Ticked, then a double tap on Sign: signed once.
+      doc.getElementById('cs-tick').click();
+      const signBtn = doc.getElementById('cs-sign-btn');
+      signBtn.click();
+      signBtn.click();
+      await waitFor(async () => !!(await stored()).finalizedAt, 'signed', 8000);
+      await waitFor(() => !shown() && !doc.getElementById('view-report').classList.contains('hidden'), 'and back on the report, signed');
+      rep = await stored();
+      assertEqual(rep.auditLog.filter((e) => e.event === 'finalized').length, 1, 'signed once');
+      assertEqual(rep.sections.inspector.inspectorSignature, C229_SIG, 'with the signature kept on this phone');
+      assertEqual(rep.sections.inspector.inspectorName, 'A. Smith', 'under the signed-in name');
+      assertEqual(rep.sections.acknowledgement.ackStatus, 'Client not on site', 'the client recorded as not on site');
+      assert(rep.signOff && /I personally inspected/.test(rep.signOff.statement), 'the tick recorded as the sign-off');
+      assert(!doc.querySelector('.app-dialog'), 'and no dialog asked the tick a second time');
+      await waitFor(() => /Signed and finalized/.test(doc.getElementById('report-progress-text').textContent), 'the report says it is signed');
+    } finally {
+      win.Org.inspector = realInspector;
+      if (win.AI) win.AI.analyzeInspectionPhotos = realRead;
+      win.FinishStep.Signature.clear();
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await wait(800); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Check and sign (v229 C): only on a walk begun from v229; a report whose walk began before keeps the one-at-a-time questions and "Confirm: none found"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Check Sign Old Walk', address: '10 Check St', jobType: 'termite' });
+    try {
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const rep = await win.DB.getReport(job.id);
+      assert(!win.ReportUI.checkSignApplies(rep), 'a report with no walk keeps the Finish step');
+      rep.sections.walkthrough = { results: { meterBox: { r: 'ok' } }, skipped: [], answers: {}, wrote: {} };
+      assert(!win.ReportUI.checkSignApplies(rep), 'nor a walk begun before v229 (no stamp)');
+      rep.sections.walkthrough.set = 1;
+      assert(!win.ReportUI.checkSignApplies(rep), 'nor one stamped on the old list');
+      await win.DB.saveReport(rep);
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => /one at a time|Answer it/.test(doc.getElementById('report-next-btn').textContent), 'the old report still offers its questions one at a time');
+      assert(!(await win.ReportUI.openCheckAndSign(job.id)), 'and Check and sign does not open for it');
+      assert(doc.getElementById('view-check-sign') === null || doc.getElementById('view-check-sign').classList.contains('hidden'), 'the page is not shown');
+      const now = await win.DB.getReport(job.id);
+      now.sections.walkthrough.set = 2;
+      await win.DB.saveReport(now);
+      assert(win.ReportUI.checkSignApplies(now), 'a walk on the v229 list does');
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.getElementById('report-next-btn').textContent === 'Check and sign', 'its report offers Check and sign');
+      doc.getElementById('report-next-btn').click();
+      await waitFor(() => doc.getElementById('view-check-sign') && !doc.getElementById('view-check-sign').classList.contains('hidden'), 'which opens it');
+      doc.getElementById('check-sign-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'and its arrow goes back to the report');
+      assert(!win.ReportUI.checkSignApplies({ ...now, finalizedAt: Date.now() }), 'never on a signed report');
+      assert(!win.ReportUI.checkSignApplies({ ...now, documentType: 'termite_monitoring' }), 'nor another kind of document');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('The house (v229 C): after the front photo, the house details are chips on the same screen, chosen from last visit and the AI, with Other..., Retake, and Looks right logged as confirmed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const prev = await win.DB.addJob({ name: 'House Last Visit', address: '11 House St', jobType: 'termite' });
+    const job = await win.DB.addJob({ name: 'House This Visit', address: '11 House St', jobType: 'termite', recurringFromId: prev.id });
+    const modal = walkModal(doc);
+    const screen = () => doc.getElementById('house-screen');
+    const chip = (field, value) => screen() && screen().querySelector(`.house-row[data-field="${field}"] .quick-pick[data-value="${CSS.escape(value)}"]`);
+    win.HOUSE_SCREEN_IN_TEST = true;
+    try {
+      await win.DB.saveReport({ jobId: prev.id, documentType: 'timber_pest_inspection', finalizedAt: Date.now() - 86400000 * 300, auditLog: [],
+        sections: { clientDetails: { inspectionDate: '2026-02-10' }, property: { structureType: 'Townhouse', wallConstruction: 'Weatherboard', floorType: 'Concrete Slab' } } });
+      // This visit's report, with the AI's read of the front photo waiting.
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'inspectionTime', '09:00');
+      const r0 = await win.DB.getReport(job.id);
+      assertEqual(r0.sections.property.structureType, 'Townhouse', 'last visit\'s details came across');
+      r0.aiDraft = { draftFields: { property: { furnishingStatus: 'At the time of the inspection the property was partly furnished' } }, fieldReasons: {}, frameNotes: [] };
+      await win.DB.saveReport(r0);
+      win.hideAllAppViews();
+
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc);
+      await waitFor(() => screen() && modal.contains(screen()), 'the house details open over the inspection, after the front photo');
+      assert(screen().querySelector('img.house-photo'), 'with the photo on the same screen');
+      assert(/From last visit, 10 Feb 2026/.test(screen().querySelector('.house-source').textContent), `says where the answers came from: ${screen().querySelector('.house-source').textContent}`);
+      assertEqual(chip('structureType', 'Townhouse').getAttribute('aria-pressed'), 'true', 'last visit\'s type is chosen');
+      assertEqual(chip('wallConstruction', 'Weatherboard').getAttribute('aria-pressed'), 'true', 'and its walls');
+      const partly = chip('furnishingStatus', 'At the time of the inspection the property was partly furnished');
+      assert(partly.getAttribute('aria-pressed') === 'true' && partly.classList.contains('house-suggested') && /✨/.test(partly.textContent), 'the AI\'s suggestion is chosen and marked as a suggestion');
+      assertEqual(partly.textContent.replace('✨ ', ''), 'Partly', 'in a short word');
+      assert(!screen().querySelector('select'), 'no dropdowns');
+      assert(!screen().querySelector('.house-row[data-field="weather"] .quick-pick[aria-pressed="true"]'), 'the weather is not chosen (no lookup in tests)');
+      assert(!(await win.DB.getReport(job.id)).sections.property.furnishingStatus, 'a suggestion is not in the report before Looks right');
+      // Other... shows the long list.
+      assert(!chip('wallConstruction', 'Stone'), 'Stone is not one of the first few');
+      screen().querySelector('.house-row[data-field="wallConstruction"] [data-action="house-other"]').click();
+      await waitFor(() => chip('wallConstruction', 'Stone'), 'Other... shows the rest');
+      chip('wallConstruction', 'Stone').click();
+      await waitFor(() => chip('wallConstruction', 'Stone').getAttribute('aria-pressed') === 'true', 'a tap chooses it');
+      chip('weather', 'Overcast').click();
+      for (const b of screen().querySelectorAll('button')) {
+        const h = b.getBoundingClientRect().height;
+        assert(h >= 43.5, `every button is a 44 px target: "${b.textContent}" is ${h}`);
+      }
+
+      // Retake: the camera again, and the screen comes back with the choices kept.
+      screen().querySelector('[data-action="house-retake"]').click();
+      await waitFor(() => !screen() && modal.classList.contains('front-pending'), 'Retake goes back to the front photo');
+      await snap(win, doc);
+      await waitFor(() => screen(), 'and the house details come back after it');
+      assertEqual(chip('structureType', 'Townhouse').getAttribute('aria-pressed'), 'true', 'still chosen from last visit');
+      assertEqual(chip('wallConstruction', 'Stone').getAttribute('aria-pressed'), 'true', 'and what was tapped before the retake is kept');
+      assertEqual(chip('weather', 'Overcast').getAttribute('aria-pressed'), 'true', 'the weather too');
+
+      chip('structureHeight', 'Double Storey').click();
+      chip('roofConstruction', 'Timber Truss — Metal/Colorbond').click();
+      chip('occupancyStatus', 'At the time of inspection the property was vacant').click();
+      doc.getElementById('house-ok-btn').click();
+      await waitFor(() => !screen(), 'Looks right closes it');
+      await waitFor(async () => (await win.DB.getReport(job.id)).sections.property.furnishingStatus, 'and writes the answers');
+      const rep = await win.DB.getReport(job.id);
+      assertEqual(rep.sections.property.structureType, 'Townhouse', 'type');
+      assertEqual(rep.sections.property.wallConstruction, 'Stone', 'walls, from the long list');
+      assertEqual(rep.sections.property.structureHeight, 'Double Storey', 'storeys');
+      assertEqual(rep.sections.property.roofConstruction, 'Timber Truss — Metal/Colorbond', 'roof');
+      assertEqual(rep.sections.property.furnishingStatus, 'At the time of the inspection the property was partly furnished', 'the AI\'s suggestion, confirmed');
+      assertEqual(rep.sections.property.occupancyStatus, 'At the time of inspection the property was vacant', 'occupied');
+      assertEqual(rep.sections.clientDetails.weather, 'Overcast', 'weather');
+      const why = (f) => (rep.auditLog.find((e) => e.event === 'field-changed' && e.fieldId === f) || {}).reason;
+      assertEqual(why('furnishingStatus'), 'Suggested by the AI from the front photo; confirmed on The house screen', 'the history says the AI suggested it and it was confirmed');
+      assertEqual(why('structureHeight'), 'Chosen on The house screen', 'and what was chosen here');
+      assert(rep.sections.carried.checkedAt && rep.auditLog.some((e) => e.event === 'carried-checked'), 'last visit\'s details are logged as checked');
+      assertEqual((rep.aiReview || {}).kept, 1, 'the AI\'s suggestion counted as kept');
+      assert(modal.classList.contains('walk-mode') && !modal.classList.contains('hidden'), 'on into the walk');
+    } finally {
+      win.HOUSE_SCREEN_IN_TEST = false;
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await wait(800); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(prev.id);
+    }
+  });
+
+  // ---------- v229 fixes: the review of the v229 build (R1, R2) ----------
+  // Each is something a reviewer saw happen on v229 itself: a sentence that
+  // claimed a slab edge on a house with none, an answer the technician never
+  // gave, a double tap that ticked a kind, a signed report that contradicted
+  // itself. Read off what is printed, saved or drawn.
+
+  test('Walk (v229 fix R1-1): on a timber floor with a subfloor, an OK on Slab Edge & Garden Beds prints the garden beds sentence, never a slab edge', async () => {
+    const win = frame.contentWindow;
+    const P = win.ReportPrint;
+    const job = await win.DB.addJob({ name: 'Fix R1-1 House', jobType: 'termite' });
+    const ROW = '<td>Slab Edge &amp; Garden Beds</td><td>';
+    try {
+      await win.ReportUI.prefillFieldValue(job.id, 'property', 'floorType', 'Timber Floor');
+      await win.ReportUI.recordWalkState(job.id, { set: 2, results: { slabEdgeBeds: { r: 'ok', at: 1, swept: true } }, skipped: [], answers: { subfloor: 'yes', roof: 'yes' } });
+      const report = await win.DB.getReport(job.id);
+      assertEqual(report.sections.conducive.slabEdgeComplies, 'Not applicable - no slab', 'the report says there is no slab');
+      assertEqual(report.sections.conducive.gardenBedsAgainstWall, 'No', 'and no garden beds against the walls');
+      const part = P.buildWalkHtml(job, report);
+      assert(part.includes(ROW + 'No garden beds, mulch or plants were built up against the walls where inspected.</td>'),
+        'the row prints the approved garden beds sentence');
+      assert(!/over the slab edge/.test(part), 'and nothing about a slab edge');
+      // A tapped OK (not swept) on the same house: still no slab edge.
+      const tapped = { ...report, sections: { ...report.sections, walkthrough: { ...report.sections.walkthrough, results: { slabEdgeBeds: { r: 'ok', at: 2 } } } } };
+      assert(P.buildWalkHtml(job, tapped).includes(ROW + 'No garden beds, mulch or plants'), 'a tapped OK prints the same');
+      // On a slab, the merged sentence, as before.
+      const onSlab = { ...report, sections: { ...report.sections, property: { floorType: 'Concrete Slab' },
+        walkthrough: { ...report.sections.walkthrough, answers: { subfloor: 'no', roof: 'yes' } } } };
+      assert(P.buildWalkHtml(job, onSlab).includes(ROW + 'No soil, paving, render, garden beds or mulch was built up against the walls or over the slab edge where inspected.</td>'),
+        'a slab house still says the slab edge was looked at');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Walk (v229 fix R1-2): an Issue on Ground Levels, Downpipes & Gutters with nothing picked never says the site drainage is inadequate; Check and sign asks it', async () => {
+    const win = frame.contentWindow;
+    const job = await win.DB.addJob({ name: 'Fix R1-2 House', jobType: 'termite' });
+    try {
+      await win.ReportUI.recordWalkState(job.id, { set: 2, results: { drainageGutters: { r: 'issue', at: 1, note: 'Gutter dripping at the back' } }, skipped: [], answers: {} });
+      let report = await win.DB.getReport(job.id);
+      assert(!(report.sections.conducive || {}).siteDrainage, 'site drainage is left for the technician');
+      assert((report.sections.conducive || {}).waterLeaksFound !== 'Yes', 'and no leak is claimed either');
+      const client = win.ReportClient.buildHtml({ ...job, jobType: 'termite' }, report);
+      assert(!/generally inadequate/i.test(client), 'the client\'s copy says nothing about inadequate site drainage');
+      const m = win.FinishStep.checkSign(win.REPORT_SCHEMA, report, { today: '2026-12-16' });
+      const asked = m.also.find((a) => a.fieldId === 'siteDrainage');
+      assert(asked && asked.chips && asked.chips.map((c) => c.value).join() === 'Adequate,Inadequate', `Check and sign asks site drainage, one tap: ${JSON.stringify(m.also.map((a) => a.fieldId))}`);
+      // Ground levels picked: Inadequate, as before, and not asked again.
+      await win.ReportUI.recordWalkState(job.id, { set: 2, results: { drainageGutters: { r: 'issue', at: 2, kinds: ['ground'] } }, skipped: [], answers: {} });
+      report = await win.DB.getReport(job.id);
+      assertEqual(report.sections.conducive.siteDrainage, 'Inadequate', 'ground levels picked: inadequate');
+      assert(!win.FinishStep.checkSign(win.REPORT_SCHEMA, report, { today: '2026-12-16' }).also.some((a) => a.fieldId === 'siteDrainage'), 'and not asked again');
+    } finally {
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Walk (v229 fix R2-1, R2-2, R2-3): the second tap of a double tap never ticks a kind, nor unticks one; any row that asks what kind says "Say which" when none was picked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PW = win.PhotoWalk;
+    const real = { isTrusted: true };
+    const w = b229Mount(win, doc);
+    const { box, row } = w;
+    try {
+      w.walk.start();
+      // R2-1: the Issue tap that opens the box guards its chips for a moment.
+      row('fences').querySelector('[data-result="issue"]').click();
+      const live = box.querySelector('[data-box="fences"] [data-kind="live"]');
+      assert(live && live.getClientRects().length, 'the fence asks what kind');
+      assert(PW.kindTapDropped(real, 'fences:live'), 'a real tap on a chip straight after Issue is the second tap of the double tap: dropped');
+      live.click();
+      assert(live.classList.contains('chosen-issue'), 'a script\'s click always acts (the guard is for real taps only)');
+      live.click();
+      assert(!live.classList.contains('chosen-issue'), 'and can take it off again');
+      await wait(PW.KIND_GUARD_MS + 60);
+      // R2-2: a double tap on one chip leaves it ticked.
+      assert(!PW.kindTapDropped(real, 'fences:workings'), 'half a second on, a real tap ticks a kind');
+      assert(PW.kindTapDropped(real, 'fences:workings'), 'the second tap of a double tap on the same chip does not take it off');
+      assert(!PW.kindTapDropped(real, 'fences:borers'), 'a tap on another chip straight after still acts');
+      await wait(PW.KIND_GUARD_MS + 60);
+      assert(!PW.kindTapDropped(real, 'fences:workings'), 'and later the same chip can be taken off on purpose');
+      // Stored goods & built against: the same guard on a merged row.
+      row('againstWalls').querySelector('[data-result="issue"]').click();
+      assert(box.querySelector('[data-box="againstWalls"] [data-kind="stored"]'), 'stored goods asks which');
+      assert(PW.kindTapDropped(real, 'againstWalls:stored'), 'its chips are guarded as it opens');
+      // The chip handler is the one that asks the guard.
+      const src = await (await fetch('../photo-walk.js', { cache: 'reload' })).text();
+      assert(/kindTapDropped\(e, item\.id \+ ':' \+ k\.id\)/.test(src), 'every kind chip asks the guard first');
+      assert(/kindBoxOpened\(\)/.test(src), 'and the Issue tap arms it');
+
+      // R2-3: a timber row closed with no kind says so, like a merged row.
+      box.querySelector('.walk-title').click();
+      assert(!box.querySelector('.walk-issue'), 'the box closes');
+      const fenceWhich = row('fences').querySelector('[data-need="which"]');
+      assert(fenceWhich && fenceWhich.getClientRects().length && /Say which: tap Issue again/.test(fenceWhich.textContent), 'the fence Issue with nothing picked says "Say which"');
+      row('weepHoles').querySelector('[data-result="issue"]').click();
+      box.querySelector('.walk-title').click();
+      assert(!row('weepHoles').querySelector('[data-need="which"]'), 'a row that asks no kind does not');
+      row('fences').querySelector('[data-result="issue"]').click();
+      box.querySelector('[data-box="fences"] [data-kind="workings"]').click();
+      box.querySelector('.walk-title').click();
+      assert(!row('fences').querySelector('[data-need="which"]'), 'and the fence stops once one is picked');
+      assertEqual(w.saved.results.fences.kinds.join(), 'workings', 'which is kept');
+    } finally {
+      w.end();
+    }
+  });
+
+  test('Check and sign (v229 fix R1-4, R2-3, R2-4): a timber Issue beside "None found" is a contradiction with a one-tap way back; the safety hazard is needed once damage is found', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RA = win.ReportAssurance;
+    const FS = win.FinishStep;
+    const termite = { jobType: 'termite' };
+    const none = { liveTermitesFound: 'No', workingsFound: 'No', borersFound: 'No', nestFound: 'No' };
+    const base = (results) => ({ documentType: 'timber_pest_inspection', sections: { property: {}, access: {}, findings: { ...none }, conducive: { fungalDecayFound: 'No' }, walkthrough: { set: 2, results } } });
+    // R1-4 / R2-3: the clash.
+    let c = RA.contradictions(base({ fences: { r: 'issue', note: 'Mud on the back fence post' } }), termite);
+    const clash = c.find((x) => x.id === 'timber-issue');
+    assert(clash, `a fence Issue beside "none found" is a contradiction: ${JSON.stringify(c)}`);
+    assert(/Fences & Retaining Walls/.test(clash.text), 'naming the row');
+    assertEqual(clash.fixes.map((x) => `${x.fieldId}=${x.to}`).join('; '), 'liveTermitesFound=undefined; workingsFound=undefined; borersFound=undefined; fungalDecayFound=undefined', 'the tap takes the four "No" answers back');
+    assert(/Fences & Retaining Walls and Bearers & Joists/.test(RA.contradictions(base({ fences: { r: 'issue' }, subfloorTimbers: { r: 'issue' } }), termite).find((x) => x.id === 'timber-issue').text), 'two rows, both named');
+    assert(!RA.contradictions(base({ trees: { r: 'issue' } }), termite).some((x) => x.id === 'timber-issue'), 'a tree Issue ("a concern was noted") is not one');
+    const found = base({ fences: { r: 'issue', kinds: ['decay'] } });
+    found.sections.conducive.fungalDecayFound = 'Yes';
+    assert(!RA.contradictions(found, termite).some((x) => x.id === 'timber-issue'), 'nor once decay is recorded as found');
+    assert(!RA.contradictions(base({ fences: { r: 'ok' } }), termite).some((x) => x.id === 'timber-issue'), 'nor an OK fence');
+    assertEqual(RA.contradictions(base({ fences: { r: 'issue' } }), { jobType: 'pest_treatment' }).length, 0, 'never on a spray');
+
+    // R2-4: the safety hazard is needed once damage or live termites are found.
+    const hazard = (findings, conducive) => FS.checkSign(win.REPORT_SCHEMA, { documentType: 'timber_pest_inspection', auditLog: [],
+      sections: { findings, conducive: conducive || {}, walkthrough: { set: 2, results: {} } } }, { today: '2026-12-16' }).rows.find((r) => r.fieldId === 'majorSafetyHazard');
+    assert(hazard({ workingsFound: 'Yes' }).missing, 'termite damage found: the safety hazard is needed');
+    assert(hazard({ liveTermitesFound: 'Yes' }).missing, 'live termites found: needed');
+    assert(hazard({ borersFound: 'No' }, { fungalDecayFound: 'Yes' }).missing, 'decay found: needed');
+    assert(!hazard({ workingsFound: 'Yes', majorSafetyHazard: 'No' }).missing, 'answered: not needed');
+    assert(!hazard({ workingsFound: 'No', liveTermitesFound: 'No' }).missing, 'nothing found: not needed');
+
+    // On the page: the clash is red at the top, and its tap brings the questions back.
+    const job = await win.DB.addJob({ name: 'Fix R2-3 House', address: '3 Fence St', jobType: 'termite' });
+    const view = () => doc.getElementById('view-check-sign');
+    const stored = () => win.DB.getReport(job.id);
+    try {
+      await win.ReportUI.recordWalkState(job.id, { set: 2, results: { fences: { r: 'issue', at: 1, note: 'Mud on the back fence post' } }, skipped: [], answers: { subfloor: 'no', roof: 'yes' } });
+      const r0 = await stored();
+      r0.sections.findings = { ...(r0.sections.findings || {}), ...none };
+      r0.sections.conducive = { ...(r0.sections.conducive || {}), fungalDecayFound: 'No' };
+      await win.DB.saveReport(r0);
+      assert(await win.ReportUI.openCheckAndSign(job.id), 'Check and sign opens');
+      await waitFor(() => doc.getElementById('cs-clashes') && view().querySelector('[data-clash="timber-issue"]'), 'the clash is shown');
+      const shownClash = view().querySelector('[data-clash="timber-issue"]');
+      assert(shownClash.classList.contains('cs-missing') && /Needed/.test(shownClash.textContent), 'red, with the word Needed');
+      shownClash.querySelector('.cs-fix').click();
+      await waitFor(async () => { const r = await stored(); return !r.sections.findings.workingsFound && !r.sections.findings.liveTermitesFound && !r.sections.conducive.fungalDecayFound; }, 'the four "No" answers are taken back');
+      await waitFor(() => !view().querySelector('[data-clash="timber-issue"]'), 'the clash is gone');
+      await waitFor(() => view().querySelector('[data-row="none-found"]').classList.contains('cs-missing'), 'and the timber pest questions are asked again');
+      const rep = await stored();
+      assert(rep.auditLog.some((e) => e.fieldId === 'workingsFound' && /^Fixed on Check and sign/.test(e.reason || '')), 'logged');
+      assertEqual(rep.sections.findings.nestFound, 'No', 'a nest, which a fence Issue says nothing about, is kept');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Walk (v229 fix R2-5): at 125% text in a narrow screen the meter box name never runs under its buttons, and kind chips and Undo are 44 px targets', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const before = doc.documentElement.style.fontSize;
+    doc.documentElement.style.fontSize = '125%';
+    const w = b229Mount(win, doc);
+    const { box, row } = w;
+    try {
+      box.style.right = 'auto';
+      box.style.width = '360px';
+      box.style.boxSizing = 'border-box';
+      w.walk.start();
+      const meter = row('meterBox');
+      const label = meter.querySelector('.walk-check-label');
+      const buttons = Array.from(meter.querySelectorAll('button'));
+      assert(label.scrollWidth <= label.clientWidth + 1, `"Meter Box" fits its space (${label.scrollWidth} in ${label.clientWidth})`);
+      const lr = label.getBoundingClientRect();
+      for (const b of buttons) {
+        const r = b.getBoundingClientRect();
+        const overlap = !(r.left >= lr.right - 1 || r.right <= lr.left + 1 || r.top >= lr.bottom - 1 || r.bottom <= lr.top + 1);
+        assert(!overlap, `"${b.textContent}" does not sit over the name`);
+        assert(r.height >= 40, `"${b.textContent}" keeps its size`);
+      }
+      assert(box.scrollWidth <= box.clientWidth + 1, 'nothing wider than the screen');
+      row('slabEdgeBeds').querySelector('[data-result="issue"]').click();
+      const chips = Array.from(box.querySelectorAll('.walk-kind'));
+      assert(chips.length && chips.every((c) => c.getBoundingClientRect().height >= 44), `kind chips are 44 px: ${chips.map((c) => Math.round(c.getBoundingClientRect().height)).join(',')}`);
+      box.querySelector('.walk-title').click();
+      box.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => box.querySelector('[data-action="undo-sweep"]'), 'the sweep offers Undo');
+      const undo = box.querySelector('[data-action="undo-sweep"]');
+      assert(undo.getBoundingClientRect().height >= 44, `Undo is 44 px: ${Math.round(undo.getBoundingClientRect().height)}`);
+    } finally {
+      w.end();
+      doc.documentElement.style.fontSize = before;
     }
   });
 

@@ -290,7 +290,7 @@
     'view-business': 'money',
     'view-assets': 'stations', 'view-asset-property': 'stations', 'view-asset-stickers': 'stations',
     'view-archive': 'reports',
-    'view-job': 'jobs', 'view-report': 'jobs', 'view-report-section': 'jobs', 'view-invoice': 'jobs',
+    'view-job': 'jobs', 'view-report': 'jobs', 'view-report-section': 'jobs', 'view-check-sign': 'jobs', 'view-invoice': 'jobs',
     'view-referrals': 'more', 'view-sops': 'more', 'view-sop': 'more', 'view-sop-edit': 'more',
     'view-swms-list': 'more', 'view-swms': 'more', 'view-swms-section': 'more', 'view-chem-register': 'more',
   };

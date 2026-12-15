@@ -641,7 +641,9 @@
   function buildWalkHtml(job, report) {
     const walk = report && report.sections ? report.sections.walkthrough : null;
     if (!walk || !window.PhotoWalk || !window.PhotoChecklists || !job || job.jobType !== 'termite') return '';
-    const items = window.PhotoChecklists.forJob(job, null, report.documentType).filter((i) => i.id !== 'frontElevation');
+    // v229: the rows of the list this walk began on, so a report begun
+    // before v229 prints exactly as it did (PhotoChecklists.walkSet).
+    const items = window.PhotoChecklists.forJob(job, null, report.documentType, report).filter((i) => i.id !== 'frontElevation');
     if (!window.PhotoWalk.isGuided(items)) return '';
     const results = walk.results || {};
     const skipped = new Set(walk.skipped || []);
@@ -672,13 +674,30 @@
     function resultText(item) {
       const r = results[item.id];
       // An OK prints the item's standard sentence (photo-checklists.js OK_TEXT).
-      if (r && r.r === 'ok') return (item.okLabel ? item.okLabel + '.' : (item.okText || 'Inspected. No issue seen.')) + noPhotoText(r);
+      if (r && r.r === 'ok') {
+        // v229 fix (R1-1): Slab Edge & Garden Beds on a house with no slab
+        // edge (the same test as walk-rollup.js onlyKindOnTimberFloor).
+        const noSlab = !!item.okTextNoSlab && facts.floorType === 'Timber Floor'
+          && (answers.subfloor === 'yes' || answers.subfloor === 'blocked');
+        const okText = noSlab ? item.okTextNoSlab : item.okText;
+        return (item.okLabel ? item.okLabel + '.' : (okText || 'Inspected. No issue seen.')) + noPhotoText(r);
+      }
       if (r && r.r === 'issue') {
         const what = (r.kinds || []).map(kindLabel).join(', ');
         // A labelled answer (the meter box's "No notice") prints as it is; an
         // ordinary Issue prints its standard sentence (v156), then what kind
         // and the typed note.
         if (item.issueLabel) return item.issueLabel + (r.note ? '. ' + r.note : '.') + noPhotoText(r);
+        // v229: a row with its own kinds (a merged row, the roof void's
+        // insulation) prints the approved sentence of each kind picked, or
+        // the row's sentence and what was picked.
+        if (Array.isArray(item.issueKinds)) {
+          const picked = item.issueKinds.filter((k) => (r.kinds || []).includes(k.id));
+          const said = picked.filter((k) => k.text).map((k) => k.text);
+          const head2 = said.length ? said.join(' ') : (item.issueText || 'An issue was found.')
+            + (picked.length ? ' Type: ' + picked.map((k) => k.label.toLowerCase()).join(', ') + '.' : '');
+          return head2 + (r.note ? ' ' + r.note : '') + noPhotoText(r);
+        }
         const head = item.issueText || 'An issue was found.';
         return head + (what ? ' Type: ' + what + '.' : '') + (r.note ? ' ' + r.note : '') + noPhotoText(r);
       }

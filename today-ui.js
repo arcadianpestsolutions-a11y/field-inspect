@@ -144,6 +144,10 @@
     if (window.showJobViewById) window.showJobViewById(job.id);
   }
 
+  // v229: one Start at a time from the cards (a double tap opened the
+  // inspection's agreement twice).
+  let startingFromCard = false;
+
   function actionLabel(job) {
     switch (job.status) {
       case 'in_progress': return 'Continue';
@@ -221,6 +225,16 @@
       if (job.status === 'review' && window.ReportUI && window.ReportUI.openReview) {
         if (window.showJobViewById) await window.showJobViewById(job.id);
         window.ReportUI.openReview(job.id);
+        return;
+      }
+      // v229 (Option A): "Start" on a timber pest inspection starts it,
+      // with no second "Start inspection" on the job's screen (app.js
+      // startInspectionFor decides; anything it does not start is left on
+      // the job's screen, as before).
+      if (job.status !== 'in_progress' && job.status !== 'completed' && window.startInspectionFor) {
+        if (startingFromCard) return;
+        startingFromCard = true;
+        try { await window.startInspectionFor(job.id); } catch (err) { if (window.ErrorLog) window.ErrorLog.note(err, 'Today: Start'); } finally { startingFromCard = false; }
         return;
       }
       openJob(job);

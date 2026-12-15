@@ -19,7 +19,7 @@
 //
 // EXPOSES: window.ReportAssurance = { limitationsNotice, aiAssisted,
 //   aiDisclosure, signOffStatement, isInspection, LIMITS_GENERAL, retention,
-//   KEEP_YEARS, CERTIFICATE_KEEP_YEARS }   retention: how long a signed
+//   KEEP_YEARS, CERTIFICATE_KEEP_YEARS, disagreements, contradictions (v229) }   retention: how long a signed
 //   report holds its job back from deletion (3 years, a certificate 10;
 //   see the function).
 (() => {
@@ -189,8 +189,119 @@
     return out;
   }
 
+  // Answers the walk itself contradicts (v229, Option A). Unlike
+  // `disagreements` these are not judgements: the walk recorded something
+  // the answer says is not there. The study found each of them printing in
+  // signed reports ("slab edge clear" beside "mulch over the slab edge").
+  // The walk's roll-up no longer writes them (walk-rollup.js), but an answer
+  // chosen by hand, or a report begun before v229, can still hold one. Shown
+  // on Check and sign in red, each with one tap that puts it right: `fixes`
+  // are the changes that tap makes, to fixed answers of the form only.
+  // Technician-facing only; never printed.
+  function contradictions(report, job) {
+    if (!isInspection(report, job)) return [];
+    const s = (report && report.sections) || {};
+    const c = s.conducive || {};
+    const a = s.access || {};
+    const f = s.findings || {};
+    const results = (s.walkthrough && s.walkthrough.results) || {};
+    const issue = (id) => !!results[id] && results[id].r === 'issue';
+    const kinds = (id) => (results[id] && Array.isArray(results[id].kinds) ? results[id].kinds : []);
+    const has = (v, x) => Array.isArray(v) && v.includes(x);
+    const withAdded = (v, x) => (has(v, x) ? v : [...(Array.isArray(v) ? v : []), x]);
+    const out = [];
+
+    // 1. The slab edge marked clear, with a slab edge or garden bed Issue.
+    // On a timber floor a garden bed alone says nothing about a slab edge.
+    if (c.slabEdgeComplies === 'Yes') {
+      const timber = ((s.property || {}).floorType) === 'Timber Floor';
+      const merged = issue('slabEdgeBeds') && (!timber || kinds('slabEdgeBeds').includes('slab') || !kinds('slabEdgeBeds').length);
+      const slabIssue = issue('slabEdge') || merged;
+      const beds = !timber && (c.gardenBedsAgainstWall === 'Yes' || issue('gardenBeds'));
+      if (slabIssue || beds) {
+        out.push({
+          id: 'slab-edge',
+          text: slabIssue
+            ? 'The slab edge is marked clear all round, but an Issue was marked on the slab edge on the walk.'
+            : 'The slab edge is marked clear all round, but garden beds or mulch are recorded against the walls.',
+          fixLabel: 'Change the slab edge to "No"',
+          fixes: [{ sectionId: 'conducive', fieldId: 'slabEdgeComplies', to: 'No' }],
+        });
+      }
+    }
+
+    // 2. "No obstructions", with insulation (or anything else) recorded as one.
+    if (a.hinderedObstructions === 'No') {
+      const roof = issue('roofObstructions');
+      const listed = ['interiorObstructions', 'exteriorObstructions', 'subfloorObstructions', 'roofVoidObstructions']
+        .some((id) => Array.isArray(a[id]) && a[id].length);
+      if (roof || listed) {
+        const fixes = [{ sectionId: 'access', fieldId: 'hinderedObstructions', to: 'Yes' }];
+        if (roof) {
+          const named = { insulation: 'Insulation', sarking: 'Sarking', ducting: 'Air conditioning ducting' };
+          const picked = kinds('roofObstructions').map((k) => named[k]).filter(Boolean);
+          let list = a.roofVoidObstructions;
+          for (const x of (picked.length ? picked : ['Insulation'])) list = withAdded(list, x);
+          fixes.push({ sectionId: 'access', fieldId: 'hinderedAreas', to: withAdded(a.hinderedAreas, 'Roof Void') });
+          fixes.push({ sectionId: 'access', fieldId: 'roofVoidObstructions', to: list });
+        }
+        out.push({
+          id: 'obstructions',
+          text: roof
+            ? 'The report says nothing obstructed the inspection, but insulation, sarking or ducting was marked as an Issue in the roof void.'
+            : 'The report says nothing obstructed the inspection, but obstructions are listed.',
+          fixLabel: 'Change obstructions to "Yes"',
+          fixes,
+        });
+      }
+    }
+
+    // 3. "No previous treatment", with a durable notice found.
+    if (f.priorTreatmentEvidence === 'No' && (f.durableNoticeFound === 'Yes' || (results.meterBox && results.meterBox.r === 'ok'))) {
+      const fixes = [{ sectionId: 'findings', fieldId: 'priorTreatmentEvidence', to: 'Yes' }];
+      if (results.meterBox && results.meterBox.r === 'ok') {
+        fixes.push({ sectionId: 'findings', fieldId: 'priorTreatmentDescription', to: withAdded(f.priorTreatmentDescription, 'Treatment sticker in meter box') });
+      }
+      out.push({
+        id: 'prior-treatment',
+        text: 'A durable notice was found, but the report says there was no evidence of a previous treatment.',
+        fixLabel: 'Change previous treatment to "Yes"',
+        fixes,
+      });
+    }
+
+    // 4. v229 fix (R1-4, R2-3): a timber spot marked Issue on the walk, while
+    // live termites, termite damage, borers and decay are all "No". An Issue
+    // left with no kind picked answers none of them, and "None found" then
+    // recorded No for all, so the signed report printed "Timber pest
+    // activity, damage or decay was seen in the fences" beside "No visible
+    // evidence of termite workings or damage". Trees are left out: their
+    // Issue says only "a concern was noted". The tap takes back those "No"
+    // answers, so Check and sign asks each again (the one that was found is
+    // answered Yes there); "It is right as it is" keeps them, logged.
+    const TIMBER_FOUND = [['findings', 'liveTermitesFound'], ['findings', 'workingsFound'], ['findings', 'borersFound'], ['conducive', 'fungalDecayFound']];
+    const allNo = TIMBER_FOUND.every(([sec, fid]) => ((s[sec] || {})[fid]) === 'No');
+    const C = window.PhotoChecklists;
+    if (allNo && C && C.forJob && job) {
+      let items = [];
+      try { items = C.forJob(job, null, report.documentType, report) || []; } catch (e) { items = []; }
+      const rows = items.filter((i) => i && i.rollup && i.rollup.timber && i.id !== 'trees' && issue(i.id));
+      if (rows.length) {
+        const names = rows.map((i) => i.label);
+        const named = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+        out.push({
+          id: 'timber-issue',
+          text: `An Issue was marked on ${named} on the walk, but the report says no live termites, termite damage, borers or decay were found.`,
+          fixLabel: 'Take back "None found" and answer each',
+          fixes: TIMBER_FOUND.map(([sec, fid]) => ({ sectionId: sec, fieldId: fid, to: undefined })),
+        });
+      }
+    }
+    return out;
+  }
+
   window.ReportAssurance = {
     limitationsNotice, aiAssisted, aiDisclosure, signOffStatement, isInspection, LIMITS_GENERAL,
-    retention, KEEP_YEARS, CERTIFICATE_KEEP_YEARS, disagreements,
+    retention, KEEP_YEARS, CERTIFICATE_KEEP_YEARS, disagreements, contradictions,
   };
 })();

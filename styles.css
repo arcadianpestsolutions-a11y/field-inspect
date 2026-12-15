@@ -5260,6 +5260,90 @@ button.import-count > span { max-width: 100%; min-width: 0; }
 .review-settings { margin-top: 4px; }
 .review-settings .business-field input { min-height: 44px; box-sizing: border-box; }
 
+/* ---------- v229: the tidier walk (photo-walk.js) ----------
+   "Only if here" rows sit last under their own heading, greyed while blank:
+   blank is the answer for a house without one. Only the words are greyed;
+   the buttons keep their full contrast and size, so one can still be tapped. */
+.walk-only-head {
+  margin: 12px 0 2px; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em;
+  color: rgba(226, 232, 240, 0.75);
+}
+.walk-check-only.walk-check-blank .walk-check-label { color: rgba(226, 232, 240, 0.62); font-weight: 500; }
+.walk-check-only.walk-check-blank { border-bottom-style: dashed; }
+.walk-check-which { color: #fbbf24; }
+.walk-issue-close-hint { font-size: 0.75rem; line-height: 1.3; color: rgba(226, 232, 240, 0.7); }
+/* v229 fix (R2-5): the kind chips carry more on a new walk (the merged rows,
+   the roof void), and Undo follows every sweep: both are 44 px targets now.
+   A row whose buttons have long words of their own (the meter box's "Notice
+   found" / "No notice") lets its name go above them when there is no room
+   beside them: at 360 px and 125% text "Meter" ran under "Notice found". */
+.walk-kind, .walk-undo-btn { min-height: 44px; }
+.walk-check-wide { flex-wrap: wrap; row-gap: 4px; }
+.walk-check-wide .walk-check-text { flex: 1 1 6em; }
+
+/* ---------- v229: Check and sign, and The house (report.js) ----------
+   One page at the end of the walk, in three cards. What is still needed is
+   red (a bar down its left and the word "Needed", so it is not colour
+   alone). Every control is a 44 px target and wraps at 320 px and 125% text. */
+.check-sign-view .content { display: flex; flex-direction: column; gap: 12px; }
+.cs-lead { margin: 0; font-weight: 600; color: var(--text-dim); }
+.cs-lead-left { color: var(--danger); }
+.cs-card { display: flex; flex-direction: column; gap: 10px; }
+.cs-card-title { margin: 0; font-size: 1.05rem; }
+.cs-card-hint { margin: -4px 0 0; font-size: 0.86rem; color: var(--text-dim); }
+.cs-row { display: flex; flex-direction: column; gap: 8px; padding: 8px 0 8px 0; border-top: 1px solid var(--border); min-width: 0; }
+.cs-card > .cs-row:first-of-type { border-top: 0; }
+.cs-row-label { margin: 0; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.cs-row-note, .cs-found { margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.cs-found { color: var(--warning); font-weight: 600; }
+.cs-sub { display: flex; flex-direction: column; gap: 6px; }
+.cs-sub-label { font-weight: 500; }
+.cs-chips .quick-pick { max-width: 100%; white-space: normal; text-align: center; }
+.cs-missing { box-shadow: inset 4px 0 0 var(--danger); padding-left: 12px; border-radius: 6px; }
+.cs-needed {
+  display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700;
+  color: var(--danger-ink); background: var(--danger);
+}
+.cs-clashes { border-color: var(--danger); }
+.cs-clash-text { margin: 0; color: var(--danger); font-weight: 600; overflow-wrap: anywhere; }
+.cs-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.cs-actions .btn { min-height: 44px; flex: 1 1 160px; white-space: normal; }
+.cs-line {
+  position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; min-height: 44px;
+  padding: 10px 12px 10px 34px; text-align: left; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg); color: var(--text); font: inherit; cursor: pointer; overflow-wrap: anywhere;
+}
+/* The tick sits beside the first line, not on a line of its own. */
+.cs-line::before { content: '✓'; position: absolute; left: 12px; top: 10px; color: var(--accent); font-weight: 700; }
+.cs-line-why { font-size: 0.84rem; color: var(--text-dim); }
+.cs-cut, .cs-more, .cs-each-btn { align-self: flex-start; font-size: 0.86rem; text-align: left; }
+.cs-each { display: flex; flex-wrap: wrap; gap: 0 10px; }
+.cs-none-btn, .cs-answer, .cs-client-sign, .cs-inspector-sign { min-height: 44px; align-self: flex-start; white-space: normal; }
+.cs-also-title { margin: 6px 0 0; font-size: 0.95rem; color: var(--danger); }
+.cs-tick { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; cursor: pointer; }
+.cs-tick input { width: 24px; height: 24px; min-width: 24px; margin: 10px; flex: none; }
+.cs-tick-text { font-size: 0.9rem; line-height: 1.4; }
+.cs-sign-btn { min-height: 48px; }
+
+/* The house: over the inspection screen, the front photo at the top. */
+.house-screen {
+  position: absolute; inset: 0; z-index: 40; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  background: var(--bg); color: var(--text);
+}
+.house-inner { display: flex; flex-direction: column; gap: 10px; padding: 16px 16px calc(24px + var(--safe-bottom)); max-width: 640px; margin: 0 auto; }
+.house-title { margin: 0; font-size: 1.25rem; }
+.house-title:focus { outline: none; }
+.house-photo-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.house-photo { width: min(60%, 240px); height: 120px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); }
+.house-retake { min-height: 44px; }
+.house-source { margin: 0; font-size: 0.86rem; color: var(--text-dim); }
+.house-row { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.house-row-label { margin: 0; font-weight: 600; }
+.house-chips .quick-pick { max-width: 100%; white-space: normal; text-align: center; }
+.house-chips .house-suggested:not(.active) { border-style: dashed; }
+.house-other { border-style: dashed; color: var(--text-dim); }
+.house-ok { min-height: 48px; margin-top: 6px; position: sticky; bottom: 8px; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

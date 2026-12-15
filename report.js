@@ -251,6 +251,31 @@
     const v = report ? Number(report.schemaVersion) : NaN;
     return !(v >= 14);
   }
+  // v229 (Option A): the inspection type a booking names, or null when it
+  // does not say. Pre-purchase when the booking says so anywhere; Regular
+  // for the yearly renewal service, a booking named regular, yearly, annual
+  // or renewal, and a repeat visit. Specialist, and anything else, is asked
+  // as before.
+  // v229 fix (R1-3): the plain "Termite Inspection" service is no longer
+  // read as Regular. It is the only inspection service a buyer can be
+  // booked on, so a pre-purchase job whose booking never used the word
+  // ("buyer's inspection before settlement") was filled as Regular and
+  // written to AS 3660.2 instead of AS 4349.3. The type sets the Standard,
+  // so where the booking does not say, the agreement asks (v218 B09).
+  const TYPE_PRE_PURCHASE = 'Pre-purchase / one-off inspection';
+  const TYPE_REGULAR = 'Regular inspection (recommended at least every 12 months)';
+  function inspectionTypeFromBooking(job) {
+    if (!job || job.jobType === 'pest_treatment') return null;
+    const said = [job.serviceName, job.name, job.notes].filter((x) => typeof x === 'string').join(' ');
+    if (/\bpre[\s-]?purchase\b/i.test(said)) return TYPE_PRE_PURCHASE;
+    const service = String(job.serviceName || '');
+    if (job.serviceId === 'specialist-timber-pest' || /special/i.test(service)) return null;
+    if (job.serviceId === 'termite-renewal') return TYPE_REGULAR;
+    const named = [service, job.name].filter((x) => typeof x === 'string').join(' ');
+    if (/\b(regular|yearly|annual|renewal)\b/i.test(named)) return TYPE_REGULAR;
+    if (job.recurringFromId) return TYPE_REGULAR;
+    return null;
+  }
   // v218 (B09): the header follows the answers as they are saved, so a
   // change to the inspection type shows at once rather than on reopening.
   function refreshReportHeader() {
@@ -290,6 +315,13 @@
       if (walkCard) {
         toast('Not ready yet: finish the walk-through first. What is left is listed here.');
         walkCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (checkSignApplies(currentReport)) {
+        // v229: what is left is on Check and sign.
+        toast('Not ready yet: tap "Check and sign". What is still needed is shown there in red.');
+        const card = document.getElementById('report-progress');
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
         return;
       }
       if (window.FinishStep) {
@@ -379,6 +411,14 @@
   // Beside the signature pad: whether to keep what is signed on this phone,
   // and what was signed by hand while this section was open. { want, drawn }
   let keepSignature = null;
+  // v229: the agreement opened from Start shows the inspection type's
+  // choices even once one is picked (from the booking), so the technician
+  // and client see it and can change it before signing.
+  let offerTypeChoice = false;
+  // v229 (Option A): a question or section opened from Check and sign goes
+  // back there when it is saved or backed out of, not to the report. The
+  // job it was for, so a report opened meanwhile is never shown the page.
+  let sectionReturnToCheck = null;
   const objectUrls = [];
 
   function trackUrl(url) { objectUrls.push(url); return url; }
@@ -789,7 +829,8 @@
     const job = await DB.getJob(jobId);
     if (!job || job.jobType !== 'termite') return null;
     const report = reportIn || await DB.getReport(jobId);
-    const items = window.PhotoChecklists.forJob(job, null, report ? report.documentType : null)
+    // v229: the list this report's walk began on (PhotoChecklists.walkSet).
+    const items = window.PhotoChecklists.forJob(job, null, report ? report.documentType : null, report)
       .filter((item) => item.id !== 'frontElevation');
     if (!window.PhotoWalk.isGuided(items)) return null;
     const captures = await DB.getCaptures(jobId);
@@ -802,7 +843,7 @@
   // The checklist of the walk for a job, or null when it has no guided walk.
   function walkItemsFor(job, report) {
     if (!window.PhotoWalk || !window.PhotoChecklists || !job || job.jobType !== 'termite') return null;
-    const items = window.PhotoChecklists.forJob(job, null, report ? report.documentType : null)
+    const items = window.PhotoChecklists.forJob(job, null, report ? report.documentType : null, report)
       .filter((item) => item.id !== 'frontElevation');
     return window.PhotoWalk.isGuided(items) ? items : null;
   }
@@ -940,6 +981,10 @@
     card.appendChild(head);
     if (!todo.length) {
       const open = walkNoneFoundOpen(currentReport);
+      // v229 (Option A): on a walk begun from v229 "None found" is on Check
+      // and sign, with everything else asked at the end; the card at the
+      // top opens it. Not asked twice in two places.
+      if (open.length && checkSignApplies(currentReport)) return;
       if (open.length) {
         const p = document.createElement('p');
         p.className = 'walk-todo-line';
@@ -2215,7 +2260,7 @@
       // job. Opened again from the report itself (a section, the plan's link
       // to its inspection), it keeps where it came from first.
       const from = visibleViewId();
-      if (from && from !== 'view-report' && from !== 'view-report-section') {
+      if (from && from !== 'view-report' && from !== 'view-report-section' && from !== 'view-check-sign') {
         reportReturn = from === 'view-archive' ? 'archive' : 'job';
       }
       hideAllAppViews();
@@ -2366,11 +2411,36 @@
     async openSectionThen(jobId, sectionId, then, opts) {
       await this.openReview(jobId);
       if (!currentReport || !findSection(sectionId)) return false;
-      await openSectionEditor(sectionId);
+      await openSectionEditor(sectionId, opts && opts.offerType ? { offerType: true } : undefined);
       afterSectionSave = typeof then === 'function' ? then : null;
       // v226 (VET-10): says where Save goes ("Save and start the inspection").
       if (afterSectionSave && opts && opts.saveLabel) sectionSaveBtn.textContent = opts.saveLabel;
       return true;
+    },
+
+    // v229 (Option A): the inspection type picked from the booking when the
+    // booking says which it is, before the agreement opens at Start. Only
+    // into a blank answer on a timber pest inspection not yet signed, never
+    // over a choice. "Specialist" and anything unclear are left to be asked
+    // (v218, B09: a specialist booking became a regular report unasked).
+    // The agreement shows the choices with this one ticked (offerTypeChoice).
+    async pickInspectionTypeFromBooking(jobId) {
+      const job = await DB.getJob(jobId);
+      const value = inspectionTypeFromBooking(job);
+      if (!value) return null;
+      const report = await loadOrCreateReport(jobId);
+      if (report.finalizedAt || (report.documentType && report.documentType !== 'timber_pest_inspection')) return null;
+      const cd = report.sections.clientDetails || {};
+      if (String(cd.inspectionClassification || '').trim()) return null;
+      report.sections.clientDetails = { ...cd, inspectionClassification: value };
+      appendAudit(report, {
+        event: 'field-changed', sectionId: 'clientDetails', sectionTitle: 'Client Details',
+        fieldId: 'inspectionClassification', label: 'Inspection Classification', from: '(blank)', to: value,
+        reason: 'Picked from the booking',
+      });
+      await DB.saveReport(report);
+      if (currentJobId === jobId) currentReport = report;
+      return value;
     },
 
     async getJobCategory(jobId) {
@@ -2394,7 +2464,7 @@
       // checklist applies (see photo-checklists.js) — reused below rather
       // than loading it a second time.
       const report = await loadOrCreateReport(jobId);
-      const items = window.PhotoChecklists.forJob(job, jobCategory, report.documentType).filter((item) => item.schemaField);
+      const items = window.PhotoChecklists.forJob(job, jobCategory, report.documentType, report).filter((item) => item.schemaField);
       if (!items.length) return;
       const walkResults = (report.sections.walkthrough && report.sections.walkthrough.results) || {};
 
@@ -2456,7 +2526,7 @@
 
       const jobCategory = job && job.jobType === 'pest_treatment' ? await this.getJobCategory(jobId) : null;
       const checklistLabels = new Set(
-        (window.PhotoChecklists ? window.PhotoChecklists.forJob(job, jobCategory, report.documentType) : []).map((item) => item.label)
+        (window.PhotoChecklists ? window.PhotoChecklists.forJob(job, jobCategory, report.documentType, report) : []).map((item) => item.label)
       );
       const captures = await DB.getCaptures(jobId);
       const unmatchedCaptures = captures
@@ -2746,6 +2816,10 @@
         const s = (base !== undefined && P && P.mergeThreeWay)
           ? P.mergeThreeWay(base, walkState, before)
           : (walkState || {});
+        // v229: the list the walk began on stays with it (photo-walk.js
+        // stamps it; a record begun before v229 has none and keeps list 1).
+        const C = window.PhotoChecklists;
+        const set = before.set || s.set || (C && C.walkSet ? C.walkSet(before, s) : undefined);
         report.sections.walkthrough = {
           results: s.results || {},
           skipped: Array.isArray(s.skipped) ? s.skipped : [],
@@ -2755,6 +2829,7 @@
           confirmedNone: before.confirmedNone || null,
           updatedAt: Date.now(),
         };
+        if (set) report.sections.walkthrough.set = set;
         // v145: what the ticks mean for the whole-house answers
         // (walk-rollup.js). Logged like any edit, via the photo walk.
         const job = await DB.getJob(jobId);
@@ -2777,6 +2852,13 @@
     // the tests, which check every interval on the form gives a date).
     nextDueFor: (job, report) => computeNextDueAt(job, report),
     confirmWalkNoneFound: (jobId) => confirmWalkNoneFound(jobId),
+    // v229 (Option A): the one page at the end of a walk begun from v229
+    // (app.js finishInspection opens it when the walk ends itself), and the
+    // house details on the front photo's screen (app.js, after the photo).
+    openCheckAndSign: (jobId) => openCheckSign(jobId),
+    checkSignApplies: (report) => checkSignApplies(report),
+    openHouseScreen: (jobId, opts) => openHouseScreen(jobId, opts),
+    closeHouseScreen: () => closeHouseScreen(),
     // The Finish step (v169): what is left on the open report, and the way in.
     planBasisSummary: (inspection) => planBasisSummary(inspection),
     // v207 (group C): the plan's proposal filled from an inspection, on a
@@ -2891,11 +2973,16 @@
       const job = await DB.getJob(jobId);
       if (walkItemsFor(job, report)) {
         const w = report.sections.walkthrough || {};
+        // v229: stamped before the answer goes in. An answer alone would
+        // read as a walk begun before v229 (PhotoChecklists.walkSet).
+        const C = window.PhotoChecklists;
+        const set = w.set || (C && C.walkSet ? C.walkSet(w) : undefined);
         report.sections.walkthrough = {
           results: {}, skipped: [], ...w,
           answers: { ...(w.answers || {}), subfloor: answer },
           wrote: w.wrote || {},
         };
+        if (set) report.sections.walkthrough.set = set;
         await applyWalkRollup(job, report);
         changed = true;
       }
@@ -3442,6 +3529,12 @@
       return `<strong>${head}</strong>${of ? ` from the inspection of ${escapeHtml(of)}` : ''}<br>`
         + `<span class="audit-change">${escapeHtml(entry.to || '')}</span><br>`
         + `<span class="audit-meta">${when}. ${meta}</span>`;
+    }
+    // v229: an answer Check and sign said disagreed, kept by the technician.
+    if (entry.event === 'answer-kept') {
+      return '<strong>Kept as it is on Check and sign</strong><br>'
+        + `<span class="audit-change">${escapeHtml(entry.note || '')}</span><br>`
+        + `<span class="audit-meta">${when} by ${who}</span>`;
     }
     if (entry.event === 'carried-checked') {
       return `<strong>${entry.sectionId === 'basis' ? 'Basis of the plan read and confirmed' : 'Carried-forward property details checked'}</strong> — ${when} by ${who}`;
@@ -4039,6 +4132,7 @@
       reportSectionList.parentNode.insertBefore(card, reportSectionList);
       card.querySelector('#report-next-btn').addEventListener('click', () => {
         if (card.dataset.send === '1') { emailReport(currentJobId); return; }
+        if (card.dataset.checkSign === '1') { openCheckSign(currentJobId); return; }
         if (card.dataset.finish === '1') { startFinish(); return; }
         const target = card.dataset.nextSection;
         if (target) openSectionEditor(target);
@@ -4055,6 +4149,7 @@
     delete card.dataset.nextSection;
     delete card.dataset.finish;
     delete card.dataset.send;
+    delete card.dataset.checkSign;
     next.className = 'btn btn-primary full hidden';
     if (note) note.classList.add('hidden');
 
@@ -4086,6 +4181,19 @@
         next.textContent = `Continue: ${firstOpen.number}. ${firstOpen.section.title}`;
         next.classList.remove('hidden');
       }
+      return;
+    }
+
+    // v229 (Option A): a walk begun from v229 ends on one page, Check and
+    // sign, instead of the questions one at a time. The card says what is
+    // left and opens it; signing is done there.
+    if (checkSignApplies(currentReport)) {
+      const left = checkSignLeft();
+      card.querySelector('#report-progress-pct').textContent = `${done} of ${total} sections`;
+      text.textContent = left ? `${left} thing${left === 1 ? '' : 's'} left to answer` : 'Ready to check and sign';
+      card.dataset.checkSign = '1';
+      next.textContent = 'Check and sign';
+      next.classList.remove('hidden');
       return;
     }
 
@@ -4408,20 +4516,28 @@
 
   finalizeBtn.addEventListener('click', async () => {
     if (finalizeBtn.disabled) return;
+    await signReport();
+  });
+
+  // Signs the open report. `fromCheckSign` (v229): Check and sign has
+  // already shown what the dialog below shows (the answers that disagree,
+  // in red) and had the "I personally inspected" tick given on the page, so
+  // the dialog is not asked a second time. True once signed.
+  async function signReport({ fromCheckSign } = {}) {
     const signJobAtTap = currentJobId; // v226 (CODEB-1): see below
     const asSub = isSubUser();
     const subHost = asSub ? window.Subcontractor.hostName() : '';
     if (asSub) {
       // A lapsed licence or insurance stops a report being submitted.
       const why = window.Subcontractor.blockReason();
-      if (why) { toast(why); return; }
+      if (why) { toast(why); return false; }
     }
     // Asked again at the moment of signing, not trusted from the last render.
     const walkLeft = await walkOutstandingFor(currentJobId, currentReport).catch(() => null);
     if (walkLeft && walkLeft.length) {
       toast('The walk-through is not finished. Finish it before you sign.');
       renderWalkTodo();
-      return;
+      return false;
     }
     // v183: the technician ticks that they inspected it and checked every
     // finding before it can be signed. Kept on the report and in the audit
@@ -4432,18 +4548,21 @@
     // v198: answers that contradict each other are listed in the same
     // dialog, above the tick, so they are read before signing. Never a
     // block: each is a judgement the technician may stand by.
-    const clashes = (window.ReportAssurance && window.ReportAssurance.disagreements)
-      ? window.ReportAssurance.disagreements(currentReport, currentJob) : [];
+    const clashes = ((window.ReportAssurance && window.ReportAssurance.disagreements)
+      ? window.ReportAssurance.disagreements(currentReport, currentJob) : [])
+      // v229: and what the walk itself contradicts (report-assurance.js).
+      .concat((window.ReportAssurance && window.ReportAssurance.contradictions)
+        ? window.ReportAssurance.contradictions(currentReport, currentJob).map((c) => c.text) : []);
     const checkFirst = clashes.length
       ? `Check these answers first. They seem to disagree:\n• ${clashes.join('\n• ')}\nTap Cancel to change them, or sign if they are right.\n\n`
       : '';
-    if (!await askConfirm(
+    if (!fromCheckSign && !await askConfirm(
       checkFirst + (asSub
         ? `This signs the report as yours and gives it to ${subHost} to review and send to the client. You will not be able to change it after this unless they send it back to you.`
         : 'You can still reopen sections to make corrections afterwards — each correction is recorded in the audit trail with a reason.'),
       asSub
         ? { title: `Sign and submit to ${subHost}?`, okLabel: 'Sign and submit', requireTick: statement || undefined }
-        : { title: 'Sign and finish this report?', okLabel: 'Sign and finish', requireTick: statement || undefined })) return;
+        : { title: 'Sign and finish this report?', okLabel: 'Sign and finish', requireTick: statement || undefined })) return false;
     // v215 review: never signed with an amount for a plan the client said No
     // to in full (one stored by v214, or synced in since it was opened).
     settleDeclinedQuote(currentReport);
@@ -4513,7 +4632,7 @@
     // whichever is open by then.
     if (currentJobId !== signJobAtTap) {
       toast('Not signed: another report was opened. Open this one and sign it again.');
-      return;
+      return false;
     }
     const signedReport = currentReport;
     const signedJobId = currentJobId;
@@ -4594,7 +4713,8 @@
     if (currentJobId === signedJobId) renderSectionList();
     if (window.refreshJobViewStatus) await window.refreshJobViewStatus(signedJobId);
     offerForemanFollowUpTask(signedJobId);
-  });
+    return true;
+  }
 
   // When is this property next due? Termite reports carry a recommended
   // re-inspection interval (AS 3660.2 recommends no more than 12 months, and
@@ -5753,9 +5873,12 @@
   async function openSectionEditor(sectionId, opts) {
     // Every way in except the Finish step itself is the whole section.
     if (!(opts && opts.finish)) finishRun = null;
+    // v229: set again by Check and sign once it has opened this.
+    sectionReturnToCheck = null;
     afterSectionSave = null;
     sectionSaveBtn.textContent = SECTION_SAVE_LABEL;
     keepSignature = null;
+    offerTypeChoice = !!(opts && opts.offerType);
     currentSectionId = sectionId;
     const section = findSection(sectionId);
     pendingSectionValues = cloneSectionValues(currentReport.sections[sectionId]);
@@ -5860,6 +5983,11 @@
   // The editor's title. In the Finish step it counts what is left instead of
   // naming a section, because the question is the thing on screen.
   function renderSectionHeader(section) {
+    if (finishRun && finishRun.only) {
+      sectionTitleEl.textContent = 'Check and sign';
+      sectionSubtitleEl.textContent = 'Answer it, then Save. The arrow goes back without changing it.';
+      return;
+    }
     if (finishRun) {
       const open = finishQuestions().filter((q) => !finishRun.skipped.has(q.key));
       const left = open.length;
@@ -5925,6 +6053,13 @@
       sectionSaveBtn.parentNode.appendChild(bar);
     }
     if (bar) bar.classList.toggle('hidden', !on);
+    // v229: one question opened from Check and sign is saved and goes back
+    // there. No Skip: Back is the way out without an answer.
+    const only = !!(finishRun && finishRun.only);
+    const skipBtn = document.getElementById('finish-skip-btn');
+    const nextBtn = document.getElementById('finish-next-btn');
+    if (skipBtn) skipBtn.classList.toggle('hidden', only);
+    if (nextBtn) nextBtn.textContent = only ? 'Save' : 'Next';
     if (sectionSaveBtn) sectionSaveBtn.classList.toggle('hidden', on);
     viewReportSection.classList.toggle('finish-mode', on);
     sectionBackBtn.setAttribute('aria-label', on ? 'Previous question' : 'Back');
@@ -5940,6 +6075,8 @@
   // skipped; failing that, an earlier one an answer has just added.
   async function finishGo(after) {
     if (!finishRun) return;
+    // v229: one question, from Check and sign: answered, so back there.
+    if (finishRun.only && finishRun.history.length) { leaveFinish(true); return; }
     const open = finishQuestions().filter((q) => !finishRun.skipped.has(q.key));
     const schema = currentSchema();
     const next = open.find((q) => window.FinishStep.position(schema, q.sectionId, q.fieldId) > after) || open[0];
@@ -6071,7 +6208,9 @@
         ? `Still needed on this screen: ${names.slice(0, -1).join('; ')} and ${names[names.length - 1]}`
         : String(errors[0].message).replace(/[.\s]+$/, '');
       markMissing(errors.map((er) => er.fieldId));
-      toast(said + (/[?!]$/.test(said) ? ' Or tap Skip.' : '. Or tap Skip.'), { tag: FINISH_WARNING_TAG });
+      // v229: one question from Check and sign has no Skip (the arrow goes back).
+      const way = finishRun && finishRun.only ? ' Or tap the arrow to leave it.' : ' Or tap Skip.';
+      toast(said + (/[?!]$/.test(said) ? way : '.' + way), { tag: FINISH_WARNING_TAG });
       return;
     }
     let saved = null;
@@ -6116,11 +6255,14 @@
 
   function leaveFinish(finished) {
     const skipped = finishRun ? finishRun.skipped.size : 0;
+    const only = !!(finishRun && finishRun.only);
     finishRun = null;
     stopAutosave();
     applyFinishChrome();
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     hide(viewReportSection);
+    // v229: back to Check and sign, which it was opened from.
+    if (only && backToCheckSign()) return;
     renderSectionList();
     show(viewReport);
     const main = viewReport.querySelector('main');
@@ -6147,6 +6289,801 @@
     noteFinishTap();
     // Long enough to see the answer light up, short enough not to wait for.
     setTimeout(() => { if (finishRun && finishRun.busy) finishNext(); }, 220);
+  }
+
+  // ---------- Check and sign (v229, Option A) ----------
+  // Tal, 15 Dec 2026: "go with option A". After the walk, one page in place
+  // of the questions one at a time and the report's "Confirm: none found":
+  //   1. What the walk filled in: read-only lines, each with why, one tap to
+  //      change (the question opens on its own and comes back here).
+  //   2. Your answers: chips, one tap each. "None found" for live termites,
+  //      a nest, workings, borers and decay is one tap, and that tap is the
+  //      technician's confirmation; nothing about timber pests becomes "No"
+  //      without it. Anything else still needed (the species when live
+  //      termites were found, the owner's permission when something was cut)
+  //      is listed under them, exactly when it is needed.
+  //   3. Sign: the client (optional), the "I personally inspected" tick, and
+  //      Sign and finish with the signature kept on this phone.
+  // Anything missing is red on the page, and the first scrolls into view.
+  // Answers the walk contradicts (report-assurance.js) are shown at the top
+  // in red, each with a one-tap fix. What goes on the page is worked out in
+  // finish-step.js (FinishStep.checkSign); this draws it and writes the
+  // answers.
+  //
+  // Only on a walk begun from v229 (its record is stamped `set: 2`): a
+  // report whose walk began before keeps the Finish step it began with, as
+  // its rows and printout are kept (PhotoChecklists.walkSet). A report typed
+  // up with no walk keeps it too.
+  function checkSignApplies(report) {
+    if (!report || report.finalizedAt || !window.FinishStep || !window.FinishStep.checkSign) return false;
+    if ((report.documentType || 'timber_pest_inspection') !== 'timber_pest_inspection') return false;
+    const walk = report.sections && report.sections.walkthrough;
+    return !!walk && Number(walk.set) >= 2;
+  }
+
+  // { jobId, ticked, client: 'now' | 'away' | null, busy, tried } while the
+  // page is in use for a job; the tick is never kept from one visit to the
+  // page to another job's.
+  let checkSign = null;
+  let viewCheckSign = null;
+
+  function checkSignModel() {
+    const FS = window.FinishStep;
+    const mine = window.Org && typeof window.Org.inspector === 'function' ? (window.Org.inspector() || {}) : {};
+    return FS.checkSign(currentSchema(), currentReport, {
+      today: todayISO(), keptSignature: !!FS.Signature.get(), inspector: mine,
+    });
+  }
+
+  // "Kept as it is" for an answer that disagrees: in the report's history,
+  // so it is not asked again, and the record says who decided.
+  function keptClashes(report) {
+    const log = (report && Array.isArray(report.auditLog)) ? report.auditLog : [];
+    return new Set(log.filter((e) => e && e.event === 'answer-kept').map((e) => e.note));
+  }
+  function checkSignClashes() {
+    const RA = window.ReportAssurance;
+    if (!RA || !currentReport) return [];
+    const kept = keptClashes(currentReport);
+    const found = (RA.contradictions ? RA.contradictions(currentReport, currentJob) : [])
+      .concat((RA.disagreements ? RA.disagreements(currentReport, currentJob) : []).map((text) => ({ id: 'judgement', text, fixes: null })));
+    return found.filter((c) => !kept.has(c.text));
+  }
+  // What the report card at the top counts.
+  function checkSignLeft() {
+    try { return checkSignModel().missingCount + checkSignClashes().length; } catch (e) { return 0; }
+  }
+
+  function ensureCheckSignView() {
+    if (viewCheckSign && document.body.contains(viewCheckSign)) return viewCheckSign;
+    const v = document.createElement('section');
+    v.id = 'view-check-sign';
+    v.className = 'view hidden check-sign-view';
+    v.innerHTML = '<header class="topbar">'
+      + '<button id="check-sign-back-btn" class="icon-btn" aria-label="Back to the report">←</button>'
+      + '<div class="topbar-title"><h1 id="check-sign-title">Check and sign</h1><span id="check-sign-subtitle" class="subtitle"></span></div>'
+      + '</header><main class="content" id="check-sign-body"></main>';
+    // Built here, not in index.html, for the reason renderPreflight gives.
+    viewReport.parentNode.insertBefore(v, viewReport.nextSibling);
+    v.querySelector('#check-sign-back-btn').addEventListener('click', () => {
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+      hide(v);
+      if (currentReport) renderSectionList();
+      show(viewReport);
+      const main = viewReport.querySelector('main');
+      if (main) main.scrollTop = 0;
+    });
+    viewCheckSign = v;
+    return v;
+  }
+
+  // Opens the page for a job: the report is opened first (it is what Back
+  // goes to). A report it does not apply to stays open as the report.
+  async function openCheckSign(jobId) {
+    if (!jobId) return false;
+    await window.ReportUI.openReview(jobId);
+    if (currentJobId !== jobId || !checkSignApplies(currentReport)) return false;
+    showCheckSignView();
+    return true;
+  }
+
+  function showCheckSignView() {
+    const v = ensureCheckSignView();
+    if (!checkSign || checkSign.jobId !== currentJobId) {
+      checkSign = { jobId: currentJobId, ticked: false, client: null, busy: false, tried: false };
+    }
+    hideAllAppViews();
+    renderCheckSign();
+    show(v);
+    const main = v.querySelector('main');
+    if (main) main.scrollTop = 0;
+    window.scrollTo(0, 0);
+  }
+
+  // A question or section opened from the page, saved or backed out of.
+  function backToCheckSign() {
+    const jobId = sectionReturnToCheck;
+    sectionReturnToCheck = null;
+    if (!jobId || jobId !== currentJobId || !checkSignApplies(currentReport)) return false;
+    showCheckSignView();
+    return true;
+  }
+
+  // Answers given on the page, written into the report as it is stored now,
+  // in turn with the walk's own saves (two saves at once can lose one), and
+  // logged like any edit. `also(report)` may change more and say so.
+  function checkSignWrite(jobId, changes, reason, also) {
+    const run = async () => {
+      const report = await loadOrCreateReport(jobId);
+      if (report.finalizedAt) return false;
+      let changed = applyAnswerChanges(report, changes || [], reason);
+      if (typeof also === 'function' && also(report)) changed = true;
+      if (changed) await DB.saveReport(report);
+      if (currentJobId === jobId) currentReport = report;
+      return changed;
+    };
+    walkStateQueue = walkStateQueue.then(run, run);
+    return walkStateQueue;
+  }
+
+  // Like applyWalkChanges, for an answer a person gave: logged with where.
+  function applyAnswerChanges(report, changes, reason) {
+    let changed = false;
+    for (const { sectionId, fieldId, to } of changes) {
+      const section = { ...(report.sections[sectionId] || {}) };
+      const from = section[fieldId];
+      if (JSON.stringify(from === undefined ? null : from) === JSON.stringify(to === undefined ? null : to)) continue;
+      const def = walkFieldDef(sectionId, fieldId);
+      appendAudit(report, {
+        event: 'field-changed', sectionId, sectionTitle: def.sectionTitle, fieldId, label: def.label,
+        from: summariseValue(from), to: summariseValue(to), reason: reason || '',
+      });
+      if (to === undefined) delete section[fieldId]; else section[fieldId] = to;
+      report.sections[sectionId] = section;
+      changed = true;
+    }
+    return changed;
+  }
+
+  // One question, on its own screen, then back to the page. `preset` puts an
+  // answer on that screen first, not saved until Save ("I cut or drilled
+  // something" opens the invasive question at Yes, to ask the permission).
+  async function askOne(sectionId, fieldId, preset) {
+    if (!currentReport || currentReport.finalizedAt || !findSection(sectionId)) return;
+    const jobId = currentJobId;
+    finishRun = { fieldId: null, history: [], skipped: new Set(), busy: false, only: true };
+    if (viewCheckSign) hide(viewCheckSign);
+    await finishShow(sectionId, fieldId);
+    if (currentJobId !== jobId || !finishRun) return;
+    sectionReturnToCheck = jobId;
+    if (preset) {
+      Object.assign(pendingSectionValues, preset);
+      renderCurrentSectionFields();
+    }
+  }
+  // A whole section (the conducive conditions), then back to the page.
+  async function openSectionFromCheck(sectionId) {
+    if (!currentReport || !findSection(sectionId)) return;
+    const jobId = currentJobId;
+    if (viewCheckSign) hide(viewCheckSign);
+    await openSectionEditor(sectionId);
+    if (currentJobId === jobId) sectionReturnToCheck = jobId;
+  }
+
+  // Drawn again after every answer: the focus goes back to the control that
+  // was tapped (or its row), so a keyboard is not sent back to the top.
+  function redrawCheckSign() {
+    if (!viewCheckSign || viewCheckSign.classList.contains('hidden')) return;
+    const active = document.activeElement;
+    const key = active && active.dataset ? active.dataset.csKey : '';
+    renderCheckSign();
+    if (key) {
+      const again = viewCheckSign.querySelector(`[data-cs-key="${CSS.escape(key)}"]`);
+      if (again && typeof again.focus === 'function') again.focus({ preventScroll: true });
+    }
+    // Rows move under the finger as answers change what is shown: the second
+    // tap of a double tap must not answer the row that lands there.
+    if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
+  }
+
+  function csEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function csButton(className, text, key, onClick) {
+    const b = csEl('button', className, text);
+    b.type = 'button';
+    if (key) b.dataset.csKey = key;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+  // A row of chips for one answer. Tapping the chosen one again leaves it.
+  function csChips(row, onPick) {
+    const wrap = csEl('div', 'quick-picks cs-chips');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', row.label);
+    for (const chip of row.chips) {
+      const on = row.value === chip.value;
+      const b = csButton('quick-pick' + (on ? ' active' : ''), chip.label, `${row.sectionId}.${row.fieldId}=${chip.value}`, () => onPick(chip.value));
+      b.dataset.value = chip.value;
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (chip.label !== chip.value) b.setAttribute('aria-label', `${row.label}: ${chip.value}`);
+      wrap.appendChild(b);
+    }
+    return wrap;
+  }
+  function csMissingTag(row) {
+    row.classList.add('cs-missing');
+    const tag = csEl('span', 'cs-needed', 'Needed');
+    return tag;
+  }
+
+  async function csAnswer(sectionId, fieldId, value) {
+    if (!checkSign || checkSign.busy || !currentReport) return;
+    const cur = (currentReport.sections[sectionId] || {})[fieldId];
+    if (cur === value) return;
+    const jobId = currentJobId;
+    try {
+      await checkSignWrite(jobId, [{ sectionId, fieldId, to: value }], 'Answered on Check and sign');
+    } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); return; }
+    if (currentJobId === jobId) redrawCheckSign();
+  }
+
+  function renderCheckSign() {
+    const v = ensureCheckSignView();
+    const body = v.querySelector('#check-sign-body');
+    if (!body || !currentReport || !checkSign || !window.FinishStep) return;
+    const m = checkSignModel();
+    const clashes = checkSignClashes();
+    if (checkSign.client == null) checkSign.client = m.sign.client;
+    v.querySelector('#check-sign-subtitle').textContent = currentJob ? (currentJob.name || '') : '';
+    body.innerHTML = '';
+    const left = m.missingCount + clashes.length;
+    const lead = csEl('p', 'cs-lead' + (left ? ' cs-lead-left' : ''), left
+      ? `${left} thing${left === 1 ? '' : 's'} still to answer or check, marked in red.`
+      : 'Everything is answered. Read it through, tick, and sign.');
+    lead.id = 'cs-lead';
+    lead.setAttribute('role', 'status');
+    body.appendChild(lead);
+
+    // ---- Answers that disagree ----
+    if (clashes.length) {
+      const card = csEl('section', 'card cs-card cs-clashes');
+      card.id = 'cs-clashes';
+      card.appendChild(csEl('h2', 'cs-card-title', 'These disagree'));
+      clashes.forEach((c, i) => {
+        const row = csEl('div', 'cs-row cs-clash');
+        row.dataset.clash = c.id;
+        row.appendChild(csMissingTag(row));
+        row.appendChild(csEl('p', 'cs-clash-text', c.text));
+        const actions = csEl('div', 'cs-actions');
+        if (c.fixes) {
+          actions.appendChild(csButton('btn btn-primary cs-fix', c.fixLabel, `fix-${c.id}`, async () => {
+            if (!checkSign || checkSign.busy) return;
+            const jobId = currentJobId;
+            try { await checkSignWrite(jobId, c.fixes, `Fixed on Check and sign: ${c.text}`); } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); return; }
+            toast('Changed. It is in the report\'s history.');
+            if (currentJobId === jobId) redrawCheckSign();
+          }));
+        }
+        actions.appendChild(csButton('btn btn-secondary cs-keep', 'It is right as it is', `keep-${i}`, async () => {
+          if (!checkSign || checkSign.busy) return;
+          const jobId = currentJobId;
+          try {
+            await checkSignWrite(jobId, [], '', (report) => { appendAudit(report, { event: 'answer-kept', note: c.text }); return true; });
+          } catch (e) { toast(DB.describeSaveFailure(e, 'That')); return; }
+          if (currentJobId === jobId) redrawCheckSign();
+        }));
+        row.appendChild(actions);
+        card.appendChild(row);
+      });
+      body.appendChild(card);
+    }
+
+    // ---- 1. What the walk filled in ----
+    const walkCard = csEl('section', 'card cs-card');
+    walkCard.id = 'cs-walk';
+    walkCard.appendChild(csEl('h2', 'cs-card-title', 'What the walk filled in'));
+    walkCard.appendChild(csEl('p', 'cs-card-hint', 'Tap a line to change it.'));
+    for (const line of m.walkLines) {
+      const b = csButton('cs-line', null, `line-${line.sectionId}.${line.fieldId}`, () => {
+        if (line.section) openSectionFromCheck(line.sectionId); else askOne(line.sectionId, line.fieldId);
+      });
+      b.dataset.line = line.fieldId || line.sectionId;
+      const what = csEl('span', 'cs-line-what');
+      what.appendChild(csEl('span', 'cs-line-label', `${line.label}: `));
+      what.appendChild(csEl('strong', 'cs-line-value', line.value));
+      b.append(what, csEl('span', 'cs-line-why', line.why));
+      walkCard.appendChild(b);
+    }
+    if (!m.walkLines.length) walkCard.appendChild(csEl('p', 'cs-card-hint', 'Nothing yet.'));
+    const invasive = (currentReport.sections.access || {}).invasivePerformed;
+    if (invasive !== 'Yes' && findSection('access')) {
+      walkCard.appendChild(csButton('link-btn cs-cut', 'I cut or drilled something', 'cut-drilled',
+        () => askOne('access', 'invasivePerformed', { invasivePerformed: 'Yes' })));
+    }
+    body.appendChild(walkCard);
+
+    // ---- 2. Your answers ----
+    const answers = csEl('section', 'card cs-card');
+    answers.id = 'cs-answers';
+    answers.appendChild(csEl('h2', 'cs-card-title', 'Your answers'));
+    const nf = m.noneFound;
+    const nfRow = csEl('div', 'cs-row cs-none');
+    nfRow.dataset.row = 'none-found';
+    const nfHead = csEl('p', 'cs-row-label', 'Live termites, nest, termite damage, borers, decay');
+    if (nf.missing) nfHead.appendChild(csMissingTag(nfRow));
+    nfRow.appendChild(nfHead);
+    const found = nf.items.filter((i) => i.value === 'Yes');
+    if (found.length) nfRow.appendChild(csEl('p', 'cs-found', `Found: ${found.map((i) => i.words).join(', ')}.`));
+    if (nf.open.length) {
+      const live = nf.open.some((i) => i.fieldId === 'liveTermitesFound');
+      const none = csButton('btn btn-primary cs-none-btn', found.length ? 'None of the others found' : 'None found', 'none-found', async () => {
+        if (!checkSign || checkSign.busy || !currentReport) return;
+        const jobId = currentJobId;
+        const open = window.FinishStep.checkSign(currentSchema(), currentReport, { today: todayISO() }).noneFound.open;
+        if (!open.length) return;
+        try {
+          await checkSignWrite(jobId, open.map((i) => ({ sectionId: i.sectionId, fieldId: i.fieldId, to: 'No' })),
+            'None found, confirmed on Check and sign',
+            (report) => {
+              report.sections.walkthrough = { ...(report.sections.walkthrough || {}), confirmedNone: { at: Date.now(), fields: open.map((i) => i.fieldId) } };
+              return true;
+            });
+        } catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); return; }
+        const list = open.map((i) => i.words);
+        toast(`Recorded as not found: ${list.length > 1 ? `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}` : list[0]}.`);
+        if (currentJobId === jobId) redrawCheckSign();
+      });
+      none.id = 'cs-none-found';
+      nfRow.appendChild(none);
+      const words = nf.open.map((i) => i.words);
+      nfRow.appendChild(csEl('p', 'cs-row-note', `Records "No" for ${words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}` : words[0]}.`
+        + (live ? ` The report will say: "${nf.sentence}"` : '')));
+    } else if ((currentReport.sections.findings || {}).liveTermitesFound === 'No') {
+      nfRow.appendChild(csEl('p', 'cs-row-note', `✓ The report says: "${nf.sentence}"`));
+    }
+    // Each one, to answer or change on its own (a find the walk missed).
+    const each = csEl('div', 'cs-each');
+    for (const i of nf.items) {
+      const word = i.words.charAt(0).toUpperCase() + i.words.slice(1);
+      const b = csButton('link-btn cs-each-btn', `${word}: ${i.value === 'Yes' ? 'found' : i.value === 'No' ? 'none' : 'not answered'}`, `each-${i.fieldId}`,
+        () => askOne(i.sectionId, i.fieldId));
+      b.dataset.field = i.fieldId;
+      each.appendChild(b);
+    }
+    nfRow.appendChild(each);
+    answers.appendChild(nfRow);
+
+    for (const row of m.rows) {
+      const r = csEl('div', 'cs-row');
+      r.dataset.field = row.fieldId;
+      const label = csEl('p', 'cs-row-label', row.label);
+      if (row.missing) label.appendChild(csMissingTag(r));
+      r.appendChild(label);
+      r.appendChild(csChips(row, (value) => csAnswer(row.sectionId, row.fieldId, value)));
+      if (row.with) {
+        const sub = csEl('div', 'cs-sub');
+        sub.dataset.field = row.with.fieldId;
+        const subLabel = csEl('p', 'cs-row-label cs-sub-label', row.with.label + (/every$/.test(row.with.label) ? ' (months)' : ''));
+        if (row.with.missing) subLabel.appendChild(csMissingTag(r));
+        sub.appendChild(subLabel);
+        sub.appendChild(csChips(row.with, (value) => csAnswer(row.with.sectionId, row.with.fieldId, value)));
+        r.appendChild(sub);
+      }
+      if (row.more && row.value) {
+        r.appendChild(csButton('link-btn cs-more', 'Add details', `more-${row.fieldId}`, () => askOne(row.sectionId, row.fieldId)));
+      }
+      answers.appendChild(r);
+    }
+    if (m.also.length) {
+      answers.appendChild(csEl('h3', 'cs-also-title', 'Also needed'));
+      for (const q of m.also) {
+        const r = csEl('div', 'cs-row cs-also');
+        r.dataset.also = q.key;
+        const label = csEl('p', 'cs-row-label', q.label);
+        label.appendChild(csMissingTag(r));
+        r.appendChild(label);
+        if (q.needs.length) r.appendChild(csEl('p', 'cs-row-note', `Still to give: ${q.needs.join('; ')}.`));
+        if (q.chips) {
+          r.appendChild(csChips({ sectionId: q.sectionId, fieldId: q.fieldId, label: q.label, chips: q.chips, value: '' },
+            (value) => csAnswer(q.sectionId, q.fieldId, value)));
+        } else {
+          r.appendChild(csButton('btn btn-outline cs-answer', 'Answer', `also-${q.key}`, () => askOne(q.sectionId, q.fieldId)));
+        }
+        answers.appendChild(r);
+      }
+    }
+    body.appendChild(answers);
+
+    // ---- 3. Sign ----
+    const signCard = csEl('section', 'card cs-card');
+    signCard.id = 'cs-sign';
+    signCard.appendChild(csEl('h2', 'cs-card-title', 'Sign'));
+    if (findSection('acknowledgement')) {
+      const client = csEl('div', 'cs-row');
+      client.dataset.row = 'client';
+      client.appendChild(csEl('p', 'cs-row-label', 'Client acknowledgement (optional)'));
+      const clientRow = { sectionId: 'acknowledgement', fieldId: 'client', label: 'Client acknowledgement',
+        chips: [{ value: 'now', label: 'Signs now' }, { value: 'away', label: 'Not on site' }], value: checkSign.client };
+      client.appendChild(csChips(clientRow, async (value) => {
+        if (!checkSign || checkSign.busy) return;
+        checkSign.client = value;
+        // Signs now is written at once (it opens the client's signature);
+        // Not on site is written as the report is signed.
+        if (value === 'now' && (currentReport.sections.acknowledgement || {}).ackStatus === 'Client not on site') {
+          const jobId = currentJobId;
+          try { await checkSignWrite(jobId, [{ sectionId: 'acknowledgement', fieldId: 'ackStatus', to: 'Signed by the client' }], 'Answered on Check and sign'); }
+          catch (e) { toast(DB.describeSaveFailure(e, 'That answer')); return; }
+        }
+        redrawCheckSign();
+      }));
+      if (checkSign.client === 'now') {
+        if (m.sign.clientSigned) {
+          client.appendChild(csEl('p', 'cs-row-note', `✓ Signed${m.sign.clientName ? ` by ${m.sign.clientName}` : ''}.`));
+        } else {
+          client.appendChild(csButton('btn btn-outline cs-client-sign', 'The client signs here', 'client-sign',
+            () => askOne('acknowledgement', 'ackStatus', { ackStatus: 'Signed by the client' })));
+        }
+      }
+      signCard.appendChild(client);
+    }
+    const me = csEl('div', 'cs-row');
+    me.dataset.row = 'inspector';
+    const who = [m.sign.name, m.sign.licence ? `licence ${m.sign.licence}` : ''].filter(Boolean).join(', ');
+    if (m.sign.signedAlready) {
+      me.appendChild(csEl('p', 'cs-row-note', `✓ Signed${who ? ` as ${who}` : ''}.`));
+    } else if (m.sign.oneTap) {
+      me.appendChild(csEl('p', 'cs-row-note', `Signs as ${who}, with the signature kept on this phone.`));
+    } else {
+      const label = csEl('p', 'cs-row-label', 'Your signature');
+      label.appendChild(csMissingTag(me));
+      me.appendChild(label);
+      me.appendChild(csButton('btn btn-outline cs-inspector-sign', 'Sign', 'inspector-sign', () => askOne('inspector', 'inspectorSignature')));
+    }
+    signCard.appendChild(me);
+    const statement = window.ReportAssurance ? window.ReportAssurance.signOffStatement(currentReport, currentJob) : '';
+    if (statement) {
+      const tickRow = csEl('label', 'cs-tick');
+      tickRow.dataset.row = 'tick';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.id = 'cs-tick';
+      box.checked = !!checkSign.ticked;
+      box.dataset.csKey = 'tick';
+      box.addEventListener('change', () => {
+        if (!checkSign) return;
+        checkSign.ticked = box.checked;
+        if (box.checked) {
+          tickRow.classList.remove('cs-missing');
+          const tag = tickRow.querySelector('.cs-needed');
+          if (tag) tag.remove();
+        }
+      });
+      const tickText = csEl('span', 'cs-tick-text', statement);
+      tickRow.append(box, tickText);
+      // Red and the word "Needed", like every other row, once Sign was tried.
+      if (checkSign.tried && !checkSign.ticked) tickText.prepend(csMissingTag(tickRow), ' ');
+      signCard.appendChild(tickRow);
+    }
+    const asSub = isSubUser();
+    const signBtn = csButton('btn btn-primary full cs-sign-btn',
+      asSub ? `Sign and submit to ${window.Subcontractor.hostName()}` : 'Sign and finish', 'sign', () => checkSignSign(signBtn));
+    signBtn.id = 'cs-sign-btn';
+    signCard.appendChild(signBtn);
+    body.appendChild(signCard);
+  }
+
+  async function checkSignSign(btn) {
+    if (!checkSign || checkSign.busy || !currentReport) return;
+    const jobId = currentJobId;
+    checkSign.busy = true;
+    if (btn) btn.disabled = true;
+    try {
+      checkSign.tried = true;
+      const m = checkSignModel();
+      const clashes = checkSignClashes();
+      const statement = window.ReportAssurance ? window.ReportAssurance.signOffStatement(currentReport, currentJob) : '';
+      if (m.missingCount || clashes.length || (statement && !checkSign.ticked)) {
+        renderCheckSign();
+        const first = viewCheckSign.querySelector('.cs-missing');
+        if (first) {
+          first.scrollIntoView({ block: 'center' });
+          const focusable = first.matches('button, input') ? first : first.querySelector('button, input');
+          if (focusable) focusable.focus({ preventScroll: true });
+        }
+        const n = m.missingCount + clashes.length;
+        toast(n
+          ? `Not signed yet: ${n} thing${n === 1 ? '' : 's'} still to answer or check, marked in red.`
+          : 'Not signed yet: tick "I personally inspected" first.');
+        return;
+      }
+      // The client, and this phone's signature, go on the report now.
+      const changes = [];
+      const ack = currentReport.sections.acknowledgement || {};
+      if (findSection('acknowledgement') && checkSign.client === 'away' && !ack.clientSignature && ack.ackStatus !== 'Client not on site') {
+        changes.push({ sectionId: 'acknowledgement', fieldId: 'ackStatus', to: 'Client not on site' });
+      }
+      const insp = currentReport.sections.inspector || {};
+      if (!insp.inspectorSignature) {
+        const kept = window.FinishStep.Signature.get();
+        if (kept && m.sign.oneTap) {
+          changes.push({ sectionId: 'inspector', fieldId: 'inspectorSignature', to: kept });
+          if (!insp.signatureDate) changes.push({ sectionId: 'inspector', fieldId: 'signatureDate', to: todayISO() });
+          if (!String(insp.inspectorName || '').trim()) changes.push({ sectionId: 'inspector', fieldId: 'inspectorName', to: m.sign.name });
+          if (!String(insp.inspectorLicence || '').trim()) changes.push({ sectionId: 'inspector', fieldId: 'inspectorLicence', to: m.sign.licence });
+        }
+      }
+      if (changes.length) {
+        try { await checkSignWrite(jobId, changes, 'Signed on Check and sign'); } catch (e) { toast(DB.describeSaveFailure(e, 'The signature')); return; }
+      }
+      if (currentJobId !== jobId) return;
+      // Everything the report needs is in (checked against the form itself,
+      // not only this page's list).
+      const stillOpen = finishQuestions().filter((q) => !q.soft);
+      if (stillOpen.length) {
+        renderCheckSign();
+        toast(`Not signed yet: still needed: ${stillOpen.map((q) => q.label).join('; ')}.`);
+        return;
+      }
+      const signed = await signReport({ fromCheckSign: true });
+      if (signed && currentJobId === jobId) {
+        checkSign = null;
+        if (viewCheckSign) hide(viewCheckSign);
+        renderSectionList();
+        show(viewReport);
+        const main = viewReport.querySelector('main');
+        if (main) main.scrollTop = 0;
+        window.scrollTo(0, 0);
+      } else if (checkSign && viewCheckSign && !viewCheckSign.classList.contains('hidden')) {
+        renderCheckSign();
+      }
+    } finally {
+      if (checkSign) checkSign.busy = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---------- The house (v229, Option A) ----------
+  // Straight after the front photo, on the same screen as it: the building's
+  // details as rows of chips (type, storeys, walls, floor, roof, furnished,
+  // occupied, weather), each already chosen where last visit, the AI's read
+  // of the photo or the weather lookup knows it. Nothing is a dropdown;
+  // "Other..." shows the long list. "Looks right" writes them, and each one
+  // that came from somewhere else is logged as confirmed there (the AI's are
+  // also counted as kept or corrected, as a section save counts them). A
+  // suggestion is never in the report until "Looks right" is tapped.
+  // Resolves 'done' (Looks right), 'retake' or 'closed'.
+  let houseScreen = null; // { close(result) }
+  // What was tapped before Retake, kept for the screen that follows the new photo.
+  let houseKept = null; // { jobId, chosen, touched: Set }
+  function closeHouseScreen() {
+    if (houseScreen) houseScreen.close('closed');
+  }
+
+  async function openHouseScreen(jobId, opts) {
+    const o = opts || {};
+    if (!jobId || !window.FinishStep || !window.FinishStep.houseRows) return 'none';
+    const report = await loadOrCreateReport(jobId);
+    if (report.finalizedAt || (report.documentType || 'timber_pest_inspection') !== 'timber_pest_inspection') return 'none';
+    closeHouseScreen();
+    const job = await DB.getJob(jobId);
+    const schema = schemaFor(job && job.jobType, report);
+    const suggestedOf = (r) => {
+      const d = (r && r.aiDraft && r.aiDraft.draftFields) || {};
+      const out = {};
+      for (const [sec, fields] of Object.entries(d)) for (const [f, value] of Object.entries(fields || {})) out[`${sec}.${f}`] = value;
+      return out;
+    };
+    let rows = window.FinishStep.houseRows(schema, report, suggestedOf(report));
+    const chosen = {};
+    const source = {};
+    const suggestion = {};
+    const touched = new Set();
+    const opened = new Set();
+    const key = (row) => `${row.sectionId}.${row.fieldId}`;
+    for (const row of rows) {
+      chosen[key(row)] = row.value;
+      source[key(row)] = row.source;
+      if (row.source === 'ai') suggestion[key(row)] = row.value;
+    }
+    if (houseKept && houseKept.jobId === jobId) {
+      for (const k of houseKept.touched) { chosen[k] = houseKept.chosen[k]; touched.add(k); }
+    }
+    houseKept = null;
+    const carried = report.sections.carried && report.sections.carried.sectionId === 'property' ? report.sections.carried : null;
+
+    const host = o.container || document.body;
+    const screen = document.createElement('div');
+    screen.id = 'house-screen';
+    screen.className = 'house-screen';
+    screen.setAttribute('role', 'dialog');
+    screen.setAttribute('aria-modal', 'true');
+    screen.setAttribute('aria-labelledby', 'house-title');
+    host.appendChild(screen);
+    let photoUrl = '';
+    if (o.photoBlob) { try { photoUrl = URL.createObjectURL(o.photoBlob); } catch (e) { photoUrl = ''; } }
+
+    return new Promise((resolve) => {
+      let busy = false;
+      let poll = null;
+      const close = (result) => {
+        if (!houseScreen || houseScreen.screen !== screen) return;
+        houseScreen = null;
+        if (poll) clearInterval(poll);
+        screen.remove();
+        if (photoUrl) URL.revokeObjectURL(photoUrl);
+        // What was behind is under the finger again.
+        if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
+        resolve(result);
+      };
+      houseScreen = { screen, close };
+
+      const draw = () => {
+        const active = document.activeElement;
+        const activeKey = active && screen.contains(active) && active.dataset ? active.dataset.houseKey : '';
+        screen.innerHTML = '';
+        const inner = csEl('div', 'house-inner');
+        const title = csEl('h2', 'house-title', 'The house');
+        title.id = 'house-title';
+        title.tabIndex = -1;
+        inner.appendChild(title);
+        const photoRow = csEl('div', 'house-photo-row');
+        if (photoUrl) {
+          const img = document.createElement('img');
+          img.className = 'house-photo';
+          img.alt = 'The front photo just taken';
+          img.src = photoUrl;
+          photoRow.appendChild(img);
+        }
+        const retake = csButton('btn btn-secondary house-retake', 'Retake', '', () => {
+          if (busy) return;
+          houseKept = { jobId, chosen: { ...chosen }, touched: new Set(touched) };
+          close('retake');
+        });
+        retake.dataset.action = 'house-retake';
+        retake.dataset.houseKey = 'retake';
+        photoRow.appendChild(retake);
+        inner.appendChild(photoRow);
+        // Where the chosen answers came from, said once.
+        const from = [];
+        if (carried && rows.some((r) => source[key(r)] === 'carried' && !touched.has(key(r)))) {
+          const when = carriedDate(carried.inspectionDate);
+          from.push(when ? `From last visit, ${when}.` : 'From last visit.');
+        }
+        if (rows.some((r) => source[key(r)] === 'ai' && !touched.has(key(r)))) from.push('Marked ✨: suggested from the front photo.');
+        if (rows.some((r) => source[key(r)] === 'lookup' && !touched.has(key(r)))) from.push('Weather from the lookup.');
+        inner.appendChild(csEl('p', 'house-source', from.length ? `${from.join(' ')} Change anything that is different.` : 'Tap what this house is.'));
+        for (const row of rows) {
+          const k = key(row);
+          const r = csEl('div', 'house-row');
+          r.dataset.field = row.fieldId;
+          r.appendChild(csEl('p', 'house-row-label', row.label));
+          const wrap = csEl('div', 'quick-picks house-chips');
+          wrap.setAttribute('role', 'group');
+          wrap.setAttribute('aria-label', row.label);
+          const showAll = opened.has(k);
+          for (const chip of row.chips) {
+            if (!showAll && !chip.top && chosen[k] !== chip.value) continue;
+            const on = chosen[k] === chip.value;
+            const fromAi = on && source[k] === 'ai' && !touched.has(k);
+            const b = csButton('quick-pick' + (on ? ' active' : '') + (fromAi ? ' house-suggested' : ''), (fromAi ? '✨ ' : '') + chip.label, '', () => {
+              if (busy) return;
+              chosen[k] = chip.value;
+              touched.add(k);
+              draw();
+            });
+            b.dataset.value = chip.value;
+            b.dataset.houseKey = `${k}=${chip.value}`;
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
+            if (chip.label !== chip.value) b.setAttribute('aria-label', `${row.label}: ${chip.value}`);
+            b.title = chip.value;
+            wrap.appendChild(b);
+          }
+          if (!showAll && row.chips.some((c) => !c.top && chosen[k] !== c.value)) {
+            const more = csButton('quick-pick house-other', 'Other…', '', () => { opened.add(k); draw(); });
+            more.dataset.action = 'house-other';
+            more.dataset.houseKey = `${k}:other`;
+            wrap.appendChild(more);
+          }
+          r.appendChild(wrap);
+          inner.appendChild(r);
+        }
+        const ok = csButton('btn btn-primary full house-ok', 'Looks right ›', '', () => confirm());
+        ok.id = 'house-ok-btn';
+        ok.dataset.houseKey = 'ok';
+        inner.appendChild(ok);
+        screen.appendChild(inner);
+        if (activeKey) {
+          const again = screen.querySelector(`[data-house-key="${CSS.escape(activeKey)}"]`);
+          if (again) again.focus({ preventScroll: true });
+        }
+      };
+
+      // The AI's read of the photo, and the weather lookup, arrive after the
+      // screen is up: an answer nobody has chosen yet takes them as they come.
+      poll = setInterval(async () => {
+        if (busy || !houseScreen || houseScreen.screen !== screen) return;
+        const fresh = await DB.getReport(jobId).catch(() => null);
+        if (!fresh || !houseScreen || houseScreen.screen !== screen) return;
+        const next = window.FinishStep.houseRows(schema, fresh, suggestedOf(fresh));
+        let changed = false;
+        for (const row of next) {
+          const k = key(row);
+          if (touched.has(k) || chosen[k] || !row.value) continue;
+          chosen[k] = row.value;
+          source[k] = row.source;
+          if (row.source === 'ai') suggestion[k] = row.value;
+          changed = true;
+        }
+        if (changed) { rows = next; draw(); }
+      }, 1500);
+
+      const confirm = async () => {
+        if (busy) return;
+        busy = true;
+        const reasons = {
+          ai: 'Suggested by the AI from the front photo; confirmed on The house screen',
+          lookup: 'From the weather lookup; confirmed on The house screen',
+          carried: 'From last visit; confirmed on The house screen',
+          answer: 'Confirmed on The house screen',
+          '': 'Chosen on The house screen',
+        };
+        try {
+          await new Promise((done, fail) => {
+            const run = async () => {
+              const r = await loadOrCreateReport(jobId);
+              if (r.finalizedAt) return false;
+              let changed = false;
+              for (const row of rows) {
+                const k = key(row);
+                const v = chosen[k];
+                if (!v) continue;
+                const why = touched.has(k) ? reasons[''] : reasons[source[k] || ''];
+                if (applyAnswerChanges(r, [{ sectionId: row.sectionId, fieldId: row.fieldId, to: v }], why)) changed = true;
+                // The AI's suggestion kept or corrected, counted as a
+                // section save counts it (recordAiReview).
+                if (Object.prototype.hasOwnProperty.call(suggestion, k)) {
+                  const review = r.aiReview || { kept: 0, corrected: 0, fields: {} };
+                  review.fields = review.fields || {};
+                  const per = review.fields[k] || { kept: 0, corrected: 0 };
+                  if (v === suggestion[k]) { review.kept += 1; per.kept += 1; } else { review.corrected += 1; per.corrected += 1; }
+                  review.fields[k] = per;
+                  review.updatedAt = Date.now();
+                  r.aiReview = review;
+                  changed = true;
+                }
+              }
+              // Last visit's details looked at and kept (or changed): the
+              // report's note about them is done with.
+              const c = r.sections.carried;
+              if (c && c.sectionId === 'property' && !c.checkedAt) {
+                r.sections.carried = { ...c, checkedAt: Date.now() };
+                appendAudit(r, { event: 'carried-checked', sectionId: 'property', basis: c.inspectionDate || '' });
+                changed = true;
+              }
+              if (changed) await DB.saveReport(r);
+              if (currentJobId === jobId) currentReport = r;
+              return changed;
+            };
+            walkStateQueue = walkStateQueue.then(run, run).then(done, fail);
+          });
+        } catch (e) {
+          busy = false;
+          toast(DB.describeSaveFailure(e, 'The house details'));
+          return;
+        }
+        close('done');
+      };
+
+      draw();
+      if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
+      // Keyboard and screen reader start at the heading.
+      const heading = screen.querySelector('#house-title');
+      if (heading) heading.focus({ preventScroll: true });
+    });
   }
 
   // ---------- Dates and names filled in at signing (v207) ----------
@@ -6486,12 +7423,18 @@
   // agreement at Start before the type was asked, so the client was shown
   // the regular inspection's Standard and terms, and the report later said
   // they agreed to the pre-purchase ones.
+  // v229: also on the agreement opened from Start once a type is picked
+  // (from the booking, or tapped), with that one shown as chosen, so it can
+  // still be changed there (`chosen`).
   function inspectionTypeToChoose() {
     if (!currentReport || currentReport.finalizedAt || !currentJob || currentJob.jobType === 'pest_treatment') return null;
-    if ((currentDocumentType() || {}).id !== 'timber_pest_inspection' || inspectionTypeChosen(currentReport)) return null;
+    if ((currentDocumentType() || {}).id !== 'timber_pest_inspection') return null;
+    const chosen = inspectionTypeChosen(currentReport);
+    if (chosen && !(offerTypeChoice && currentSectionId === 'agreement')) return null;
     const cd = currentSchema().find((s) => s.id === 'clientDetails');
     const q = cd && (cd.fields || []).find((f) => f.id === 'inspectionClassification');
-    return q ? { section: cd, field: q } : null;
+    const now = chosen ? String(((currentReport.sections || {}).clientDetails || {}).inspectionClassification || '') : '';
+    return q ? { section: cd, field: q, chosen: now } : null;
   }
   function renderInspectionTypeChoice(row) {
     const ask = inspectionTypeToChoose();
@@ -6501,23 +7444,34 @@
     box.id = 'agreement-type-choice';
     const p = document.createElement('p');
     p.className = 'field-help';
-    p.textContent = 'Which inspection is this? The type line and the terms the client agrees to depend on it.';
+    p.textContent = ask.chosen
+      ? 'Is this the right inspection? Tap another if not. The type line and the terms the client agrees to depend on it.'
+      : 'Which inspection is this? The type line and the terms the client agrees to depend on it.';
     box.appendChild(p);
     let busy = false;
     for (const opt of ask.field.options || []) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'btn btn-outline full agreement-type-btn';
-      b.textContent = opt;
+      const picked = ask.chosen === opt;
+      b.className = 'btn full agreement-type-btn ' + (picked ? 'btn-primary agreement-type-chosen' : 'btn-outline');
+      b.setAttribute('aria-pressed', String(picked));
+      b.textContent = (picked ? '✓ ' : '') + opt;
       b.addEventListener('click', async () => {
-        if (busy || !currentReport || !inspectionTypeToChoose()) return;
+        const now = inspectionTypeToChoose();
+        if (busy || !currentReport || !now || now.chosen === opt) return;
+        // v229: the client signs to the terms of the type shown. Once they
+        // have signed on this screen, the type is not changed under them.
+        if (now.chosen && pendingSectionValues && pendingSectionValues.agreementSignature) {
+          toast('The client has signed for this type. Clear their signature first to change it.');
+          return;
+        }
         busy = true;
         try {
           const cd = currentReport.sections.clientDetails || {};
           currentReport.sections.clientDetails = { ...cd, inspectionClassification: opt };
           appendAudit(currentReport, {
             event: 'field-changed', sectionId: 'clientDetails', sectionTitle: ask.section.title || 'Client Details',
-            fieldId: 'inspectionClassification', label: ask.field.label, from: '(blank)', to: opt,
+            fieldId: 'inspectionClassification', label: ask.field.label, from: now.chosen || '(blank)', to: opt,
           });
           await DB.saveReport(currentReport);
           refreshReportHeader();
@@ -6552,7 +7506,8 @@
         // v218 review (P2): no terms before the type is chosen: the terms
         // differ between a pre-purchase and a regular inspection. Built each
         // time, so a type chosen meanwhile shows its own terms.
-        if (inspectionTypeToChoose()) {
+        const toChoose = inspectionTypeToChoose();
+        if (toChoose && !toChoose.chosen) {
           terms.textContent = 'Choose the inspection type at the top of this page first. The terms depend on it.';
         } else {
           // v214: the business's own terms when it has them (report-terms.js).
@@ -8171,6 +9126,8 @@
     // a double-tap must not open whichever row lands there (explorer 2).
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     hide(viewReportSection);
+    // v229: opened from Check and sign, so back there.
+    if (backToCheckSign()) { announceSectionChanges(saved.sectionsBefore, saved.section); return; }
     renderSectionList();
     show(viewReport);
     if (saved.reason) toast(`Amendment recorded (${saved.changes.length} field${saved.changes.length === 1 ? '' : 's'}).${saved.registerWords ? ` ${saved.registerWords}` : ''}`);
@@ -8248,7 +9205,10 @@
   sectionBackBtn.addEventListener('click', async () => {
     // In the Finish step the arrow is "the question before", and nothing
     // typed is thrown away by it.
-    if (finishRun) { noteFinishTap(); await finishBack(); return; }
+    // v229: except one question opened from Check and sign. There the arrow
+    // is "leave it as it was" (asked first, as for a section), and it goes
+    // back to that page.
+    if (finishRun && !finishRun.only) { noteFinishTap(); await finishBack(); return; }
     // Text left in an "Add other…" box counts as a change (v211, M3).
     formRenderer.commitPending();
     const section = findSection(currentSectionId);
@@ -8273,7 +9233,9 @@
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     afterSectionSave = null; // backed out: nothing to carry on to
     sectionSaveBtn.textContent = SECTION_SAVE_LABEL;
+    if (finishRun && finishRun.only) { finishRun = null; applyFinishChrome(); }
     hide(viewReportSection);
+    if (backToCheckSign()) return;
     show(viewReport);
   });
 

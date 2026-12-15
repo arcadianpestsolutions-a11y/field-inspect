@@ -46,9 +46,25 @@
 // after every change (app.js writes it into the report, which syncs), so the
 // office and the finished report know what was checked.
 //
+// v229 (Option A "Tidy the walk", Tal 15 Dec 2026: "go with option A"):
+// fewer taps between the rows, the same rows and answers.
+//   - No Done box. After an Issue the note box stays open under its row, and
+//     the next tap anywhere else on the walk (another row, Rest are OK, the
+//     title) closes it, keeping what was typed. "Notice found" just opens
+//     the camera and comes back ticked: there is nothing to type for it.
+//   - "Only if here" rows (photo-checklists.js `onlyIfHere`) sit greyed in
+//     their own group at the end, never hold the area up, and print nothing
+//     when left alone.
+//   - "Rest are OK" finishes the area and moves on by itself, with a way
+//     back (Undo) on the next screen. Next is only there when nothing is
+//     left to sweep, for a list ticked row by row.
+//   - Inside's Save goes straight on to sign (`finish`, app.js) once
+//     nothing else is left to do.
+//
 // EXPOSES: window.PhotoWalk = { isGuided, buildSteps, firstOpenIndex,
 //   outstanding, mergeStates, loadState, saveState, mount, AREAS,
-//   INSIDE_NOTES, INSIDE_ZONE }
+//   INSIDE_NOTES, INSIDE_ZONE, kindTapDropped (v229: the kind chips'
+//   double-tap rule, R2-1/R2-2), KIND_GUARD_MS }
 
 (() => {
   'use strict';
@@ -117,13 +133,18 @@
         if (r.r === 'ok' && r.swept === true) results[id].swept = true;
       }
     }
-    return {
+    const out = {
       skipped: Array.isArray(s.skipped) ? s.skipped.filter((x) => typeof x === 'string') : [],
       answers: s.answers && typeof s.answers === 'object' ? { ...s.answers } : {},
       results,
       notesSaved: !!s.notesSaved,
       notes: Array.isArray(s.notes) ? s.notes.filter((x) => typeof x === 'string') : null,
     };
+    // v229: which checklist this walk began on (PhotoChecklists.walkSet).
+    // Kept with the walk, so a walk begun before v229 keeps its old rows.
+    const set = Number(s.set);
+    if (Number.isInteger(set) && set >= 1) out.set = set;
+    return out;
   }
 
   function loadState(jobId) {
@@ -155,6 +176,7 @@
       if (!out.answers[area]) out.answers[area] = b.answers[area];
     }
     out.notesSaved = a.notesSaved || b.notesSaved;
+    if (!out.set && b.set) out.set = b.set; // v229
     return out;
   }
 
@@ -201,6 +223,7 @@
     }
     if (l.notesSaved !== b.notesSaved) out.notesSaved = l.notesSaved;
     if (!same(l.notes, b.notes)) out.notes = l.notes;
+    if (!out.set && (l.set || b.set)) out.set = l.set || b.set; // v229
     return out;
   }
 
@@ -345,6 +368,28 @@
     if (text !== undefined) n.textContent = text;
     return n;
   }
+  // v229 fix (R2-1, R2-2), the button-mash run on v229: the Issue tap opens
+  // the box and scrolls it into view, which put a kind chip under the finger,
+  // so the second tap of a double tap on Issue ticked "Live termites" (or
+  // stored goods, or ducting) and the report said so. And a double tap on a
+  // chip ticked it and at once unticked it, losing the kind with nothing on
+  // screen to say so. A deliberate tap is never that quick: a chip is read
+  // first. So for a moment after the box opens, and after a chip is tapped,
+  // a real tap on a chip (a second tap on that same chip) does nothing.
+  // Only real taps: a script's click (the tests') always acts.
+  const KIND_GUARD_MS = 450;
+  let kindBoxOpenedAt = 0;
+  let lastKindTap = null;
+  function kindTapDropped(e, kindId, nowMs) {
+    if (!e || !e.isTrusted) return false;
+    const now = nowMs == null ? Date.now() : nowMs;
+    if (now - kindBoxOpenedAt < KIND_GUARD_MS) return true;
+    if (lastKindTap && lastKindTap.id === kindId && now - lastKindTap.at < KIND_GUARD_MS) return true;
+    lastKindTap = { id: kindId, at: now };
+    return false;
+  }
+  function kindBoxOpened(nowMs) { kindBoxOpenedAt = nowMs == null ? Date.now() : nowMs; lastKindTap = null; }
+
   function btn(text, cls, onClick, extra) {
     const b = el('button', 'walk-btn ' + (cls || ''), text);
     b.type = 'button';
@@ -364,8 +409,15 @@
   // needs a photo is tapped and there is none yet.
   // onProgress(left): told on every redraw how many things the walk still
   // needs (v178), 0 when it is finished.
-  function mount({ container, jobId, items, done, setZone, saveNotes, saveAnswer, saveResults, suggest, refile, takePhoto, remote, onProgress, visible: startVisible }) {
+  // finish(): v229, called when Inside's Save leaves nothing else to do, so
+  // the walk goes straight on to sign. Without it the walk shows its last
+  // step, as before.
+  function mount({ container, jobId, items, done, setZone, saveNotes, saveAnswer, saveResults, suggest, refile, takePhoto, remote, onProgress, finish, visible: startVisible }) {
     let state = remote ? mergeStates(loadState(jobId), remote) : loadState(jobId);
+    // v229: stamped with the list it is walked on (the caller picked the
+    // list with PhotoChecklists.walkSet), sent with the first tick.
+    const itemsSet = (items.find((i) => i && i.checklistSet) || {}).checklistSet;
+    if (!state.set && itemsSet) state.set = itemsSet;
     let steps = buildSteps(items, state);
     let index = firstOpenIndex(steps, done(), state);
     let banner = '';
@@ -502,12 +554,13 @@
       commitDraft();
       const at = steps.findIndex((s) => s.kind === 'checks' && s.items.some((i) => i.id === item.id));
       if (at !== -1) index = at;
-      noteOpenFor = item.id;
+      // v229: a found notice with its photo has nothing to type, so no box.
+      noteOpenFor = r === 'issue' ? item.id : null;
       draft = null;
-      setZone(item.label);
+      setZone(r === 'issue' ? item.label : zoneFor(steps[index]));
       if (r === 'issue') askTip(item, mine.blob);
       say(r === 'issue'
-        ? '✓ ' + item.label + ': marked Issue, photo filed. Say what is wrong, or tap Done.'
+        ? '✓ ' + item.label + ': marked Issue, photo filed. Say what is wrong if it helps.'
         : '✓ ' + item.label + ': photo filed.');
       render();
     }
@@ -593,14 +646,22 @@
     // report keeps what another tab or phone ticked meanwhile and takes only
     // what was changed here (mergeThreeWay).
     let lastSent = remote ? cleanState(remote) : blankState();
+    // Resolves once the report has the walk (v229: Inside's Save waits for
+    // it before finishing, so the report opened next is not a step behind).
+    // `inFlight` is every save not yet back, so the finish can wait for all.
+    let inFlight = Promise.resolve();
     function persist() {
       saveState(jobId, state);
       if (saveResults) {
         const sent = cleanState(state);
         const base = lastSent;
         lastSent = sent;
-        try { Promise.resolve(saveResults(sent, base)).catch(() => {}); } catch (e) { /* the phone's copy is the one that matters on site */ }
+        let p;
+        try { p = Promise.resolve(saveResults(sent, base)).catch(() => {}); } catch (e) { p = Promise.resolve(); /* the phone's copy is the one that matters on site */ }
+        inFlight = Promise.all([inFlight, p]).then(() => {});
+        return inFlight;
       }
+      return Promise.resolve();
     }
     // v226 (NAV-1): another tab on this phone ticking the same walk writes
     // the same place on the phone; what it ticked is shown here too (the
@@ -621,6 +682,30 @@
       render();
     };
     window.addEventListener('storage', onStorage);
+
+    // v229: no Done box. The next tap anywhere else on the walk closes the
+    // open note box, keeping what was typed in it. Buttons and boxes act for
+    // themselves (another row's answer, Rest are OK, an area tab all close
+    // it on their own); a tap in the box itself, or on its own row, leaves
+    // it open. The Take photo button is outside the walk, so a photo taken
+    // with the box open is still filed under its item.
+    function closeOpenBox() {
+      if (!noteOpenFor) return;
+      commitDraft();
+      noteOpenFor = null;
+      draft = null;
+      setZone(zoneFor(steps[index]));
+      render();
+    }
+    const onTapAway = (e) => {
+      const t = e && e.target;
+      if (!noteOpenFor || !t || typeof t.closest !== 'function') return;
+      if (t.closest('.walk-issue') || t.closest('button, input, textarea, select, label, a')) return;
+      const row = t.closest('.walk-check');
+      if (row && row.dataset.item === noteOpenFor) return;
+      closeOpenBox();
+    };
+    container.addEventListener('click', onTapAway);
 
     function zoneFor(step) {
       if (step.kind === 'photo') return step.item.label;
@@ -707,7 +792,9 @@
     }
 
     // `swept` (v207): the OK came from "Rest are OK", not a tap on the row.
-    function setResult(id, r, note, kinds, swept) {
+    // { quiet }: not saved yet (v229: "Rest are OK" saves its rows once, not
+    // one save per row racing each other into the report).
+    function setResult(id, r, note, kinds, swept, { quiet } = {}) {
       const before = state.results[id];
       // A reason for no photo belongs to the answer it was given for.
       const prevNoPhoto = before && before.r === r ? before.noPhoto : null;
@@ -719,7 +806,7 @@
       if (r === 'issue' && Array.isArray(kinds) && kinds.length) state.results[id].kinds = kinds.slice();
       if (prevNoPhoto && r !== 'nophoto') state.results[id].noPhoto = prevNoPhoto;
       state.skipped = state.skipped.filter((x) => x !== id);
-      persist();
+      if (!quiet) persist();
     }
 
     // Whatever is typed or ticked in the open issue box of a tick list is
@@ -779,7 +866,8 @@
       const row = el('div', 'walk-kinds');
       row.appendChild(el('div', 'walk-kinds-ask', asked.ask));
       for (const k of kinds) {
-        const b = btn(k.label, 'walk-kind' + (chosen.includes(k.id) ? ' chosen-issue' : ''), () => {
+        const b = btn(k.label, 'walk-kind' + (chosen.includes(k.id) ? ' chosen-issue' : ''), (e) => {
+          if (kindTapDropped(e, item.id + ':' + k.id)) return;
           const at = chosen.indexOf(k.id);
           if (at === -1) chosen.push(k.id); else chosen.splice(at, 1);
           b.classList.toggle('chosen-issue', chosen.includes(k.id));
@@ -789,6 +877,39 @@
         row.appendChild(b);
       }
       return row;
+    }
+
+    // "✓ 14 marked OK" with Undo (v198), for the sweep just made. v229: the
+    // sweep usually moves on to the next area, so the line can be on the
+    // next screen; it names the area there, and Undo goes back to it.
+    function sweepUndoRow() {
+      const s = lastSweep;
+      const sweptStep = steps.find((x) => x.kind === s.kind && x.area === s.area);
+      const blankLeft = sweptStep && sweptStep.items
+        ? sweptStep.items.filter((i) => !i.onlyIfHere && !state.results[i.id] && !state.skipped.includes(i.id) && optional(i, state))
+        : [];
+      const undoRow = el('div', 'walk-undo');
+      undoRow.appendChild(el('span', 'walk-undo-text', `✓ ${s.moved ? s.title + ': ' : ''}${s.ids.length} marked OK.`
+        + (blankLeft.length ? ` Left blank: ${blankLeft.map((i) => i.label).join(', ')}. Tick any that are here.` : '')));
+      const undo = btn('Undo', 'walk-undo-btn', () => {
+        lastSweep = null;
+        for (const id of s.ids) delete state.results[id];
+        persist();
+        if (s.moved) {
+          const at = steps.findIndex((x) => x.kind === s.kind && x.area === s.area);
+          if (at !== -1) index = at;
+        }
+        noteOpenFor = s.reopen;
+        draft = s.draft;
+        const reopened = s.reopen ? items.find((i) => i.id === s.reopen) : null;
+        setZone(reopened ? reopened.label : zoneFor(steps[index]));
+        if (s.reopen) scrollAfter = 'issue';
+        render();
+        if (s.moved && window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
+      });
+      undo.dataset.action = 'undo-sweep';
+      undoRow.appendChild(undo);
+      return undoRow;
     }
 
     function render() {
@@ -806,6 +927,7 @@
       container.appendChild(renderAreas(step, doneSet));
       const meta = step.kind === 'done' ? 'All areas' : `${step.areaTitle} · ${pos + 1} of ${countable.length}`;
       container.appendChild(el('div', 'walk-meta', meta));
+      if (lastSweep && lastSweep.moved && lastSweep.ids.length) container.appendChild(sweepUndoRow());
 
       const actions = el('div', 'walk-actions');
       const back = btn('‹', 'walk-back', () => go(index - 1), { disabled: index === 0 });
@@ -873,24 +995,54 @@
         if (nearlyDone) hintEl.dataset.left = String(stillOpen.length);
         container.appendChild(hintEl);
         const list = el('div', 'walk-checks');
-        const closeBox = () => { commitDraft(); noteOpenFor = null; draft = null; setZone(zoneFor(step)); render(); };
-        for (const item of step.items) {
+        // v229: "Only if here" rows (a hot water unit, a tank, an attached
+        // garage...) come last, greyed under their own heading: blank is the
+        // answer for a house that has none, so they are never in the way.
+        const onlyHere = step.items.filter((i) => i.onlyIfHere);
+        const ordered = step.items.filter((i) => !i.onlyIfHere).concat(onlyHere);
+        for (const item of ordered) {
+          if (item === onlyHere[0]) {
+            const head = el('div', 'walk-only-head', 'Only if here (no tap needed)');
+            head.dataset.group = 'only-if-here';
+            list.appendChild(head);
+          }
           const result = state.results[item.id];
           const gone = state.skipped.includes(item.id);
-          const row = el('div', 'walk-check' + (gone ? ' walk-check-gone' : ''));
+          const blankOnly = !!item.onlyIfHere && !gone && !result;
+          // v229 fix (R2-5): `walk-check-wide`, a row with long button words
+          // (the meter box) may put its name above them (styles.css).
+          const row = el('div', 'walk-check' + (gone ? ' walk-check-gone' : '') + (item.onlyIfHere ? ' walk-check-only' : '') + (blankOnly ? ' walk-check-blank' : '')
+            + (item.okLabel || item.issueLabel ? ' walk-check-wide' : ''));
           row.dataset.item = item.id;
+          if (item.onlyIfHere) row.dataset.only = '1';
           const text = el('div', 'walk-check-text');
           text.appendChild(el('div', 'walk-check-label', item.label));
           if (inside && item.hint) text.appendChild(el('div', 'walk-check-hint', item.hint));
-          // v207: says why "Rest are OK" leaves this row blank.
+          // v207: says why "Rest are OK" leaves this row blank. v229: an
+          // "Only if here" row has its group heading to say so instead.
           if (!gone && !result && optional(item, state)) {
             row.dataset.maybe = '1';
-            text.appendChild(el('div', 'walk-check-hint walk-check-maybe', 'Tick only if it is here'));
+            if (!item.onlyIfHere) text.appendChild(el('div', 'walk-check-hint walk-check-maybe', 'Tick only if it is here'));
           }
           if (!gone && needsPhoto(item, result) && !doneSet.has(item.label)) {
             const need = el('div', 'walk-check-need', 'Needs a photo');
             need.dataset.need = 'photo';
             text.appendChild(need);
+          }
+          // v229: a merged row (Slab Edge & Garden Beds...) answers only what
+          // is picked under "Which?", so with the box closed and nothing
+          // picked the row says so. Not required: the report asks later.
+          // v229 fix (R2-3): so does any row that asks what kind (a timber
+          // row, a wet area). A fence Issue with nothing picked answers none
+          // of the timber pest questions, and the tap that closes its box is
+          // now any tap away from it.
+          const askedKinds = window.WalkRollup && window.WalkRollup.askKindsFor
+            ? window.WalkRollup.askKindsFor(item).kinds : (item.issueKinds || []);
+          if (!gone && result && result.r === 'issue' && noteOpenFor !== item.id
+            && Array.isArray(askedKinds) && askedKinds.length && !(result.kinds || []).length) {
+            const which = el('div', 'walk-check-need walk-check-which', 'Say which: tap ' + (item.issueLabel || 'Issue') + ' again');
+            which.dataset.need = 'which';
+            text.appendChild(which);
           }
           row.appendChild(text);
           const open = (r) => {
@@ -899,6 +1051,8 @@
             if (r === 'issue') scrollAfter = 'issue';
             setResult(item.id, r, result && result.r === r ? result.note : '', result && result.r === r ? result.kinds : null);
             const wantsBox = needsPhoto(item, { r }) || (r === 'issue' && item.photoWhen !== 'ok');
+            // R2-1: the chips this draws are not tapped by the same finger.
+            if (wantsBox && noteOpenFor !== item.id) kindBoxOpened();
             noteOpenFor = wantsBox ? item.id : null;
             draft = null;
             // The next photo is of this item, so it is filed under it.
@@ -922,7 +1076,9 @@
             if (!state.skipped.includes(item.id)) state.skipped.push(item.id);
             delete state.results[item.id];
             persist();
-            if (noteOpenFor === item.id) { noteOpenFor = null; draft = null; setZone(zoneFor(step)); }
+            // v229: any open box closes, as on every other tap (no Done box).
+            if (noteOpenFor) { noteOpenFor = null; draft = null; setZone(zoneFor(step)); }
+            lastSweep = null;
             render();
           });
           na.dataset.result = 'nothere';
@@ -993,9 +1149,10 @@
               why.addEventListener('change', () => { commitDraft(); render(); });
               wrap.appendChild(why);
             }
-            const doneBtn = btn('Done', 'walk-primary walk-issue-save', closeBox);
-            doneBtn.dataset.action = 'close-issue';
-            wrap.appendChild(doneBtn);
+            // v229: no Done button; what is typed is kept as it is typed.
+            const closeHint = el('div', 'walk-issue-close-hint', 'Kept as you type. Tap anywhere else to close.');
+            closeHint.dataset.hint = 'close-issue';
+            wrap.appendChild(closeHint);
             list.appendChild(wrap);
           }
         }
@@ -1007,33 +1164,32 @@
         // durable notice): that one is answered on purpose.
         const sweep = unanswered.filter((i) => i.photoWhen !== 'ok');
         // The sweep just made, with a way back (v198).
-        if (lastSweep && lastSweep.step === index && lastSweep.ids.length) {
-          const undoRow = el('div', 'walk-undo');
-          const blankLeft = step.items.filter((i) => !state.results[i.id] && !state.skipped.includes(i.id) && optional(i, state));
-          undoRow.appendChild(el('span', 'walk-undo-text', `✓ ${lastSweep.ids.length} marked OK.`
-            + (blankLeft.length ? ` Left blank: ${blankLeft.map((i) => i.label).join(', ')}. Tick any that are here.` : '')));
-          const undo = btn('Undo', 'walk-undo-btn', () => {
-            const s = lastSweep;
-            lastSweep = null;
-            for (const id of s.ids) delete state.results[id];
-            persist();
-            noteOpenFor = s.reopen;
-            draft = s.draft;
-            if (s.reopen) scrollAfter = 'issue';
-            render();
-          });
-          undo.dataset.action = 'undo-sweep';
-          undoRow.appendChild(undo);
-          container.insertBefore(undoRow, list);
+        if (lastSweep && !lastSweep.moved && lastSweep.step === index && lastSweep.ids.length) {
+          container.insertBefore(sweepUndoRow(), list);
         }
         if (sweep.length) {
           const all = btn(sweep.length === step.items.length ? 'All OK' : 'Rest are OK', 'walk-secondary', () => {
             commitDraft();
-            lastSweep = { step: index, ids: sweep.map((i) => i.id), reopen: noteOpenFor, draft: draft ? { ...draft, kinds: (draft.kinds || []).slice() } : null };
-            for (const i of sweep) setResult(i.id, 'ok', '', null, true);
+            const sweptAt = index;
+            const swept = { step: index, kind: step.kind, area: step.area, title: step.areaTitle, ids: sweep.map((i) => i.id), reopen: noteOpenFor, draft: draft ? { ...draft, kinds: (draft.kinds || []).slice() } : null };
+            for (const i of sweep) setResult(i.id, 'ok', '', null, true, { quiet: true });
+            persist();
             noteOpenFor = null;
             draft = null;
             setZone(zoneFor(step));
+            // v229: the area is finished, so the walk moves on to the next
+            // thing still open by itself (there is no Next to tap). The Undo
+            // goes with it onto the next screen.
+            if (stepComplete(step, done(), state)) {
+              const doneNow = done();
+              let to = steps.findIndex((s, i) => i > sweptAt && !stepComplete(s, doneNow, state));
+              if (to === -1) to = steps.length - 1;
+              go(to);
+              lastSweep = { ...swept, moved: true };
+              render();
+              return;
+            }
+            lastSweep = swept;
             // Anything the sweep could not answer (the meter box) comes into
             // view, so a grey Next always has its reason on screen.
             scrollAfter = 'open';
@@ -1041,8 +1197,11 @@
           });
           all.dataset.action = 'all-ok';
           actions.appendChild(all);
+        } else {
+          // v229: Next only when nothing is left to sweep (a list ticked row
+          // by row, or one row the sweep cannot answer, such as the meter box).
+          actions.appendChild(btn('Next ›', 'walk-primary', () => { commitDraft(); next(); }, { disabled: unanswered.length > 0 }));
         }
-        actions.appendChild(btn('Next ›', 'walk-primary', () => { commitDraft(); next(); }, { disabled: unanswered.length > 0 }));
       } else if (step.kind === 'notes') {
         container.appendChild(el('div', 'walk-title', 'Inside: what blocked the view'));
         container.appendChild(el('div', 'walk-hint',
@@ -1068,7 +1227,11 @@
         other.value = (state.notes || []).filter((v) => !known.has(v)).join(', ');
         list.appendChild(other);
         container.appendChild(list);
-        actions.appendChild(btn(state.notesSaved ? 'Save again, next ›' : 'Save, next ›', 'walk-primary', async (e) => {
+        // v229: with nothing else left to do, Save is the end of the walk
+        // and goes straight on to sign (`finish`), and says so.
+        const lastThing = !!finish && !outstanding(items, { ...state, notesSaved: true }, doneSet).length;
+        const saveLabel = lastThing ? 'Save and finish ›' : (state.notesSaved ? 'Save again, next ›' : 'Save, next ›');
+        const saveNotesBtn = btn(saveLabel, 'walk-primary', async (e) => {
           if (saving) return;
           saving = true;
           e.currentTarget.disabled = true;
@@ -1076,14 +1239,26 @@
           const extra = other.value.split(',').map((s) => s.trim()).filter(Boolean);
           const all = Array.from(new Set([...picked, ...extra]));
           let ok = false;
+          // v229: the walk's own saves first (All OK just before this tap):
+          // two saves of the report at once can keep only one of them.
+          await Promise.race([inFlight, new Promise((r) => setTimeout(r, 4000))]);
           try { ok = await saveNotes(all); } catch (err) { ok = false; }
           saving = false;
           if (!ok) { render(); return; }
           state.notes = all;
           state.notesSaved = true;
-          persist();
+          const sent = persist();
+          if (finish && !outstanding(items, state, done()).length) {
+            // The report has the whole walk (every save still out) before
+            // it is opened to sign. Never more than a few seconds: the
+            // phone keeps its copy, and the report screen reads it again.
+            await Promise.race([sent, new Promise((r) => setTimeout(r, 4000))]);
+            try { Promise.resolve(finish()).catch(() => {}); return; } catch (err) { /* the walk's last step is still there */ }
+          }
           next();
-        }));
+        });
+        saveNotesBtn.dataset.action = 'save-notes';
+        actions.appendChild(saveNotesBtn);
       } else {
         const todo = outstanding(items, state, doneSet);
         if (!todo.length) {
@@ -1169,6 +1344,14 @@
             if (draft && draft.id === item.id) draft.noPhoto = '';
             if (res.noPhoto) { delete res.noPhoto; persist(); }
             if (res.r === 'issue') askTip(item, blob);
+            // v229: "Notice found" opens the camera and comes back ticked:
+            // with its photo in there is nothing to type, so its box closes.
+            if (item.photoWhen === 'ok' && res.r === 'ok') {
+              commitDraft();
+              noteOpenFor = null;
+              draft = null;
+              setZone(zoneFor(step));
+            }
           }
         }
         if (step && step.kind === 'photo' && done().has(step.item.label) && state.skipped.includes(step.item.id)) {
@@ -1216,9 +1399,10 @@
         document.removeEventListener('visibilitychange', onHidden);
         window.removeEventListener('pagehide', onPageHide);
         window.removeEventListener('storage', onStorage);
+        container.removeEventListener('click', onTapAway);
         commitDraft(); clearTimeout(bannerTimer); loose = null; picking = false; container.innerHTML = ''; container.classList.add('hidden'); },
     };
   }
 
-  window.PhotoWalk = { isGuided, buildSteps, firstOpenIndex, outstanding, needsPhoto, mergeStates, mergeThreeWay, loadState, saveState, mount, AREAS, INSIDE_NOTES, INSIDE_ZONE };
+  window.PhotoWalk = { isGuided, buildSteps, firstOpenIndex, outstanding, needsPhoto, mergeStates, mergeThreeWay, loadState, saveState, mount, AREAS, INSIDE_NOTES, INSIDE_ZONE, kindTapDropped, KIND_GUARD_MS };
 })();
