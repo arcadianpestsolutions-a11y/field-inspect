@@ -95,19 +95,27 @@
     return Q().followUps(quotes.filter((q) => Q().mayEdit(q, w)), { now: Number.isFinite(now) ? now : Date.now() });
   }
   let countTicket = 0;
-  async function refreshCounts() {
+  let countRun = null;
+  // A count overtaken by a newer one waits for the newer one's answer
+  // rather than handing back the old figures (seen on GitHub's slower
+  // browser, v231).
+  function refreshCounts() {
     const ticket = ++countTicket;
-    try {
-      const got = await followUpItems();
-      if (ticket !== countTicket) return counted;
-      counted = got;
-      drawBanner();
-      drawMoreBadge();
-      document.dispatchEvent(new CustomEvent('scope-quotes-counts', { detail: counts() }));
-    } catch (e) {
-      if (window.ErrorLog) window.ErrorLog.note(e, 'quotes: counts');
-    }
-    return counted;
+    const run = (async () => {
+      try {
+        const got = await followUpItems();
+        if (ticket !== countTicket) return countRun;
+        counted = got;
+        drawBanner();
+        drawMoreBadge();
+        document.dispatchEvent(new CustomEvent('scope-quotes-counts', { detail: counts() }));
+      } catch (e) {
+        if (window.ErrorLog) window.ErrorLog.note(e, 'quotes: counts');
+      }
+      return counted;
+    })();
+    countRun = run;
+    return run;
   }
   const counts = () => ({ accepted: counted.accepted.length, quiet: counted.quiet.length });
 
