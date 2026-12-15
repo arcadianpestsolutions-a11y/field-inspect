@@ -5531,7 +5531,9 @@ body.is-sub #open-quotes-btn, body.is-sub #quotes-banner { display: none; }
 .fdraft-done-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 6px; }
 .fdraft-done-row .fdraft-done-line { flex: 1 1 12em; margin: 0; }
 .fdraft-back { min-height: 44px; flex: 0 0 auto; }
-.fdraft-settings select { min-height: 44px; }
+.fdraft-settings select,
+.fdraft-settings input[type="text"] { min-height: 44px; box-sizing: border-box; }
+.fdraft-settings .business-toggle { min-height: 44px; }
 body.desk .fdraft-card { max-width: 900px; }
 
 /* ===================== The Standard check (v231, standard-check.js, report.js) =====================

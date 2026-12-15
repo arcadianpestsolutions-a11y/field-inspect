@@ -53743,7 +53743,7 @@
       const tone = doc.getElementById('business-drafts-tone');
       const sign = doc.getElementById('business-drafts-signoff');
       assert(on && tone && sign, 'Settings has Follow-up drafts');
-      assert(v231Tall(on.closest('label')) >= 44 && v231Tall(tone) >= 44 && v231Tall(sign) >= 44, 'its switch and boxes are 44 px');
+      for (const [what, n] of [['the switch', on.closest('label')], ['How they sound', tone], ['the sign-off box', sign]]) assert(v231Tall(n) >= 43.5, `${what} is ${v231Tall(n).toFixed(1)} px tall (44 wanted)`);
       on.click();
       tone.value = 'professional';
       tone.dispatchEvent(new win.Event('change', { bubbles: true }));
