@@ -65,9 +65,17 @@
   // record. The answer then lists every address (data.results); a server
   // older than v212 sends to the client only and lists nothing, which the
   // send sheet says plainly (SendSheet.outcome).
-  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob, extras, extraEmails, officeCopy }) {
+  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob, extras, extraEmails, officeCopy, quoteId, portalBase, validUntilText }) {
     const pdfBase64 = await blobToBase64(pdfBlob);
     const body = { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBase64 };
+    // v230: a stand-alone quote. The server reads the client's link from the
+    // quote's own row (quoteId), never from here; portalBase only says which
+    // copy of the page, and must look exactly like it.
+    if (documentKind === 'quote') {
+      if (quoteId) body.quoteId = String(quoteId);
+      if (portalBase) body.portalBase = String(portalBase);
+      if (validUntilText) body.validUntilText = String(validUntilText);
+    }
     if (extras && typeof extras === 'object' && Object.keys(extras).length) body.extras = extras;
     if (Array.isArray(extraEmails) && extraEmails.length) body.extraEmails = extraEmails.slice(0, 3).map(String);
     if (officeCopy === true) body.officeCopy = true;

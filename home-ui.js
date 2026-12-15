@@ -578,6 +578,19 @@
     if (!w.sub) {
       rows.push({ id: 'unsent', count: c.unsentReports, text: `signed ${plural(c.unsentReports, 'report')} not sent to the client`, go: pickUnsent });
     }
+    // v230: tracked chemicals at or below their low-stock level (stock.js),
+    // for the office. Worked out apart from Home's own counts.
+    if (!w.sub && w.admin && window.Stock && window.Stock.lowCount) {
+      const n = window.Stock.lowCount();
+      rows.push({ id: 'low-stock', count: n, text: `${plural(n, 'chemical')} running low`, go: () => { if (window.StockUI) window.StockUI.open('low'); } });
+    }
+    // v230: quotes the client accepted, waiting to be booked, and quotes
+    // with no answer (quotes-ui.js keeps the counts).
+    if (!w.sub && window.QuotesUI && window.QuotesUI.counts) {
+      const qc = window.QuotesUI.counts();
+      rows.push({ id: 'quotes-accepted', count: qc.accepted, text: `${plural(qc.accepted, 'quote')} accepted - book ${qc.accepted === 1 ? 'it' : 'them'}`, go: () => { if (window.FollowUpsUI) window.FollowUpsUI.open('quotes'); } });
+      rows.push({ id: 'quotes-quiet', count: qc.quiet, text: `${plural(qc.quiet, 'quote')} with no answer yet`, go: () => { if (window.FollowUpsUI) window.FollowUpsUI.open('quotes'); } });
+    }
     if (!w.sub && w.parts.enquiries) {
       rows.push({ id: 'leads', count: c.leadsToChase, text: `${plural(c.leadsToChase, 'enquiry', 'enquiries')} to chase`, go: () => { if (window.LeadsUI) window.LeadsUI.open(); } });
     }
@@ -834,6 +847,10 @@
   const live = () => shown() && !window.HomeUI.paused;
   document.addEventListener('scope-sync-state', () => { if (live()) refresh(); });
   document.addEventListener('scope-org', () => { if (live()) refresh(); });
+  // v230: what is running low was worked out again (stock.js).
+  document.addEventListener('scope-stock', () => { if (live()) redraw(); });
+  // v230: quotes accepted or gone quiet (quotes-ui.js counts).
+  document.addEventListener('scope-quotes-counts', () => { if (live()) redraw(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && live()) refresh(); });
   // v217: a request asked, answered or closed: the Requests card, from what
   // was already read (an approve also saves the job, which refresh reads).

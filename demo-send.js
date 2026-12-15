@@ -10,7 +10,7 @@
 //           same words as send-report-email. Nothing is sent.
 //           v212: after the send sheet (send-sheet.js), the panel lists every
 //           address it would have gone to and the office copy.
-// EXPOSES   window.DemoSend = { reportEmail, invoiceEmail, bodyFor,
+// EXPOSES   window.DemoSend = { reportEmail, invoiceEmail, quoteEmail, bodyFor,
 //           extraBodyFor, whoLines }
 // DEPENDS   Org (who is sending), the shared email frame (imported).
 // TESTS     tests/run-tests.js - "Demo send" test.
@@ -166,5 +166,25 @@
     });
   }
 
-  window.DemoSend = { reportEmail, invoiceEmail, bodyFor, extraBodyFor, whoLines };
+  // v230: a stand-alone quote, as send-report-email words it (the words
+  // come from the one shared file, _shared/quote-portal.js). Nothing is
+  // sent and the quote is not marked sent.
+  async function quoteEmail({ quote, validUntilText, link, who }) {
+    const biz = business();
+    const q = quote || {};
+    const emailShell = await frame();
+    const words = await import('./supabase/functions/_shared/quote-portal.js');
+    const html = emailShell({ business: biz, bodyHtml: words.quoteEmailBody({ role: 'client', recipientName: q.clientName, bizName: biz.name, number: q.number || '', link: link || '', validUntilText }) });
+    const hasExtras = !!(who && Array.isArray(who.extras) && who.extras.length);
+    return showPanel({
+      subject: words.quoteEmailSubject(q.number || '', biz.name),
+      to: q.clientEmail,
+      attachment: words.quoteAttachmentName(q.number || ''),
+      html,
+      who,
+      extraHtml: hasExtras ? emailShell({ business: biz, bodyHtml: words.quoteEmailBody({ role: 'extra', bizName: biz.name, number: q.number || '', validUntilText, whose: q.propertyAddress || q.clientName }) }) : '',
+    });
+  }
+
+  window.DemoSend = { reportEmail, invoiceEmail, quoteEmail, bodyFor, extraBodyFor, whoLines };
 })();

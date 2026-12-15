@@ -8,7 +8,7 @@
 // THE LIST. One entry per permission: its key, what the owner reads on the
 // Team screen (label, help), what the toast says once it is switched, and
 // its default. The server keeps the same keys and defaults in
-// public.team_permission_defaults() (migration 062; 063 the latest). A new permission is one
+// public.team_permission_defaults() (migration 062; 075 the latest). A new permission is one
 // entry here and one key there.
 //
 // HOW IT IS KEPT. user_roles.permissions on the server: a JSON object of
@@ -53,6 +53,17 @@
       help: 'Off: they ask you for the job instead of taking it.',
       saidOn: 'can now take jobs nobody is assigned to.',
       saidOff: 'will now ask you for jobs nobody is assigned to.',
+      default: true,
+    }),
+    // v230: stand-alone quotes (quotes.js, migration 075). On by default,
+    // as Tal set the others ("start as allowed as default"): off, they see
+    // the quotes on their own jobs and make none.
+    Object.freeze({
+      key: 'makeQuotes',
+      label: 'Can make and send quotes',
+      help: 'Off: they can see quotes on their own jobs, but you make and send them.',
+      saidOn: 'can now make and send quotes.',
+      saidOff: 'can no longer make or send quotes.',
       default: true,
     }),
   ]);

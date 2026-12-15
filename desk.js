@@ -104,6 +104,7 @@
   const TOP_VIEWS = new Set([
     'view-home', 'view-joblist', 'view-login', 'view-scheduler', 'view-leads', 'view-clients', 'view-followups',
     'view-business', 'view-assets', 'view-archive', 'view-referrals', 'view-sops', 'view-swms-list', 'view-chem-register',
+    'view-chem-stock', 'view-quotes',
   ]);
   const visible = (b) => !!b && b.getBoundingClientRect().width > 1 && !b.closest('.hidden');
   const dialogUp = () => !!document.querySelector('body > .app-dialog');
@@ -293,6 +294,9 @@
     'view-job': 'jobs', 'view-report': 'jobs', 'view-report-section': 'jobs', 'view-check-sign': 'jobs', 'view-invoice': 'jobs',
     'view-referrals': 'more', 'view-sops': 'more', 'view-sop': 'more', 'view-sop-edit': 'more',
     'view-swms-list': 'more', 'view-swms': 'more', 'view-swms-section': 'more', 'view-chem-register': 'more',
+    'view-chem-stock': 'more',
+    // v230: quotes (quotes-ui.js).
+    'view-quotes': 'more', 'view-quote': 'more',
   };
   // Help, Team and Settings open as panels over the screen; while one is
   // open, it is where you are.

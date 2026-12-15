@@ -37,6 +37,9 @@ import { ACCESS_REFUSAL, callerAccess, mayUse } from '../_shared/access.js';
 // The subject and the PDF's name carry the property and the service date
 // (v207), so twenty of them in an agent's inbox can be told apart.
 import { reportAttachmentName, reportEmailSubject } from '../_shared/report-email-names.js';
+// v230: a stand-alone quote (migration 075). Its words, its subject and the
+// link the client answers it from. Never "Tax invoice": a quote is not one.
+import { quoteAttachmentName, quoteEmailBody, quoteEmailSubject, quoteLink } from '../_shared/quote-portal.js';
 // v209 part B: an invoice copied into Square gets a "Pay online" button. The
 // link is read from the invoice row with the caller's own login (never taken
 // from the request), refreshed from Square when the token is set, and only
@@ -248,6 +251,22 @@ Deno.serve(async (req) => {
     if (plan.refused.length) return json({ error: planWords(plan), refused: plan.refused }, 403);
 
     const isInvoice = documentKind === 'invoice';
+    // v230: a quote. Its link is read from the quote's own row with the
+    // caller's login (so only a quote they may see), never taken from the
+    // request; the page address must look exactly like the portal page.
+    // No row (migration 075 not run, or not synced yet): no link, and the
+    // email says to reply instead.
+    const isQuote = documentKind === 'quote';
+    let quoteUrl = '';
+    if (isQuote) {
+      try {
+        const qid = String(body.quoteId || '').slice(0, 80);
+        if (qid) {
+          const { data: qrow } = await supabaseClient.from('quotes').select('id, link_token, removed_at').eq('id', qid).maybeSingle();
+          if (qrow && !qrow.removed_at) quoteUrl = quoteLink(String(body.portalBase || ''), String(qrow.link_token || ''));
+        }
+      } catch (_e) { quoteUrl = ''; }
+    }
     const isPestTreatment = jobType === 'pest_treatment';
     // Invoices only: a report email never carries a payment button.
     const payHtml = isInvoice ? await payOnlineHtml(supabaseClient, admin, body.extras, biz.colour) : '';
@@ -272,9 +291,16 @@ Deno.serve(async (req) => {
       clientName: typeof jobName === 'string' ? jobName.slice(0, 120) : '',
       serviceDate: typeof serviceDate === 'string' ? serviceDate.slice(0, 10) : '',
     };
-    const subject = isInvoice
+    const subject = isQuote
+      ? quoteEmailSubject(String(jobName || ''), biz.name)
+      : isInvoice
       ? `${invoiceWord}${jobName ? ' ' + jobName : ''} — ${biz.name}`
       : reportEmailSubject(naming);
+    const quoteUntil = isQuote && typeof body.validUntilText === 'string' ? body.validUntilText.replace(/[^A-Za-z0-9 ,]/g, '').slice(0, 40) : '';
+    const quoteBody = (role: string, officeLine = '') => quoteEmailBody({
+      role, recipientName: recipientName ? String(recipientName) : '', bizName: biz.name, number: String(jobName || ''),
+      link: role === 'extra' ? '' : quoteUrl, validUntilText: quoteUntil, whose: naming.address || naming.clientName, officeLine,
+    });
 
     // The client's words, as they always were. A function of the button so
     // the office copy can have the same words without it (v212).
@@ -284,7 +310,9 @@ Deno.serve(async (req) => {
       <p>If you have any questions about this invoice, please get in touch.</p>
       <p>Kind regards,<br>${bizHtml}</p>
     `;
-    const bodyHtml = isInvoice
+    const bodyHtml = isQuote
+      ? quoteBody('client')
+      : isInvoice
       ? invoiceBodyWith(payHtml)
       : `
       <p>Hi${recipientName ? ' ' + escapeHtml(String(recipientName)) : ''},</p>
@@ -319,17 +347,19 @@ Deno.serve(async (req) => {
     // payment). v212 review: written from what actually happened to the
     // others (it goes last), so an address that failed is listed as NOT sent.
     // deno-lint-ignore no-explicit-any
-    const officeBodyFor = (done: any[]) => `
+    const officeBodyFor = (done: any[]) => (isQuote ? quoteBody('office', officeLineFor(done, 'quote')) : `
       <p><strong>Office copy.</strong> ${escapeHtml(officeLineFor(done, isInvoice ? 'invoice' : 'report'))}</p>
-      <hr>${isInvoice ? invoiceBodyWith('') : bodyHtml}`;
+      <hr>${isInvoice ? invoiceBodyWith('') : bodyHtml}`);
     // deno-lint-ignore no-explicit-any
     const messageFor = (role: string, done: any[]) => {
-      if (role === 'extra') return { subject, html: emailShell({ business: biz, bodyHtml: extraBodyWith(payHtml) }) };
+      if (role === 'extra') return { subject, html: emailShell({ business: biz, bodyHtml: isQuote ? quoteBody('extra') : extraBodyWith(payHtml) }) };
       if (role === 'office') return { subject: `Copy: ${subject}`, html: emailShell({ business: biz, bodyHtml: officeBodyFor(done) }) };
       return { subject, html };
     };
 
-    const attachmentFilename = isInvoice
+    const attachmentFilename = isQuote
+      ? quoteAttachmentName(String(jobName || ''))
+      : isInvoice
       ? `${(jobName || 'invoice').replace(/[^A-Za-z0-9._-]/g, '-')}.pdf`
       : reportAttachmentName(naming);
 
@@ -376,7 +406,7 @@ Deno.serve(async (req) => {
     // Every address is answered for, sent or not: a partial failure is never
     // reported as all sent. `results` is how the app knows this server is
     // v212 or later.
-    return json({ success: true, id: sent.clientId, results, partial: results.some((r) => !!r.error) });
+    return json({ success: true, id: sent.clientId, results, partial: results.some((r) => !!r.error), ...(isQuote ? { quoteLink: !!quoteUrl } : {}) });
   } catch (err) {
     console.error(err);
     return json({ error: err instanceof Error ? err.message : String(err) }, 500);

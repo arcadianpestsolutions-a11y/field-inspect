@@ -112,6 +112,9 @@
         current.lineItems.splice(idx, 1);
         renderLines();
         renderTotals();
+        // v230 review (R2-1): the next line slides up under the finger, and
+        // the second tap of a double tap took it too.
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
       });
       head.appendChild(removeBtn);
       card.appendChild(head);
@@ -1806,6 +1809,22 @@
       // v218 (B23): with the numbers of deleted invoices, so none is used twice.
       const all = await DB.getAllInvoices();
       current = I.buildDraftInvoice(job, report, I.withRetired ? I.withRetired(all) : all);
+      // v230: a job booked from a quote the client accepted starts its
+      // invoice with the quote's lines, as agreed (quotes.js). The quote
+      // itself is never an invoice and takes no invoice number.
+      if (window.Quotes && window.Quotes.forJob) {
+        try {
+          const quote = await window.Quotes.forJob(jobId);
+          const lines = quote ? window.Quotes.invoiceLinesFrom(quote) : [];
+          if (lines.length) {
+            current.lineItems = lines;
+            current.gstRegistered = window.Quotes.agreedGst(quote);
+            toast(`Started from quote ${quote.number || ''}, as the client accepted it.`.replace('  ', ' '));
+          }
+        } catch (e) {
+          if (window.ErrorLog) window.ErrorLog.note(e, 'invoice: lines from the quote');
+        }
+      }
       // v226 (NAV-3): shown straight away and NOT kept yet: it is written
       // (and numbered from the business's counter, never this device's own
       // count where the counter exists) the first time it is changed or

@@ -809,6 +809,11 @@
       }
     }
 
+    // v230: their quotes, and "+ New quote" (quotes-ui.js).
+    if (window.QuotesUI && window.QuotesUI.renderClientSection) {
+      window.QuotesUI.renderClientSection(client, section('client-quotes-section', 'Quotes')).catch(() => null);
+    }
+
     // Messages and calls: what this device knows now, the server's records
     // added when they arrive.
     const local = H.localEntries(client, jobs, reports, rows, invoices);

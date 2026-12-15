@@ -815,6 +815,11 @@
     'view-clients': () => window.ClientsUI && window.ClientsUI.open(),
     'view-business': () => window.BusinessUI && window.BusinessUI.open(),
     'view-chem-register': () => window.ChemRegisterUI && window.ChemRegisterUI.open(),
+    // v230: a job opened from Chemical stock goes back there.
+    'view-chem-stock': () => window.StockUI && window.StockUI.open(),
+    // v230: a job opened from Quotes, or from a quote, goes back there.
+    'view-quotes': () => window.QuotesUI && window.QuotesUI.open(),
+    'view-quote': () => window.QuotesUI && window.QuotesUI.reopen(),
     // The PC home screen (v208).
     'view-home': () => window.HomeUI && window.HomeUI.open(),
   };
@@ -911,6 +916,9 @@
     // is finished (quick-texts.js). Each opens the person's own Messages or
     // email; nothing is sent from Scope. Never for a subcontractor.
     if (window.QuickTexts) window.QuickTexts.renderJobRow(job, { canEdit: !asSub && canEditJob(job) });
+    // v230: "Quote extra work", and the quote this job was booked from
+    // (quotes-ui.js). Never for a subcontractor.
+    if (window.QuotesUI && window.QuotesUI.renderJobRow) window.QuotesUI.renderJobRow(job, { sub: asSub });
     // Cards in the order a technician needs them (next step first, settings last).
     if (window.JobLayout) window.JobLayout.arrange();
     activeZoneFilter = null;
@@ -2639,6 +2647,8 @@
   function openNewJobForm(prefill) {
     newJobFrom = prefill && prefill.scheduledAt ? { ...prefill } : null;
     newJobClientId = null;
+    newJobQuoteId = null;
+    showNewJobQuote(null);
     jobNameInput.value = '';
     jobAddressInput.value = '';
     jobPhoneInput.value = '';
@@ -2681,6 +2691,8 @@
     show(jobForm);
     markNewJobFormStart();
     jobNameInput.focus();
+    // v230: "Make a quote instead" (quotes-ui.js), for work not booked yet.
+    if (window.QuotesUI && window.QuotesUI.offerOnNewJob) window.QuotesUI.offerOnNewJob(jobForm);
   }
   newJobBtn.addEventListener('click', () => openNewJobForm(null));
 
@@ -2768,6 +2780,59 @@
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
   };
   window.newJobClientId = () => newJobClientId;
+
+  // v230: New Job for a quote the client accepted (quotes-ui.js "Book it"):
+  // their name, phone, email and the place, the service of the quote's
+  // first line, and the quote's number in the notes. Saving the job marks
+  // the quote Booked (quotes.js bookedAs), and the job's invoice starts from
+  // the quote's lines (invoice-ui.js).
+  let newJobQuoteId = null;
+  window.openNewJobForQuote = async function openNewJobForQuote(quote) {
+    if (!quote || !quote.id) return;
+    const client = quote.clientId ? await DB.getClient(quote.clientId).catch(() => null) : null;
+    showJobListView();
+    openNewJobForm(null);
+    newJobQuoteId = quote.id;
+    newJobClientId = client ? client.id : null;
+    jobNameInput.value = quote.clientName || (client && client.name) || '';
+    jobPhoneInput.value = quote.clientPhone || (client && client.phone) || '';
+    jobEmailInput.value = quote.clientEmail || (client && client.email) || '';
+    jobAddressInput.value = quote.propertyAddress || '';
+    const first = (quote.lineItems || []).find((l) => l && l.serviceId && window.Services && window.Services.get(l.serviceId));
+    const service = first ? window.Services.get(first.serviceId) : null;
+    if (service) {
+      useService(service);
+      if (jobTypePicker) {
+        jobTypePicker.querySelectorAll('.job-type-chip').forEach((chip) => {
+          const on = chip.dataset.serviceId === service.id;
+          chip.classList.toggle('active', on);
+          if (chip.hasAttribute('role')) chip.setAttribute('aria-checked', on ? 'true' : 'false');
+        });
+      }
+      syncAgreementRow();
+    }
+    const what = (quote.lineItems || []).map((l) => String((l && l.description) || '').trim()).filter(Boolean).slice(0, 4).join('; ');
+    jobNotesInput.value = `Quote ${quote.number || ''} accepted.${what ? ` ${what}` : ''}`.replace('  ', ' ').slice(0, 1000);
+    showNewJobQuote(quote);
+    if (window.QuotesUI && window.QuotesUI.offerOnNewJob) window.QuotesUI.offerOnNewJob(jobForm);
+    // Filled in for them, not typed: Cancel asks only about what is typed next.
+    markNewJobFormStart();
+    refreshNewJobLocations();
+    if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+  };
+  window.newJobQuoteId = () => newJobQuoteId;
+  function showNewJobQuote(quote) {
+    let line = document.getElementById('job-form-quote');
+    if (!quote) { if (line) line.remove(); return; }
+    if (!line) {
+      line = document.createElement('p');
+      line.id = 'job-form-quote';
+      line.className = 'job-form-from';
+      jobForm.insertBefore(line, jobForm.firstChild);
+    }
+    line.textContent = `📝 Booking quote ${quote.number || ''}${quote.clientName ? ` for ${quote.clientName}` : ''}`;
+  }
   // What New Job was opened from, for the suite and the team chips.
   window.newJobPrefill = () => (newJobFrom ? { ...newJobFrom } : null);
 
@@ -2778,6 +2843,8 @@
     const from = newJobFrom;
     newJobFrom = null;
     newJobClientId = null;
+    newJobQuoteId = null;
+    showNewJobQuote(null);
     resetNewJobLocations();
     showNewJobFor();
     showNewJobFrom();
@@ -2785,6 +2852,9 @@
     document.dispatchEvent(new CustomEvent('scope:newjob-cancelled'));
     if (from && from.from === 'diary' && window.Scheduler && window.Scheduler.reopen) window.Scheduler.reopen();
   }
+  // v230: closed without a question, for "Make a quote instead" (what was
+  // typed goes onto the quote).
+  window.closeNewJobFormQuietly = closeNewJobForm;
   // v218 (30-user test, B04): Cancel, Esc and the phone's Back (both press
   // this button, nav-history.js) ask before throwing a half-typed booking
   // away, starting on "Keep editing". Nothing typed: it just closes.
@@ -3134,6 +3204,17 @@
     // or nobody needs no "Assigned to" toast.
     newJobFrom = null;
     newJobClientId = null;
+    // v230: booked from a quote: the quote reads Booked, with this job.
+    const fromQuote = newJobQuoteId;
+    newJobQuoteId = null;
+    showNewJobQuote(null);
+    if (fromQuote && window.Quotes && window.Quotes.bookedAs) {
+      try { await window.Quotes.bookedAs(fromQuote, job); } catch (err) {
+        console.warn('[app] could not mark the quote booked:', err.message || err);
+        // v230 review R1-1: said, so the same work is not booked twice.
+        if (err && err.message) toast(err.message);
+      }
+    }
     showNewJobFor();
     showNewJobFrom();
     keepNewJobWho(chosen);

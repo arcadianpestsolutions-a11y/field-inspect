@@ -47,7 +47,10 @@ const DB_NAME = window.IS_TEST ? 'field-inspect-db-test'
 // (see sync-merge.js). Local only; never synced.
 // v11 adds `referrals`: the referral register (referrals.js, migration 035).
 // v12 adds `sops`: the SOP library (sop-rules.js, migration 036).
-const DB_VERSION = 12;
+// v13 adds `stock`: chemical stock (v230, stock.js, migration 074). The
+// products the owner tracks and their deliveries and counts, one store.
+// v14 adds `quotes`: stand-alone quotes (v230, quotes.js, migration 075).
+const DB_VERSION = 14;
 
 // Whether a value can be used to look something up BY KEY.
 //
@@ -142,6 +145,17 @@ function openDB() {
       }
       if (!db.objectStoreNames.contains('sops')) {
         db.createObjectStore('sops', { keyPath: 'id' });
+      }
+      // DB v13 (v230): chemical stock. Product settings, deliveries and
+      // counts, told apart by `kind`. Nothing is ever deleted from it: a
+      // record taken back is marked removed (stock.js).
+      if (!db.objectStoreNames.contains('stock')) {
+        db.createObjectStore('stock', { keyPath: 'id' });
+      }
+      // DB v14 (v230): stand-alone quotes (quotes.js). Never deleted: a
+      // draft thrown away is marked removed.
+      if (!db.objectStoreNames.contains('quotes')) {
+        db.createObjectStore('quotes', { keyPath: 'id' });
       }
       if (!db.objectStoreNames.contains('deletions')) {
         // What was deleted, so the next sync can say so out loud. Keyed
@@ -1551,6 +1565,76 @@ const DB = {
     await reqToPromise(store.delete(id));
     await this.recordDeletion('leads', id);
     if (window.Sync) window.Sync.deleteLeadRemote(id);
+  },
+
+  // ---------- Chemical stock (v230, stock.js, migration 074) ----------
+  // Every row the store holds, removed ones included: what is on hand is
+  // worked out from them (stock.js), so none is ever deleted. A phone that
+  // opened an older database has no store yet, which reads as none.
+  async getStock() {
+    try {
+      const store = await tx('stock', 'readonly');
+      return await reqToPromise(store.getAll());
+    } catch (e) {
+      return [];
+    }
+  },
+
+  // Saved here and sent (sync.js pushStock). The stamp always moves on, so a
+  // change made twice in one millisecond still reads as newer.
+  async saveStock(record) {
+    const store = await tx('stock', 'readwrite');
+    const toSave = { ...record, updatedAt: Math.max(Date.now(), (Number(record.updatedAt) || 0) + 1) };
+    await reqToPromise(store.put(toSave));
+    if (window.Sync && window.Sync.pushStock) window.Sync.pushStock(toSave);
+    return toSave;
+  },
+
+  // Low-level put used only by the sync layer: never re-triggers a push.
+  async putStockRaw(record) {
+    const store = await tx('stock', 'readwrite');
+    await reqToPromise(store.put(record));
+    return record;
+  },
+
+  // ---------- Stand-alone quotes (v230, quotes.js, migration 075) ----------
+  // Every quote, removed ones included (a removed draft is kept, marked).
+  // A phone that opened an older database has no store yet: none.
+  async getQuotes() {
+    try {
+      const store = await tx('quotes', 'readonly');
+      return await reqToPromise(store.getAll());
+    } catch (e) {
+      return [];
+    }
+  },
+
+  async getQuote(id) {
+    if (!hasKey(id)) return null;
+    try {
+      const store = await tx('quotes', 'readonly');
+      return (await reqToPromise(store.get(id))) || null;
+    } catch (e) {
+      return null;
+    }
+  },
+
+  // Saved here and sent (sync.js pushQuote). The stamp always moves on.
+  async saveQuote(quote) {
+    const store = await tx('quotes', 'readwrite');
+    const toSave = { ...quote, updatedAt: Math.max(Date.now(), (Number(quote.updatedAt) || 0) + 1) };
+    await reqToPromise(store.put(toSave));
+    if (window.Sync && window.Sync.pushQuote) window.Sync.pushQuote(toSave);
+    try { document.dispatchEvent(new CustomEvent('scope-quotes', { detail: { id: toSave.id } })); } catch (e) { /* not a page */ }
+    return toSave;
+  },
+
+  // Low-level put used only by the sync layer: never re-triggers a push.
+  async putQuoteRaw(quote) {
+    const store = await tx('quotes', 'readwrite');
+    await reqToPromise(store.put(quote));
+    try { document.dispatchEvent(new CustomEvent('scope-quotes', { detail: { id: quote.id, pulled: true } })); } catch (e) { /* not a page */ }
+    return quote;
   },
 
   // ---------- Safe Work Method Statements ----------

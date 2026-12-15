@@ -56,6 +56,12 @@ import {
 import {
   agreementFrom, agreementSignedOnSite, needsAgreement, AGREEMENT_VERSION,
 } from '../_shared/agreement.js';
+// v230: a stand-alone quote (migration 075), opened as portal.html?q=<token>.
+// Its own token, its own table and its own handlers below: the ?t= path
+// (a job's report, its plan quote and agreement) is not changed by it.
+import {
+  answerFrom, checkAnswer, NOT_YET, quoteView, refusalWords, str as qstr,
+} from '../_shared/quote-portal.js';
 
 // The invoice's total exactly as the app works it out (invoicing.js): GST per
 // line, none on a GST-free line, half a cent away from zero. Before v157 this
@@ -512,8 +518,130 @@ async function handleAccept(req: Request) {
   return json({ accepted: { name, at: now } });
 }
 
+// ---------------------------------------------------------------------------
+// v230: A STAND-ALONE QUOTE (migration 075), portal.html?q=<token>.
+//
+// The token is the quote's own link_token: 64 hex characters, made on the
+// device that sent the quote. It opens that ONE quote and nothing else: no
+// job, no report, no invoice, no other quote. What goes out is quoteView()
+// (_shared/quote-portal.js): the last copy the client was sent, field by
+// field. The quote's chase notes, who made it, its lead and its job stay
+// behind.
+//
+// THE ONE THING IT WRITES: the client's answer (accepted with their typed
+// name, or declined with an optional reason), into quotes.client_response,
+// once per revision, and only while the quote has not ended (valid until),
+// been answered or been booked. It never writes a job, an invoice or
+// anything else; booking the work is the office's, from the app.
+//
+// Until migration 075 is applied there is no quotes table: the page is told
+// online quotes are not switched on yet (NOT_YET), never an error.
+// ---------------------------------------------------------------------------
+const QUOTE_COLUMNS = 'id, org_id, number, sent_copies, client_response, office_response, booked_job_id, removed_at, link_token, link_expires_at, updated_at';
+
+const missingTable = (e: Row | null) => !!e && (e.code === '42P01' || e.code === 'PGRST205'
+  || /relation .* does not exist|could not find the table|schema cache/i.test(String(e.message || '')));
+
+type QuoteGate = { fail?: Response; token: string; row: Row; biz: Row };
+
+async function quoteGate(req: Request): Promise<QuoteGate> {
+  const token = (new URL(req.url).searchParams.get('q') || '').trim();
+  const none = (res: Response): QuoteGate => ({ fail: res, token: '', row: {}, biz: {} });
+  if (!/^[a-f0-9]{64}$/.test(token)) return none(json(REFUSAL, 404));
+  const { data: row, error } = await admin.from('quotes').select(QUOTE_COLUMNS).eq('link_token', token).maybeSingle();
+  if (error) {
+    if (missingTable(error as Row)) return none(json(NOT_YET, 404));
+    console.error('[client-portal] quote read failed', error.message);
+    return none(json({ error: 'unavailable', message: 'Something went wrong. Try again shortly.' }, 500));
+  }
+  if (!row) return none(json(REFUSAL, 404));
+  // Read for the quote's own business, for its name, phone and brand only.
+  const b = await loadBusiness(admin, row.org_id, BUSINESS_ENV);
+  const biz = { name: b.name, phone: b.phone, email: b.email, logo: b.logo || '', colour: b.colour || '' };
+  // Taken back (a draft thrown away), or a link past its life: the same
+  // refusal as any other, with who to call.
+  if (row.removed_at || (row.link_expires_at && Number(row.link_expires_at) < Date.now())) {
+    return none(json({ ...REFUSAL, business: { name: biz.name, phone: biz.phone || '' } }, 404));
+  }
+  return { token, row: row as Row, biz };
+}
+
+async function handleQuoteGet(req: Request) {
+  const g = await quoteGate(req);
+  if (g.fail) return g.fail;
+  const quote = quoteView(g.row, Date.now());
+  if (!quote) {
+    return json({ error: 'not-available', message: refusalWords('not-ready', g.biz), business: { name: g.biz.name, phone: g.biz.phone || '' } }, 404);
+  }
+  // Assembled field by field: the business's five, and the quote's view.
+  return json({
+    business: { name: g.biz.name, phone: g.biz.phone, email: g.biz.email, logo: g.biz.logo, colour: g.biz.colour },
+    quote,
+  });
+}
+
+async function handleQuotePost(req: Request) {
+  const g = await quoteGate(req);
+  if (g.fail) return g.fail;
+  let body: Row = {};
+  try { body = (await req.json()) as Row; } catch { return json({ error: 'bad-request', message: refusalWords('bad-request', g.biz) }, 400); }
+  const action = qstr(body.action);
+  // The copy the client's page showed them (review R1-2): an answer is only
+  // taken for that copy, never for one sent after the page was opened.
+  const seen = body.revision;
+  const now = Date.now();
+  let row = g.row;
+  // Twice at most: a write that changed something else on the quote (a
+  // chase noted, the office's notes) between the read and the answer is
+  // read again and the answer tried once more against what is there now.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const problem = checkAnswer({ row, action, name: body.name, nowMs: now, revision: seen });
+    if (problem) {
+      const status = problem === 'need-name' || problem === 'bad-request' ? 400 : 409;
+      return json({ error: problem, message: refusalWords(problem, g.biz), quote: quoteView(row, now) }, status);
+    }
+    const answer = {
+      ...answerFrom({ row, action, name: body.name, reason: body.reason, nowMs: now, revision: seen }),
+      ip: callerIp(req),
+      userAgent: (req.headers.get('user-agent') || '').slice(0, 400),
+    };
+    // Only while this revision has no answer: two taps or two tabs write one.
+    // An answer kept from an earlier revision (declined, then a new copy was
+    // sent) does not stop this one; it is replaced by it. And only while the
+    // quote is exactly as it was read (updated_at): a new copy sent in
+    // between is never answered by a page that showed the old one.
+    const rev = Math.max(0, Math.floor(Number(answer.revision) || 0));
+    let update = admin.from('quotes')
+      .update({ client_response: answer, updated_at: Math.max(now, (Number(row.updated_at) || 0) + 1) })
+      .eq('id', g.row.id)
+      .eq('link_token', g.token)
+      .or(`client_response.is.null,client_response->>revision.neq.${rev}`);
+    if (row.updated_at != null) update = update.eq('updated_at', row.updated_at);
+    const { data: written, error } = await update.select(QUOTE_COLUMNS);
+    if (error) {
+      console.error('[client-portal] could not record the quote answer', error.message);
+      return json({ error: 'unavailable', message: 'Something went wrong. Please try again shortly.' }, 500);
+    }
+    const after = Array.isArray(written) && written[0] ? written[0] as Row : null;
+    if (after) return json({ answered: { kind: answer.kind, name: answer.name, at: now }, quote: quoteView(after, now) });
+    const { data: again } = await admin.from('quotes').select(QUOTE_COLUMNS).eq('id', g.row.id).maybeSingle();
+    if (!again) break;
+    row = again as Row;
+  }
+  // Still not written: answered or sent again meanwhile (said as it now
+  // stands), or changed twice in a moment ('busy': try again).
+  const problem = checkAnswer({ row, action, name: body.name, nowMs: now, revision: seen }) || 'busy';
+  return json({ error: problem, message: refusalWords(problem, g.biz), quote: quoteView(row, now) }, problem === 'need-name' || problem === 'bad-request' ? 400 : 409);
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
+  // v230: ?q= is a stand-alone quote. Anything with ?t= goes on as before.
+  if (new URL(req.url).searchParams.has('q')) {
+    if (req.method === 'POST') return handleQuotePost(req);
+    if (req.method === 'GET') return handleQuoteGet(req);
+    return json({ error: 'bad-request', message: 'Not supported.' }, 405);
+  }
   if (req.method === 'POST') {
     // Read from a copy, so handleAccept can still read the original itself.
     const body = (await req.clone().json().catch(() => ({}))) as Row;

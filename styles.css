@@ -5344,6 +5344,171 @@ button.import-count > span { max-width: 100%; min-width: 0; }
 .house-other { border-style: dashed; color: var(--text-dim); }
 .house-ok { min-height: 48px; margin-top: 6px; position: sticky; bottom: 8px; }
 
+/* ---------- v230: chemical stock (stock-ui.js) ----------
+   The screen's rows read like the chemical register's; a product and its
+   sheets are panels like Working hours. Every control is a 44 px target and
+   wraps at 320 px and 125% text. */
+#stock-body { display: flex; flex-direction: column; gap: 10px; }
+.stock-h { margin: 6px 0 0; font-size: 0.95rem; }
+.stock-hint { margin: 0 0 8px; font-size: 0.84rem; color: var(--text-dim); line-height: 1.45; overflow-wrap: anywhere; }
+.stock-note { margin: 0; }
+.stock-low-card { display: flex; flex-direction: column; gap: 6px; border-left: 4px solid var(--warning); }
+.stock-low-card .stock-h { margin: 0; }
+.stock-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.stock-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; width: 100%; min-height: 44px;
+  text-align: left; padding: 10px 12px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--bg-elev); color: inherit; font: inherit; cursor: pointer;
+}
+.stock-row:active { transform: scale(0.99); }
+.stock-row-low { border-left: 3px solid var(--warning); }
+.stock-row-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.stock-row-qty { font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.stock-row-meta { grid-column: 1 / -1; font-size: 0.8rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.stock-row-low .stock-row-meta { color: var(--warning); }
+.stock-track-btn { margin-top: 4px; }
+.stock-register-link { align-self: flex-start; font-size: 0.86rem; }
+.stock-card .stock-title { overflow-wrap: anywhere; }
+.stock-card .stock-title:focus { outline: none; }
+.stock-big { margin: 4px 0 6px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.stock-big-figure { font-size: 2rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.stock-big-label { color: var(--text-dim); font-weight: 600; }
+.stock-big-low .stock-big-figure { color: var(--warning); }
+.stock-sum { margin: 0 0 8px; font-size: 0.88rem; overflow-wrap: anywhere; }
+.stock-warn { margin: 0 0 8px; font-size: 0.86rem; color: var(--warning); font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.stock-warn-soft { font-weight: 500; }
+.stock-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 4px; }
+.stock-actions .btn { flex: 1 1 150px; min-height: 44px; white-space: normal; }
+.stock-links { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.stock-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; flex: 1 1 150px; text-decoration: none; text-align: center; white-space: normal; box-sizing: border-box; }
+.stock-inline-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent); overflow-wrap: anywhere; }
+.stock-used, .stock-history { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.stock-used-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; width: 100%; min-height: 44px;
+  text-align: left; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg); color: inherit; font: inherit; cursor: pointer;
+}
+.stock-used-where { min-width: 0; overflow-wrap: anywhere; font-size: 0.9rem; }
+.stock-used-qty { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+.stock-used-meta { grid-column: 1 / -1; font-size: 0.78rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.stock-used-not { border-left: 3px solid var(--warning); }
+.stock-used-not .stock-used-qty { color: var(--warning); }
+.stock-rec { border-top: 1px solid var(--border); padding: 6px 0 0; display: flex; flex-direction: column; }
+.stock-rec-line { margin: 0; font-weight: 600; font-size: 0.9rem; overflow-wrap: anywhere; }
+.stock-rec-meta { margin: 0; font-size: 0.78rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.stock-rec-removed .stock-rec-line { text-decoration: line-through; color: var(--text-dim); }
+.stock-rec-btn { align-self: flex-start; font-size: 0.84rem; }
+.stock-close { margin-top: 10px; }
+.stock-field input, .stock-field select, .stock-select { min-height: 44px; box-sizing: border-box; max-width: 100%; }
+.stock-select {
+  padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
+  color: var(--text); font: inherit; font-size: 0.92rem; width: 100%;
+}
+.stock-field-hint { font-size: 0.78rem; color: var(--text-dim); line-height: 1.4; }
+.stock-amount-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.stock-amount-row input { flex: 1 1 7em; min-width: 0; }
+.stock-amount-row select { flex: 1 1 9em; width: auto; }
+.stock-pack-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.stock-pack-chip {
+  min-height: 44px; padding: 0 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg); color: var(--text); font: inherit; font-weight: 600; cursor: pointer;
+}
+.stock-stop-btn { display: block; font-size: 0.86rem; color: var(--danger); margin: 0 0 8px; }
+.stock-sheet-actions { margin-top: 6px; flex-wrap: wrap; }
+.stock-sheet-actions .btn { min-height: 44px; flex: 1 1 120px; }
+.product-stock-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 0 0 6px; font-size: 0.86rem; }
+.product-stock-note[hidden] { display: none; }
+.product-stock-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent); font-weight: 600; }
+.product-stock-onhand { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.product-stock-low { color: var(--warning); font-weight: 600; }
+body.desk #view-chem-stock .content { padding-inline: max(20px, calc((100% - 900px) / 2)); }
+body.desk .stock-card { width: min(640px, 92vw); }
+
+/* ---------- v230: stand-alone quotes (quotes-ui.js) ---------- */
+.quotes-list { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 8px; }
+.quote-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; width: 100%; min-height: 44px;
+  text-align: left; padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--border);
+  border-radius: 8px; background: var(--bg-elev); color: inherit; font: inherit; cursor: pointer;
+}
+.quote-row:active { transform: scale(0.99); }
+.quote-row-accepted { border-left-color: var(--success, #1e7a3c); }
+.quote-row-expired { border-left-color: var(--warning); }
+.quote-row-sent { border-left-color: var(--accent); }
+.quote-row-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.quote-row-total { font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.quote-pill { grid-column: 2; grid-row: 2; justify-self: end; align-self: start; font-size: 0.74rem; font-weight: 700; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-dim); white-space: nowrap; }
+.quote-pill-accepted { color: var(--success, #1e7a3c); border-color: currentColor; }
+.quote-pill-expired { color: var(--warning); border-color: currentColor; }
+.quote-pill-sent { color: var(--accent); border-color: currentColor; }
+.quote-row-meta { grid-column: 1; grid-row: 2; font-size: 0.8rem; color: var(--text-dim); overflow-wrap: anywhere; min-width: 0; }
+.quotes-filters { margin: 12px 0; flex-wrap: wrap; overflow-x: visible; }
+.quotes-filters > * { flex: 0 1 auto; white-space: normal; }
+.quotes-device-note { margin: 8px 0 0; }
+#quotes-new-btn { margin-bottom: 4px; }
+.quote-status { display: grid; gap: 6px; }
+.quote-status-line { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+.quote-status-accepted { border-left: 4px solid var(--success, #1e7a3c); }
+.quote-status-expired, .quote-status-declined { border-left: 4px solid var(--warning); }
+.quote-status-sub { margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.quote-status-warn { margin: 0; font-size: 0.86rem; color: var(--warning); font-weight: 600; overflow-wrap: anywhere; }
+.quote-status-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.quote-status-actions .btn { min-height: 44px; flex: 1 1 140px; }
+.quote-client-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin-bottom: 6px; }
+.quote-card-h { font-size: 1rem; margin: 0; }
+.quote-pick-client { min-height: 44px; }
+.quote-client .field-row { display: block; }
+.quote-client input, .quote-terms input, .quote-textarea { width: 100%; box-sizing: border-box; }
+.quote-site-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+.quote-site-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quote-hint { display: block; font-size: 0.8rem; color: var(--text-dim); margin-top: 4px; overflow-wrap: anywhere; }
+.quote-textarea { min-height: 72px; font: inherit; resize: vertical; }
+.quote-terms .field-row { display: block; margin-bottom: 10px; }
+.quote-add-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
+.quote-add-row .btn { flex: 1 1 140px; min-height: 44px; }
+.quote-line .product-card-field { display: block; }
+.quote-line input { width: 100%; box-sizing: border-box; }
+.quote-actions { display: grid; gap: 10px; margin: 12px 0 24px; }
+.quote-actions .btn { min-height: 44px; }
+.quote-lead-link { justify-self: start; min-height: 44px; }
+.quote-sheet { max-height: 86vh; overflow-y: auto; }
+.quote-sheet-title { overflow-wrap: anywhere; }
+.quote-sheet-title:focus { outline: none; }
+.quote-search { width: 100%; box-sizing: border-box; min-height: 44px; margin-bottom: 8px; }
+.quote-pick-list { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 6px; }
+.quote-pick-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; width: 100%; min-height: 44px;
+  text-align: left; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-elev); color: inherit; font: inherit; cursor: pointer;
+}
+.quote-pick-title { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.quote-pick-right { font-size: 0.84rem; color: var(--text-dim); text-align: right; white-space: nowrap; }
+.quote-pick-sub { grid-column: 1 / -1; font-size: 0.8rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.quote-answer-chips { display: flex; gap: 8px; margin: 6px 0 10px; }
+.quote-answer-chips .status-filter-chip { flex: 1 1 0; }
+.quote-sheet .field-row { display: block; margin-bottom: 10px; }
+.quote-sheet .field-row input { width: 100%; box-sizing: border-box; }
+.quote-sheet-actions { flex-wrap: wrap; margin-top: 6px; }
+.quote-sheet-actions .btn { min-height: 44px; flex: 1 1 120px; }
+.quotes-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; border: 1px solid var(--success, #1e7a3c); }
+.quotes-banner-text { font-weight: 600; flex: 1 1 200px; overflow-wrap: anywhere; }
+.quotes-banner .btn { min-height: 44px; }
+.job-quotes { display: grid; gap: 8px; }
+.quote-job-from { margin: 0; font-size: 0.88rem; font-weight: 600; overflow-wrap: anywhere; }
+.quote-extra-btn { min-height: 44px; width: 100%; }
+.lead-quotes { display: grid; gap: 8px; margin: 12px 0; }
+.job-form-quote-instead { display: block; min-height: 44px; margin-top: 8px; text-align: left; }
+.lead-quotes .btn { min-height: 44px; }
+.followup-quote-accepted { border-left-color: var(--success, #1e7a3c); }
+body.desk #view-quotes .content, body.desk #view-quote .content { padding-inline: max(20px, calc((100% - 900px) / 2)); }
+body.desk .quote-sheet { width: min(640px, 92vw); }
+body.is-sub #open-quotes-btn, body.is-sub #quotes-banner { display: none; }
+/* v230 review (R2-10): on a PC the Name and Property boxes sat short beside
+   their labels (the 420px cap on text boxes, 900px and wider) while Email
+   and Phone stacked full width. All four stack, label above, full width. */
+.quote-client .field-row > .field-label { display: block; margin-bottom: 4px; }
+.quote-client .field-row > input { display: block; max-width: none; width: 100%; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

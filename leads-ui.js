@@ -171,6 +171,8 @@
     renderStages();
     el('lead-convert-btn').classList.toggle('hidden', !window.Pipeline.isOpen(current.stage));
     show(leadView);
+    // v230: its quotes, and "Make a quote" (quotes-ui.js).
+    if (window.QuotesUI && window.QuotesUI.renderLeadRow) window.QuotesUI.renderLeadRow(current);
   }
 
   // "Who referred them": the clients, and whoever the referral register
@@ -526,5 +528,14 @@
   const openBtn = document.getElementById('open-leads-btn');
   if (openBtn) openBtn.addEventListener('click', openBoard);
 
-  window.LeadsUI = { open: openBoard, openLead, LEAD_SECTION };
+  // v230: what was typed on the open enquiry is kept before a quote is
+  // made from it (quotes-ui.js), as Back keeps it. The enquiry as stored.
+  async function saveOpen() {
+    if (!current) return null;
+    await persist({});
+    return current ? DB.getLead(current.id) : null;
+  }
+  const openId = () => (current && current.id) || null;
+
+  window.LeadsUI = { open: openBoard, openLead, LEAD_SECTION, saveOpen, openId };
 })();

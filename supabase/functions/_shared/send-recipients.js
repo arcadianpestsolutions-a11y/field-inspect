@@ -256,7 +256,7 @@ export function officeLineFor(results, kind) {
   const others = (results || []).filter((r) => r && r.role !== 'office');
   const sent = others.filter((r) => r.id).map((r) => str(r.email));
   const failed = others.filter((r) => !r.id).map((r) => str(r.email));
-  const what = kind === 'invoice' ? 'invoice' : 'report';
+  const what = kind === 'invoice' ? 'invoice' : kind === 'quote' ? 'quote' : 'report';
   let line = `This ${what} was sent to: ${sent.length ? sent.join(', ') : 'nobody'}.`;
   if (failed.length) line += ` NOT sent to: ${failed.join(', ')} (the email service would not take ${failed.length === 1 ? 'it' : 'them'}).`;
   return line;

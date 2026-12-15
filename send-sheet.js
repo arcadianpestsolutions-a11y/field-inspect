@@ -118,7 +118,7 @@
       const card = el('div', { class: 'tester-feedback-card send-sheet-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'send-sheet-title' });
       overlay.appendChild(card);
       openNow = overlay;
-      card.appendChild(el('h2', { id: 'send-sheet-title', text: o.title || (o.kind === 'invoice' ? 'Send the invoice' : 'Send the report') }));
+      card.appendChild(el('h2', { id: 'send-sheet-title', text: o.title || (o.kind === 'invoice' ? 'Send the invoice' : o.kind === 'quote' ? 'Send the quote' : 'Send the report') }));
       if (o.summary) card.appendChild(el('p', { class: 'tester-feedback-sub send-sheet-summary', text: o.summary }));
 
       const emailBox = (id, value, label) => {
@@ -405,7 +405,7 @@
   // Says what happened: a toast when everyone got it, a message that stays
   // until it is read when anyone did not.
   async function tell(kind, out) {
-    const Word = kind === 'invoice' ? 'Invoice' : 'Report';
+    const Word = kind === 'invoice' ? 'Invoice' : kind === 'quote' ? 'Quote' : 'Report'; // v230: quotes
     const got = out.sends.map(roleWords);
     if (!out.failed.length) { toast(`${Word} emailed to ${listWords(got) || 'the client'}`); return 'toast'; }
     let words;

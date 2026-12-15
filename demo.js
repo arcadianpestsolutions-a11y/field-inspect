@@ -1317,7 +1317,7 @@
         { name: 'Greg Hollis', phone: '0428 301 774', address: '3 Wattle Crescent, Narellan NSW 2567', source: 'Facebook', jobType: 'pest_treatment',
           notes: 'Cockroaches in the kitchen. Two young kids and a dog.', stage: 'contacted', ageDays: 2 },
         { name: 'Elena Marsh', phone: '0402 889 140', address: '27 Riverview Road, Camden NSW 2570', source: 'Referral', jobType: 'termite',
-          notes: 'Mud leads on the garage door frame. Quoted a chemical treated zone.', stage: 'quoted', ageDays: 5, quotedCents: 248000 },
+          notes: 'Mud leads on the garage door frame. Quoted a chemical treated zone.', stage: 'quoted', ageDays: 5, quotedCents: 247500 },
         { name: 'Tom Whitfield', phone: '0435 117 602', address: '9 Kurrajong Street, Gregory Hills NSW 2557', source: 'Repeat client', jobType: 'termite',
           notes: 'Annual inspection due. Prefers a morning.', stage: 'new', ageDays: 1 },
       ];
@@ -1482,6 +1482,13 @@
       banner();
       await seedIfEmpty();
       await demoHistory().catch((err) => console.warn('[demo] no sample messages:', err));
+      // v230: four quotes (quotes.js): a draft, one sent and quiet from
+      // Elena Marsh's enquiry, one accepted to book, one declined. Only into
+      // an empty store; nothing is sent.
+      if (window.Quotes && window.Quotes.seedDemo) {
+        await window.Quotes.seedDemo().catch((err) => console.warn('[demo] no sample quotes:', err));
+        if (window.QuotesUI) window.QuotesUI.refreshCounts();
+      }
       // The home screen on a PC, the job list on a phone (v208).
       if (window.showStartView) window.showStartView();
       else if (window.showJobListView) window.showJobListView();

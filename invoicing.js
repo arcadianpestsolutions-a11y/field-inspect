@@ -117,8 +117,10 @@
   // v214: nor a line from an action plan (planLineId): it is what one client
   // agreed to, and remembered it started the next plan's invoice with the
   // last client's lines. v214 review: nor the plan's rounding line.
+  // v230: nor a line from a quote the client accepted (quoteLineId): one
+  // client's agreed price, not the next client's starting one.
   function isRememberable(l) {
-    return !!l && !l.referralId && !l.planLineId && !l.planRounding && Number(l.unitAmountCents) > 0 && Number(l.quantity) > 0;
+    return !!l && !l.referralId && !l.planLineId && !l.planRounding && !l.quoteLineId && Number(l.unitAmountCents) > 0 && Number(l.quantity) > 0;
   }
 
   function rememberRates(jobType, lineItems) {

@@ -30,7 +30,8 @@
   // Top to bottom. An entry is an element id, or a selector starting with '.'.
   // v228: 'job-quick-texts' ("On my way", "Ask for a review", quick-texts.js)
   // straight under the client's details, where Call and Directions are.
-  const ORDER = ['due-callout', '.inspection-card', 'client-link-panel', 'job-details-card', 'job-quick-texts', 'job-more-toggle', 'job-settings', 'job-booking-card'];
+  // v230: 'job-quotes' ("Quote extra work", quotes-ui.js) under those.
+  const ORDER = ['due-callout', '.inspection-card', 'client-link-panel', 'job-details-card', 'job-quick-texts', 'job-quotes', 'job-more-toggle', 'job-settings', 'job-booking-card'];
 
   // ---------- The fold (v173) ----------
   const MORE_ID = 'job-more-toggle';

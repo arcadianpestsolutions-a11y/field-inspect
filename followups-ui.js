@@ -125,6 +125,16 @@
     } else if (tab === 'reviews') {
       tab = 'overdue';
     }
+    // v230: quotes accepted and waiting to be booked, and quotes sent with
+    // no answer past the pipeline's days (quotes.js, quotes-ui.js).
+    const QUI = window.QuotesUI;
+    let quoteItems = [];
+    if (QUI && QUI.followUpItems) {
+      try {
+        const got = await QUI.followUpItems(now);
+        quoteItems = got.accepted.concat(got.quiet);
+      } catch (e) { quoteItems = []; }
+    }
     const groups = {
       overdue: items.filter((i) => i.level === 'overdue'),
       soon: items.filter((i) => i.level === 'soon'),
@@ -133,6 +143,7 @@
       snoozed: items.filter((i) => i.level === 'snoozed'),
       imported: all.filter((i) => i.kind === 'client'),
       reviews: reviewItems,
+      quotes: quoteItems,
       cleanup: suggest,
     };
     if (tab !== drawnTab) { drawnTab = tab; pageShown = PAGE; }
@@ -141,9 +152,11 @@
     // "Old system" the same way.
     // v228: "Review requests" the same way, and only while they are on.
     const TABS = [
-      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['later', 'Reminders'], ['reviews', 'Review requests'], ['snoozed', 'Snoozed'], ['imported', 'Old system'], ['cleanup', 'Clean up'],
+      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['quotes', 'Quotes'], ['later', 'Reminders'], ['reviews', 'Review requests'], ['snoozed', 'Snoozed'], ['imported', 'Old system'], ['cleanup', 'Clean up'],
     ].filter(([key]) => (key !== 'later' || groups.later.length || tab === 'later') && (key !== 'imported' || groups.imported.length || tab === 'imported')
-      && (key !== 'reviews' || (reviewsOn && (groups.reviews.length || tab === 'reviews'))));
+      && (key !== 'reviews' || (reviewsOn && (groups.reviews.length || tab === 'reviews')))
+      // v230: "Quotes" only when there is one to book or chase (or it is open).
+      && (key !== 'quotes' || groups.quotes.length || tab === 'quotes'));
     const sub = document.getElementById('followups-subtitle');
     // v210 review: a reminder waiting to be sent is not a customer overdue.
     const lateVisits = groups.overdue.filter((i) => i.kind !== 'service').length;
@@ -185,6 +198,7 @@
         snoozed: 'Nobody is snoozed.',
         imported: 'No clients from your old system are due.',
         reviews: 'Nobody to ask just now. Clients show here for 14 days after their report is sent or their invoice is paid.',
+        quotes: 'No quotes to book or chase. Accepted quotes show here, and sent ones with no answer after a few days.',
         cleanup: 'Nobody looks inactive. Customers show here after "not interested", "moved away", months of no reply, or two years with no work.',
       }[tab]));
       return;
@@ -195,6 +209,11 @@
     if (tab === 'reviews') {
       list.appendChild(el('p', 'followups-hint', 'Clients whose job finished in the last 14 days (report sent or invoice paid). "Ask for a review" opens your own Messages or email with your link filled in, and takes them off this list. Nothing is sent until you press send there.'));
       for (const r of shown) list.appendChild(reviewCard(r));
+      return;
+    }
+    if (tab === 'quotes') {
+      list.appendChild(el('p', 'followups-hint', 'Accepted quotes to book, then quotes with no answer yet. Call or Text opens your own phone, with a suggested message; nothing is sent until you send it there.'));
+      for (const item of shown) list.appendChild(QUI.followUpCard(item, afterChange));
       return;
     }
     if (tab === 'cleanup') {

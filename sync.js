@@ -1294,6 +1294,247 @@
   window.SyncSections = { isMediaArray, mergeRemoteSections };
   window.SyncUploadRetry = { retryPendingUploadsWith, pendingSectionPhotos, uploadRefused, serverAnswered, uploadWaits, wake: () => pushUploadWaits.wake(), state: uploadRetryState };
 
+  // ---------- Chemical stock (v230, stock.js, migration 074) ----------
+  // The products the owner tracks, and their deliveries and counts. Synced
+  // like the enquiries, with two differences:
+  //  - nothing is ever deleted. A record taken back is marked removed
+  //    (removed_at) and stays, so there is no deletion marker to send and no
+  //    record another phone can bring back. Migration 070's list of tables
+  //    that take markers is untouched.
+  //  - only the owner (an admin) writes, as the server's rule says. A
+  //    technician's phone reads.
+  // Until migration 074 is applied the table is not there: what the owner
+  // records stays on this phone (the push fails quietly) and goes up by
+  // itself at the first sync once it is (reconcileTable sends every record
+  // the server does not have). The sync bar says nothing about it: it is a
+  // setup step, not a fault, and the stock screen says where it is kept.
+  // Above the test/demo guard, so the suite can drive it with a stand-in.
+  // known: null until a sync has asked; true once the server has the table.
+  const stockState = { known: null, said: false };
+  function sayStockTableMissing() {
+    stockState.known = false;
+    if (stockState.said) return;
+    stockState.said = true;
+    console.warn('[sync] the chemical_stock table is not in the database yet: run supabase-migration-074-chemical-stock.sql. Stock records stay on this device until then.');
+  }
+  function localStockToRemote(s) {
+    const amount = typeof s.amount === 'number' && Number.isFinite(s.amount) ? s.amount : null;
+    return {
+      id: s.id,
+      kind: s.kind,
+      product_key: s.productKey || '',
+      product_name: s.productName || '',
+      amount,
+      unit: s.unit || '',
+      on_date: /^\d{4}-\d{2}-\d{2}$/.test(String(s.onDate || '')) ? s.onDate : null,
+      details: s.details && typeof s.details === 'object' && !Array.isArray(s.details) ? s.details : {},
+      created_by_email: s.createdByEmail || '',
+      created_at: s.createdAt,
+      updated_at: s.updatedAt,
+      removed_at: s.removedAt || null,
+      removed_by_email: s.removedByEmail || '',
+    };
+  }
+  function remoteStockToLocal(r) {
+    const amount = r.amount == null ? null : Number(r.amount);
+    return {
+      id: r.id,
+      kind: r.kind,
+      productKey: r.product_key || '',
+      productName: r.product_name || '',
+      amount: Number.isFinite(amount) ? amount : null,
+      unit: r.unit || '',
+      onDate: r.on_date ? String(r.on_date).slice(0, 10) : '',
+      details: r.details && typeof r.details === 'object' && !Array.isArray(r.details) ? r.details : {},
+      createdByEmail: r.created_by_email || '',
+      createdAt: Number(r.created_at) || 0,
+      updatedAt: Number(r.updated_at) || 0,
+      removedAt: r.removed_at ? Number(r.removed_at) : null,
+      removedByEmail: r.removed_by_email || '',
+    };
+  }
+  // One record through `client`: 'ok', 'missing' (no table yet: kept on
+  // the phone), 'refused' (not the owner) or 'failed' (tried again next sync).
+  async function pushStockWith(client, rec) {
+    try {
+      const { data, error } = await client.from('chemical_stock').upsert(localStockToRemote(rec)).select('id');
+      if (error) throw error;
+      stockState.known = true;
+      if (Array.isArray(data) && data.length === 0) {
+        console.warn(`[sync] stock record ${rec.id} was not stored: the server only takes stock records from the owner.`);
+        return 'refused';
+      }
+      return 'ok';
+    } catch (e) {
+      if (isMissingTableError(e)) { sayStockTableMissing(); return 'missing'; }
+      console.warn('[sync] push stock record failed, will retry on next sync:', (e && e.message) || e);
+      return 'failed';
+    }
+  }
+  window.SyncStock = {
+    toRemote: localStockToRemote,
+    toLocal: remoteStockToLocal,
+    pushWith: pushStockWith,
+    missing: sayStockTableMissing,
+    found: () => { stockState.known = true; },
+    ready: () => stockState.known,
+  };
+
+  // ---------- Stand-alone quotes (v230, quotes.js, migration 075) ----------
+  // Synced like chemical stock above, with these rules:
+  //  - nothing is ever deleted. A draft thrown away is marked removed
+  //    (removed_at) and stays, so there is no deletion marker to send and no
+  //    quote another phone can bring back. Migration 070's list of tables
+  //    that take markers is untouched.
+  //  - client_response (the client's answer from their page) is written
+  //    only by the client-portal function. It is never sent from here, and
+  //    the server's copy is always taken (adoptServerQuoteFields), so no copy
+  //    on a phone can send an older answer back.
+  //  - a number the server already holds on another quote (two phones that
+  //    numbered their own before 075) is replaced from the counter.
+  // Until migration 075 is applied the table is not there: quotes stay on
+  // the phone they were made on (the push fails quietly) and go up by
+  // themselves at the first sync once it is.
+  // known: null until a sync has asked; true once the server has the table.
+  const quoteState = { known: null, said: false };
+  function sayQuoteTableMissing() {
+    quoteState.known = false;
+    if (quoteState.said) return;
+    quoteState.said = true;
+    console.warn('[sync] the quotes table is not in the database yet: run supabase-migration-075-quotes.sql. Quotes stay on this device until then.');
+  }
+  const qDay = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '').slice(0, 10)) ? String(v).slice(0, 10) : null);
+  const qObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
+  function localQuoteToRemote(q) {
+    return {
+      id: q.id,
+      number: q.number || '',
+      client_id: q.clientId || null,
+      client_name: q.clientName || '',
+      client_email: q.clientEmail || '',
+      client_phone: q.clientPhone || '',
+      site_id: q.siteId || '',
+      property_address: q.propertyAddress || '',
+      lead_id: q.leadId || null,
+      from_job_id: q.fromJobId || null,
+      booked_job_id: q.bookedJobId || null,
+      booked_at: q.bookedAt || null,
+      line_items: Array.isArray(q.lineItems) ? q.lineItems : [],
+      gst_registered: q.gstRegistered !== false,
+      issue_date: qDay(q.issueDate),
+      valid_until: qDay(q.validUntil),
+      notes: q.notes || '',
+      terms: q.terms || '',
+      sent_copies: Array.isArray(q.sentCopies) ? q.sentCopies : [],
+      link_token: /^[a-f0-9]{64}$/.test(String(q.linkToken || '')) ? q.linkToken : null,
+      link_expires_at: q.linkExpiresAt || null,
+      // client_response: never sent from a phone (the portal function's).
+      office_response: qObj(q.officeResponse),
+      chase: qObj(q.chase) || {},
+      email_provider_id: q.emailProviderId || null,
+      emailed_at: q.emailedAt || null,
+      created_by_email: q.createdByEmail || '',
+      created_at: q.createdAt,
+      updated_at: q.updatedAt,
+      removed_at: q.removedAt || null,
+      removed_by_email: q.removedByEmail || '',
+    };
+  }
+  function remoteQuoteToLocal(r, existingLocal) {
+    return {
+      id: r.id,
+      number: r.number || '',
+      clientId: r.client_id || null,
+      clientName: r.client_name || '',
+      clientEmail: r.client_email || '',
+      clientPhone: r.client_phone || '',
+      siteId: r.site_id || '',
+      propertyAddress: r.property_address || '',
+      leadId: r.lead_id || null,
+      fromJobId: r.from_job_id || null,
+      bookedJobId: r.booked_job_id || null,
+      bookedAt: r.booked_at ? Number(r.booked_at) : null,
+      lineItems: Array.isArray(r.line_items) ? r.line_items : [],
+      gstRegistered: r.gst_registered !== false,
+      issueDate: qDay(r.issue_date) || '',
+      validUntil: qDay(r.valid_until) || '',
+      notes: r.notes || '',
+      terms: r.terms || '',
+      sentCopies: Array.isArray(r.sent_copies) ? r.sent_copies : [],
+      linkToken: r.link_token || '',
+      linkExpiresAt: r.link_expires_at ? Number(r.link_expires_at) : null,
+      clientResponse: qObj(r.client_response),
+      officeResponse: qObj(r.office_response),
+      chase: qObj(r.chase) || {},
+      emailProviderId: r.email_provider_id || (existingLocal ? existingLocal.emailProviderId || null : null),
+      emailedAt: r.emailed_at ? Number(r.emailed_at) : (existingLocal ? existingLocal.emailedAt || null : null),
+      // One line per address, kept on the device that sent it.
+      ...(existingLocal && Array.isArray(existingLocal.emailSends) ? { emailSends: existingLocal.emailSends } : {}),
+      createdByEmail: r.created_by_email || '',
+      createdAt: Number(r.created_at) || 0,
+      updatedAt: Number(r.updated_at) || 0,
+      removedAt: r.removed_at ? Number(r.removed_at) : null,
+      removedByEmail: r.removed_by_email || '',
+    };
+  }
+  // The client's answer is the server's: taken from the cloud's copy before
+  // anything is compared. Pure: the same object when nothing changed.
+  // v230 review (R1-4): a booking or an answer taken by phone on another
+  // device is taken too when this phone has none (the server keeps both,
+  // migration 075's quotes_keep), so an older copy here never reads
+  // "accepted - book it" again or sends them back as empty.
+  function adoptServerQuoteFields(local, remote) {
+    if (!local || !remote) return local;
+    const same = window.SyncMerge ? window.SyncMerge.sameValue(local.clientResponse || null, remote.clientResponse || null)
+      : JSON.stringify(local.clientResponse || null) === JSON.stringify(remote.clientResponse || null);
+    let out = same ? local : { ...local, clientResponse: remote.clientResponse || null };
+    if (!local.bookedJobId && remote.bookedJobId) out = { ...out, bookedJobId: remote.bookedJobId, bookedAt: remote.bookedAt || null };
+    if (!local.officeResponse && remote.officeResponse) out = { ...out, officeResponse: remote.officeResponse };
+    return out;
+  }
+  const quoteNumberClash = (e) => !!e && e.code === '23505' && /number/i.test(`${e.message || ''} ${e.details || ''}`);
+  // One quote through `client`: 'ok', 'missing' (no table yet: kept on the
+  // phone), 'refused' (not theirs, or quotes switched off for them) or
+  // 'failed' (tried again next sync).
+  async function pushQuoteWith(client, quote) {
+    try {
+      let { data, error } = await client.from('quotes').upsert(localQuoteToRemote(quote)).select('id');
+      if (error && quoteNumberClash(error) && window.Quotes && window.Quotes.renumber) {
+        const renumbered = await window.Quotes.renumber(quote);
+        if (renumbered && renumbered.number !== quote.number) {
+          ({ data, error } = await client.from('quotes').upsert(localQuoteToRemote(renumbered)).select('id'));
+        }
+      }
+      if (error) throw error;
+      quoteState.known = true;
+      if (Array.isArray(data) && data.length === 0) {
+        console.warn(`[sync] quote ${quote.id} was not stored: the server only takes a technician's own quotes, while quotes are switched on for them.`);
+        return 'refused';
+      }
+      return 'ok';
+    } catch (e) {
+      if (isMissingTableError(e)) { sayQuoteTableMissing(); return 'missing'; }
+      // The access rules said no (a technician with quotes switched off, or
+      // someone else's quote): retrying will not change that.
+      if (e && (e.code === '42501' || /row-level security/i.test(String(e.message || '')))) {
+        quoteState.known = true;
+        console.warn(`[sync] quote ${quote.id} was refused by the access rules.`);
+        return 'refused';
+      }
+      console.warn('[sync] push quote failed, will retry on next sync:', (e && e.message) || e);
+      return 'failed';
+    }
+  }
+  window.SyncQuotes = {
+    toRemote: localQuoteToRemote,
+    toLocal: remoteQuoteToLocal,
+    adopt: adoptServerQuoteFields,
+    pushWith: pushQuoteWith,
+    missing: sayQuoteTableMissing,
+    found: () => { quoteState.known = true; },
+    ready: () => quoteState.known,
+  };
+
   // Test and demo modes never touch the cloud. Syncing from a browser that
   // holds a real session would pull production records into the sandbox and
   // push every fixture back up to the live database.
@@ -3632,6 +3873,46 @@
     await pushTombstone('leads', id);
   }
 
+  // ---------- Chemical stock (v230) ----------
+  // Mapping and the push itself are above the test/demo guard (SyncStock),
+  // so the suite drives them with a stand-in server. This is the signed-in
+  // phone's own: the owner's alone (migration 074); a technician only reads.
+  async function pushStock(rec) {
+    if (!isReady() || hostOnly() || !isAdmin() || !rec || !rec.id) return;
+    await pushStockWith(supabaseClient, rec);
+  }
+
+  // ---------- Stand-alone quotes (v230) ----------
+  // Mapping and the push itself are above the test/demo guard (SyncQuotes).
+  // Returns what happened, so the send can tell whether the client's link
+  // works yet: 'ok', 'missing', 'refused', 'failed', or 'offline'.
+  async function pushQuote(quote) {
+    if (!isReady() || hostOnly() || !quote || !quote.id) return 'offline';
+    return pushQuoteWith(supabaseClient, quote);
+  }
+
+  // The business's quote counter (migration 075): Q-0001 onwards, never the
+  // invoice counter. Missing (no 075 yet): this device's own count, asked
+  // again ten minutes later.
+  let quoteCounterMissingUntil = 0;
+  async function nextSharedQuoteNumber() {
+    if (!isReady()) return { offline: true };
+    if (currentRole === 'subcontractor') return { failed: true };
+    if (Date.now() < quoteCounterMissingUntil) return { missing: true };
+    let res;
+    try { res = await supabaseClient.rpc('next_quote_number'); }
+    catch (e) { return { offline: true }; }
+    const Q = window.Quotes;
+    const answer = Q && Q.readCounterAnswer ? Q.readCounterAnswer(res) : { failed: true };
+    if (answer.missing) quoteCounterMissingUntil = Date.now() + 10 * 60000;
+    return answer;
+  }
+  // quotes.js loads after this file: it picks this up from Sync
+  // (nextQuoteNumber) as it starts; a later load is plugged in here.
+  if (window.Quotes && typeof window.Quotes.setNumberSource === 'function') {
+    window.Quotes.setNumberSource(nextSharedQuoteNumber);
+  }
+
   // ---------- Safe Work Method Statements ----------
   function localSwmsToRemote(swms, pushedSections) {
     return {
@@ -4074,6 +4355,43 @@
           push: pushSop,
           label: (s) => `${s.code || 'SOP'} ${s.title || (s.draft && s.draft.title) || ''}`.trim(),
         },
+        {
+          // v230: chemical stock (stock.js). A server without migration 074
+          // is not a failed sync: the records wait on this phone.
+          table: 'chemical_stock',
+          localAll: () => (DB.getStock ? DB.getStock() : []),
+          toLocal: remoteStockToLocal,
+          putRaw: (rec) => DB.putStockRaw(rec),
+          push: pushStock,
+          label: (s) => `Stock: ${s.productName || 'a product'}`,
+          quietIfMissing: sayStockTableMissing,
+          after: async () => {
+            stockState.known = true;
+            try { document.dispatchEvent(new Event('scope-stock-synced')); } catch (e) { /* nothing listening */ }
+          },
+        },
+        {
+          // v230: stand-alone quotes (quotes.js). After clients and leads,
+          // which they point at. A server without migration 075 is not a
+          // failed sync: the quotes wait on this phone. The client's answer
+          // is the server's (adopt).
+          table: 'quotes',
+          localAll: () => (DB.getQuotes ? DB.getQuotes() : []),
+          toLocal: remoteQuoteToLocal,
+          putRaw: (rec) => DB.putQuoteRaw(rec),
+          push: pushQuote,
+          label: (q) => `Quote ${q.number || ''}`.trim(),
+          adopt: adoptServerQuoteFields,
+          quietIfMissing: sayQuoteTableMissing,
+          after: async () => {
+            quoteState.known = true;
+            // An answer that came in moves its enquiry on (quotes.js).
+            if (window.Quotes && window.Quotes.applyToLead) {
+              for (const q of await DB.getQuotes()) { if (q.leadId) await window.Quotes.applyToLead(q, { answersOnly: true }).catch(() => null); }
+            }
+            try { document.dispatchEvent(new Event('scope-quotes-synced')); } catch (e) { /* nothing listening */ }
+          },
+        },
       ];
 
       for (const c of collections) {
@@ -4082,6 +4400,9 @@
         try {
           await syncCollection({ ...c, localAll: await c.localAll() });
         } catch (e) {
+          // v230: a table whose migration has not been run yet, where the
+          // records are kept on the phone meanwhile (chemical stock).
+          if (c.quietIfMissing && isMissingTableError(e)) { c.quietIfMissing(); continue; }
           console.warn(`[sync] ${c.table} did not sync:`, e.message || e);
           failed.push({ table: c.table, error: e });
         }
@@ -4233,6 +4554,15 @@
     clientSitesReady: () => clientSitesKnown,
     pushReferral,
     pushSop,
+    // v230: chemical stock (stock.js, migration 074). stockReady: null until
+    // a sync has asked, false while the server has no table yet.
+    pushStock,
+    stockReady: () => stockState.known,
+    // v230: stand-alone quotes (quotes.js, migration 075). quotesReady: null
+    // until a sync has asked, false while the server has no table yet.
+    pushQuote,
+    nextQuoteNumber: nextSharedQuoteNumber,
+    quotesReady: () => quoteState.known,
     deleteJobRemote,
     deleteCaptureRemote,
     deleteInvoiceRemote,

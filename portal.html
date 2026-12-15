@@ -112,6 +112,16 @@
   .bubble.them { align-self: flex-start; background: #eef1ee; color: var(--ink); border-bottom-left-radius: 4px; }
   .bubble.typing { color: var(--dim); }
   .chat-logged { align-self: flex-start; margin: -2px 0 0; font-size: .8rem; color: var(--accent); font-weight: 600; }
+  /* v230: a stand-alone quote. */
+  .qlines { width: 100%; border-collapse: collapse; font-size: .92rem; }
+  .qlines td { padding: 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+  .qlines td.num { text-align: right; white-space: nowrap; padding-left: 12px; font-variant-numeric: tabular-nums; }
+  .qlines .qsub { display: block; color: var(--dim); font-size: .8rem; }
+  .qtotal dd { font-weight: 700; }
+  .qpre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .9rem; margin: 0; }
+  .qbtns { display: grid; gap: 10px; margin-top: 14px; }
+  .btn-line { background: #fff; color: var(--ink); border: 1px solid var(--line); }
+  .declined { border-left: 3px solid var(--dim); padding-left: 12px; margin: 2px 0 0; }
   textarea.chat-in {
     width: 100%; padding: 12px; font-size: 1rem; font-family: inherit; line-height: 1.4;
     border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink);
@@ -184,7 +194,9 @@
     const params = new URLSearchParams(location.search);
     // v198: a sample of this page, opened from the app's demo (Client link).
     // Made-up data in the business's own name and colour; nothing is fetched.
-    if (params.get('demo') === '1') return renderDemo(params);
+    if (params.get('demo') === '1') return params.get('kind') === 'quote' ? renderQuoteDemo(params) : renderDemo(params);
+    // v230: a stand-alone quote (portal.html?q=<token>), its own branch.
+    if (params.has('q') && !params.has('t')) return loadQuote(params.get('q') || '');
     const token = params.get('t') || '';
     if (!/^[a-f0-9]{64}$/i.test(token)) return fail('This link is not complete.');
 
@@ -209,6 +221,196 @@
     }
 
     render(data, token);
+  }
+
+  // -------------------------------------------------------------------------
+  // v230: a stand-alone quote (portal.html?q=<token>).
+  //
+  // Its own token and its own answers from the client-portal function (the
+  // ?q= branch there). What the client sees is the last copy the business
+  // sent them. Accept takes their typed name; Decline an optional reason. A
+  // quote past its valid-until day cannot be accepted here: it says to
+  // contact the business. Before the business's server has quotes switched
+  // on, the function says so and the page shows that, never an error.
+  // -------------------------------------------------------------------------
+  async function loadQuote(token) {
+    document.title = 'Your quote';
+    if (!/^[a-f0-9]{64}$/i.test(token)) return fail('This link is not complete.');
+    const base = window.PORTAL_ENDPOINT;
+    if (!base) return fail('This page is not set up yet.');
+    let data;
+    try {
+      const res = await fetch(`${base}?q=${encodeURIComponent(token)}`, { headers: { accept: 'application/json' } });
+      data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const ours = data && (data.error === 'not-available' || data.error === 'unavailable' || data.error === 'not-available-yet');
+        if (ours && data.error === 'not-available-yet') {
+          wrap.innerHTML = `<div class="msg" id="quote-not-yet"><strong>${esc(data.message)}</strong></div>`;
+          return undefined;
+        }
+        return fail(ours ? data.message : 'This link is no longer available.', ours ? data.business : null);
+      }
+      if (!data || !data.business || !data.quote) return fail('This link is no longer available.');
+    } catch (e) {
+      return fail('Could not load your quote. Check your connection and try again.');
+    }
+    return renderQuote(data, token);
+  }
+
+  function renderQuoteDemo(params) {
+    const day = 86400000;
+    const now = Date.now();
+    const name = String(params.get('n') || '').trim().slice(0, 80) || 'Sample Pest Co';
+    const iso = (ms) => new Date(ms).toISOString().slice(0, 10);
+    // &state=ended: the same sample, past its valid-until day.
+    const ended = params.get('state') === 'ended';
+    renderQuote({
+      business: { name, phone: '02 0000 0000', email: 'office@samplepest.example', colour: String(params.get('c') || '') },
+      quote: {
+        number: 'Q-0002', revision: 1, sentAt: ended ? now - 40 * day : now, validUntil: iso(ended ? now - 10 * day : now + 30 * day),
+        clientName: 'Sarah Whitmore', address: '9 Kendall Place, Glen Alpine NSW 2560',
+        lines: [
+          { description: 'General pest treatment, inside and out', quantity: 1, unitAmountCents: 22000, amountCents: 22000, gstFree: false },
+          { description: 'Rodent baiting, roof void (4 lockable stations)', quantity: 1, unitAmountCents: 16000, amountCents: 16000, gstFree: false },
+        ],
+        subtotalCents: 38000, gstCents: 3800, totalCents: 41800, gstRegistered: true,
+        notes: 'Spiders and cockroaches in the kitchen and garage; rodent droppings in the roof void.', terms: '',
+        expired: ended, answer: null, booked: false,
+      },
+    }, 'demo');
+  }
+
+  function quoteAnswerCard(q, business) {
+    const who = esc((business && business.name) || 'us');
+    const phone = business && business.phone ? String(business.phone) : '';
+    const tel = phone.replace(/[^0-9+]/g, '');
+    const call = phone && tel ? ` on <a href="tel:${esc(tel)}">${esc(phone)}</a>` : '';
+    if (q.answer && q.answer.kind === 'accepted') {
+      return `<div class="card" id="quote-answer"><h2>Accepted</h2>
+        <p class="accepted"><strong>${esc(q.answer.name)}</strong> accepted this on ${esc(fmtWhen(q.answer.at))}.</p>
+        <p class="note">${q.booked ? 'It is booked in. We will be in touch about the day.' : 'We have it. There is nothing else you need to do. We will be in touch to book the work in.'}</p></div>`;
+    }
+    if (q.answer && q.answer.kind === 'declined') {
+      return `<div class="card" id="quote-answer"><h2>Declined</h2>
+        <p class="declined">You let us know on ${esc(fmtWhen(q.answer.at))} that you will not go ahead. Thank you for telling us.</p>
+        <p class="note">Changed your mind? Contact ${who}${call}.</p></div>`;
+    }
+    if (q.booked) {
+      return `<div class="card" id="quote-answer"><h2>Booked</h2><p class="note">This work is booked in. Contact ${who}${call} with any questions.</p></div>`;
+    }
+    if (q.expired) {
+      return `<div class="card" id="quote-answer"><h2>This quote has ended</h2>
+        <p class="note" id="quote-expired">It was valid until ${esc(fmtDate(q.validUntil))}. Please contact ${who}${call} for a new one.</p></div>`;
+    }
+    return `<div class="card" id="quote-answer"><h2>Your answer</h2>
+      <label class="f" for="q-name">Your full name</label>
+      <input class="t" id="q-name" type="text" autocomplete="name" maxlength="120">
+      <div class="qbtns">
+        <button class="btn" id="q-accept" type="button">I accept this quote</button>
+        <button class="btn btn-quiet" id="q-decline-open" type="button">No thanks</button>
+      </div>
+      <div id="q-decline" hidden>
+        <label class="f" for="q-reason">Why not? (optional)</label>
+        <input class="t" id="q-reason" type="text" maxlength="500">
+        <div class="qbtns"><button class="btn btn-line" id="q-decline-go" type="button">Decline the quote</button></div>
+      </div>
+      <p class="err" id="q-err" hidden></p>
+      <p class="note">Accepting records your name and the time. Nothing is charged here.</p></div>`;
+  }
+
+  function renderQuote(d, token) {
+    const q = d.quote;
+    const parts = [];
+    const logo = applyBrand(d.business);
+    if (logo) parts.push(`<img class="logo" src="${logo}" alt="">`);
+    parts.push(`<p class="biz">${esc(d.business.name)}</p>`);
+    parts.push(`<h1>Quote ${esc(q.number || '')}</h1>`);
+    parts.push(`<p class="addr">${esc(q.address || q.clientName || '')}</p>`);
+    const rows = (q.lines || []).map((l) => `<tr><td>${esc(l.description)}${Number(l.quantity) !== 1 ? `<span class="qsub">${esc(String(l.quantity))} × ${esc(money(l.unitAmountCents))}</span>` : ''}${l.gstFree ? '<span class="qsub">GST-free</span>' : ''}</td><td class="num">${esc(money(l.amountCents))}</td></tr>`).join('');
+    parts.push(`<div class="card" id="quote-lines"><h2>What it is for</h2>
+      <table class="qlines"><tbody>${rows}</tbody></table>
+      <dl>
+        <div class="row"><dt>Subtotal</dt><dd>${esc(money(q.subtotalCents))}</dd></div>
+        ${q.gstRegistered ? `<div class="row"><dt>GST</dt><dd>${esc(money(q.gstCents))}</dd></div>` : ''}
+        <div class="row qtotal"><dt>${q.gstRegistered ? 'Total incl GST' : 'Total'}</dt><dd class="amount" id="quote-total">${esc(money(q.totalCents))}</dd></div>
+        ${q.validUntil ? `<div class="row"><dt>Valid until</dt><dd class="${q.expired ? 'valid' : ''}">${esc(fmtDate(q.validUntil))}</dd></div>` : ''}
+      </dl></div>`);
+    if (q.notes) parts.push(`<div class="card"><h2>Notes</h2><p class="qpre">${esc(q.notes)}</p></div>`);
+    if (q.terms) parts.push(`<div class="card"><h2>Terms</h2><p class="qpre">${esc(q.terms)}</p></div>`);
+    parts.push(quoteAnswerCard(q, d.business));
+    const bits = [];
+    if (d.business.phone) bits.push(`<a href="tel:${esc(String(d.business.phone).replace(/[^0-9+]/g, ''))}">${esc(d.business.phone)}</a>`);
+    if (d.business.email) bits.push(`<a href="mailto:${esc(d.business.email)}">${esc(d.business.email)}</a>`);
+    parts.push(`<p class="contact">Any questions about this quote: ${bits.join(' · ') || 'get in touch'}.</p>`);
+    wrap.innerHTML = parts.join('');
+    if (token === 'demo') {
+      const note = document.createElement('div');
+      note.className = 'msg demo-note';
+      note.id = 'portal-demo-note';
+      note.textContent = 'Demo: this is a sample of the page your client opens from a quote. The client and prices are made up, and nothing here is sent or saved.';
+      wrap.insertBefore(note, wrap.firstChild);
+    }
+    wireQuote(d, token);
+  }
+
+  function wireQuote(d, token) {
+    const accept = document.getElementById('q-accept');
+    if (!accept) return;
+    const nameEl = document.getElementById('q-name');
+    const errEl = document.getElementById('q-err');
+    const declineBox = document.getElementById('q-decline');
+    const showErr = (m) => { errEl.textContent = m; errEl.hidden = !m; };
+    document.getElementById('q-decline-open').addEventListener('click', () => {
+      declineBox.hidden = false;
+      document.getElementById('q-reason').focus();
+    });
+    let busy = false;
+    async function answer(action, btn) {
+      if (busy) return;
+      showErr('');
+      const name = (nameEl.value || '').trim();
+      if (action === 'accept' && name.length < 2) { showErr('Please type your full name first.'); nameEl.focus(); return; }
+      if (token === 'demo') { showErr('Demo: nothing is sent. On the real page this records the answer for the business.'); return; }
+      busy = true;
+      const label = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Sending…';
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(`${window.PORTAL_ENDPOINT}?q=${encodeURIComponent(token)}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          // The copy this page shows: the answer is taken only for it (v230 review R1-2).
+          body: JSON.stringify({ action, name, reason: action === 'decline' ? (document.getElementById('q-reason').value || '').trim() : '', revision: d.quote.revision }),
+        });
+        data = await res.json().catch(() => null);
+      } catch (e) {
+        data = null;
+      }
+      busy = false;
+      if (data && data.quote && (data.answered || data.error === 'already-answered' || data.error === 'expired' || data.error === 'changed')) {
+        const typed = { name, reason: (document.getElementById('q-reason') || {}).value || '' };
+        renderQuote({ business: d.business, quote: data.quote }, token);
+        // Sent again since this page opened: the new copy is shown to be read,
+        // with what they typed kept, and nothing was recorded.
+        if (data.error === 'changed') {
+          const n = document.getElementById('q-name');
+          if (n) n.value = typed.name;
+          const r = document.getElementById('q-reason');
+          if (r && typed.reason) { r.value = typed.reason; document.getElementById('q-decline').hidden = false; }
+          window.scrollTo(0, 0);
+        }
+        if (data.error) { const e = document.getElementById('q-err'); if (e) { e.textContent = data.message || ''; e.hidden = !data.message; } }
+        return;
+      }
+      btn.disabled = false;
+      btn.textContent = label;
+      showErr((data && data.message) || 'Could not send that. Check your connection and try again, or give us a call.');
+    }
+    accept.addEventListener('click', () => answer('accept', accept));
+    const declineGo = document.getElementById('q-decline-go');
+    declineGo.addEventListener('click', () => answer('decline', declineGo));
   }
 
   // -------------------------------------------------------------------------

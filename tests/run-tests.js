@@ -19967,7 +19967,11 @@
     const src = await (await fetch('../db.js', { cache: 'reload' })).text();
     assert(/db\.onversionchange = \(\) => \{\s*\n\s*db\.close\(\);/.test(src), 'an old copy closes its connection when a newer version needs the database');
     assert(/req\.onblocked = \(\) => \{/.test(src), 'and a blocked upgrade tells the person what to do');
-    assert(/const DB_VERSION = 12;/.test(src), 'version 12 is the one with the SOP library');
+    // 12 added the SOP library; v230 added chemical stock (13). A later
+    // version may add more, never take a store away.
+    const v = Number((src.match(/const DB_VERSION = (\d+);/) || [])[1]);
+    assert(v >= 13, `version 13 or later, the one with chemical stock (${v})`);
+    assert(/createObjectStore\('sops'/.test(src) && /createObjectStore\('stock'/.test(src), 'with the SOP library and the stock store');
   });
 
   // ---------- The printed report (report-print.js, v127) ----------
@@ -31890,10 +31894,11 @@
     // The server: one person per email, and an answer for every address.
     const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
     assert(fn.includes('to: [r.email],') && !/\b(cc|bcc):/.test(fn), 'each email has one person in To and nobody copied in: nobody sees anyone else\'s address');
-    assert(fn.includes('return json({ success: true, id: sent.clientId, results, partial: results.some((r) => !!r.error) });'), 'the answer: the client\'s id (as before) and what happened to each address');
+    // v230: a quote's answer also says whether its link went in (quoteLink).
+    assert(fn.includes('return json({ success: true, id: sent.clientId, results, partial: results.some((r) => !!r.error), ...(isQuote ? { quoteLink: !!quoteUrl } : {}) });'), 'the answer: the client\'s id (as before) and what happened to each address');
     assert(fn.includes('if (sent.clientError) return json({ error: sent.clientError, results }, 500);'), 'the client\'s failing is the error it always was');
     assert(fn.includes("if (role === 'office') return { subject: `Copy: ${subject}`"), 'the office copy\'s subject starts "Copy:"');
-    assert(/const officeBodyFor = \(done: any\[\]\) => `[\s\S]*?\$\{isInvoice \? invoiceBodyWith\(''\) : bodyHtml\}`;/.test(fn), 'an office copy of an invoice has no Pay online button');
+    assert(/const officeBodyFor = \(done: any\[\]\) => \(isQuote \? quoteBody\('office', [^)]*\)\) : `[\s\S]*?\$\{isInvoice \? invoiceBodyWith\(''\) : bodyHtml\}`\);/.test(fn), 'an office copy of an invoice has no Pay online button (a quote\'s has its own words, v230)');
     assert(fn.includes("'Idempotency-Key': key,"), 'and a retry after "too many at once" can never send twice');
   });
 
@@ -39101,7 +39106,8 @@
     const P = win.TeamPermissions;
     assert(P && typeof P.resolve === 'function', 'the app has the permissions list');
     // v217 added the second (takeUnassigned, migration 063): its own test below.
-    assertEqual(P.keys().join(), 'invoiceUnassigned,takeUnassigned', 'the list, in order');
+    // v230 added a third (makeQuotes, migration 075): its own test with the quotes.
+    assertEqual(P.keys().slice(0, 2).join(), 'invoiceUnassigned,takeUnassigned', 'the list, in order');
     const p = P.find('invoiceUnassigned');
     assertEqual(p.label, 'Can invoice jobs nobody is assigned to', 'its label');
     assertEqual(p.help, 'Off: they can invoice only jobs given to them. They can still do the job.', 'its help');
@@ -39137,9 +39143,10 @@
     assert(P.functionMissing({ code: 'PGRST202', message: 'Could not find the function public.team_member_set_permission(p_allowed, p_key, p_user) in the schema cache' }), 'no such function');
     assert(P.functionMissing({ code: '42883', message: 'function public.team_member_set_permission(uuid, text, boolean) does not exist' }), 'Postgres says the same');
     assert(!P.functionMissing({ code: '42501', message: 'Only the business owner can change what someone can do.' }), 'a refusal is not a missing function');
-    // The server keeps the same list (migration 062, made again by 063: the
-    // latest file that defines it is the one the server runs now).
-    const sql = await (await fetch('../supabase-migration-063-job-requests.sql', { cache: 'reload' })).text();
+    // The server keeps the same list (migration 062, made again by 063 and
+    // by 075 for quotes: the latest file that defines it is the one the
+    // server runs now).
+    const sql = await (await fetch('../supabase-migration-075-quotes.sql', { cache: 'reload' })).text();
     const m = sql.match(/create or replace function public\.team_permission_defaults\(\)[\s\S]*?select '(\{[^']*\})'::jsonb;/);
     assert(m, 'the server has one list of permissions and defaults');
     const server = JSON.parse(m[1]);
@@ -39976,7 +39983,7 @@
   test('Job requests (v217 B217): a second permission, "Can take jobs nobody is assigned to", on by default and the same on the server (063); job-requests.js is in the page and kept for no signal', async () => {
     const win = frame.contentWindow;
     const P = win.TeamPermissions;
-    assertEqual(P.keys().join(), 'invoiceUnassigned,takeUnassigned', 'two permissions, the new one second');
+    assertEqual(P.keys().slice(0, 2).join(), 'invoiceUnassigned,takeUnassigned', 'two permissions, the new one second (v230 added makeQuotes after them)');
     const p = P.find('takeUnassigned');
     assert(p, 'the new one is in the list');
     assertEqual(p.label, 'Can take jobs nobody is assigned to', 'its label');
@@ -39993,9 +40000,13 @@
     await b216AsTech(win, 'b217.tech@example.test', undefined, async () => {
       assertEqual(P.mine('takeUnassigned'), true, 'a phone that does not know: allowed, as before');
     });
-    const sql = await (await fetch('../supabase-migration-063-job-requests.sql', { cache: 'reload' })).text();
+    // 063 made the server's list again with takeUnassigned; 075 (v230
+    // quotes) made it once more with makeQuotes: the latest is the server's.
+    const sql063 = await (await fetch('../supabase-migration-063-job-requests.sql', { cache: 'reload' })).text();
+    assert(/"takeUnassigned": true/.test(sql063), '063 added takeUnassigned, on');
+    const sql = await (await fetch('../supabase-migration-075-quotes.sql', { cache: 'reload' })).text();
     const m = sql.match(/create or replace function public\.team_permission_defaults\(\)[\s\S]*?select '(\{[^']*\})'::jsonb;/);
-    assert(m, '063 makes the server\'s one list again');
+    assert(m, 'the latest file makes the server\'s one list again');
     const server = JSON.parse(m[1]);
     assertEqual(Object.keys(server).sort().join(), P.keys().slice().sort().join(), 'the same keys as the app');
     for (const k of P.keys()) assertEqual(server[k], P.defaultFor(k), `the same default for ${k}`);
@@ -40026,9 +40037,10 @@
       const perms = cards[1].querySelector('.team-perms');
       assert(perms, 'the technician\'s card has Permissions');
       const rows = perms.querySelectorAll('.team-perm-row');
-      assertEqual(rows.length, 2, 'two switches');
+      // v230 added a third, "Can make and send quotes" (075).
+      assertEqual(rows.length, 3, 'three switches');
       assertEqual(Array.from(perms.querySelectorAll('.team-perm-label')).map((l) => l.textContent).join(' | '),
-        'Can invoice jobs nobody is assigned to | Can take jobs nobody is assigned to', 'in the list\'s order');
+        'Can invoice jobs nobody is assigned to | Can take jobs nobody is assigned to | Can make and send quotes', 'in the list\'s order');
       assert(boxOf('takeUnassigned') && boxOf('takeUnassigned').getAttribute('role') === 'switch' && boxOf('takeUnassigned').checked, 'the new one is a switch, on by default');
       assert(/Off: they ask you for the job instead of taking it\./.test(perms.textContent), 'its help');
       const card = cards[1].getBoundingClientRect();
@@ -51488,6 +51500,1760 @@
     } finally {
       w.end();
       doc.documentElement.style.fontSize = before;
+    }
+  });
+
+  // =====================================================================
+  // v230: chemical stock (stock.js, stock-ui.js, migration 074). Tal, 15
+  // Dec 2026, step 2: "chemical stock". On hand is worked out from the last
+  // count, deliveries since and the applied product rows of reports since;
+  // a proposal never moves it; a changed or deleted report puts it back.
+  // =====================================================================
+  const v230Day = 86400000;
+  const v230Tall = (n) => n.getBoundingClientRect().height;
+  // A report with applied products, on a day `daysAgo` before the test clock.
+  function v230Sections(win, daysAgo, products, extra) {
+    const day = win.Stock.isoDay(win.Date.now() - daysAgo * v230Day);
+    return {
+      clientDetails: { clientName: 'Stock Client', propertyAddress: `${daysAgo} Stock Street`, inspectionDate: day, inspectionTime: '09:00', applicationFinishTime: '10:00' },
+      chemicals: { products },
+      inspector: { inspectorName: 'Stock Tech', inspectorLicence: 'L-230' },
+      ...(extra || {}),
+    };
+  }
+  async function v230Stop(win, names) {
+    for (const n of names) { try { await win.Stock.stopTracking(n); } catch (e) { /* not tracked */ } }
+    await win.Stock.refresh({ force: true });
+  }
+  function v230ClearToast(doc) { const t = doc.getElementById('toast'); if (t) t.textContent = ''; }
+  const v230Toast = (doc) => ((doc.getElementById('toast') || {}).textContent || '');
+
+  test('(v230 stock) worked out: last count + deliveries since - what reports used, mL/L and g/kg converted; what cannot be converted is listed, not guessed', () => {
+    const win = frame.contentWindow;
+    const S = win.Stock;
+    // Reading amounts.
+    const p = (t) => JSON.stringify(S.parseAmount(t));
+    assertEqual(p('48 mL'), '{"qty":48,"unit":"mL"}', '48 mL');
+    assertEqual(p('1,000 mL'), '{"qty":1000,"unit":"mL"}', 'thousands');
+    assertEqual(p('1.4 kg across 14 stations'), '{"qty":1.4,"unit":"kg"}', 'an amount with words after it');
+    assertEqual(p('6 cartridges'), '{"qty":6,"unit":"each"}', 'cartridges are "each"');
+    assertEqual(S.parseAmount('8 mL / L'), null, 'a strength is not an amount');
+    assertEqual(S.parseAmount('2 x 30 g'), null, '"2 x 30 g" is not read as 2');
+    assertEqual(S.parseAmount('Placed in the station'), null, 'words are not an amount');
+    assertEqual(S.convert({ qty: 1.4, unit: 'kg' }, 'g'), 1400, 'kg to g');
+    assertEqual(S.convert({ qty: 250, unit: 'mL' }, 'L'), 0.25, 'mL to L');
+    assertEqual(S.convert({ qty: 35, unit: 'g' }, 'L'), null, 'grams never become litres');
+    assertEqual(S.convert({ qty: 6, unit: null }, 'each'), 6, 'a bare number counts for "each"');
+    assertEqual(S.convert({ qty: 6, unit: null }, 'L'), null, 'and for nothing else');
+
+    const now = win.Date.now();
+    const iso = (d) => S.isoDay(now - d * v230Day);
+    const rec = (o) => ({ createdByEmail: 'owner@example.com', createdAt: now - 40 * v230Day, updatedAt: now - 40 * v230Day, details: {}, ...o });
+    const stockRows = [
+      rec({ id: 'p1', kind: 'product', productKey: 'temprid 75', productName: 'Temprid 75', unit: 'L', details: { lowLevel: 1 } }),
+      rec({ id: 'p2', kind: 'product', productKey: 'maxforce gold cockroach gel', productName: 'Maxforce Gold Cockroach Gel', unit: 'kg' }),
+      // Before the count: in the count already.
+      rec({ id: 'd0', kind: 'delivery', productKey: 'temprid 75', productName: 'Temprid 75', amount: 1, unit: 'L', onDate: iso(12), createdAt: now - 12 * v230Day }),
+      rec({ id: 'c1', kind: 'count', productKey: 'temprid 75', productName: 'Temprid 75', amount: 2, unit: 'L', onDate: iso(10), createdAt: now - 10 * v230Day }),
+      rec({ id: 'd1', kind: 'delivery', productKey: 'temprid 75', productName: 'Temprid 75', amount: 500, unit: 'mL', onDate: iso(5), createdAt: now - 5 * v230Day }),
+      // Taken back: not counted.
+      rec({ id: 'd2', kind: 'delivery', productKey: 'temprid 75', productName: 'Temprid 75', amount: 9, unit: 'L', onDate: iso(4), createdAt: now - 4 * v230Day, removedAt: now - 4 * v230Day }),
+      rec({ id: 'c2', kind: 'count', productKey: 'maxforce gold cockroach gel', productName: 'Maxforce Gold Cockroach Gel', amount: 300, unit: 'g', onDate: iso(10), createdAt: now - 10 * v230Day }),
+    ];
+    const T = (concentrateUsed, totalMixApplied) => ({ id: 'x', productName: 'Temprid 75', areaApplied: ['External'], concentrateUsed, totalMixApplied });
+    const G = (totalMixApplied) => ({ id: 'y', productName: 'Maxforce Gold Cockroach Gel', areaApplied: ['Internal'], totalMixApplied });
+    const reports = [
+      { jobId: 'j-old', sections: v230Sections(win, 11, [T('100 mL', '12 L')]) },
+      { jobId: 'j-a', sections: v230Sections(win, 3, [T('48 mL', '6 L'), G('35 g')]) },
+      { jobId: 'j-b', sections: v230Sections(win, 2, [T('', '6 L'), G('2 tubes')]) },
+      // A proposal: never applied, never counted.
+      { jobId: 'j-plan', documentType: 'termite_action_plan', sections: { clientDetails: { inspectionDate: iso(1) }, plan: { productsProposed: [T('600 mL', '100 L')] } } },
+      // Its job is gone (deleted, or waiting to be): not counted.
+      { jobId: 'j-gone', sections: v230Sections(win, 1, [T('1 L', '100 L')]) },
+    ];
+    const jobs = ['j-old', 'j-a', 'j-b', 'j-plan'].map((id) => ({ id, name: id }));
+    const snap = S.compute({ stockRows, reports, jobs });
+    const t = snap.byKey.get('temprid 75');
+    assert(Math.abs(t.onHand - 2.452) < 1e-9, `Temprid: 2 L counted + 500 mL delivered - 48 mL used = 2.452 L, got ${t.onHand}`);
+    assertEqual(t.lastCount.id, 'c1', 'from the last count');
+    assertEqual(t.deliveries.map((d) => d.id).join(), 'd1', 'only the delivery since the count, not the one taken back');
+    assertEqual(t.usedRows.length, 2, 'two jobs since the count (not the one before it, the proposal or the deleted job)');
+    const blank = t.usedRows.find((u) => u.jobId === 'j-b');
+    assertEqual(blank.qty, null, 'a diluted product with no concentrate is not guessed from the mix');
+    assert(/No concentrate amount/.test(blank.reason), `and says why: ${blank.reason}`);
+    assertEqual(t.notCounted, 1, 'one not counted');
+    assertEqual(S.fmtQty(t.onHand, 'L'), '2.45 L', 'shown as 2.45 L');
+    const g = snap.byKey.get('maxforce gold cockroach gel');
+    assert(Math.abs(g.onHand - 0.265) < 1e-9, `gel kept in kg: 300 g - 35 g = 0.265 kg, got ${g.onHand}`);
+    const tubes = g.usedRows.find((u) => u.jobId === 'j-b');
+    assertEqual(tubes.qty, null, '"2 tubes" can\'t be counted in kilograms');
+    assert(/can't be counted in kilograms/.test(tubes.reason), `and says so: ${tubes.reason}`);
+    assert(!t.low && !g.low, 'neither is low');
+    // Below the level, and below nothing at all.
+    const low = S.compute({ stockRows: stockRows.map((r) => (r.id === 'p1' ? { ...r, details: { lowLevel: 3 } } : r)), reports, jobs });
+    assertEqual(low.low.map((x) => x.key).join(), 'temprid 75', 'at or below its level: on the low list');
+    const neg = S.compute({ stockRows, reports: reports.concat([{ jobId: 'j-a2', sections: v230Sections(win, 1, [G('1 kg')]) }]), jobs: jobs.concat([{ id: 'j-a2' }]) });
+    assert(neg.byKey.get('maxforce gold cockroach gel').negative && neg.byKey.get('maxforce gold cockroach gel').low, 'more used than there was: flagged, on the low list');
+    // A count made today counts the jobs after it, not the ones before.
+    const counted = S.recordAt({ kind: 'count', onDate: S.isoDay(now), createdAt: now });
+    assertEqual(counted, now, 'a count recorded on its own day is at the moment it was recorded');
+    assertEqual(S.recordAt({ kind: 'count', onDate: iso(3), createdAt: now }), S.dayMs(iso(3)) + v230Day - 1, 'a count dated earlier is at the end of that day');
+    assertEqual(S.recordAt({ kind: 'delivery', onDate: iso(3), createdAt: now }), S.dayMs(iso(3)), 'a delivery dated earlier is at its start');
+  });
+
+  test('(v230 stock) an edited or deleted report puts the stock back; a proposal never moves it; the signed report is not touched', async () => {
+    const win = frame.contentWindow;
+    const S = win.Stock;
+    const name = 'Termidor SC';
+    const job = await win.DB.addJob({ name: 'Stock Edit Job', address: '1 Stock St', jobType: 'pest_treatment' });
+    const plan = await win.DB.addJob({ name: 'Stock Plan Job', address: '2 Stock St' });
+    try {
+      await S.track({ name, unit: 'L', lowLevel: '' });
+      await S.addRecord({ kind: 'count', key: name, amount: 5, unit: 'L', onDate: S.isoDay(win.Date.now() - v230Day) });
+      assertEqual(S.onHand(name), 5, 'counted 5 L yesterday');
+      const row = { id: 'p', productName: name, activeConstituent: 'Fipronil 100 g/L', areaApplied: ['External'], concentrateUsed: '600 mL', totalMixApplied: '100 L', dilutionRate: '600 mL / 100 L' };
+      const signedAt = win.Date.now();
+      await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', finalizedAt: signedAt, auditLog: [], sections: v230Sections(win, 0, [row]) });
+      const before = JSON.stringify(await win.DB.getReport(job.id));
+      await S.refresh({ force: true });
+      assertEqual(S.onHand(name), 4.4, 'a job today used 600 mL: 4.4 L');
+      assertEqual(S.onHandText(name), '4.4 L', 'shown as 4.4 L');
+      assertEqual(JSON.stringify(await win.DB.getReport(job.id)), before, 'the signed report is exactly as it was: stock only reads it');
+      // A proposal, signed, with the same product: no change.
+      await win.DB.saveReport({
+        jobId: plan.id, documentType: 'termite_action_plan', finalizedAt: win.Date.now(), auditLog: [],
+        sections: { clientDetails: { inspectionDate: win.Stock.isoDay(win.Date.now()) }, plan: { productsProposed: [{ ...row, concentrateUsed: '1.2 L' }] } },
+      });
+      await S.refresh({ force: true });
+      assertEqual(S.onHand(name), 4.4, 'a proposal\'s products are never taken off');
+      // Amended: 250 mL instead.
+      const r = await win.DB.getReport(job.id);
+      r.sections.chemicals.products[0].concentrateUsed = '250 mL';
+      await win.DB.saveReport(r);
+      await S.refresh({ force: true });
+      assertEqual(S.onHand(name), 4.75, 'amended to 250 mL: 4.75 L, the rest put back');
+      // The job deleted: all of it back.
+      await win.DB.deleteJob(job.id);
+      await S.refresh({ force: true });
+      assertEqual(S.onHand(name), 5, 'deleted: back to 5 L');
+      assert(S.snapshot().byKey.get(S.keyFor(name)).usedRows.length === 0, 'and no job listed as using it');
+    } finally {
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteJob(plan.id).catch(() => {});
+      await v230Stop(win, [name]);
+    }
+  });
+
+  test('(v230 stock) the low-stock list: on the screen, a badge on More and a line under Home\'s Needs attention for the office', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Stock;
+    const name = 'Ultrathor';
+    const job = await win.DB.addJob({ name: 'Stock Low Job', address: '3 Stock St', jobType: 'pest_treatment' });
+    try {
+      await S.track({ name, unit: 'L', lowLevel: '1' });
+      await S.addRecord({ kind: 'count', key: name, amount: 1.2, unit: 'L', onDate: S.isoDay(win.Date.now() - v230Day) });
+      assertEqual(S.lowCount(), 0, '1.2 L with the level at 1 L: not low');
+      await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', finalizedAt: null, auditLog: [], sections: v230Sections(win, 0, [{ id: 'p', productName: name, areaApplied: ['External'], concentrateUsed: '300 mL', totalMixApplied: '50 L' }]) });
+      await S.refresh({ force: true });
+      assertEqual(S.lowCount(), 1, 'an unsigned job used 300 mL: 0.9 L, low');
+      assertEqual(S.lowList()[0].name, name, 'named on the low list');
+      await waitFor(() => doc.getElementById('stock-more-badge').textContent === '1', 'More shows 1 running low');
+      win.showJobListView();
+      doc.getElementById('tab-more').click();
+      await waitFor(() => !doc.getElementById('more-sheet').classList.contains('hidden'), 'More opens');
+      const badge = doc.getElementById('stock-more-badge');
+      assert(win.getComputedStyle(badge).display !== 'none' && badge.getBoundingClientRect().width > 0, 'the badge is drawn beside Chemical stock');
+      doc.getElementById('open-chem-stock-btn').click();
+      await waitFor(() => !doc.getElementById('view-chem-stock').classList.contains('hidden'), 'Chemical stock opens');
+      await waitFor(() => doc.querySelector(`#stock-low .stock-row[data-key="${S.keyFor(name)}"]`), 'it is under Running low');
+      assert(/Running low \(1\)/.test(doc.getElementById('stock-low').textContent), 'counted');
+      // Home on a PC: a line under Needs attention that opens the list.
+      try {
+        await deskOn(win, doc);
+        win.hideAllAppViews();
+        win.HomeUI.build().classList.remove('hidden');
+        win.HomeUI.render({ jobs: [], reports: [], invoices: [], clients: [], leads: [] }, win.Date.now());
+        const row = doc.querySelector('#home-attention .home-attn[data-attn="low-stock"]');
+        assert(row && deskShown(win, row), 'Home has the line');
+        assertEqual(row.querySelector('.home-attn-count').textContent, '1', 'with its count');
+        assert(/chemical running low/.test(row.textContent), `in words: ${row.textContent}`);
+        row.click();
+        await waitFor(() => !doc.getElementById('view-chem-stock').classList.contains('hidden'), 'and opens Chemical stock');
+      } finally {
+        await deskOff(win, doc);
+      }
+      // A delivery takes it off the list.
+      await S.addRecord({ kind: 'delivery', key: name, amount: 2, unit: 'L' });
+      assertEqual(S.lowCount(), 0, 'a 2 L delivery: off the list');
+      await waitFor(() => win.getComputedStyle(doc.getElementById('stock-more-badge')).display === 'none', 'and the badge goes');
+    } finally {
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await v230Stop(win, [name]);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 stock) recorded with no signal or before migration 074: kept on the phone, sent once the table is there, never deleted; 074 only adds', async () => {
+    const win = frame.contentWindow;
+    const S = win.Stock;
+    const SS = win.SyncStock;
+    const name = 'Cislin 25';
+    const sent = [];
+    const client = (mode) => ({
+      from: (table) => ({
+        upsert: (row) => ({
+          select: async () => {
+            sent.push({ mode, table, row });
+            if (mode === 'missing') return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.chemical_stock' in the schema cache" } };
+            return { data: [{ id: row.id }], error: null };
+          },
+        }),
+      }),
+    });
+    try {
+      await S.track({ name, unit: 'L', lowLevel: '0.5', sdsUrl: 'https://example.com/cislin-sds.pdf' });
+      await S.addRecord({ kind: 'delivery', key: name, amount: 2, unit: 'L', batch: 'B-1' });
+      const count = await S.addRecord({ kind: 'count', key: name, amount: 1500, unit: 'mL' });
+      await S.removeRecord(count.id);
+      const mine = (await win.DB.getStock()).filter((r) => r.productKey === S.keyFor(name));
+      assertEqual(mine.length, 3, 'the product, the delivery and the count taken back: all kept on the phone');
+      assert(mine.find((r) => r.id === count.id).removedAt, 'the count is marked taken back, not deleted');
+      assertEqual(S.onHand(name), 2, 'and not counted: 2 L');
+      // A server without the table: the push says so and the record stays.
+      assertEqual(await SS.pushWith(client('missing'), mine[0]), 'missing', 'no table yet');
+      assertEqual(SS.ready(), false, 'known to be missing');
+      assertEqual((await win.DB.getStock()).filter((r) => r.productKey === S.keyFor(name)).length, 3, 'nothing lost');
+      // The table is there now (074 applied): a sync sends every record the
+      // server does not have, the taken-back one as taken back.
+      sent.length = 0;
+      await win.SyncReconcile.reconcileTable({
+        table: 'chemical_stock', remoteRows: [], localRows: mine,
+        remoteId: (r) => r.id, localId: (l) => l.id,
+        toLocal: SS.toLocal, putRaw: (rec) => win.DB.putStockRaw(rec), push: (rec) => SS.pushWith(client('ok'), rec),
+      });
+      assertEqual(sent.length, 3, 'all three sent');
+      assert(sent.every((s) => s.table === 'chemical_stock'), 'to the stock table');
+      const remoteCount = sent.find((s) => s.row.id === count.id).row;
+      assert(remoteCount.removed_at && remoteCount.kind === 'count' && remoteCount.amount === 1500 && remoteCount.unit === 'mL', 'the count goes up as it is: taken back, 1500 mL');
+      assertEqual(SS.ready(), true, 'the server has it');
+      const back = SS.toLocal(sent.find((s) => s.row.kind === 'delivery').row);
+      const local = mine.find((r) => r.kind === 'delivery');
+      for (const k of ['id', 'kind', 'productKey', 'productName', 'amount', 'unit', 'onDate', 'createdAt', 'updatedAt', 'removedAt']) {
+        assertEqual(JSON.stringify(back[k]), JSON.stringify(local[k]), `${k} comes back as it went`);
+      }
+      assertEqual(back.details.batch, 'B-1', 'with its batch');
+      // Synced again with the server holding them: nothing more to send.
+      sent.length = 0;
+      await win.SyncReconcile.reconcileTable({
+        table: 'chemical_stock', remoteRows: mine.map(SS.toRemote), localRows: mine,
+        remoteId: (r) => r.id, localId: (l) => l.id,
+        toLocal: SS.toLocal, putRaw: (rec) => win.DB.putStockRaw(rec), push: (rec) => SS.pushWith(client('ok'), rec),
+      });
+      assertEqual(sent.length, 0, 'in step: nothing sent again');
+    } finally {
+      await v230Stop(win, [name]);
+    }
+    // sync.js: a missing table is not a failed sync, and stock writes no deletion markers.
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(/table: 'chemical_stock',[\s\S]{0,400}quietIfMissing: sayStockTableMissing/.test(sync), 'a server without 074 is not a failed sync');
+    assert(!/pushTombstone\('chemical_stock'/.test(sync) && !/chemical_stock[^\n]*delete\(\)/.test(sync), 'and nothing of stock is ever deleted from the server');
+    const mig = await (await fetch('../supabase-migration-074-chemical-stock.sql', { cache: 'reload' })).text();
+    const code = mig.replace(/--.*$/gm, '');
+    assert(/create table if not exists public\.chemical_stock/.test(code), '074 makes the table if it is not there');
+    assert(/enable row level security/.test(code) && /using \(org_id = public\.my_org_id\(\)\)/.test(code), 'walled per business');
+    assert(/with check \(org_id = public\.my_org_id\(\) and public\.is_admin\(\)\)/.test(code), 'only the owner writes');
+    assert(/grant select, insert, update on public\.chemical_stock to authenticated;/.test(code), 'granted by name, no delete');
+    assert(!/\b(drop table|delete from|truncate|drop column)\b/i.test(code), 'it only adds');
+    assert(!/can_mark_deleted|public\.deletions/.test(code), 'and leaves the deletion markers (070) alone');
+    assert(/select\s[\s\S]*as rows_now;\s*$/.test(mig.trim() + '\n'), 'ending with a check that reads only');
+  });
+
+  test('(v230 stock) the screens by real taps at 375 px: track a product, a delivery and a count, take one back and Undo; the safety data sheet on the report; a technician only sees', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Stock;
+    const name = 'Biflex Ultra';
+    const sds = 'https://example.com/biflex-ultra-sds.pdf';
+    const job = await win.DB.addJob({ name: 'Stock Screen Job', address: '4 Stock St', jobType: 'pest_treatment' });
+    const realCan = S.canRecord;
+    try {
+      win.showJobListView();
+      doc.getElementById('tab-more').click();
+      await waitFor(() => !doc.getElementById('more-sheet').classList.contains('hidden'), 'More opens');
+      const item = doc.getElementById('open-chem-stock-btn');
+      assert(/Chemical stock/.test(item.textContent) && v230Tall(item) >= 44, 'More has Chemical stock, 44 px');
+      item.click();
+      await waitFor(() => !doc.getElementById('view-chem-stock').classList.contains('hidden'), 'the screen opens');
+      const add = doc.getElementById('stock-track-btn');
+      assert(add && v230Tall(add) >= 44, '"+ Track stock for a product" is there');
+      add.click();
+      await waitFor(() => doc.getElementById('stock-track-product'), 'the track sheet opens');
+      const pick = doc.getElementById('stock-track-product');
+      assert(Array.from(pick.options).some((o) => o.value === name), 'the catalogue is offered');
+      pick.value = name;
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assertEqual(doc.getElementById('stock-track-unit').value, 'L', 'a concentrate is kept in litres');
+      assert(/APVMA number 59269\/108187/.test(doc.getElementById('stock-track-apvma').textContent), 'its APVMA label link is offered from the number');
+      setTextInput(win, doc.getElementById('stock-track-low'), '1');
+      setTextInput(win, doc.getElementById('stock-track-sds'), 'not a link');
+      doc.getElementById('stock-track-save').click();
+      const err = doc.getElementById('stock-track-error');
+      await waitFor(() => /https:\/\//.test(err.textContent) && win.getComputedStyle(err).display !== 'none', 'a link that is not one is questioned');
+      setTextInput(win, doc.getElementById('stock-track-sds'), sds);
+      v230ClearToast(doc);
+      doc.getElementById('stock-track-save').click();
+      await waitFor(() => !doc.getElementById('stock-track-panel'), 'Start tracking closes the sheet');
+      await waitFor(() => /Biflex Ultra is now tracked/.test(v230Toast(doc)), 'and says so');
+      const row = () => doc.querySelector(`#stock-list .stock-row[data-key="${S.keyFor(name)}"]`);
+      await waitFor(() => row(), 'it is listed');
+      assert(/Not counted yet/.test(row().textContent), 'not counted yet');
+      row().click();
+      await waitFor(() => doc.getElementById('stock-product-panel'), 'the product opens');
+      const onHand = () => doc.getElementById('stock-product-onhand').textContent;
+      assert(doc.querySelector(`#stock-product-links a[href="${sds}"]`), 'its safety data sheet is there');
+      // A delivery: 5 L.
+      doc.getElementById('stock-delivery-btn').click();
+      await waitFor(() => doc.getElementById('stock-record-amount'), 'the delivery sheet opens');
+      setTextInput(win, doc.getElementById('stock-record-amount'), 'lots');
+      doc.getElementById('stock-record-save').click();
+      await waitFor(() => /Type how much came in/.test(doc.getElementById('stock-record-error').textContent), 'words are questioned');
+      setTextInput(win, doc.getElementById('stock-record-amount'), '5');
+      setTextInput(win, doc.getElementById('stock-record-batch'), 'BU-77');
+      v230ClearToast(doc);
+      doc.getElementById('stock-record-save').click();
+      await waitFor(() => !doc.getElementById('stock-record-panel'), 'Save closes it');
+      await waitFor(() => /Delivery saved: Biflex Ultra is now 5 L/.test(v230Toast(doc)), `it says what is on hand: ${v230Toast(doc)}`);
+      await waitFor(() => /^5 L on hand$/.test(onHand()), `5 L on hand: ${onHand()}`);
+      // A count in mL: 4500 mL is 4.5 L.
+      doc.getElementById('stock-count-btn').click();
+      await waitFor(() => doc.getElementById('stock-record-amount'), 'the count sheet opens');
+      setTextInput(win, doc.getElementById('stock-record-amount'), '4500');
+      const unit = doc.getElementById('stock-record-unit');
+      assertEqual(Array.from(unit.options).map((o) => o.value).join(), 'L,mL', 'only units it can be counted in');
+      unit.value = 'mL';
+      unit.dispatchEvent(new win.Event('change', { bubbles: true }));
+      doc.getElementById('stock-record-save').click();
+      await waitFor(() => /^4\.5 L on hand$/.test(onHand()), `counted 4500 mL: 4.5 L on hand (${onHand()})`);
+      // Take the count back, then Undo.
+      const first = () => doc.querySelector('#stock-history .stock-rec');
+      assert(/^Count: 4500/.test(first().querySelector('.stock-rec-line').textContent), 'the count is newest');
+      first().querySelector('[data-action="remove"]').click();
+      await waitFor(() => /^5 L on hand$/.test(onHand()), 'taken back: 5 L again');
+      assert(first().classList.contains('stock-rec-removed') && /Taken back by you/.test(first().textContent), 'still listed, marked taken back');
+      first().querySelector('[data-action="undo"]').click();
+      await waitFor(() => /^4\.5 L on hand$/.test(onHand()), 'Undo: 4.5 L again');
+      // Every control 44 px, on top where it is drawn.
+      for (const b of doc.querySelectorAll('#stock-product-panel button, #stock-product-panel a')) {
+        if (b.offsetParent) assert(v230Tall(b) >= 44, `"${b.textContent.trim().slice(0, 24)}" is ${Math.round(v230Tall(b))} px tall`);
+      }
+      const close = doc.getElementById('stock-product-close');
+      close.scrollIntoView({ block: 'center' });
+      const r = close.getBoundingClientRect();
+      const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      assert(hit === close || close.contains(hit), 'Close is on top where it is drawn');
+      close.click();
+      await waitFor(() => !doc.getElementById('stock-product-panel'), 'Close closes it');
+
+      // On the report: the safety data sheet link and what is on hand.
+      await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', finalizedAt: null, auditLog: [], sections: v230Sections(win, 0, [{ id: 'p1', productName: name, activeConstituent: 'Bifenthrin 100 g/L', areaApplied: ['External'], concentrateUsed: '50 mL', totalMixApplied: '10 L', dilutionRate: '50 mL / 10 L' }]) });
+      await S.refresh({ force: true });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'Chemicals / Products Used');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('.product-card .product-stock-note'), 'the product shows its stock line');
+      const note = doc.querySelector('.product-card .product-stock-note');
+      const a = note.querySelector('a.product-stock-link');
+      assert(a && a.getAttribute('href') === sds && a.target === '_blank' && /noopener/.test(a.rel), 'a "Safety data sheet" link that opens apart from Scope');
+      assert(v230Tall(a) >= 44, 'a 44 px target');
+      assert(/4\.45 L on hand/.test(note.textContent), `and on hand for the office, this job's 50 mL taken off: ${note.textContent}`);
+      win.hideAllAppViews();
+
+      // A technician sees, and changes nothing.
+      S.canRecord = () => false;
+      await win.StockUI.open();
+      assert(!doc.getElementById('stock-track-btn'), 'no Track for a technician');
+      assert(/The owner records deliveries and counts/.test(doc.getElementById('stock-body').textContent), 'it says who does');
+      row().click();
+      await waitFor(() => doc.getElementById('stock-product-panel'), 'the product opens');
+      assert(!doc.getElementById('stock-delivery-btn') && !doc.getElementById('stock-count-btn') && !doc.getElementById('stock-settings-btn'), 'nothing to record or change');
+      assert(!doc.querySelector('#stock-history [data-action]'), 'nothing to take back');
+      assert(doc.querySelector(`#stock-product-links a[href="${sds}"]`), 'the safety data sheet still opens');
+      win.StockUI.closeProduct();
+      let refused = '';
+      try { await S.addRecord({ kind: 'delivery', key: name, amount: 1 }); } catch (e) { refused = e.message; }
+      assert(/Only the owner/.test(refused), 'and the module refuses too');
+      const note2 = win.StockUI.productNote(name);
+      assert(note2.querySelector('a.product-stock-link') && !note2.querySelector('.product-stock-onhand'), 'on the report: the sheet, not the stock figures');
+    } finally {
+      S.canRecord = realCan;
+      win.StockUI.closeProduct();
+      for (const id of ['stock-track-panel', 'stock-record-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await v230Stop(win, [name]);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 stock) fits 320 px at 125% text and a PC: the list, a product and the sheets; Back and Esc close the sheets; a job opened from it comes back to it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Stock;
+    const name = 'Advion Ant Gel';
+    const job = await win.DB.addJob({ name: 'Stock Narrow Job', address: '5 A Very Long Street Name, Gregory Hills NSW 2557', jobType: 'pest_treatment' });
+    try {
+      await S.track({ name, unit: 'g', lowLevel: '100', packSize: '30', startCount: '' });
+      await S.addRecord({ kind: 'count', key: name, amount: 120, unit: 'g', onDate: S.isoDay(win.Date.now() - v230Day) });
+      await win.DB.saveReport({ jobId: job.id, documentType: 'general_pest', finalizedAt: null, auditLog: [], sections: v230Sections(win, 0, [{ id: 'p', productName: name, areaApplied: ['Internal'], totalMixApplied: '30 g' }]) });
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await win.StockUI.open();
+      const fits = (el, what) => assert(el.scrollWidth <= el.clientWidth + 1, `${what} fits 320 px at 125% text: ${el.scrollWidth} in ${el.clientWidth}`);
+      await waitFor(() => doc.querySelector(`#stock-list .stock-row[data-key="${S.keyFor(name)}"]`), 'listed');
+      fits(doc.querySelector('#view-chem-stock .content'), 'the list');
+      doc.querySelector(`#stock-low .stock-row[data-key="${S.keyFor(name)}"]`).click();
+      await waitFor(() => doc.getElementById('stock-product-panel'), 'the product opens from Running low');
+      fits(doc.querySelector('#stock-product-panel .business-card'), 'the product');
+      doc.getElementById('stock-delivery-btn').click();
+      await waitFor(() => doc.getElementById('stock-record-packs'), 'the delivery sheet, with its packs');
+      const card = doc.querySelector('#stock-record-panel .business-card');
+      fits(card, 'the delivery sheet');
+      const packs = Array.from(doc.querySelectorAll('#stock-record-packs button'));
+      assertEqual(packs.map((b) => b.textContent).join(), '1 pack,2 packs,4 packs,6 packs', 'packs to tap');
+      packs[1].click();
+      assertEqual(doc.getElementById('stock-record-amount').value, '60', '2 packs of 30 g is 60');
+      const save = doc.getElementById('stock-record-save');
+      save.scrollIntoView({ block: 'center' });
+      const r = save.getBoundingClientRect();
+      const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      assert(hit === save || save.contains(hit), 'Save is on top where it is drawn');
+      for (const b of card.querySelectorAll('button, input, select')) {
+        if (b.offsetParent) assert(v230Tall(b) >= 44, `${b.id || b.textContent.trim().slice(0, 20)} is ${Math.round(v230Tall(b))} px tall`);
+      }
+      // Back closes the sheet, not the screen; something typed asks first.
+      const ask = v228Answer(win, doc, 'Leave without saving', true);
+      assert(/closed stock-record-panel/.test(win.NavHistory.handleBack()), 'Back closes the sheet on top');
+      await ask.done();
+      assert(/will be lost/.test(ask.text), `asked first: ${ask.text}`);
+      await waitFor(() => !doc.getElementById('stock-record-panel'), 'the sheet closes');
+      assert(doc.getElementById('stock-product-panel'), 'the product is still open');
+      assert(Math.abs(S.onHand(name) - 90) < 1e-9, 'nothing saved: 120 g - 30 g = 90 g');
+      // Esc closes an untouched sheet straight away.
+      doc.getElementById('stock-count-btn').click();
+      await waitFor(() => doc.getElementById('stock-record-panel'), 'the count sheet opens');
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await waitFor(() => !doc.getElementById('stock-record-panel'), 'Esc closes it');
+      assert(doc.getElementById('stock-product-panel'), 'and only it');
+      // A job from "Used on jobs" opens, and its Back comes here.
+      const used = doc.querySelector(`#stock-used-list .stock-used-row[data-job="${job.id}"]`);
+      assert(used && /30\sg/.test(used.textContent), `the job that used it is listed with its amount: ${used && used.textContent}`);
+      used.click();
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens');
+      assert(!doc.getElementById('stock-product-panel'), 'the product panel is put away');
+      doc.getElementById('back-btn').click();
+      await waitFor(() => !doc.getElementById('view-chem-stock').classList.contains('hidden'), 'Back from the job comes to Chemical stock');
+    } finally {
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      win.StockUI.closeProduct();
+      for (const id of ['stock-track-panel', 'stock-record-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
+    }
+    // A PC: from the bar's More, centred, the sheet a wider panel.
+    try {
+      await deskOn(win, doc);
+      win.hideAllAppViews();
+      doc.querySelector('#desk-bar [data-desk="more"]').click();
+      await waitFor(() => deskShown(win, doc.getElementById('open-chem-stock-btn')), 'the bar\'s More offers Chemical stock');
+      doc.getElementById('open-chem-stock-btn').click();
+      await waitFor(() => deskShown(win, doc.getElementById('view-chem-stock')), 'it opens on a PC');
+      const lit = doc.querySelector('#desk-bar [data-desk="more"]');
+      assert(lit && (lit.classList.contains('active') || lit.getAttribute('aria-current') === 'page'), 'More is lit');
+      const list = doc.getElementById('stock-list');
+      assert(list.getBoundingClientRect().width <= 905, `the list keeps to a readable width: ${Math.round(list.getBoundingClientRect().width)} px`);
+      doc.querySelector(`#stock-list .stock-row[data-key="${S.keyFor(name)}"]`).click();
+      await waitFor(() => doc.getElementById('stock-product-panel'), 'the product opens');
+      assert(doc.querySelector('#stock-product-panel .business-card').getBoundingClientRect().width > 560, 'a wider panel on a PC');
+      win.StockUI.closeProduct();
+    } finally {
+      await deskOff(win, doc);
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await v230Stop(win, [name]);
+    }
+  });
+
+  test('(v230 stock) registered: loaded after the chemical register, cached for offline use; DB has its store; the demo has three products, one low; the API for quotes', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    assert(scripts.indexOf('stock.js') > scripts.indexOf('chem-register.js') && scripts.indexOf('stock-ui.js') > scripts.indexOf('stock.js'), 'loaded after the register');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./stock.js'") && sw.includes("'./stock-ui.js'"), 'cached for offline use');
+    const win = frame.contentWindow;
+    const S = win.Stock;
+    for (const f of ['tracked', 'onHand', 'sdsFor', 'listForPicker']) assertEqual(typeof S[f], 'function', `Stock.${f} for quotes`);
+    const list = S.listForPicker();
+    assert(list.length >= win.PEST_PRODUCTS.length && list.every((p) => p.key && p.name && typeof p.tracked === 'boolean'), 'the picker lists every product, tracked or not');
+    assertEqual(S.onHand('No Such Product'), null, 'an untracked product has no figure');
+    assertEqual(S.apvmaLabelUrl('64371/155666'), 'https://elabels.apvma.gov.au/64371ELBL.pdf', 'the APVMA label link from the number');
+    // The demo, on its own database.
+    const demo = await (await fetch('../stock.js', { cache: 'reload' })).text();
+    assert(/async function seedDemo\(\)[\s\S]{0,200}if \(!window\.IS_DEMO/.test(demo), 'the sample stock goes only into the demo');
+    const names = Array.from(demo.matchAll(/await product\('([^']+)'/g)).map((m) => m[1]);
+    assertEqual(names.length, 3, 'three sample products');
+    for (const n of names) assert(win.PEST_PRODUCTS.some((p) => p.name === n), `${n} is a real catalogue product`);
+    const dbjs = await (await fetch('../db.js', { cache: 'reload' })).text();
+    assert(/const DB_VERSION = 1[3-9];/.test(dbjs) && /createObjectStore\('stock', \{ keyPath: 'id' \}\)/.test(dbjs), 'the stock store, made on upgrade');
+  });
+
+  // ---------------------------------------------------------------------
+  // v230 quotes: stand-alone quotes (quotes.js, quotes-ui.js, migration
+  // 075, client-portal ?q=). Nothing is sent: every send is a stub.
+  // ---------------------------------------------------------------------
+  const v230QDay = 86400000;
+  // Every quote a test made, put away (marked thrown away; never shown).
+  async function v230QClear(win) {
+    for (const q of await win.DB.getQuotes()) {
+      if (!q.removedAt) await win.DB.putQuoteRaw({ ...q, removedAt: Date.now() });
+    }
+    if (win.QuotesUI) await win.QuotesUI.refreshCounts();
+  }
+  // A quote as it would be after its email went: one copy sent.
+  function v230QSent(win, fields, opts) {
+    const Q = win.Quotes;
+    const o = opts || {};
+    const q = { ...Q.blank(fields), number: o.number || 'Q-0901' };
+    return Q.withSentCopy(q, { now: o.at || Date.now(), to: [q.clientEmail || 'c@v230.test'] });
+  }
+  async function v230QPortal() {
+    return import(new URL('../supabase/functions/_shared/quote-portal.js', location.href).href);
+  }
+  function v230QLeave(win, doc) {
+    for (const id of ['quote-service-panel', 'quote-product-panel', 'quote-client-panel', 'quote-answer-panel', 'send-sheet', 'demo-send-panel']) {
+      const p = doc.getElementById(id);
+      if (p) p.remove();
+    }
+  }
+
+  test('(v230 quotes) money: the same sums as an invoice, GST per line, GST-free lines, money off, rounding, and the client page adds up the same', async () => {
+    const win = frame.contentWindow;
+    const Q = win.Quotes;
+    const I = win.Invoicing;
+    const P = await v230QPortal();
+    const sets = [
+      [{ description: 'General pest', quantity: 1, unitAmountCents: 22000 }, { description: 'Pool area (GST-free)', quantity: 1, unitAmountCents: 5000, taxExempt: true }, { description: 'Strata discount', quantity: 1, unitAmountCents: -2000 }],
+      [{ description: 'Bait stations', quantity: 3, unitAmountCents: 3333 }, { description: 'Half hour', quantity: 0.5, unitAmountCents: 9999 }, { description: 'Odd', quantity: 1.25, unitAmountCents: 1 }],
+      [{ description: 'Gel', quantity: 7, unitAmountCents: 1515, taxExempt: true }, { description: 'Spray', quantity: 2.5, unitAmountCents: 4545 }],
+      [],
+    ];
+    for (const lines of sets) {
+      for (const gst of [true, false]) {
+        const q = Q.blank({ lineItems: lines, gstRegistered: gst });
+        const want = I.computeTotals({ lineItems: lines, gstRegistered: gst });
+        const got = Q.totals(q);
+        assertEqual(JSON.stringify(got), JSON.stringify(want), `the quote adds up as an invoice would (${lines.length} lines, GST ${gst})`);
+        const server = P.totalsOf(q.lineItems, gst);
+        for (const k of ['subtotalCents', 'gstCents', 'totalCents']) assertEqual(server[k], want[k], `the client's page says the same ${k}`);
+        const sent = Q.lastSent(Q.withSentCopy({ ...q, number: 'Q-0001' }, {}));
+        assertEqual(sent.totalCents, want.totalCents, 'the copy sent keeps the same total');
+      }
+    }
+    const t = Q.totals(Q.blank({ lineItems: sets[0] }));
+    assertEqual(t.subtotalCents, 25000, '$220 + $50 GST-free - $20 off = $250');
+    assertEqual(t.gstCents, 2000, 'GST on the taxed lines only: $22 - $2');
+    assertEqual(t.totalCents, 27000, '$270 in all');
+    // Lines from a service carry its price; a product line moves no stock.
+    const svc = win.Services.list().find((s) => s.id === 'general-pest-spray');
+    const line = Q.serviceLine({ ...svc, priceCents: 19900 });
+    assert(line.kind === 'service' && line.serviceId === 'general-pest-spray' && line.unitAmountCents === 19900 && line.quantity === 1, 'a service at its price');
+    const stockBefore = (await win.DB.getStock()).length;
+    const prod = Q.productLine({ name: 'Temprid 75', key: 'temprid 75' });
+    assert(prod.kind === 'product' && prod.productKey === 'temprid 75' && prod.unitAmountCents === 0, 'a product line, for the client to read');
+    const saved = await Q.save(Q.blank({ clientName: 'V230 Money', lineItems: [line, prod] }));
+    try {
+      assertEqual((await win.DB.getStock()).length, stockBefore, 'a quote never writes a stock record');
+      // Clamped like an invoice line.
+      const big = Q.cleanLine({ description: 'x'.repeat(400), quantity: 1e12, unitAmountCents: 1e15 });
+      assert(big.description.length === 300 && big.quantity === I.MAX_QUANTITY && big.unitAmountCents === I.MAX_UNIT_CENTS, 'kept within an invoice line\'s limits');
+      // invoicing.js never remembers a booked quote's prices as the next client's.
+      const src = await (await fetch('../invoicing.js', { cache: 'reload' })).text();
+      assert(/quoteLineId/.test(src), 'lines from a quote are not remembered as the usual price');
+    } finally {
+      await v230QClear(win);
+      assert(saved.id, 'kept');
+    }
+  });
+
+  test('(v230 quotes) numbered Q-0001 on: its own series, never the invoice counter; a quote is never an invoice, in Xero, in Square or money owed', async () => {
+    const win = frame.contentWindow;
+    const Q = win.Quotes;
+    const I = win.Invoicing;
+    const invoicesBefore = await win.DB.getAllInvoices();
+    const nextInvoice = I.nextInvoiceNumber(invoicesBefore);
+    try {
+      assertEqual(Q.nextQuoteNumber([]), 'Q-0001', 'the first quote is Q-0001');
+      assertEqual(Q.nextQuoteNumber([{ number: 'Q-0009' }, { number: 'INV-2026-0050' }, { number: 'Q-0003' }]), 'Q-0010', 'one above the highest quote, whatever the invoices are at');
+      const a = await Q.create({ clientName: 'V230 Number A' });
+      const b = await Q.create({ clientName: 'V230 Number B' });
+      assert(/^Q-\d{4,}$/.test(a.number) && /^Q-\d{4,}$/.test(b.number) && a.number !== b.number, `numbered in their own series: ${a.number}, ${b.number}`);
+      const after = await win.DB.getAllInvoices();
+      assertEqual(after.length, invoicesBefore.length, 'no invoice was made');
+      assertEqual(I.nextInvoiceNumber(after), nextInvoice, 'and the next invoice number is the same as before');
+      assert(!after.some((inv) => /^Q-/.test(inv.number || '')), 'no invoice carries a Q- number');
+      // The counter's answers.
+      assertEqual(Q.readCounterAnswer({ data: 'Q-0042' }).number, 'Q-0042', 'the business\'s counter');
+      assert(Q.readCounterAnswer({ error: { code: 'PGRST202', message: 'Could not find the function public.next_quote_number' } }).missing, 'no counter yet: this device counts');
+      assert(Q.readCounterAnswer({ error: { message: 'TypeError: Failed to fetch' } }).offline, 'no signal: numbered later');
+      assert(Q.readCounterAnswer({ data: 'INV-2026-0001' }).failed, 'an invoice number is never taken as a quote number');
+      // Shared counter that is slow: no number now, given when online.
+      Q.setNumberSource(() => new Promise(() => {}));
+      Q.setNumberWait(60);
+      const c = await Q.create({ clientName: 'V230 Number C' });
+      assertEqual(c.number, '', 'no signal: no number yet, and no guess');
+      assertEqual(Q.numberLabel(c), 'Number given when online', 'it says so');
+    } finally {
+      Q.setNumberSource(null);
+      Q.setNumberWait(5000);
+      await v230QClear(win);
+    }
+    // Nothing that sends money reads quotes.
+    for (const f of ['xero.js', 'square.js', 'business-ui.js', 'backup.js', 'restore.js', 'referrals-ui.js']) {
+      const src = await (await fetch(`../${f}`, { cache: 'reload' })).text();
+      assert(!/getQuotes|window\.Quotes\b|\bQuotes\./.test(src), `${f} never reads quotes`);
+    }
+    const mig = (await (await fetch('../supabase-migration-075-quotes.sql', { cache: 'reload' })).text()).replace(/--.*$/gm, '');
+    assert(!/invoice_counters|next_invoice_number|public\.invoices/.test(mig), '075 never touches the invoices or their counter');
+    assert(/number = '' or number ~ '\^Q-\[0-9\]\{4,9\}\$'/.test(mig), 'the server holds quote numbers to Q-');
+  });
+
+  test('(v230 quotes) an enquiry moves with its quote: sent -> Quoted at the total, accepted -> Won, declined -> Lost with the reason, booked -> Won with the job', async () => {
+    const win = frame.contentWindow;
+    const Q = win.Quotes;
+    const leads = [];
+    try {
+      const lead = await win.DB.addLead({ name: 'V230 Lead One', phone: '0400 230 001', jobType: 'General Pest Spray' });
+      leads.push(lead.id);
+      let q = await Q.save({ ...Q.blank({ leadId: lead.id, clientName: lead.name, clientEmail: 'one@v230.test', lineItems: [{ description: 'General pest', quantity: 1, unitAmountCents: 30000 }] }), number: 'Q-0911' });
+      assertEqual(Q.leadPatchFor(q, lead), null, 'a draft moves nothing');
+      q = await Q.save(Q.withSentCopy(q, {}));
+      await Q.applyToLead(q);
+      let l = await win.DB.getLead(lead.id);
+      assertEqual(l.stage, 'quoted', 'sent: Quoted');
+      assertEqual(l.quotedCents, 33000, 'at the quote\'s total, GST in');
+      q = await Q.save(Q.withOfficeResponse(q, { kind: 'declined', reason: 'Too dear' }));
+      await Q.applyToLead(q);
+      l = await win.DB.getLead(lead.id);
+      assertEqual(l.stage, 'lost', 'declined: Lost');
+      assertEqual(l.lostReason, 'Too dear', 'with their reason');
+      // A sync only moves it for an answer.
+      const lead2 = await win.DB.addLead({ name: 'V230 Lead Two', phone: '0400 230 002' });
+      leads.push(lead2.id);
+      let q2 = await Q.save({ ...Q.blank({ leadId: lead2.id, clientName: lead2.name, lineItems: [{ description: 'Rodents', quantity: 1, unitAmountCents: 10000 }] }), number: 'Q-0912' });
+      q2 = await Q.save(Q.withSentCopy(q2, {}));
+      assertEqual(await Q.applyToLead(q2, { answersOnly: true }), null, 'a sync leaves a sent quote\'s enquiry as the person put it');
+      q2 = await Q.save({ ...q2, clientResponse: { kind: 'accepted', name: 'Lead Two', at: Date.now(), revision: 1, source: 'client' } });
+      await Q.applyToLead(q2, { answersOnly: true });
+      l = await win.DB.getLead(lead2.id);
+      assertEqual(l.stage, 'won', 'accepted on the client\'s page: Won');
+      const booked = await Q.bookedAs(q2.id, { id: 'v230-job-lead-two' });
+      assertEqual(booked.bookedJobId, 'v230-job-lead-two', 'booked as the job');
+      assertEqual(Q.statusOf(booked), 'booked', 'and reads Booked');
+      l = await win.DB.getLead(lead2.id);
+      assertEqual(l.convertedJobId, 'v230-job-lead-two', 'the enquiry records its job');
+      // An enquiry already won by hand is left alone by a later decline.
+      assertEqual(Q.leadPatchFor({ ...q, number: 'Q-0913' }, { stage: 'won' }), null, 'a closed enquiry is not reopened');
+    } finally {
+      for (const id of leads) await win.DB.deleteLead(id).catch(() => {});
+      await v230QClear(win);
+    }
+  });
+
+  test('(v230 quotes) after sending, a change is a new revision: what was sent is kept, the client sees the latest, an old answer does not count for it', async () => {
+    const win = frame.contentWindow;
+    const Q = win.Quotes;
+    const P = await v230QPortal();
+    let q = v230QSent(win, { clientName: 'V230 Rev', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 20000 }] });
+    assertEqual(Q.revisionOf(q), 1, 'sent once');
+    assertEqual(Q.statusOf(q), 'sent', 'Sent');
+    assert(!Q.changedSinceSent(q), 'as sent');
+    const firstCopy = JSON.stringify(Q.lastSent(q));
+    q = { ...q, lineItems: q.lineItems.concat([Q.cleanLine({ description: 'Roof void dust', quantity: 1, unitAmountCents: 8000 })]) };
+    assert(Q.changedSinceSent(q), 'changed since it was sent');
+    assertEqual(Q.statusOf(q), 'sent', 'still Sent until it goes again');
+    const view1 = P.quoteView({ sent_copies: q.sentCopies });
+    assertEqual(view1.totalCents, 22000, 'the client still sees the copy sent: $220');
+    // An answer taken for the first copy.
+    const answeredOld = Q.withOfficeResponse(q, { kind: 'declined', reason: 'Only wanted the spray' });
+    q = Q.withSentCopy(answeredOld, {});
+    assertEqual(Q.revisionOf(q), 2, 'sent again: revision 2');
+    assertEqual(q.sentCopies.length, 2, 'both copies kept');
+    assertEqual(JSON.stringify(q.sentCopies[0]), firstCopy, 'the first copy unchanged');
+    assertEqual(Q.responseOf(q), null, 'the answer to revision 1 does not answer revision 2');
+    assertEqual(Q.statusOf(q), 'sent', 'so it is waiting again');
+    assertEqual(q.linkToken, answeredOld.linkToken, 'the same link shows the new copy');
+    const view2 = P.quoteView({ sent_copies: q.sentCopies });
+    assert(view2.revision === 2 && view2.totalCents === 30800 && view2.lines.length === 2, `the client's page shows the latest: ${view2.totalCents}`);
+    assertEqual(P.checkAnswer({ row: { sent_copies: q.sentCopies, office_response: answeredOld.officeResponse }, action: 'accept', name: 'Ann Rev', revision: 2 }), '', 'and the client can answer it');
+    // v230 review R1-2: a page still showing revision 1 cannot accept revision 2.
+    assertEqual(P.checkAnswer({ row: { sent_copies: q.sentCopies }, action: 'accept', name: 'Ann Rev', revision: 1 }), 'changed', 'an old page cannot answer the new copy');
+    // Accepted: locked, and copied to change it.
+    const acc = Q.withOfficeResponse(q, { kind: 'accepted', name: 'Ann Rev' });
+    assert(Q.isLocked(acc), 'an accepted quote is not edited');
+    const copy = Q.copyFrom(acc);
+    assert(copy.id !== acc.id && !copy.number && !copy.sentCopies.length && copy.lineItems.length === 2 && copy.lineItems[0].id !== acc.lineItems[0].id, 'a copy is a new draft with the same lines');
+    // The invoice starts from the copy they accepted, not later edits.
+    const edited = { ...acc, lineItems: [Q.cleanLine({ description: 'Typed after', quantity: 1, unitAmountCents: 1 })] };
+    const lines = Q.invoiceLinesFrom(edited);
+    assertEqual(lines.map((l) => l.description).join('|'), 'Spray|Roof void dust', 'the lines they accepted');
+    assert(lines.every((l) => l.quoteLineId && !('kind' in l) && !('serviceId' in l)), 'as invoice lines, marked as from the quote');
+  });
+
+  test('(v230 quotes) expired: past its valid-until day with no answer it reads Expired, the client page refuses it, and Follow-ups lists it to chase', async () => {
+    const win = frame.contentWindow;
+    const Q = win.Quotes;
+    const P = await v230QPortal();
+    const now = Date.now();
+    const past = Q.todayISO(now - 3 * v230QDay);
+    const q = v230QSent(win, { clientName: 'V230 Ended', clientPhone: '0400 230 003', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 20000 }] }, { at: now - 40 * v230QDay });
+    q.sentCopies[0].validUntil = past;
+    q.validUntil = past;
+    assert(Q.isExpired(q), 'expired');
+    assertEqual(Q.statusOf(q), 'expired', 'reads Expired');
+    assertEqual(P.checkAnswer({ row: { sent_copies: q.sentCopies }, action: 'accept', name: 'Late Larry', nowMs: now }), 'expired', 'the client page will not take an accept');
+    assert(/contact/i.test(P.refusalWords('expired', { name: 'Arcadian', phone: '02 1234 5678' })) && /02 1234 5678/.test(P.refusalWords('expired', { name: 'Arcadian', phone: '02 1234 5678' })), 'it says to contact the business');
+    const view = P.quoteView({ sent_copies: q.sentCopies }, now);
+    assert(view.expired && !view.answer, 'the client page shows it ended');
+    const items = Q.followUps([q], { now });
+    assertEqual(items.quiet.length, 1, 'listed to chase');
+    assert(items.quiet[0].expired && /^Ended /.test(items.quiet[0].text), `says it ended: ${items.quiet[0].text}`);
+    // An answer, or a booking, means it never expires.
+    const acc = Q.withOfficeResponse(q, { kind: 'accepted', name: 'Larry' });
+    assert(!Q.isExpired(acc) && Q.statusOf(acc) === 'accepted', 'answered before: not expired');
+    assertEqual(Q.followUps([acc], { now }).accepted.length, 1, 'accepted: to book');
+    assertEqual(Q.followUps([acc], { now }).accepted[0].text, 'Quote accepted - book it', 'in the words Tal asked for');
+    // Quiet: sent and no answer after the pipeline's days; not before.
+    const fresh = v230QSent(win, { clientName: 'V230 Fresh' }, { at: now - 1 * v230QDay });
+    assertEqual(Q.followUps([fresh], { now }).quiet.length, 0, 'sent yesterday: not yet');
+    const quiet = v230QSent(win, { clientName: 'V230 Quiet' }, { at: now - 20 * v230QDay });
+    assertEqual(Q.followUps([quiet], { now }).quiet.length, 1, 'sent 20 days ago: chase it');
+    assertEqual(Q.followUps([Q.withSnooze(quiet, 7, now)], { now }).quiet.length, 0, 'snoozed: not shown');
+    assertEqual(Q.followUps([{ ...quiet, removedAt: now }], { now }).quiet.length, 0, 'thrown away: not shown');
+  });
+
+  test('(v230 quotes) the client page (client-portal ?q=): shows only the last copy sent, records a typed name, refuses twice, expired, unsent and removed; before 075 says not yet', async () => {
+    const P = await v230QPortal();
+    const now = Date.now();
+    const copy = (rev, over) => ({ revision: rev, at: now - 1000, number: 'Q-0007', issueDate: '2026-12-01', validUntil: P.sydneyDay(now + 10 * v230QDay), clientName: 'Pat Portal', propertyAddress: '1 Portal St',
+      lineItems: [{ id: 'a', description: 'Spray', quantity: 1, unitAmountCents: 20000 }, { id: 'b', description: 'Pool fence (GST-free)', quantity: 2, unitAmountCents: 1500, taxExempt: true }], gstRegistered: true, notes: 'n', terms: 't', to: ['p@x.test'], byEmail: 'office@x.test', ...over });
+    const row = { id: 'q1', number: 'Q-0007', sent_copies: [copy(1, { lineItems: [{ description: 'Old', quantity: 1, unitAmountCents: 1 }] }), copy(2)], client_email: 'p@x.test', notes: 'internal draft words' };
+    const v = P.quoteView(row, now);
+    assertEqual(v.revision, 2, 'the latest copy');
+    assertEqual(v.lines.map((l) => l.description).join('|'), 'Spray|Pool fence (GST-free)', 'its lines');
+    assertEqual(v.totalCents, 25000, '$200 + $20 GST + $30 GST-free');
+    assert(v.lines[1].gstFree === true && v.lines[1].amountCents === 3000, 'a GST-free line says so');
+    assert(!JSON.stringify(v).includes('p@x.test') && !JSON.stringify(v).includes('office@x.test') && !JSON.stringify(v).includes('internal draft'), 'no email addresses or unsent words on the page');
+    assertEqual(P.quoteView({ sent_copies: [] }), null, 'never sent: nothing to show');
+    assertEqual(P.quoteView({ ...row, removed_at: now }), null, 'thrown away: nothing');
+    assertEqual(P.checkAnswer({ row, action: 'accept', name: 'P', nowMs: now, revision: 2 }), 'need-name', 'a name is typed to accept');
+    assertEqual(P.checkAnswer({ row, action: 'delete', name: 'Pat', nowMs: now, revision: 2 }), 'bad-request', 'only accept or decline');
+    assertEqual(P.checkAnswer({ row: { sent_copies: [] }, action: 'accept', name: 'Pat' }), 'not-ready', 'not sent: no answer');
+    assertEqual(P.checkAnswer({ row, action: 'decline', name: '', nowMs: now, revision: 2 }), '', 'declining needs no name');
+    const ans = P.answerFrom({ row, action: 'accept', name: '  Pat Portal ', reason: 'ignored', nowMs: now, revision: 2 });
+    assert(ans.kind === 'accepted' && ans.name === 'Pat Portal' && ans.reason === '' && ans.at === now && ans.revision === 2 && ans.source === 'client', 'who, when and which copy');
+    const answered = { ...row, client_response: ans };
+    assertEqual(P.checkAnswer({ row: answered, action: 'decline', nowMs: now }), 'already-answered', 'answered once');
+    assertEqual(P.quoteView(answered, now).answer.name, 'Pat Portal', 'the page then shows who accepted');
+    assertEqual(P.checkAnswer({ row: { ...row, booked_job_id: 'j1' }, action: 'accept', name: 'Pat' }), 'already-answered', 'booked: no more answers');
+    const dec = P.answerFrom({ row, action: 'decline', reason: 'x'.repeat(900), nowMs: now });
+    assertEqual(dec.reason.length, P.MAX_REASON_CHARS, 'a reason is kept short');
+    assert(/not switched on yet/.test(P.NOT_YET.message) && P.NOT_YET.error === 'not-available-yet', 'before 075 the page says not yet');
+    // The link in the email: only to a real portal page, only with a real token.
+    const tok = 'a'.repeat(64);
+    assertEqual(P.quoteLink('https://tal.github.io/scope/portal.html', tok), `https://tal.github.io/scope/portal.html?q=${tok}`, 'the client\'s link');
+    assertEqual(P.quoteLink('http://evil.test/portal.html', tok), '', 'never plain http');
+    assertEqual(P.quoteLink('https://evil.test/login.html', tok), '', 'never another page');
+    assertEqual(P.quoteLink('https://tal.github.io/scope/portal.html', 'short'), '', 'never a bad token');
+    assert(!/tax invoice/i.test(P.quoteEmailSubject('Q-0007', 'Arcadian')) && /Quote Q-0007/.test(P.quoteEmailSubject('Q-0007', 'Arcadian')), 'the email says Quote');
+    const body = P.quoteEmailBody({ role: 'client', recipientName: 'Pat', bizName: 'Arcadian', number: 'Q-0007', link: '', validUntilText: '1 January 2027' });
+    assert(/reply/i.test(body) && !/tax invoice/i.test(body), 'no link yet: the email asks them to reply');
+    // The function's code: the plan page (?t=) path is untouched; the quote
+    // path writes the answer once, atomically.
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/from '\.\.\/_shared\/quote-portal\.js'/.test(fn), 'the function uses the same rules');
+    assert(/searchParams\.(has|get)\('q'\)/.test(fn), 'a ?q= link goes to the quote path');
+    assert(/client_response\.is\.null/.test(fn), 'answered only if no answer is there yet');
+    assert(/NOT_YET/.test(fn) && /missingTable/.test(fn), 'a server without 075 says not yet');
+    const send = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(/documentKind === 'quote'/.test(send) && /link_token/.test(send), 'the email function puts the quote\'s link in');
+  });
+
+  test('(v230 quotes) kept on the phone before migration 075 or with no signal, sent up once the table is there; the client\'s answer is the server\'s; 075 only adds', async () => {
+    const win = frame.contentWindow;
+    const SQ = win.SyncQuotes;
+    const Q = win.Quotes;
+    assert(SQ && typeof SQ.pushWith === 'function', 'sync.js has the quote push');
+    const sent = [];
+    const client = (mode) => ({
+      from: (table) => ({
+        upsert: (row) => ({
+          select: async () => {
+            sent.push({ mode, table, row });
+            if (mode === 'missing') return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.quotes' in the schema cache" } };
+            if (mode === 'refused') return { data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "quotes"' } };
+            if (mode === 'down') return { data: null, error: { message: 'TypeError: Failed to fetch' } };
+            return { data: [{ id: row.id }], error: null };
+          },
+        }),
+      }),
+    });
+    try {
+      const q = await Q.save({ ...Q.blank({ clientName: 'V230 Sync', clientEmail: 's@v230.test', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 20000 }] }), number: 'Q-0921' });
+      const withAnswer = { ...q, clientResponse: { kind: 'accepted', name: 'Forged', at: 1, revision: 0 } };
+      const remote = SQ.toRemote(withAnswer);
+      assert(!('client_response' in remote), 'the phone never sends the client\'s answer: only the client page writes it');
+      assert(remote.number === 'Q-0921' && Array.isArray(remote.line_items) && remote.line_items.length === 1, 'the quote goes up as it is');
+      assertEqual(await SQ.pushWith(client('missing'), q), 'missing', 'no table yet');
+      assertEqual(SQ.ready(), false, 'known to be missing');
+      assertEqual(await SQ.pushWith(client('down'), q), 'failed', 'no signal: tried again later');
+      assertEqual(await SQ.pushWith(client('refused'), q), 'refused', 'the access rules said no');
+      assert(await win.DB.getQuote(q.id), 'kept on the phone through all of it');
+      sent.length = 0;
+      await win.SyncReconcile.reconcileTable({
+        table: 'quotes', remoteRows: [], localRows: [q],
+        remoteId: (r) => r.id, localId: (l) => l.id,
+        toLocal: SQ.toLocal, putRaw: (rec) => win.DB.putQuoteRaw(rec), push: (rec) => SQ.pushWith(client('ok'), rec), adopt: SQ.adopt,
+      });
+      assertEqual(sent.length, 1, 'sent once the table is there');
+      assertEqual(SQ.ready(), true, 'the server has it');
+      const back = SQ.toLocal(sent[0].row);
+      for (const k of ['id', 'number', 'clientName', 'clientEmail', 'validUntil', 'issueDate', 'createdAt']) assertEqual(JSON.stringify(back[k]), JSON.stringify(q[k]), `${k} comes back as it went`);
+      assertEqual(JSON.stringify(back.lineItems), JSON.stringify(q.lineItems), 'and its lines');
+      // The client accepted on their page: the server's answer is taken,
+      // however new the phone's copy is.
+      const serverRow = { ...SQ.toRemote(q), client_response: { kind: 'accepted', name: 'Real Client', at: 5, revision: 0, source: 'client' }, updated_at: 1 };
+      const adopted = SQ.adopt({ ...q, updatedAt: Date.now() + 1e6 }, SQ.toLocal(serverRow));
+      assertEqual(adopted.clientResponse && adopted.clientResponse.name, 'Real Client', 'the client\'s answer comes down');
+    } finally {
+      await v230QClear(win);
+    }
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(/table: 'quotes',[\s\S]{0,600}quietIfMissing: sayQuoteTableMissing/.test(sync), 'a server without 075 is not a failed sync');
+    assert(!/pushTombstone\('quotes'/.test(sync), 'a quote is never deleted from the server');
+    const mig = await (await fetch('../supabase-migration-075-quotes.sql', { cache: 'reload' })).text();
+    const code = mig.replace(/--.*$/gm, '');
+    assert(/create table if not exists public\.quotes/.test(code), '075 makes the table if it is not there');
+    assert(/alter table public\.quotes enable row level security/.test(code), 'rules on');
+    assert(/org_id = public\.my_org_id\(\) and public\.is_admin\(\)/.test(code), 'walled per business: the owner has the business\'s quotes');
+    assert(/public\.my_permission\('makeQuotes'\)/.test(code), 'a technician only while quotes are switched on for them');
+    assert(/grant select, insert, update on public\.quotes to authenticated;/.test(code), 'granted by name, no delete');
+    assert(!/grant[^;]*delete[^;]*public\.quotes/i.test(code), 'nobody deletes a quote');
+    assert(/new\.client_response := old\.client_response/.test(code) && /new\.client_response := null/.test(code), 'the app can never write the client\'s answer');
+    assert(/revoke all on public\.quote_counters from public, anon, authenticated/.test(code), 'the counter is the server\'s');
+    assert(/"makeQuotes": true/.test(code) && /"invoiceUnassigned": true, "takeUnassigned": true/.test(code), 'the permission list keeps the two it had');
+    assert(!/\b(drop table|delete from|truncate|drop column)\b/i.test(code), 'it only adds');
+    assert(!/can_mark_deleted|public\.deletions|reports_|client_acceptances/.test(code), 'deletion markers, report locks and plan acceptances left alone');
+    assert(/select\s[\s\S]*as rows_now;\s*$/.test(mig.trim() + '\n'), 'ending with a check that reads only');
+  });
+
+  test('(v230 quotes) the screens by real taps at 375 px: More > Quotes, a new quote from a client, a service and a line, GST-free, save, send through the send sheet (stubbed), and a technician with quotes off', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const client = await win.DB.addClient({ name: 'V230 Screen Client', phone: '0400 230 010', email: 'screen@v230.test', address: '10 Screen St, Camden NSW 2570' });
+    const stub = v212Stub(win);
+    const realSync = win.Sync;
+    const said = [];
+    const realToast = win.appToast;
+    win.appToast = (m) => { said.push(String(m)); };
+    try {
+      await frameViewport(win, 375);
+      win.showJobListView();
+      doc.getElementById('open-more-btn').click();
+      await waitFor(() => !doc.getElementById('more-sheet').classList.contains('hidden'), 'More opens');
+      const item = doc.getElementById('open-quotes-btn');
+      assert(item && displayed(win, item), 'More has Quotes');
+      assert(v230Tall(item) >= 44, 'a 44 px item');
+      item.click();
+      await waitFor(() => !doc.getElementById('view-quotes').classList.contains('hidden') && doc.getElementById('quotes-new-btn'), 'the Quotes screen opens');
+      assert(doc.getElementById('more-sheet').classList.contains('hidden'), 'More is put away');
+      assert(/No open quotes/.test(doc.getElementById('quotes-body').textContent), 'it says there are none yet');
+      doc.getElementById('quotes-new-btn').click();
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'a new quote opens');
+      assert(/Number given when online|Q-/.test(doc.getElementById('quote-subtitle').textContent) || /Draft/.test(doc.getElementById('quote-subtitle').textContent), 'it says what it is');
+      // Who: picked from the clients.
+      doc.getElementById('quote-pick-client').click();
+      await waitFor(() => doc.querySelector(`#quote-client-panel .quote-pick-row[data-key="${client.id}"]`), 'the client list');
+      const close = doc.getElementById('quote-client-close');
+      // The suite's earlier tests leave many clients: the list can be long.
+      close.scrollIntoView({ block: 'center' });
+      const cr = close.getBoundingClientRect();
+      const top = doc.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+      assert(top === close || close.contains(top), `Close is on top where it is drawn: ${top ? top.tagName + '#' + top.id + '.' + top.className : 'nothing'} at ${Math.round(cr.top)}-${Math.round(cr.bottom)} in ${win.innerHeight}`);
+      doc.querySelector(`#quote-client-panel .quote-pick-row[data-key="${client.id}"]`).click();
+      await waitFor(() => doc.getElementById('quote-client-email') && doc.getElementById('quote-client-email').value === 'screen@v230.test', 'the client\'s details filled in');
+      assertEqual(doc.getElementById('quote-address').value, '10 Screen St, Camden NSW 2570', 'and their address');
+      // What: a service at its price, and a line typed.
+      doc.getElementById('quote-add-service').click();
+      await waitFor(() => doc.querySelector('#quote-service-panel .quote-pick-row[data-key="general-pest-spray"]'), 'the services list');
+      doc.querySelector('#quote-service-panel .quote-pick-row[data-key="general-pest-spray"]').click();
+      await waitFor(() => doc.querySelectorAll('#quote-lines .quote-line').length === 1, 'a service line');
+      const price = doc.querySelector('#quote-lines .quote-line .quote-price');
+      price.value = '200';
+      price.dispatchEvent(new win.Event('input', { bubbles: true }));
+      price.dispatchEvent(new win.Event('blur'));
+      doc.getElementById('quote-add-line').click();
+      await waitFor(() => doc.querySelectorAll('#quote-lines .quote-line').length === 2, 'a typed line');
+      const second = doc.querySelectorAll('#quote-lines .quote-line')[1];
+      const desc = second.querySelector('.quote-desc');
+      desc.value = 'Pool fence spray';
+      desc.dispatchEvent(new win.Event('input', { bubbles: true }));
+      const p2 = second.querySelector('.quote-price');
+      p2.value = '50';
+      p2.dispatchEvent(new win.Event('input', { bubbles: true }));
+      second.querySelector('.quote-gst-free').click();
+      await waitFor(() => doc.getElementById('quote-total').textContent === '$270.00', `the total: ${doc.getElementById('quote-total').textContent}`);
+      assertEqual(doc.getElementById('quote-gst-amount').textContent, '$20.00', 'GST on the taxed line only');
+      // A product, for the client to read.
+      doc.getElementById('quote-add-product').click();
+      await waitFor(() => doc.querySelector('#quote-product-panel .quote-pick-row'), 'the product list');
+      doc.querySelector('#quote-product-panel .quote-pick-row').click();
+      await waitFor(() => doc.querySelectorAll('#quote-lines .quote-line-product').length === 1, 'a product line');
+      assert(/does not change your stock|Stock only changes/i.test(doc.querySelector('#quote-lines .quote-line-product').textContent), 'it says stock does not move');
+      assertEqual(doc.getElementById('quote-total').textContent, '$270.00', 'a $0 product changes nothing');
+      for (const b of doc.querySelectorAll('#view-quote button, #view-quote input:not([type=checkbox])')) {
+        if (b.offsetParent && !b.disabled) assert(v230Tall(b) >= 44, `${b.id || b.className || b.textContent.trim().slice(0, 20)} is ${Math.round(v230Tall(b))} px tall`);
+      }
+      const content = doc.querySelector('#view-quote .content');
+      assert(content.scrollWidth <= content.clientWidth + 1, 'nothing wider than the phone');
+      // Save: numbered, kept.
+      const saveBtn = doc.getElementById('quote-save-btn');
+      saveBtn.click();
+      saveBtn.click();
+      await waitFor(() => /^Q-\d{4}/.test(doc.getElementById('quote-subtitle').textContent), 'saved with its number');
+      await wait(100);
+      const mine = (await win.DB.getQuotes()).filter((q) => !q.removedAt && q.clientId === client.id);
+      assertEqual(mine.length, 1, 'a double tap on Save keeps one quote');
+      const q = mine[0];
+      assertEqual(Q.totals(q).totalCents, 27000, 'kept at $270');
+      // Send: the send sheet, then the email (stubbed). The server has the
+      // quote first, so the link works the moment it lands.
+      const pushes = [];
+      win.Sync = { isAdmin: () => true, currentUser: () => ({ id: 'u-owner', email: 'owner@v230.test' }), pushQuote: async (rec) => { pushes.push({ ...rec, emailsBefore: stub.calls.length }); return 'ok'; }, quotesReady: () => true };
+      const sendBtn = doc.getElementById('quote-send-btn');
+      assert(/Send quote to client/.test(sendBtn.textContent), 'Send quote to client');
+      sendBtn.click();
+      sendBtn.click();
+      await waitFor(() => doc.getElementById('send-sheet'), 'the send sheet');
+      assertEqual(doc.querySelectorAll('#send-sheet').length, 1, 'one sheet for a double tap');
+      assertEqual(doc.getElementById('send-sheet-title').textContent, 'Send the quote', 'it says what is being sent');
+      assertEqual(doc.getElementById('send-sheet-to').value, 'screen@v230.test', 'to the client');
+      assertEqual(stub.calls.length, 0, 'nothing sent until Send is pressed');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => stub.calls.length === 1, 'sent once Send is pressed');
+      await waitFor(() => /Quote emailed/.test(said.join('|')), `it says so: ${said.join('|')}`);
+      const args = stub.calls[0];
+      assert(args.documentKind === 'quote' && args.documentTitle === 'Quote' && args.quoteId === q.id, 'sent as a quote, by its id');
+      assert(/portal\.html$/.test(args.portalBase) && args.validUntilText, 'with the page to link to and the valid-until day');
+      // v230 review R1-5: up WITH the copy being sent, so the client's link
+      // shows what the email says the moment it lands.
+      assert(pushes.some((r) => r.emailsBefore === 0 && /^[a-f0-9]{64}$/.test(r.linkToken || '') && (r.sentCopies || []).length === 1), 'the quote went up with its link and the copy being sent, before the email');
+      const after = await win.DB.getQuote(q.id);
+      assertEqual(Q.statusOf(after), 'sent', 'now Sent');
+      assertEqual(after.sentCopies.length, 1, 'one copy kept');
+      assertEqual(after.emailProviderId, 're_client', 'with the email\'s id');
+      await waitFor(() => /Send it again/.test((doc.getElementById('quote-send-btn') || {}).textContent || ''), 'the button now says Send it again');
+      // The printed copy says Quote, never Tax invoice.
+      const html = win.QuotesUI.quoteHtml(after);
+      assert(/<h1>Quote<\/h1>/.test(html) && !/tax invoice/i.test(html) && html.includes(after.number), 'the PDF says Quote and its number');
+      win.Sync = realSync;
+      // Back: the list, with it under Sent.
+      doc.getElementById('quote-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-quotes').classList.contains('hidden'), 'Back to the list');
+      await waitFor(() => doc.querySelector(`#quotes-list .quote-row[data-quote-id="${q.id}"]`), 'listed');
+      assert(/Sent/.test(doc.querySelector(`#quotes-list .quote-row[data-quote-id="${q.id}"] .quote-pill`).textContent), 'as Sent');
+      // A technician with quotes switched off: sees, cannot make or send.
+      win.Sync = { isAdmin: () => false, role: () => 'technician', currentUser: () => ({ id: 'tech-1', email: 'tech@v230.test' }), permissions: () => ({ makeQuotes: false }) };
+      assertEqual(Q.access().make, false, 'switched off for them');
+      await win.QuotesUI.open();
+      await waitFor(() => /switched off for your login/.test(doc.getElementById('quotes-body').textContent), 'it says why');
+      assert(!doc.getElementById('quotes-new-btn'), 'no New quote');
+      assertEqual(await win.QuotesUI.newQuote({}), null, 'and none is made');
+      win.Sync = { isAdmin: () => false, role: () => 'technician', currentUser: () => ({ id: 'tech-1', email: 'tech@v230.test' }), permissions: () => ({}) };
+      assertEqual(Q.access().make, true, 'on by default for a technician');
+      assertEqual(Q.visible([after], []).length, 0, 'and they only see their own quotes, or those on their jobs');
+    } finally {
+      win.Sync = realSync;
+      win.appToast = realToast;
+      stub.restore();
+      v230QLeave(win, doc);
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.DB.deleteClient(client.id).catch(() => {});
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 quotes) accepted -> booked -> invoiced by real taps: Follow-ups and the job list say "book it", New Job is filled in, the job keeps the quote, the invoice starts from its lines', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const realNotice = win.BookingNotice;
+    let jobId = null;
+    try {
+      await frameViewport(win, 375);
+      let q = v230QSent(win, {
+        clientName: 'V230 Book Client', clientEmail: 'book@v230.test', clientPhone: '0400 230 020', propertyAddress: '20 Book St, Narellan NSW 2567',
+        lineItems: [Q.serviceLine({ ...win.Services.get('general-pest-spray'), priceCents: 22000 }), { description: 'Garden shed (GST-free)', quantity: 1, unitAmountCents: 4000, taxExempt: true }],
+      }, { number: 'Q-0931' });
+      q = await Q.save({ ...q, clientResponse: { kind: 'accepted', name: 'Bea Booker', at: Date.now() - 1000, revision: 1, source: 'client' } });
+      await win.QuotesUI.refreshCounts();
+      assertEqual(win.QuotesUI.counts().accepted, 1, 'one to book');
+      // The job list says so.
+      win.showJobListView();
+      await waitFor(() => doc.getElementById('quotes-banner'), 'the job list has the banner');
+      assert(/Quote accepted - book it/.test(doc.getElementById('quotes-banner-text').textContent), `it says: ${doc.getElementById('quotes-banner-text').textContent}`);
+      // Follow-ups > Quotes.
+      await win.FollowUpsUI.open('quotes');
+      await waitFor(() => doc.querySelector(`#followups-list .followup-quote[data-quote-id="${q.id}"]`), 'Follow-ups lists it');
+      const card = doc.querySelector(`#followups-list .followup-quote[data-quote-id="${q.id}"]`);
+      assert(/Quote accepted - book it/.test(card.textContent), 'as "Quote accepted - book it"');
+      const bookBtn = card.querySelector('[data-action="quote-book"]');
+      assert(v230Tall(bookBtn) >= 44, 'a 44 px Book it');
+      win.BookingNotice = undefined;
+      bookBtn.click();
+      bookBtn.click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job opens');
+      assertEqual(doc.getElementById('job-name').value, 'V230 Book Client', 'their name');
+      assertEqual(doc.getElementById('job-phone').value, '0400 230 020', 'their phone');
+      assertEqual(doc.getElementById('job-email').value, 'book@v230.test', 'their email');
+      assertEqual(doc.getElementById('job-address').value, '20 Book St, Narellan NSW 2567', 'the place');
+      assert(/Quote Q-0931 accepted/.test(doc.getElementById('job-notes').value), 'the notes name the quote');
+      assert(doc.getElementById('job-form-quote'), 'the form says it is from the quote');
+      assert(!doc.getElementById('job-form-quote-instead'), 'and does not offer a quote instead');
+      const chip = doc.querySelector('#job-type-picker .job-type-chip.active');
+      assert(chip && chip.dataset.serviceId === 'general-pest-spray', 'the service of the first line is picked');
+      const save = doc.getElementById('job-form-save');
+      save.click();
+      save.click();
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens');
+      const jobs = (await win.DB.getJobs()).filter((j) => j.name === 'V230 Book Client');
+      assertEqual(jobs.length, 1, 'one job for a double tap');
+      jobId = jobs[0].id;
+      await waitFor(async () => (await Q.get(q.id)).bookedJobId === jobId, 'the quote keeps the job');
+      const booked = await Q.get(q.id);
+      assertEqual(Q.statusOf(booked), 'booked', 'and reads Booked');
+      await waitFor(() => doc.getElementById('job-quotes') && /Booked from quote Q-0931/.test(doc.getElementById('job-quotes').textContent), 'the job says where it came from');
+      // Book it again: the job, not a second one.
+      await win.QuotesUI.book(q.id);
+      assertEqual((await win.DB.getJobs()).filter((j) => j.name === 'V230 Book Client').length, 1, 'booked once');
+      // The invoice starts from the quote's lines.
+      await win.InvoiceUI.open(jobId);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      const descs = () => Array.from(doc.querySelectorAll('#view-invoice .product-card-field'))
+        .filter((f) => /^Description$/.test((f.querySelector('label') || {}).textContent || ''))
+        .map((f) => f.querySelector('input').value);
+      await waitFor(() => descs().length === 2, `the quote's two lines: ${descs().join('|')}`);
+      assertEqual(descs().join('|'), 'General Pest Spray|Garden shed (GST-free)', 'the lines the client accepted');
+      await waitFor(() => doc.getElementById('invoice-total').textContent === '$282.00', `the same $282 the client accepted ($220 + $22 GST + $40 GST-free): ${doc.getElementById('invoice-total').textContent}`);
+      assertEqual(doc.getElementById('invoice-gst').textContent, '$22.00', 'GST as quoted, the shed GST-free');
+      const kept = await win.DB.getInvoicesForJob(jobId);
+      assert(kept.every((i) => !/^Q-/.test(i.number || '')), 'never a Q- number on an invoice');
+      // Follow-ups: no longer to book.
+      await win.QuotesUI.refreshCounts();
+      assertEqual(win.QuotesUI.counts().accepted, 0, 'nothing left to book');
+    } finally {
+      win.BookingNotice = realNotice;
+      v230QLeave(win, doc);
+      frame.style.width = '';
+      win.hideAllAppViews();
+      if (jobId) await win.DB.deleteJob(jobId).catch(() => {});
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 quotes) made from an enquiry, a job and New Job; an answer by phone; a copy; a draft thrown away; Back keeps what was typed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const lead = await win.DB.addLead({ name: 'V230 Enquiry', phone: '0400 230 030', email: 'enq@v230.test', address: '30 Enquiry Rd, Oran Park NSW 2570', jobType: 'pest_treatment' });
+    const job = await win.DB.addJob({ name: 'V230 Extra Work', address: '31 Extra St, Camden NSW 2570', jobType: 'pest_treatment', clientEmail: 'extra@v230.test' });
+    const realConfirm = win.confirm;
+    try {
+      await frameViewport(win, 375);
+      // From the enquiry.
+      await win.LeadsUI.openLead(lead.id);
+      await waitFor(() => doc.getElementById('lead-quote-btn'), 'the enquiry offers Make a quote');
+      doc.getElementById('lead-quote-btn').click();
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'a quote opens');
+      assertEqual(doc.getElementById('quote-client-name').value, 'V230 Enquiry', 'their name');
+      assertEqual(doc.getElementById('quote-address').value, '30 Enquiry Rd, Oran Park NSW 2570', 'their address');
+      assert(/General Pest Spray/.test(doc.querySelector('#quote-lines .quote-desc').value), 'the service they asked about');
+      // Something typed, Back keeps it, and the enquiry lists it (left as it
+      // opened, Back keeps nothing: v230 review R2-3, its own test).
+      doc.getElementById('quote-notes').value = 'Kitchen and garage.';
+      doc.getElementById('quote-notes').dispatchEvent(new win.Event('input', { bubbles: true }));
+      doc.getElementById('quote-back-btn').click();
+      await waitFor(() => doc.querySelector('#lead-quotes .quote-row'), 'Back to the enquiry, which lists the quote');
+      const fromLead = (await Q.forLead(lead.id))[0];
+      assert(fromLead && /^Q-/.test(fromLead.number), 'kept and numbered');
+      // An answer by phone.
+      await Q.save(Q.withSentCopy(fromLead, {}));
+      await win.QuotesUI.openQuote(fromLead.id);
+      await waitFor(() => doc.getElementById('quote-answer-btn'), 'Record an answer');
+      doc.getElementById('quote-answer-btn').click();
+      await waitFor(() => doc.getElementById('quote-answer-panel'), 'the answer sheet');
+      doc.getElementById('quote-answer-save').click();
+      await waitFor(() => !doc.getElementById('quote-answer-error').classList.contains('hidden'), 'Save without a choice says what is missing');
+      doc.getElementById('quote-answer-declined').click();
+      const reason = doc.getElementById('quote-answer-reason');
+      assert(displayed(win, reason.closest('label')), 'Declined asks why');
+      reason.value = 'Went with a mate';
+      doc.getElementById('quote-answer-save').click();
+      await waitFor(async () => Q.statusOf(await Q.get(fromLead.id)) === 'declined', 'recorded as declined');
+      const l = await win.DB.getLead(lead.id);
+      assert(l.stage === 'lost' && l.lostReason === 'Went with a mate', 'and the enquiry is lost, with why');
+      // Copy it: a new draft.
+      await waitFor(() => doc.getElementById('quote-copy-btn'), 'Copy');
+      doc.getElementById('quote-copy-btn').click();
+      await waitFor(() => win.QuotesUI.isNew() && win.QuotesUI.current().id !== fromLead.id, 'a copy opens as a new quote');
+      assertEqual(win.QuotesUI.current().clientName, 'V230 Enquiry', 'with the same client');
+      // Back with nothing changed keeps the copy (it has lines); throw it away.
+      doc.getElementById('quote-save-btn').click();
+      await waitFor(() => doc.getElementById('quote-remove-btn'), 'saved, it can be thrown away');
+      win.confirm = () => true;
+      const copyId = win.QuotesUI.current().id;
+      doc.getElementById('quote-remove-btn').click();
+      await waitFor(async () => !!(await Q.get(copyId)).removedAt, 'thrown away, kept as removed');
+      win.confirm = realConfirm;
+      // From a job: Quote extra work.
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-quote-btn'), 'the job offers Quote extra work');
+      doc.getElementById('job-quote-btn').click();
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'a quote opens');
+      assertEqual(win.QuotesUI.current().fromJobId, job.id, 'about this job');
+      assertEqual(doc.getElementById('quote-address').value, '31 Extra St, Camden NSW 2570', 'at its address');
+      // Empty, Back drops it.
+      doc.getElementById('quote-client-name').value = '';
+      doc.getElementById('quote-client-name').dispatchEvent(new win.Event('input', { bubbles: true }));
+      doc.getElementById('quote-address').value = '';
+      doc.getElementById('quote-address').dispatchEvent(new win.Event('input', { bubbles: true }));
+      doc.getElementById('quote-client-email').value = '';
+      doc.getElementById('quote-client-email').dispatchEvent(new win.Event('input', { bubbles: true }));
+      const before = (await win.DB.getQuotes()).length;
+      doc.getElementById('quote-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'Back to the job');
+      assertEqual((await win.DB.getQuotes()).length, before, 'an empty quote is not kept');
+      // From New Job: "make a quote instead", carrying what was typed.
+      win.showJobListView();
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => doc.getElementById('job-form-quote-instead'), 'New Job offers a quote instead');
+      doc.getElementById('job-name').value = 'V230 Not Yet';
+      doc.getElementById('job-address').value = '32 Maybe St';
+      const instead = doc.getElementById('job-form-quote-instead');
+      assert(v230Tall(instead) >= 44, 'a 44 px link');
+      instead.click();
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'a quote opens');
+      assertEqual(doc.getElementById('quote-client-name').value, 'V230 Not Yet', 'with the name typed');
+      assertEqual(doc.getElementById('quote-address').value, '32 Maybe St', 'and the address');
+      assert(doc.getElementById('job-form').classList.contains('hidden'), 'New Job is put away');
+      assertEqual((await win.DB.getJobs()).filter((j) => j.name === 'V230 Not Yet').length, 0, 'and no job was made');
+    } finally {
+      win.confirm = realConfirm;
+      v230QLeave(win, doc);
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteLead(lead.id).catch(() => {});
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 quotes) fits 320 px at 125% text and a PC: the list, a quote and its sheets; Needs attention on a PC opens the quotes to book', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    try {
+      const long = 'V230 A Client With A Really Quite Long Business Name Pty Ltd';
+      let q = v230QSent(win, { clientName: long, clientEmail: 'a.really.long.address.for.testing@v230-example.test', propertyAddress: 'Unit 1234, 5678 The Very Long Road Name, Gregory Hills NSW 2557',
+        lineItems: [{ description: 'General pest treatment inside and out, including the roof void and sub-floor', quantity: 1, unitAmountCents: 99999900 }] }, { number: 'Q-0941' });
+      q = await Q.save({ ...q, clientResponse: { kind: 'accepted', name: 'A Long Name', at: Date.now(), revision: 1, source: 'client' } });
+      const draft = await Q.save({ ...Q.blank({ clientName: 'V230 Narrow Draft', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 100 }] }), number: 'Q-0942' });
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      const fits = (el, what) => assert(el.scrollWidth <= el.clientWidth + 1, `${what} fits 320 px at 125% text: ${el.scrollWidth} in ${el.clientWidth}`);
+      await win.QuotesUI.open('open');
+      await waitFor(() => doc.querySelector(`#quotes-list .quote-row[data-quote-id="${q.id}"]`), 'listed');
+      fits(doc.querySelector('#view-quotes .content'), 'the list');
+      fits(doc.getElementById('quotes-filters'), 'the filter chips');
+      for (const b of doc.querySelectorAll('#view-quotes button')) if (b.offsetParent) assert(v230Tall(b) >= 44, `${b.className} is ${Math.round(v230Tall(b))} px tall`);
+      doc.querySelector('#quotes-filters [data-filter="draft"]').click();
+      await waitFor(() => doc.querySelector(`#quotes-list .quote-row[data-quote-id="${draft.id}"]`) && !doc.querySelector(`#quotes-list .quote-row[data-quote-id="${q.id}"]`), 'Drafts shows only drafts');
+      doc.querySelector(`#quotes-list .quote-row[data-quote-id="${draft.id}"]`).click();
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'the draft opens');
+      fits(doc.querySelector('#view-quote .content'), 'a quote');
+      doc.getElementById('quote-add-service').click();
+      await waitFor(() => doc.getElementById('quote-service-panel'), 'the services sheet');
+      fits(doc.querySelector('#quote-service-panel .quote-sheet'), 'the services sheet');
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await waitFor(() => !doc.getElementById('quote-service-panel'), 'Esc closes the sheet');
+      assert(!doc.getElementById('view-quote').classList.contains('hidden'), 'and only the sheet');
+      doc.getElementById('quote-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-quotes').classList.contains('hidden'), 'Back to the list');
+      // The accepted one, read only.
+      await win.QuotesUI.openQuote(q.id);
+      await waitFor(() => doc.getElementById('quote-book-btn'), 'Book the job');
+      assert(win.QuotesUI.isReadOnly() && doc.getElementById('quote-client-name').disabled && !doc.getElementById('quote-save-btn'), 'an accepted quote is read only');
+      fits(doc.querySelector('#view-quote .content'), 'an accepted quote');
+      assert(/\$1,099,998\.90/.test(doc.getElementById('quote-total').textContent), `a big total fits: ${doc.getElementById('quote-total').textContent}`);
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      win.hideAllAppViews();
+      // A PC: Needs attention, then the quotes to book.
+      await win.QuotesUI.refreshCounts();
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      await waitFor(() => doc.querySelector('#home-attention [data-attn="quotes-accepted"]'), 'Needs attention lists the quote to book');
+      const row = doc.querySelector('#home-attention [data-attn="quotes-accepted"]');
+      assert(/accepted - book it/.test(row.textContent), `it says: ${row.textContent}`);
+      row.click();
+      await waitFor(() => deskShown(win, doc.getElementById('view-followups')) && doc.querySelector(`#followups-list .followup-quote[data-quote-id="${q.id}"]`), 'it opens Follow-ups at Quotes');
+      await win.QuotesUI.open();
+      await waitFor(() => deskShown(win, doc.getElementById('view-quotes')), 'Quotes on a PC');
+      const lit = doc.querySelector('#desk-bar [data-desk="more"]');
+      assert(lit && (lit.classList.contains('active') || lit.getAttribute('aria-current') === 'page'), 'More is lit');
+    } finally {
+      doc.documentElement.style.fontSize = '';
+      v230QLeave(win, doc);
+      await deskOff(win, doc).catch(() => {});
+      frame.style.width = '';
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 quotes) registered: loaded and cached, DB store, permission, the demo has four quotes (one from an enquiry) and sends nothing', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    assert(scripts.indexOf('quotes.js') > scripts.indexOf('invoicing.js') && scripts.indexOf('quotes-ui.js') > scripts.indexOf('quotes.js'), 'loaded after invoicing');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./quotes.js'") && sw.includes("'./quotes-ui.js'"), 'cached for offline use');
+    const dbjs = await (await fetch('../db.js', { cache: 'reload' })).text();
+    assert(/const DB_VERSION = (1[4-9]|[2-9]\d);/.test(dbjs) && /createObjectStore\('quotes', \{ keyPath: 'id' \}\)/.test(dbjs), 'the quotes store, made on upgrade');
+    const win = frame.contentWindow;
+    const P = win.TeamPermissions;
+    assert(P.known('makeQuotes') && P.defaultFor('makeQuotes') === true, 'Team has "Can make and send quotes", on to start');
+    const q = await (await fetch('../quotes.js', { cache: 'reload' })).text();
+    assert(/async function seedDemo\(\)[\s\S]{0,300}if \(!window\.IS_DEMO/.test(q), 'sample quotes only on the demo');
+    const ui = await (await fetch('../quotes-ui.js', { cache: 'reload' })).text();
+    assert(/IS_DEMO && window\.DemoSend && window\.DemoSend\.quoteEmail\)[\s\S]{0,300}return;/.test(ui), 'the demo shows the email and returns before anything is sent');
+    assert(!/tax invoice/i.test(ui.replace(/\/\/.*$/gm, '')), 'nothing on a quote says Tax invoice');
+    // The demo's four, on a throwaway copy of the seed.
+    const seeded = [];
+    const realIs = win.IS_DEMO;
+    const real = { put: win.DB.putQuoteRaw, save: win.DB.saveQuote, all: win.DB.getQuotes, leads: win.DB.getLeads, saveLead: win.DB.saveLead };
+    const leadSaves = [];
+    try {
+      win.IS_DEMO = true;
+      win.DB.getQuotes = async () => seeded.slice();
+      win.DB.getLeads = async () => [{ id: 'demo-lead-elena', name: 'Elena Marsh', phone: '0400 000 001', email: 'elena@example.com', stage: 'quoted', quotedCents: 1 }];
+      win.DB.putQuoteRaw = async (rec) => { seeded.push(rec); return rec; };
+      win.DB.saveQuote = async (rec) => { seeded.push(rec); return rec; };
+      win.DB.saveLead = async (rec) => { leadSaves.push(rec); return rec; };
+      await win.Quotes.seedDemo();
+      const again = seeded.length;
+      await win.Quotes.seedDemo();
+      assertEqual(seeded.length, again, 'seeded once only');
+    } finally {
+      win.IS_DEMO = realIs;
+      win.DB.putQuoteRaw = real.put;
+      win.DB.saveQuote = real.save;
+      win.DB.getQuotes = real.all;
+      win.DB.getLeads = real.leads;
+      win.DB.saveLead = real.saveLead;
+    }
+    assert(leadSaves.length === 1 && leadSaves[0].quotedCents > 1, 'the enquiry carries the quote\'s figure');
+    const st = seeded.map((x) => win.Quotes.statusOf(x)).sort().join(',');
+    assertEqual(seeded.length, 4, 'four sample quotes');
+    assert(/accepted/.test(st) && /declined/.test(st) && /draft/.test(st) && /sent|expired/.test(st), `a draft, one sent, one accepted, one declined: ${st}`);
+    assert(seeded.some((x) => x.leadId), 'one from an enquiry');
+    const dec = seeded.find((x) => win.Quotes.statusOf(x) === 'declined');
+    assert(win.Quotes.responseOf(dec).reason, 'the declined one has its reason');
+    const quiet = seeded.find((x) => win.Quotes.statusOf(x) === 'sent');
+    assertEqual(win.Quotes.followUps([quiet]).quiet.length, 1, 'the sent one has gone quiet');
+    assert(seeded.every((x) => !x.emailProviderId), 'none was ever emailed');
+    for (const x of seeded) for (const l of x.lineItems) if (l.serviceId) assert(win.Services.get(l.serviceId), `${l.serviceId} is a real service`);
+  });
+
+  // ---------------------------------------------------------------------
+  // v230 review fixes (reviewers' findings on the v230 build). Every name
+  // carries "(v230 review)". Each drives the real screen or the real module
+  // and reads what is drawn or stored. A script cannot make a real tap, so a
+  // ghost-tap test proves what is under the finger's spot and asks the real
+  // guard (dialog.js swallowsTap) whether a real tap there is dropped.
+  // Nothing here sends anything: every send and push is a stub.
+  // ---------------------------------------------------------------------
+  test('(v230 review) stock: a product typed in another case, or off the catalogue, with no concentrate figure is listed as not counted, never its mix; a strength on the row means diluted; a report still being filled in is not a warning (R1-3, R3-1, R2-6)', () => {
+    const win = frame.contentWindow;
+    const S = win.Stock;
+    const now = win.Date.now();
+    const iso = (d) => S.isoDay(now - d * v230Day);
+    const rec = (o) => ({ createdByEmail: 'owner@example.com', createdAt: now - 40 * v230Day, updatedAt: now - 40 * v230Day, details: {}, ...o });
+    const prod = (name, unit) => rec({ id: `p-${name}`, kind: 'product', productKey: S.keyFor(name), productName: name, unit });
+    const count = (name, amount, unit) => rec({ id: `c-${name}`, kind: 'count', productKey: S.keyFor(name), productName: name, amount, unit, onDate: iso(30), createdAt: now - 30 * v230Day });
+    const stockRows = [
+      prod('Temprid 75', 'L'), count('Temprid 75', 5, 'L'),
+      prod('Acme Bifen 80 SC', 'L'), count('Acme Bifen 80 SC', 5, 'L'),
+      prod('Maxforce Gold Cockroach Gel', 'g'), count('Maxforce Gold Cockroach Gel', 150, 'g'),
+    ];
+    const signed = (jobId, daysAgo, products) => ({ jobId, finalizedAt: now - daysAgo * v230Day, sections: v230Sections(win, daysAgo, products) });
+    const reports = [
+      // The catalogue's concentrate typed in lower case under "Other product".
+      signed('r-lower', 10, [{ productName: 'temprid 75', concentrateUsed: '', totalMixApplied: '10 L' }]),
+      // Off the catalogue, with a strength on the row and only the mix.
+      signed('r-off', 9, [{ productName: 'Acme Bifen 80 SC', concentrateUsed: '', totalMixApplied: '20 L', dilutionRate: '8 mL / L' }]),
+      // Off the catalogue, no strength, only the mix: still not the mix.
+      signed('r-off2', 8, [{ productName: 'Acme Bifen 80 SC', concentrateUsed: '', totalMixApplied: '40 L' }]),
+      // Off the catalogue with its concentrate: counted.
+      signed('r-off3', 7, [{ productName: 'Acme Bifen 80 SC', concentrateUsed: '160 mL', totalMixApplied: '20 L', dilutionRate: '8 mL / L' }]),
+      // A gel in another case: ready to use, its amount counts.
+      signed('r-gel', 6, [{ productName: 'maxforce gold cockroach gel', totalMixApplied: '35 g' }]),
+      // Not signed, the product only picked so far: not a warning.
+      { jobId: 'r-open', finalizedAt: null, sections: v230Sections(win, 1, [{ productName: 'Temprid 75', concentrateUsed: '', totalMixApplied: '' }]) },
+    ];
+    const jobs = reports.map((r) => ({ id: r.jobId, name: r.jobId }));
+    const snap = S.compute({ stockRows, reports, jobs });
+    const t = snap.byKey.get('temprid 75');
+    assertEqual(t.onHand, 5, `"temprid 75" with only the 10 L mix takes nothing off (was -5 L): ${t.onHand}`);
+    const lower = t.usedRows.find((u) => u.jobId === 'r-lower');
+    assert(lower.qty === null && /No concentrate amount/.test(lower.reason), `listed as not counted, with why: ${lower.reason}`);
+    const open = t.usedRows.find((u) => u.jobId === 'r-open');
+    assert(open && open.qty === null && open.pending && /being filled in/.test(open.reason), `the unsigned report is "still being filled in": ${open && open.reason}`);
+    assertEqual(t.notCounted, 1, 'only the real one is a warning, not the report still being filled in');
+    const a = snap.byKey.get('acme bifen 80 sc');
+    assert(Math.abs(a.onHand - 4.84) < 1e-9, `off the catalogue: 5 L - 160 mL = 4.84 L, never the 20 L or 40 L mix (was -55 L): ${a.onHand}`);
+    assertEqual(a.notCounted, 2, 'the two rows with only the mix are listed, not guessed');
+    assert(a.usedRows.filter((u) => u.qty == null).every((u) => /No concentrate amount/.test(u.reason)), 'each says why');
+    const g = snap.byKey.get('maxforce gold cockroach gel');
+    assertEqual(g.onHand, 115, `a gel typed in lower case still counts its 35 g: ${g.onHand}`);
+  });
+
+  test('(v230 review) stock screen: a double tap on Take back does not put it straight back; "Counted ... Nothing used since."; a technician is told to tell the office; the report card offers the label when no safety data sheet is saved (R2-4, R2-9, R2-6, R2-5)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const S = win.Stock;
+    const name = 'Antagonist Pro';
+    const realCan = S.canRecord;
+    try {
+      await frameViewport(win, 375);
+      await S.track({ name, unit: 'L', lowLevel: '10' });
+      await S.addRecord({ kind: 'count', key: name, amount: 4.2, unit: 'L', onDate: S.isoDay(win.Date.now()) });
+      await win.StockUI.open();
+      await waitFor(() => doc.querySelector(`#stock-list .stock-row[data-key="${S.keyFor(name)}"]`), 'listed');
+      // The office: order more.
+      assert(/Order more, then record the delivery/.test(doc.getElementById('stock-low').textContent), 'the office is told to order and record');
+      win.StockUI.openProduct(S.keyFor(name));
+      await waitFor(() => doc.getElementById('stock-product-sum'), 'the product opens');
+      const sum = doc.getElementById('stock-product-sum').textContent;
+      assert(/^Counted 4\.2\sL on .+\. Nothing used since\.$/.test(sum), `no "− 0 L used on 0 jobs": ${sum}`);
+      assert(!/0 jobs|− 0/.test(sum), 'no zero parts');
+      // A delivery, then Take back on it and the second tap of a double tap
+      // on the same spot.
+      await S.addRecord({ kind: 'delivery', key: name, amount: 1, unit: 'L', onDate: S.isoDay(win.Date.now()) });
+      win.StockUI.openProduct(S.keyFor(name));
+      await waitFor(() => doc.querySelectorAll('#stock-history [data-action="remove"]').length === 2, 'the delivery is listed');
+      const btn = doc.querySelector('#stock-history [data-action="remove"]');
+      assert(/^Delivery/.test(btn.closest('.stock-rec').textContent), 'the delivery is newest');
+      // Long after the product opened: only the take-back's own guard counts.
+      await wait(600);
+      const take = doc.querySelector('#stock-history [data-action="remove"]');
+      take.scrollIntoView({ block: 'center' });
+      const at = centreOf(take);
+      assert(!win.__realDialog.swallowsTap(ghostAt(doc, at), Date.now(), at), 'a tap on Take back goes through');
+      take.click();
+      await waitFor(() => doc.querySelector('#stock-history [data-action="undo"]'), 'taken back: Undo is drawn');
+      const under = doc.elementFromPoint(at.x, at.y);
+      const undo = doc.querySelector('#stock-history [data-action="undo"]');
+      assert(under === undo || undo.contains(under), 'Undo is drawn exactly where Take back was (the second tap would land on it)');
+      assert(win.__realDialog.swallowsTap(ghostAt(doc, at), Date.now(), at), 'the second tap of the double tap is dropped (v230 build: it put the record straight back)');
+      const rec = (await win.DB.getStock()).find((r) => r.kind === 'delivery' && r.productKey === S.keyFor(name));
+      assert(rec && rec.removedAt, 'the delivery stays taken back');
+      await wait(700);
+      assert(!win.__realDialog.swallowsTap(ghostAt(doc, at), Date.now(), at), 'a deliberate tap a moment later goes through');
+      win.StockUI.closeProduct();
+      // A technician: no "order more" or "count the stock", and the label on the report.
+      S.canRecord = () => false;
+      await win.StockUI.open();
+      const body = doc.getElementById('stock-body').textContent;
+      assert(/Tell the office when it’s getting low\./.test(body) && !/Order more, then record the delivery/.test(body), `a technician is not told to order: ${body.slice(0, 200)}`);
+      assert(/open the safety data sheet or label where one is saved/.test(body), 'and is told where the sheet or label opens');
+      const note = win.StockUI.productNote(name);
+      const link = note.querySelector('a.product-stock-link');
+      assert(link && link.textContent === 'Label' && link.getAttribute('href') === S.apvmaLabelUrl('67858/141439') && !note.hidden, `no sheet saved: the label is on the report card (${link && link.getAttribute('href')})`);
+      assert(!note.querySelector('.product-stock-onhand'), 'and no stock figures for a technician');
+    } finally {
+      S.canRecord = realCan;
+      win.StockUI.closeProduct();
+      win.hideAllAppViews();
+      frame.style.width = '';
+      await v230Stop(win, [name]);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 review) quotes: a technician is never offered "book it" for a quote they may not change, so the office is never told to book it twice; their own refused booking is said out loud; an older phone cannot unbook it (R1-1, R1-4)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const realSync = win.Sync;
+    const realToast = win.appToast;
+    const said = [];
+    const job = await win.DB.addJob({ name: 'V230R Tech Job', address: '40 Tech St', jobType: 'pest_treatment', assignedTo: 'tech@v230.test' });
+    try {
+      win.appToast = (m) => { said.push(String(m)); };
+      const office = await win.DB.putQuoteRaw({ ...v230QSent(win, { clientName: 'V230R Office Quote', clientEmail: 'o@v230.test', fromJobId: job.id, lineItems: [{ description: 'Extra spray', quantity: 1, unitAmountCents: 10000 }] }, { number: 'Q-0951' }),
+        createdByEmail: 'office@v230.test' });
+      await win.DB.putQuoteRaw({ ...office, clientResponse: { kind: 'accepted', name: 'Cli Ent', at: Date.now(), revision: 1, source: 'client' } });
+      win.Sync = { isAdmin: () => false, role: () => 'technician', currentUser: () => ({ id: 'tech-1', email: 'tech@v230.test' }), permissions: () => ({}) };
+      const q = await Q.get(office.id);
+      assertEqual(Q.visible([q], [job]).length, 1, 'the technician sees the office\'s quote on their job');
+      assert(!Q.mayEdit(q), 'but may not change it');
+      await win.QuotesUI.refreshCounts();
+      assertEqual(win.QuotesUI.counts().accepted, 0, 'no "book it" for them (v230 build: 1, then the server refused the booking)');
+      assertEqual((await win.QuotesUI.followUpItems()).accepted.length, 0, 'not in their Follow-ups');
+      win.showJobListView();
+      await wait(50);
+      assert(!doc.getElementById('quotes-banner'), 'no banner on their job list');
+      await win.QuotesUI.openQuote(q.id);
+      await waitFor(() => doc.getElementById('quote-status'), 'the quote opens');
+      assert(!doc.getElementById('quote-book-btn'), 'no Book the job');
+      assert(/The office books the job from it/.test(doc.getElementById('quote-status').textContent), 'it says the office books it');
+      said.length = 0;
+      assertEqual(await win.QuotesUI.book(q.id), null, 'Book is refused');
+      assert(/office books/.test(said.join('|')) && doc.getElementById('job-form').classList.contains('hidden'), `said, and no New Job: ${said.join('|')}`);
+      let threw = '';
+      try { await Q.bookedAs(q.id, { id: 'v230r-job' }); } catch (e) { threw = e.message; }
+      assert(/office books/.test(threw) && !(await Q.get(q.id)).bookedJobId, 'the module refuses too, and the quote is not marked booked');
+      // Their own accepted quote: theirs to book, and a refusal is said.
+      const own = await win.DB.putQuoteRaw({ ...v230QSent(win, { clientName: 'V230R Own Quote', clientEmail: 'own@v230.test', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 10000 }] }, { number: 'Q-0952' }),
+        createdByEmail: 'tech@v230.test', clientResponse: { kind: 'accepted', name: 'Own Er', at: Date.now(), revision: 1, source: 'client' } });
+      await win.QuotesUI.refreshCounts();
+      assertEqual(win.QuotesUI.counts().accepted, 1, 'their own accepted quote is theirs to book');
+      win.Sync.pushQuote = async () => 'refused';
+      said.length = 0;
+      await Q.bookedAs(own.id, { id: 'v230r-own-job' });
+      assert(/did not take the booking/.test(said.join('|')) && /Tell the office/.test(said.join('|')), `a refused booking is said: ${said.join('|')}`);
+      // An older phone's copy does not unbook it (the server keeps it, 075; this phone takes it).
+      const SQ = win.SyncQuotes;
+      const booked = { ...own, bookedJobId: 'j-booked', bookedAt: 123, officeResponse: { kind: 'accepted', name: 'By Phone', at: 5, revision: 1, source: 'office' } };
+      const stale = SQ.adopt({ ...own, notes: 'edited on the old phone', bookedJobId: null, bookedAt: null, officeResponse: null }, booked);
+      assert(stale.bookedJobId === 'j-booked' && stale.bookedAt === 123 && stale.officeResponse && stale.officeResponse.name === 'By Phone' && stale.notes === 'edited on the old phone', 'the old phone takes the booking and the answer, and keeps its own edit');
+      const mig = await (await fetch('../supabase-migration-075-quotes.sql', { cache: 'reload' })).text();
+      const keep = mig.slice(mig.indexOf('create or replace function public.quotes_keep()'), mig.indexOf('comment on function public.quotes_keep()'));
+      assert(/if old\.booked_job_id is not null then\s+new\.booked_job_id := old\.booked_job_id;\s+new\.booked_at := old\.booked_at;/.test(keep), 'the server keeps a booking');
+      assert(/if new\.office_response is null and old\.office_response is not null then\s+new\.office_response := old\.office_response;/.test(keep), 'and an answer the office took');
+    } finally {
+      win.Sync = realSync;
+      win.appToast = realToast;
+      v230QLeave(win, doc);
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 review) the client page answers only the copy it showed: sent again meanwhile, it says so and shows the new copy; the answer is written only if the quote is as read (R1-2)', async () => {
+    const P = await v230QPortal();
+    const now = Date.now();
+    const copy = (rev, cents) => ({ revision: rev, at: now - 1000, number: 'Q-0007', validUntil: P.sydneyDay(now + 10 * v230QDay), lineItems: [{ description: 'Perimeter spray', quantity: 1, unitAmountCents: cents }], gstRegistered: true });
+    const atOpen = { id: 'q1', sent_copies: [copy(1, 50000)] };
+    const seen = P.quoteView(atOpen, now);
+    assertEqual(seen.revision, 1, 'the page shows revision 1');
+    const atPost = { ...atOpen, sent_copies: [copy(1, 50000), copy(2, 80000)] };
+    assertEqual(P.checkAnswer({ row: atPost, action: 'accept', name: 'Pat Client', nowMs: now, revision: seen.revision }), 'changed', 'sent again at $880 meanwhile: the $550 page cannot accept it (v230 build: accepted at $880)');
+    assertEqual(P.checkAnswer({ row: atPost, action: 'accept', name: 'Pat Client', nowMs: now }), 'changed', 'a page that says nothing about its copy cannot answer either');
+    assertEqual(P.checkAnswer({ row: atPost, action: 'accept', name: 'Pat Client', nowMs: now, revision: 2 }), '', 'the page showing revision 2 can');
+    assertEqual(P.answerFrom({ row: atPost, action: 'accept', name: 'Pat Client', nowMs: now, revision: 2 }).revision, 2, 'stamped with the copy they read');
+    assert(/updated after you opened it/.test(P.refusalWords('changed', { name: 'Arcadian' })), 'the page says it was updated');
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/const seen = body\.revision;/.test(fn) && /checkAnswer\(\{ row, action, name: body\.name, nowMs: now, revision: seen \}\)/.test(fn), 'the function checks the copy the page showed');
+    assert(/QUOTE_COLUMNS = '[^']*updated_at'/.test(fn) && /update = update\.eq\('updated_at', row\.updated_at\)/.test(fn), 'and writes only while the quote is as it read it');
+    const page = await (await fetch('../portal.html', { cache: 'reload' })).text();
+    assert(/revision: d\.quote\.revision/.test(page), 'the page sends the copy it shows');
+    assert(/data\.error === 'changed'/.test(page) && /n\.value = typed\.name/.test(page), 'and on "changed" shows the new copy, keeping the name typed');
+  });
+
+  test('(v230 review) sending: the copy goes up before the email, so the link shows what the email says; no signal sends nothing and keeps no copy; a failed email says so and to press Send again (R1-5, R3-3)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const realSync = win.Sync;
+    const realToast = win.appToast;
+    const said = [];
+    let stub = null;
+    try {
+      win.appToast = (m) => { said.push(String(m)); };
+      await frameViewport(win, 375);
+      const draft = await win.DB.putQuoteRaw({ ...Q.blank({ clientName: 'V230R Send', clientEmail: 'send@v230.test', propertyAddress: '50 Send St', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 20000 }] }), number: 'Q-0961' });
+      const pushes = [];
+      let answer = 'failed';
+      win.Sync = { isAdmin: () => true, currentUser: () => ({ id: 'u-owner', email: 'owner@v230.test' }), pushQuote: async (rec) => { pushes.push({ copies: (rec.sentCopies || []).length, emails: stub ? stub.calls.length : 0 }); return answer; } };
+      // No signal: nothing emailed, no copy kept.
+      stub = v212Stub(win);
+      await win.QuotesUI.openQuote(draft.id);
+      await waitFor(() => doc.getElementById('quote-send-btn'), 'the quote opens');
+      doc.getElementById('quote-send-btn').click();
+      await waitFor(() => doc.getElementById('send-sheet-send'), 'the send sheet');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => /nothing was sent/.test(said.join('|')), `it says nothing was sent: ${said.join('|')}`);
+      assertEqual(stub.calls.length, 0, 'no email');
+      assertEqual((await Q.get(draft.id)).sentCopies.length, 0, 'and no copy kept: still a draft');
+      // The email fails after the copy is up.
+      stub.restore();
+      stub = v212Stub(win, () => { throw new Error('mail is down'); });
+      answer = 'ok';
+      pushes.length = 0;
+      await win.QuotesUI.openQuote(draft.id);
+      await waitFor(() => doc.getElementById('quote-send-btn'), 'the quote opens again');
+      doc.getElementById('quote-send-btn').click();
+      await waitFor(() => doc.getElementById('send-sheet-send'), 'the send sheet');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(() => stub.alerts.some((a) => /Not emailed/.test(a) && /Send again/.test(a)), `a failed email says so: ${stub.alerts.join('|')}`);
+      assert(pushes.some((p) => p.copies === 1 && p.emails === 0), 'the copy went up before the email was tried');
+      const after = await Q.get(draft.id);
+      assertEqual(after.sentCopies.length, 1, 'the copy the link shows is kept');
+      assert(!after.emailProviderId, 'with no email id');
+      await waitFor(() => /Send it again/.test((doc.getElementById('quote-send-btn') || {}).textContent || ''), 'the screen offers Send it again');
+    } finally {
+      if (stub) stub.restore();
+      win.Sync = realSync;
+      win.appToast = realToast;
+      v230QLeave(win, doc);
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 review) quote editor: a double tap on Remove takes one line; a quote at $0 or less is not sent; "Quote extra work" or "Make a quote" left untouched keeps nothing; Back on the answer sheet asks first (R2-1, R2-3, R2-7)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const realToast = win.appToast;
+    const realConfirm = win.confirm;
+    const said = [];
+    const job = await win.DB.addJob({ name: 'V230R Extra', address: '60 Extra St', jobType: 'pest_treatment', clientEmail: 'extra@v230r.test' });
+    const lead = await win.DB.addLead({ name: 'V230R Enquiry', phone: '0400 230 061', email: 'enq@v230r.test', address: '61 Enquiry Rd', jobType: 'pest_treatment' });
+    try {
+      win.appToast = (m) => { said.push(String(m)); };
+      await frameViewport(win, 390);
+      const lines = [['General Pest Spray', 32000], ['Common areas and bin room', 18000], ['Strata discount', -55000]];
+      const draft = await win.DB.putQuoteRaw({ ...Q.blank({ clientName: 'V230R Rydal', clientEmail: 'rydal@v230r.test', propertyAddress: '62 Rydal St', lineItems: lines.map(([d, c]) => ({ description: d, quantity: 1, unitAmountCents: c })) }), number: 'Q-0971' });
+      await win.QuotesUI.openQuote(draft.id);
+      await waitFor(() => doc.querySelectorAll('#quote-lines .quote-line').length === 3, 'three lines');
+      // Long after the quote opened: only Remove's own guard counts.
+      await wait(600);
+      const rm = doc.querySelector('#quote-lines .quote-line .product-card-remove');
+      rm.scrollIntoView({ block: 'center' });
+      const at = centreOf(rm);
+      assert(!win.__realDialog.swallowsTap(ghostAt(doc, at), Date.now(), at), 'a tap on Remove goes through');
+      rm.click();
+      assertEqual(doc.querySelectorAll('#quote-lines .quote-line').length, 2, 'one line removed');
+      const under = doc.elementFromPoint(at.x, at.y);
+      const nowRm = doc.querySelector('#quote-lines .quote-line .product-card-remove');
+      assert(under && under.closest('.product-card-remove'), `the next line's Remove slid up under the finger: ${under ? under.tagName + '.' + under.className : 'nothing'} at ${Math.round(at.x)},${Math.round(at.y)}; Remove now at ${JSON.stringify(centreOf(nowRm))}; scrollY ${win.scrollY}`);
+      assert(win.__realDialog.swallowsTap(ghostAt(doc, at), Date.now(), at), 'the second tap of a double tap is dropped (v230 build: it removed a second line)');
+      // Below $0: not sent.
+      said.length = 0;
+      doc.getElementById('quote-send-btn').click();
+      await waitFor(() => /\$0\.00 or less/.test(said.join('|')), `a quote below $0 is not sent: ${said.join('|')}`);
+      assert(!doc.getElementById('send-sheet'), 'no send sheet');
+      // The invoice's Remove arms the same guard.
+      const inv = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+      assert(/current\.lineItems\.splice\(idx, 1\);\s+renderLines\(\);\s+renderTotals\(\);[\s\S]{0,200}Dialog\.armTapGuard\(\)/.test(inv), 'an invoice line\'s Remove is guarded the same way');
+      win.confirm = () => true;
+      doc.getElementById('quote-back-btn').click();
+      await waitFor(() => doc.getElementById('view-quote').classList.contains('hidden'), 'Back leaves');
+      // Quote extra work, Back with nothing typed: nothing kept, no number taken.
+      const before = (await win.DB.getQuotes()).length;
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-quote-btn'), 'Quote extra work');
+      doc.getElementById('job-quote-btn').click();
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'a quote opens, filled in from the job');
+      assertEqual(doc.getElementById('quote-address').value, '60 Extra St', 'with the job\'s address');
+      said.length = 0;
+      doc.getElementById('quote-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'Back to the job');
+      await wait(100);
+      assertEqual((await win.DB.getQuotes()).length, before, 'nothing kept (v230 build: an empty numbered draft)');
+      assert(!/saved/.test(said.join('|')), `and nothing said saved: ${said.join('|')}`);
+      // Make a quote on an enquiry, Back untouched: the same.
+      await win.LeadsUI.openLead(lead.id);
+      await waitFor(() => doc.getElementById('lead-quote-btn'), 'Make a quote');
+      doc.getElementById('lead-quote-btn').click();
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'a quote opens, filled in from the enquiry');
+      doc.getElementById('quote-back-btn').click();
+      await wait(200);
+      assertEqual((await win.DB.getQuotes()).length, before, 'nothing kept from the enquiry either');
+      // The answer sheet: Back after choosing asks first.
+      const sent = await win.DB.putQuoteRaw({ ...v230QSent(win, { clientName: 'V230R Elena', clientEmail: 'elena@v230r.test', lineItems: [{ description: 'Treated zone', quantity: 1, unitAmountCents: 198000 }] }, { number: 'Q-0972' }) });
+      await win.QuotesUI.openQuote(sent.id);
+      await waitFor(() => doc.getElementById('quote-answer-btn'), 'Record an answer');
+      doc.getElementById('quote-answer-btn').click();
+      await waitFor(() => doc.getElementById('quote-answer-panel'), 'the sheet');
+      doc.getElementById('quote-answer-declined').click();
+      setTextInput(win, doc.getElementById('quote-answer-reason'), 'too dear');
+      const asked = [];
+      win.confirm = (m) => { asked.push(String(m)); return false; };
+      win.NavHistory.handleBack();
+      await waitFor(() => asked.length === 1, 'Back asks first');
+      assert(/Leave without saving\?/.test(asked[0]), `it asks: ${asked[0]}`);
+      await wait(50);
+      assert(doc.getElementById('quote-answer-panel') && doc.getElementById('quote-answer-reason').value === 'too dear', 'Keep editing keeps the sheet and what was typed (v230 build: closed, all lost)');
+      win.confirm = (m) => { asked.push(String(m)); return true; };
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await waitFor(() => !doc.getElementById('quote-answer-panel'), 'Esc, then Leave: closed');
+      assertEqual(Q.statusOf(await Q.get(sent.id)), 'sent', 'and nothing recorded');
+      // Untouched, it just closes.
+      doc.getElementById('quote-answer-btn').click();
+      await waitFor(() => doc.getElementById('quote-answer-panel'), 'the sheet again');
+      asked.length = 0;
+      win.NavHistory.handleBack();
+      await waitFor(() => !doc.getElementById('quote-answer-panel'), 'nothing chosen: Back just closes it');
+      assertEqual(asked.length, 0, 'without asking');
+    } finally {
+      win.appToast = realToast;
+      win.confirm = realConfirm;
+      v230QLeave(win, doc);
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteLead(lead.id).catch(() => {});
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 review) a quote given another way, and a demo send, can be answered and booked: Record an answer on a draft keeps a copy with the answer; the demo marks it sent and sends nothing (R2-2)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const realDemo = win.IS_DEMO;
+    const realQuoteEmail = win.DemoSend && win.DemoSend.quoteEmail;
+    const stub = v212Stub(win);
+    const shown = [];
+    try {
+      await frameViewport(win, 390);
+      // Handed over printed: Record an answer on the draft.
+      const draft = await win.DB.putQuoteRaw({ ...Q.blank({ clientName: 'V230R Printed', clientEmail: 'printed@v230r.test', propertyAddress: '70 Paper St', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 30000 }] }), number: 'Q-0981' });
+      await win.QuotesUI.openQuote(draft.id);
+      await waitFor(() => doc.getElementById('quote-answer-btn'), 'a draft offers Record an answer');
+      assert(/Gave it to them another way/.test(doc.getElementById('quote-status').textContent), 'and says what for');
+      assert(v230Tall(doc.getElementById('quote-answer-btn')) >= 44, '44 px');
+      doc.getElementById('quote-answer-btn').click();
+      await waitFor(() => doc.getElementById('quote-answer-panel'), 'the sheet');
+      assert(/printed, a PDF, or by phone/.test(doc.getElementById('quote-answer-panel').textContent), 'it says a copy is kept');
+      doc.getElementById('quote-answer-accepted').click();
+      doc.getElementById('quote-answer-save').click();
+      await waitFor(async () => Q.statusOf(await Q.get(draft.id)) === 'accepted', 'recorded as accepted');
+      const acc = await Q.get(draft.id);
+      assertEqual(acc.sentCopies.length, 1, 'with a copy of exactly what they agreed to');
+      assertEqual(Q.responseOf(acc).revision, 1, 'the answer is for that copy');
+      assert(!acc.emailProviderId && !stub.calls.length, 'nothing emailed');
+      await waitFor(() => doc.getElementById('quote-book-btn'), 'Book the job is offered');
+      assertEqual(Q.invoiceLinesFrom(acc).map((l) => l.description).join(), 'Spray', 'and its invoice would start from those lines');
+      // The demo: Send marks it sent on this device and sends nothing.
+      win.IS_DEMO = true;
+      win.DemoSend.quoteEmail = async (args) => { shown.push(args); };
+      const demo = await win.DB.putQuoteRaw({ ...Q.blank({ clientName: 'V230R Demo', clientEmail: 'demo@v230r.test', propertyAddress: '71 Demo St', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 30000 }] }), number: 'Q-0982' });
+      await win.QuotesUI.openQuote(demo.id);
+      await waitFor(() => doc.getElementById('quote-send-btn'), 'the demo quote opens');
+      doc.getElementById('quote-send-btn').click();
+      await waitFor(() => doc.getElementById('send-sheet-send'), 'the send sheet');
+      doc.getElementById('send-sheet-send').click();
+      await waitFor(async () => Q.statusOf(await Q.get(demo.id)) === 'sent', 'the demo marks it sent (v230 build: stayed a draft, so it could never be accepted)');
+      assertEqual(shown.length, 1, 'the demo shows the email');
+      assertEqual(stub.calls.length, 0, 'and nothing is sent');
+      await waitFor(() => doc.getElementById('quote-answer-btn') && /Sent/.test(doc.getElementById('quote-status').textContent), 'it reads Sent and offers Record an answer');
+    } finally {
+      win.IS_DEMO = realDemo;
+      if (win.DemoSend) win.DemoSend.quoteEmail = realQuoteEmail;
+      stub.restore();
+      v230QLeave(win, doc);
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await v230QClear(win);
+      win.showJobListView();
+    }
+  });
+
+  test('(v230 review) quote odds and ends: the demo\'s figures are round and match the enquiry; a copy keeps every line and the editor stops at the limit; the terms say GST is added; on a PC the client boxes line up (R2-8, R3-2, R3-4, R2-10)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const Q = win.Quotes;
+    const realToast = win.appToast;
+    const said = [];
+    try {
+      win.appToast = (m) => { said.push(String(m)); };
+      // R2-8: Elena Marsh's quote and enquiry agree, in whole dollars.
+      const src = await (await fetch('../quotes.js', { cache: 'reload' })).text();
+      const demoJs = await (await fetch('../demo.js', { cache: 'reload' })).text();
+      const elenaLines = /clientName: 'Elena Marsh'[\s\S]*?lineItems: \[([^\n]*)\]/.exec(src)[1];
+      const cents = Array.from(elenaLines.matchAll(/, (\d+)\)/g)).map((m) => Number(m[1]));
+      const total = Q.totals({ gstRegistered: true, lineItems: cents.map((c) => ({ quantity: 1, unitAmountCents: c })) }).totalCents;
+      assertEqual(total, 247500, `Elena's quote is $2,475.00 (v230 build: $2,480.01): ${total}`);
+      assert(/name: 'Elena Marsh'[^\n]*\n[^\n]*quotedCents: 247500 \}/.test(demoJs), 'and her enquiry says the same');
+      // R3-2: every line kept on a copy; the editor stops at the limit.
+      const hundred = Array.from({ length: 100 }, (_, i) => ({ description: `Line ${i + 1}`, quantity: 1, unitAmountCents: 100 }));
+      assertEqual(Q.blank({ lineItems: hundred }).lineItems.length, 100, 'nothing dropped (v230 build: 60)');
+      assertEqual(Q.copyFrom({ ...Q.blank({ lineItems: hundred }), clientName: 'x' }).lineItems.length, 100, 'a copy keeps every line');
+      const full = await win.DB.putQuoteRaw({ ...Q.blank({ clientName: 'V230R Full', lineItems: hundred.slice(0, Q.MAX_LINES) }), number: 'Q-0991' });
+      await frameViewport(win, 390);
+      await win.QuotesUI.openQuote(full.id);
+      await waitFor(() => doc.querySelectorAll('#quote-lines .quote-line').length === Q.MAX_LINES, `${Q.MAX_LINES} lines`);
+      said.length = 0;
+      doc.getElementById('quote-add-line').click();
+      doc.getElementById('quote-add-service').click();
+      await wait(50);
+      assertEqual(doc.querySelectorAll('#quote-lines .quote-line').length, Q.MAX_LINES, 'no line past the limit');
+      assert(!doc.getElementById('quote-service-panel'), 'and no services sheet');
+      assert(said.some((m) => new RegExp(`up to ${Q.MAX_LINES} lines`).test(m)), `it says so: ${said.join('|')}`);
+      // R3-4: the terms.
+      assert(!/include GST/i.test(Q.DEFAULT_TERMS) && /GST is added in the total/.test(Q.DEFAULT_TERMS), `the terms say GST is added: ${Q.DEFAULT_TERMS}`);
+      assert(!/GST/.test(Q.blank({ gstRegistered: false }).terms), 'no GST: the terms do not mention it');
+      win.hideAllAppViews();
+      // R2-10 and the GST box on a PC.
+      await deskOn(win, doc);
+      await win.QuotesUI.newQuote({ clientName: 'V230R Harbour Lane Property', clientEmail: 'harbour@v230r.test', clientPhone: '0400 230 099', propertyAddress: '8 Kellicar Road' });
+      await waitFor(() => doc.getElementById('quote-client-name') && deskShown(win, doc.getElementById('view-quote')), 'a new quote on a PC');
+      const ids = ['quote-client-name', 'quote-client-email', 'quote-client-phone', 'quote-address'];
+      const widths = ids.map((id) => Math.round(doc.getElementById(id).getBoundingClientRect().width));
+      assert(Math.max(...widths) - Math.min(...widths) <= 2, `Name, Email, Phone and Property are the same width (v230 build: 420 and 850): ${widths.join(', ')}`);
+      for (const id of ids) {
+        const input = doc.getElementById(id);
+        const label = input.closest('.field-row').querySelector('.field-label');
+        assert(label.getBoundingClientRect().bottom <= input.getBoundingClientRect().top + 1, `${id}: the label sits above its box`);
+      }
+      const gst = doc.getElementById('quote-gst');
+      gst.click();
+      await waitFor(() => !/GST/.test(doc.getElementById('quote-terms').value), 'GST off: the usual terms drop the GST sentence');
+      gst.click();
+      await waitFor(() => /GST is added in the total/.test(doc.getElementById('quote-terms').value), 'and back on, it is back');
+      setTextInput(win, doc.getElementById('quote-terms'), 'Our own words.');
+      gst.click();
+      await wait(50);
+      assertEqual(doc.getElementById('quote-terms').value, 'Our own words.', 'terms typed by the person are never changed');
+    } finally {
+      win.appToast = realToast;
+      v230QLeave(win, doc);
+      await deskOff(win, doc).catch(() => {});
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await v230QClear(win);
+      win.showJobListView();
     }
   });
 

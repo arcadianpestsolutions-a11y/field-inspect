@@ -8187,6 +8187,13 @@
           card.appendChild(active);
         }
 
+        // v230: the product's safety data sheet, when the owner saved one,
+        // and what is on hand for the office (stock-ui.js). Only read.
+        if (product.productName && window.StockUI && window.StockUI.productNote) {
+          const note = window.StockUI.productNote(product.productName);
+          if (note) card.appendChild(note);
+        }
+
         // v207 (Formitize comparison, group C): a proposed product is for
         // work not done yet, so only an optional note goes with it.
         if (field.proposed) {

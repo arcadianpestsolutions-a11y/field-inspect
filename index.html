@@ -63,6 +63,7 @@
       <button id="open-assets-btn" class="more-item"><span>🏷️</span> Station register</button>
       <button id="open-business-btn" class="more-item"><span>📊</span> Business figures</button>
       <button id="open-chem-register-btn" class="more-item"><span>🧴</span> Chemical register</button>
+      <button id="open-chem-stock-btn" class="more-item"><span>📦</span> Chemical stock <span id="stock-more-badge" class="followups-badge hidden"></span></button>
       <button id="open-archive-btn" class="more-item"><span>🗂️</span> Saved reports</button>
       <button id="open-subcontractors-btn" class="more-item hidden"><span>🧰</span> Subcontractors</button>
       <button id="open-partners-btn" class="more-item hidden"><span>🔗</span> Partner business</button>
@@ -715,6 +716,49 @@
   </main>
 </section>
 
+<!-- ============ CHEMICAL STOCK (v230, stock.js, stock-ui.js) ============ -->
+<section id="view-chem-stock" class="view hidden">
+  <header class="topbar">
+    <button id="stock-back-btn" class="icon-btn" aria-label="Back">←</button>
+    <div class="topbar-title">
+      <h1>Chemical stock</h1>
+      <span class="subtitle">What is on the shelf, worked out from your jobs</span>
+    </div>
+  </header>
+
+  <main class="content">
+    <div id="stock-body"></div>
+  </main>
+</section>
+
+<!-- ============ QUOTES (v230, quotes.js, quotes-ui.js) ============ -->
+<section id="view-quotes" class="view hidden">
+  <header class="topbar">
+    <button id="quotes-back-btn" class="icon-btn" aria-label="Back">←</button>
+    <div class="topbar-title">
+      <h1>Quotes</h1>
+      <span class="subtitle">For any work. Accepted ones become jobs.</span>
+    </div>
+  </header>
+  <main class="content">
+    <div id="quotes-body"></div>
+  </main>
+</section>
+
+<section id="view-quote" class="view hidden">
+  <header class="topbar">
+    <button id="quote-back-btn" class="icon-btn" aria-label="Back">←</button>
+    <div class="topbar-title">
+      <h1>Quote</h1>
+      <span id="quote-subtitle" class="subtitle"></span>
+    </div>
+    <button id="quote-print-btn" class="icon-btn" aria-label="Print quote" title="Print / Save as PDF">⤓</button>
+  </header>
+  <main class="content">
+    <div id="quote-body"></div>
+  </main>
+</section>
+
 <!-- ============ SAFE WORK METHOD STATEMENTS ============ -->
 <!-- Three views, mirroring the report flow a technician already knows:
      the register, one statement's sections, and one section being filled in.
@@ -1111,6 +1155,12 @@
 <script src="business-ui.js"></script>
 <script src="chem-register.js"></script>
 <script src="chem-register-ui.js"></script>
+<!-- v230: chemical stock, worked out from the register's rows. -->
+<script src="stock.js"></script>
+<script src="stock-ui.js"></script>
+<!-- v230: stand-alone quotes. After invoicing.js (money) and sync.js. -->
+<script src="quotes.js"></script>
+<script src="quotes-ui.js"></script>
 <script src="assets-ui.js"></script>
 <script src="leads-ui.js"></script>
 <script src="client-history.js"></script>
