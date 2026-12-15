@@ -152,6 +152,16 @@
     }
     if (e.target.closest('#business-invoice-close')) { closeList(); return; }
     if (e.target.closest('#business-invoice-csv')) { downloadCsv(); return; }
+    // v231: a report signed with Standard items missing opens its report,
+    // the job first so Back lands on the job.
+    const std = e.target.closest('.business-std-row');
+    if (std) {
+      (async () => {
+        if (window.showJobViewById) await window.showJobViewById(std.dataset.stdJob);
+        if (window.ReportUI && window.ReportUI.openReview) await window.ReportUI.openReview(std.dataset.stdJob);
+      })().catch((err) => { if (window.ErrorLog) window.ErrorLog.note(err, 'business: opening a report'); });
+      return;
+    }
     const row = e.target.closest('.business-invoice-row');
     // v211: opened from here, Back comes back here (to the same list).
     if (row && window.InvoiceUI) {
@@ -243,6 +253,10 @@
         ${tile('Reports finalised', String(w.reportsFinalised), 'signed off')}
       </div>`);
 
+    // ---- v231: signed with items the Standard asks for missing ----
+    const gaps = standardGapsHtml();
+    if (gaps) parts.push(gaps);
+
     // ---- what is coming ----
     parts.push(`
       <h2 class="business-heading">Coming up</h2>
@@ -273,10 +287,46 @@
     if (reopen) renderList(reopen);
   }
 
+  // v231: reports signed in the last 30 days with items the Standard asks
+  // for not recorded (standard-check.js), so the owner can follow up. Shown
+  // only when there are some; six at most, newest first.
+  let gapData = { jobs: [], reports: [] };
+  function standardGapsHtml() {
+    const SC = window.StandardCheck;
+    if (!SC) return '';
+    const list = SC.signedWithGaps(gapData.reports, Date.now());
+    if (!list.length) return '';
+    const jobs = new Map((gapData.jobs || []).map((j) => [j.id, j]));
+    const daysWord = (ts) => {
+      const d = Math.max(0, Math.floor((Date.now() - ts) / 86400000));
+      return d === 0 ? 'today' : d === 1 ? 'yesterday' : `${d} days ago`;
+    };
+    return `
+      <h2 class="business-heading">Signed with Standard items missing</h2>
+      <div class="card business-std-card" id="business-std-card">
+        <p class="business-note">Signed in the last ${SC.WINDOW_DAYS} days without everything the Standard asks for. ${tapWord(true)} one to open it.</p>
+        <ul class="business-list">
+          ${list.slice(0, 6).map((r) => {
+            const job = jobs.get(r.jobId) || {};
+            const n = r.sections.standardCheck.missing.length;
+            return `
+            <li>
+              <button type="button" class="business-invoice-row business-std-row" data-std-job="${escapeHtml(r.jobId)}">
+                <span class="business-list-name">${escapeHtml(job.name || job.address || 'Report')}</span>
+                <span class="business-list-meta">${n} ${plural(n, 'item')} missing · signed ${daysWord(r.finalizedAt)}</span>
+              </button>
+            </li>`;
+          }).join('')}
+        </ul>
+        ${list.length > 6 ? `<p class="business-headline-sub">and ${list.length - 6} more.</p>` : ''}
+      </div>`;
+  }
+
   async function refresh() {
     const [jobs, reports, invoices] = await Promise.all([
       DB.getJobs(), DB.getAllReports(), DB.getAllInvoices(),
     ]);
+    gapData = { jobs, reports };
     render(window.Reporting.summarise({
       jobs, reports, invoices, period: periodEl.value,
     }));

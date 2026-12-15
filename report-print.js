@@ -586,6 +586,14 @@
         const ai = window.ReportAssurance.aiDisclosure(report);
         if (ai) html += `<p class="ai-note">${escapeHtml(ai)}</p>`;
       }
+      // v231: the Standard check's line, only as it was kept when the report
+      // was signed with nothing missing (standard-check.js). Styled inline,
+      // so a report signed before v231 prints byte for byte as it did.
+      if (section.id === 'inspector') {
+        const sc = report && report.finalizedAt && report.sections && report.sections.standardCheck;
+        const checked = sc && sc.complete === true && typeof sc.line === 'string' ? sc.line.trim() : '';
+        if (checked) html += `<p class="std-checked" style="font-size:11px;color:#444;margin-top:8px;">${escapeHtml(checked)}</p>`;
+      }
       html += `</div>`;
       // v146: straight after what could NOT be inspected, what was.
       if (section.id === 'access' && !isPestTreatment) html += buildWalkHtml(job, report);

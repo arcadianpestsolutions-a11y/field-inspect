@@ -302,6 +302,25 @@
         };
       }));
   }
+  // v231: signed with Standard items missing, last 30 days (standard-check.js).
+  function standardGaps() {
+    const data = lastArgs ? lastArgs[0] : null;
+    if (!window.StandardCheck || !data) return [];
+    return window.StandardCheck.signedWithGaps(data.reports || [], typeof lastArgs[1] === 'number' ? lastArgs[1] : Date.now());
+  }
+  function pickStandardGaps() {
+    const list = standardGaps();
+    pick('Signed with Standard items missing', `Signed in the last ${window.StandardCheck.WINDOW_DAYS} days with items the Standard asks for not recorded. Open one to see which.`,
+      list.map((r) => {
+        const job = (lastModel && lastModel.jobsById.get(r.jobId)) || {};
+        const n = r.sections.standardCheck.missing.length;
+        return {
+          name: job.name || job.address || 'Report',
+          meta: [`${n} item${n === 1 ? '' : 's'} missing`, `signed ${daysAgo(r.finalizedAt)}`].join(' · '),
+          go: () => openRef({ type: 'report', id: r.jobId }),
+        };
+      }));
+  }
   function openReminders() {
     if (window.ReminderNudge && window.ReminderNudge.openReminders) window.ReminderNudge.openReminders();
     else press('open-scheduler-btn');
@@ -578,6 +597,12 @@
     if (!w.sub) {
       rows.push({ id: 'unsent', count: c.unsentReports, text: `signed ${plural(c.unsentReports, 'report')} not sent to the client`, go: pickUnsent });
     }
+    // v231: reports signed in the last 30 days with items the Standard asks
+    // for not recorded (standard-check.js), for the owner to follow up.
+    if (!w.sub && w.admin && window.StandardCheck) {
+      const n = standardGaps().length;
+      rows.push({ id: 'standard-gaps', count: n, text: `signed ${plural(n, 'report')} with Standard items missing`, go: pickStandardGaps });
+    }
     // v230: tracked chemicals at or below their low-stock level (stock.js),
     // for the office. Worked out apart from Home's own counts.
     if (!w.sub && w.admin && window.Stock && window.Stock.lowCount) {
@@ -748,7 +773,11 @@
   const countOf = (store) => (window.DB && typeof window.DB.writeCount === 'function' ? window.DB.writeCount(store) : NaN);
   const slimReport = (r) => ({
     jobId: r.jobId, finalizedAt: r.finalizedAt || null, emailedAt: r.emailedAt || null,
-    sections: { clientDetails: { clientName: (r.sections && r.sections.clientDetails && r.sections.clientDetails.clientName) || '' } },
+    sections: {
+      clientDetails: { clientName: (r.sections && r.sections.clientDetails && r.sections.clientDetails.clientName) || '' },
+      // v231: what the Standard check found at signing (standard-check.js).
+      ...(r.sections && r.sections.standardCheck ? { standardCheck: r.sections.standardCheck } : {}),
+    },
   });
   const READERS = {
     jobs: () => window.DB.getJobs(),

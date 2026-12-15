@@ -32,7 +32,8 @@
   const n = (x) => Number(x || 0).toLocaleString('en-AU');
   const plural = (k, one, many) => `${n(k)} ${k === 1 ? one : (many || one + 's')}`;
   // v210 review: 'stop_messages' is logged from a service reminder's card.
-  const outcomeLabel = (key) => (F.outcome(key) || (key === 'stop_messages' ? { label: 'Asked us to stop messages' } : { label: key })).label;
+  // v231: 'message' is a text or email opened from Drafts (followup-drafts.js).
+  const outcomeLabel = (key) => (F.outcome(key) || (key === 'stop_messages' ? { label: 'Asked us to stop messages' } : key === 'message' ? { label: 'Message opened' } : { label: key })).label;
 
   function el(tag, cls, text) {
     const n = document.createElement(tag);
@@ -84,6 +85,10 @@
     build();
     if (which) tab = which;
     await render();
+    // v231: today's drafts are written the first time Follow-ups opens each
+    // day (followup-drafts.js), in the background: the lists never wait.
+    const FD = window.FollowUpDrafts;
+    if (FD && FD.mayDraft() && (!window.IS_TEST || FD.autoInTest)) FD.ensureToday();
     if (window.hideAllAppViews) window.hideAllAppViews();
     view.classList.remove('hidden');
     window.scrollTo(0, 0);
@@ -135,7 +140,17 @@
         quoteItems = got.accepted.concat(got.quiet);
       } catch (e) { quoteItems = []; }
     }
+    // v231: today's drafts (followup-drafts.js), while they are on.
+    const FD = window.FollowUpDrafts;
+    const draftsOn = !!(FD && FD.mayDraft());
+    let draftItems = [];
+    if (draftsOn) {
+      try { draftItems = await FD.pending(now); } catch (e) { draftItems = []; }
+    } else if (tab === 'drafts') {
+      tab = 'overdue';
+    }
     const groups = {
+      drafts: draftItems,
       overdue: items.filter((i) => i.level === 'overdue'),
       soon: items.filter((i) => i.level === 'soon'),
       // v210: client reminders set for later (service-reminders.js).
@@ -152,9 +167,11 @@
     // "Old system" the same way.
     // v228: "Review requests" the same way, and only while they are on.
     const TABS = [
-      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['quotes', 'Quotes'], ['later', 'Reminders'], ['reviews', 'Review requests'], ['snoozed', 'Snoozed'], ['imported', 'Old system'], ['cleanup', 'Clean up'],
+      ['overdue', 'Overdue'], ['drafts', 'Drafts'], ['soon', 'Due in 30 days'], ['quotes', 'Quotes'], ['later', 'Reminders'], ['reviews', 'Review requests'], ['snoozed', 'Snoozed'], ['imported', 'Old system'], ['cleanup', 'Clean up'],
     ].filter(([key]) => (key !== 'later' || groups.later.length || tab === 'later') && (key !== 'imported' || groups.imported.length || tab === 'imported')
       && (key !== 'reviews' || (reviewsOn && (groups.reviews.length || tab === 'reviews')))
+      // v231: "Drafts" while drafts are on.
+      && (key !== 'drafts' || draftsOn)
       // v230: "Quotes" only when there is one to book or chase (or it is open).
       && (key !== 'quotes' || groups.quotes.length || tab === 'quotes'));
     const sub = document.getElementById('followups-subtitle');
@@ -184,12 +201,20 @@
     showActiveTab();
 
     const list = document.getElementById('followups-list');
+    // v231 review (R2-3): someone typing in a draft when the list is drawn
+    // again (drafts arriving from Scope's AI) is put back where they were.
+    const typing = tab === 'drafts' && FD && FD.focusOf ? FD.focusOf(list) : null;
     list.textContent = '';
     // v226 (sweep for the ghost second tap): a card that is snoozed, logged
     // or offboarded goes, and the next one moves up under the finger (its
     // Call or Book); only after a tap just now, never on a sync's redraw.
     if (window.Dialog && window.Dialog.armForNewScreen) window.Dialog.armForNewScreen();
     const shown = groups[tab] || [];
+    // v231: the Drafts tab draws itself, empty or not (its "Done today" too).
+    if (tab === 'drafts') {
+      await FD.renderTab(list, shown, afterChange, typing);
+      return;
+    }
     if (!shown.length) {
       list.appendChild(el('p', 'empty-hint', {
         overdue: 'Nobody is overdue. Customers appear here the day their next service falls due.',
@@ -827,6 +852,11 @@
       }).observe(list, { attributes: true, attributeFilter: ['class'] });
     }
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshBanner(); });
+    // v231: drafts written (or their settings changed): Follow-ups, if open,
+    // shows them.
+    document.addEventListener('scope-followup-drafts', () => {
+      if (view && !view.classList.contains('hidden')) render();
+    });
     setTimeout(refreshBanner, 1500);
   }
 

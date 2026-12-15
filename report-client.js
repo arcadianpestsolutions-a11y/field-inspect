@@ -44,6 +44,13 @@
     return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}`;
   }
 
+  // v231: the line kept at signing (StandardCheck.printedLine), read from the
+  // report itself so it prints even if standard-check.js did not load.
+  function standardLine(report) {
+    const sc = report && report.finalizedAt && report.sections && report.sections.standardCheck;
+    return sc && sc.complete === true && typeof sc.line === 'string' ? sc.line.trim() : '';
+  }
+
   // '08:00' -> '8:00 am', '13:30' -> '1:30 pm'. '' when it is not a time.
   function fmtTime(hhmm) {
     const m = /^(\d{1,2}):(\d{2})/.exec(String(hhmm == null ? '' : hhmm));
@@ -685,6 +692,11 @@
       ['Signed on behalf of', org.signedOnBehalfOf],
       ['Date', fmtDate(insp.signatureDate)],
     ]) + image('sig', insp.inspectorSignature, "Inspector's signature");
+    // v231: the Standard check's line, only as it was kept when the report
+    // was signed with nothing missing (standard-check.js). Styled inline, so
+    // a report signed before v231 prints byte for byte as it did.
+    const checked = standardLine(report);
+    if (checked) html += `<p class="cr-std-checked" style="margin:8px 0 0;font-size:12px;color:#4a5a52;">${escapeHtml(checked)}</p>`;
     const ackFacts = facts([
       ['Client acknowledgement', ack.ackStatus],
       ['Note', ack.ackStatus === 'Client not on site' ? ack.ackNotSignedNote : ''],

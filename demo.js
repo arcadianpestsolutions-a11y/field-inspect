@@ -1446,6 +1446,9 @@
       }
       // v218 (B38): the demo's Settings go back to the sample business too.
       if (window.Org && window.Org.clearDemoSettings) window.Org.clearDemoSettings();
+      // v231 review (R2-9): and Follow-ups > Drafts: today's "Done today"
+      // and its tone and sign-off, kept on this device.
+      if (window.FollowUpDrafts && window.FollowUpDrafts.clearDevice) window.FollowUpDrafts.clearDevice();
       location.reload();
     });
     bar.appendChild(reset);

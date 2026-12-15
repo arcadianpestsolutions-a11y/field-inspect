@@ -143,6 +143,16 @@
           detail: [num(e.etaAt) ? `Said about ${timeLabel(e.etaAt)}` : '', job.address].filter(Boolean).join(' · '),
           status: '',
         });
+      } else if (e.kind === 'followup') {
+        // v231: a follow-up draft opened from Follow-ups > Drafts
+        // (followup-drafts.js).
+        const what = { due: 'Follow-up', service: 'Service reminder', invoice: 'Invoice reminder' }[e.topic] || 'Follow-up';
+        out.push({
+          at: e.at, kind: 'text',
+          title: e.via === 'copy' ? `${what} copied to send` : `${what} opened in ${VIA_WORDS[e.via] || 'Messages'}`,
+          detail: job.address || '',
+          status: '',
+        });
       } else if (e.kind === 'review' && e.via !== 'skipped') {
         out.push({
           at: e.at, kind: 'text',

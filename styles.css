@@ -5509,6 +5509,54 @@ body.is-sub #open-quotes-btn, body.is-sub #quotes-banner { display: none; }
 .quote-client .field-row > .field-label { display: block; margin-bottom: 4px; }
 .quote-client .field-row > input { display: block; max-width: none; width: 100%; }
 
+/* ---------- v231: Follow-ups > Drafts (followup-drafts.js) ---------- */
+.fdraft-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; }
+.fdraft-state { flex: 1 1 200px; margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.fdraft-fresh { min-height: 44px; flex: 0 1 auto; }
+.fdraft-card { border-left-color: var(--accent); }
+.fdraft-card .followup-head { flex-wrap: wrap; }
+.fdraft-tag { margin-top: 0; }
+.fdraft-label { display: block; margin: 10px 0 4px; font-size: 0.86rem; font-weight: 600; }
+.fdraft-card textarea, .fdraft-card input.fdraft-subject { display: block; width: 100%; max-width: none; box-sizing: border-box; font: inherit; font-size: 0.95rem; line-height: 1.4; }
+.fdraft-card textarea { resize: vertical; min-height: 96px; }
+.fdraft-card textarea.fdraft-body { min-height: 150px; }
+.fdraft-card input.fdraft-subject { min-height: 44px; }
+.fdraft-count { margin: 2px 0 0; font-size: 0.78rem; color: var(--text-dim); }
+.fdraft-count-long { color: var(--danger); font-weight: 600; }
+.fdraft-actions .btn { min-height: 44px; flex: 1 1 120px; }
+.fdraft-done { margin-top: 16px; padding-top: 8px; border-top: 1px solid var(--border); }
+.fdraft-done-title { font-size: 0.95rem; margin: 0 0 6px; }
+.fdraft-done-line { margin: 0 0 6px; font-size: 0.88rem; color: var(--text-dim); overflow-wrap: anywhere; }
+/* v231 review R2-5: a skip, undone the same day. */
+.fdraft-done-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 6px; }
+.fdraft-done-row .fdraft-done-line { flex: 1 1 12em; margin: 0; }
+.fdraft-back { min-height: 44px; flex: 0 0 auto; }
+.fdraft-settings select { min-height: 44px; }
+body.desk .fdraft-card { max-width: 900px; }
+
+/* ===================== The Standard check (v231, standard-check.js, report.js) =====================
+   Advisory: never red, never "Needed". What is still missing is a list of
+   44 px taps that each open its place; complete is a green tick. */
+.sc-card { display: flex; flex-direction: column; gap: 8px; border-left: 4px solid var(--warning); min-width: 0; }
+.sc-card.sc-complete { border-left-color: var(--accent); }
+.sc-title { margin: 0; font-size: 1.02rem; overflow-wrap: anywhere; }
+.sc-against, .sc-note, .sc-hint { margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.sc-done { margin: 0; font-weight: 600; color: var(--accent); overflow-wrap: anywhere; }
+.sc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sc-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-height: 44px;
+  padding: 8px 12px; text-align: left; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg); color: var(--text); font: inherit; cursor: pointer; overflow-wrap: anywhere;
+}
+.sc-item-words { flex: 1 1 auto; min-width: 0; }
+.sc-item-go { flex: none; color: var(--text-dim); font-weight: 700; }
+.sc-signed-list { margin: 0; padding-left: 20px; font-size: 0.88rem; overflow-wrap: anywhere; }
+/* v231 review R2-4/R3-2: an item that cannot be put right from here: words, not a button. */
+.sc-item.sc-item-fixed { cursor: default; background: var(--surface, var(--bg)); }
+.sc-item-note { margin: 4px 2px 0; font-size: 0.84rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.cs-std-note { margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.business-std-card .business-list-meta { overflow-wrap: anywhere; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

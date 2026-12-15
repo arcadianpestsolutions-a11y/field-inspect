@@ -5282,6 +5282,14 @@
       card.appendChild(reviewSection.node);
     }
 
+    // v231: Follow-up drafts (followup-drafts.js): on or off, the tone and a
+    // sign-off line. Kept on this device; nothing is ever sent by itself.
+    let draftsSection = null;
+    if (window.FollowUpDrafts && isAdminUser() && !isSubUser()) {
+      draftsSection = window.FollowUpDrafts.settingsSection();
+      card.appendChild(draftsSection.node);
+    }
+
     // v228: Two-step login (two-step.js). Everyone's own choice for their
     // own sign-in, owner or technician; recommended to the owner. Its own
     // screen, which saves as it goes, so nothing here waits for Save.
@@ -5360,6 +5368,7 @@
         await window.Org.save(changes);
         // v228: kept on this device too while the server has no columns.
         if (reviewSection) reviewSection.afterSave();
+        if (draftsSection) draftsSection.afterSave();
         toast('Settings saved');
         panel.remove();
       } catch (e) {

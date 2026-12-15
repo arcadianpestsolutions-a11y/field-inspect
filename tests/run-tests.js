@@ -52507,6 +52507,9 @@
       }, { number: 'Q-0931' });
       q = await Q.save({ ...q, clientResponse: { kind: 'accepted', name: 'Bea Booker', at: Date.now() - 1000, revision: 1, source: 'client' } });
       await win.QuotesUI.refreshCounts();
+      // A count refresh started earlier can land after this one (seen once
+      // in a full run): wait for the count rather than read it once.
+      await waitFor(async () => { await win.QuotesUI.refreshCounts(); return win.QuotesUI.counts().accepted === 1; }, `one to book (${win.QuotesUI.counts().accepted})`);
       assertEqual(win.QuotesUI.counts().accepted, 1, 'one to book');
       // The job list says so.
       win.showJobListView();
@@ -53254,6 +53257,1421 @@
       win.hideAllAppViews();
       await v230QClear(win);
       win.showJobListView();
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // v231: AI follow-up drafts (followup-drafts.js, Follow-ups > Drafts; the
+  // followup-drafts Edge Function and its rules in
+  // supabase/functions/_shared/followup-drafts.js). Every name carries
+  // "(v231 drafts". Scope's AI is never called: the function is a stub that
+  // records what it was sent. Nothing is sent to anyone: every open is
+  // recorded by ServiceReminders.openLink under the suite.
+  // ---------------------------------------------------------------------
+  const v231Mod = () => import(new URL('../supabase/functions/_shared/followup-drafts.js', location.href).href);
+  const v231Tall = (n) => n.getBoundingClientRect().height;
+  const v231Toast = (doc) => (doc.getElementById('toast') || {}).textContent || '';
+  const v231ClearToast = (doc) => { const t = doc.getElementById('toast'); if (t) t.textContent = ''; };
+  const V231_ITEM_KEYS = ['id', 'kind', 'topic', 'state', 'days', 'months_since_visit', 'days_since_sent', 'days_overdue', 'days_since_finished', 'has_link'];
+  // What the stub "AI" writes for each item: its own words, with the
+  // placeholders its kind may use.
+  function v231Answer(items) {
+    const drafts = {};
+    for (const it of items || []) {
+      if (it.kind === 'invoice') {
+        drafts[it.id] = { sms: 'AI words: {first_name}, invoice {invoice_number} for {amount} is now overdue. {sender}', subject: 'AI: invoice {invoice_number}', body: 'Hello {first_name},\n\nAI words: invoice {invoice_number} for {amount} was due on {due_date}.\n\n{sender}' };
+      } else if (it.kind === 'quote') {
+        drafts[it.id] = { sms: 'AI words: {first_name}, any questions about quote {quote_number}? {sender}', subject: 'AI: quote {quote_number}', body: 'Hello {first_name},\n\nAI words about quote {quote_number} for {quote_total}.\n\n{sender}' };
+      } else if (it.kind === 'review') {
+        drafts[it.id] = { sms: 'AI words: {first_name}, would you leave us a review? {link} {sender}', subject: 'AI: a review', body: 'Hello {first_name},\n\nAI words, a review please: {link}\n\n{sender}' };
+      } else {
+        drafts[it.id] = { sms: 'AI words: {first_name}, your {service} at {address} is due. {sender} from {business}', subject: 'AI: your {service}', body: 'Hello {first_name},\n\nAI words about your {service} at {address}.\n\n{sender}' };
+      }
+    }
+    return drafts;
+  }
+  // The followup-drafts function, stubbed. `handler(body, n)` answers call n.
+  function v231Stub(win, handler) {
+    const had = Object.prototype.hasOwnProperty.call(win, 'supabaseClient');
+    const real = win.supabaseClient;
+    const calls = [];
+    win.supabaseClient = {
+      functions: {
+        invoke: async (name, opts) => {
+          calls.push({ name, body: JSON.parse(JSON.stringify(opts && opts.body)) });
+          if (handler) return handler(opts.body, calls.length);
+          return { data: { drafts: v231Answer(opts.body.items) }, error: null };
+        },
+      },
+    };
+    return { calls, restore() { if (had) win.supabaseClient = real; else delete win.supabaseClient; } };
+  }
+  const v231Iso = (ts) => { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  // The customers for a test: one due, one asked for no messages, one
+  // offboarded, one with follow-ups stopped, one on the STOP list, an
+  // overdue invoice, a quote with no answer and a finished job to ask for a
+  // review. Each name, address, number and email is one that must never
+  // reach the AI.
+  async function v231Seed(win, opts) {
+    const o = opts || {};
+    const DAY = 86400000;
+    const t0 = Date.now();
+    const made = { jobs: [], clients: [], invoices: [] };
+    const job = async (fields, patch) => {
+      const j = await win.DB.addJob(fields);
+      made.jobs.push(j.id);
+      if (patch) await win.DB.updateJob(j.id, patch);
+      return win.DB.getJob(j.id);
+    };
+    const client = async (fields) => {
+      const c = await win.DB.saveClient({ id: win.DB.uid(), ...fields });
+      made.clients.push(c.id);
+      return c;
+    };
+    const due = { status: 'completed', inspectionEndedAt: t0 - 380 * DAY, nextDueAt: t0 - 9 * DAY };
+    const jane = await client({ name: 'Jane Draftly', phone: '0412 555 101', email: 'jane.draftly@v231.test', address: '12 Secretlane Street, Camden' });
+    made.jane = await job({ name: 'Jane Draftly', address: '12 Secretlane Street, Camden', clientPhone: '0412 555 101', clientEmail: 'jane.draftly@v231.test', clientId: jane.id, jobType: 'termite' }, due);
+    if (o.only === 'due') return made;
+    made.quiet = await job({ name: 'Quentin Quietly', address: '4 Mutelane Road, Elderslie', clientPhone: '0412 555 103', clientEmail: 'quentin@v231.test', jobType: 'termite', commsOptOut: true }, due);
+    const otto = await client({ name: 'Otto Offboard', phone: '0412 555 102', email: 'otto@v231.test', archivedAt: t0 - DAY, archivedReason: 'Not interested' });
+    made.off = await job({ name: 'Otto Offboard', address: '8 Goneaway Place, Spring Farm', clientPhone: '0412 555 102', clientId: otto.id, jobType: 'termite' }, due);
+    made.stopped = await job({ name: 'Stella Stopped', address: '6 Haltway Drive, Harrington Park', clientPhone: '0412 555 105', jobType: 'termite' }, { ...due, followUp: { stoppedAt: t0 - DAY, stoppedReason: 'Stopped by hand' } });
+    made.stoplist = await job({ name: 'Sam Stoplist', address: '2 Textback Court, Mount Annan', clientPhone: '0412 555 104', jobType: 'pest_treatment' }, due);
+    made.ivan = await job({ name: 'Ivan Invoicee', address: '9 Hiddenway Road, Narellan', clientPhone: '0412 555 106', clientEmail: 'ivan.invoicee@v231.test', jobType: 'termite' }, { status: 'completed', inspectionEndedAt: t0 - 40 * DAY });
+    made.invoice = await win.DB.saveInvoice({
+      id: win.DB.uid(), jobId: made.ivan.id, number: 'INV-2026-7311', status: 'sent', emailedAt: t0 - 40 * DAY,
+      clientName: 'Ivan Invoicee', clientEmail: 'ivan.invoicee@v231.test', propertyAddress: '9 Hiddenway Road, Narellan',
+      issueDate: v231Iso(t0 - 40 * DAY), dueDate: v231Iso(t0 - 26 * DAY), gstRegistered: true,
+      lineItems: [{ description: 'Termite inspection', quantity: 1, unitAmountCents: 30000 }], createdAt: t0 - 40 * DAY,
+    });
+    made.invoices.push(made.invoice.id);
+    const q = v230QSent(win, { clientName: 'Quinn Quotely', clientEmail: 'quinn.quotely@v231.test', clientPhone: '0412 555 107', propertyAddress: '3 Unseen Close, Oran Park',
+      lineItems: [{ description: 'General pest treatment', quantity: 1, unitAmountCents: 22500 }] }, { number: 'Q-0731', at: t0 - 20 * DAY });
+    made.quote = await win.Quotes.save(q);
+    win.localStorage.setItem('scope.reviews.v1:test', JSON.stringify({ on: true, link: 'https://g.page/r/v231probe/review' }));
+    made.rita = await job({ name: 'Rita Reviewer', address: '7 Starry Street, Gledswood Hills', clientPhone: '0412 555 108', clientEmail: 'rita.reviewer@v231.test', jobType: 'pest_treatment' }, { status: 'completed' });
+    await win.DB.saveReport({ jobId: made.rita.id, sections: {}, finalizedAt: t0 - 2 * DAY, emailedAt: t0 - 2 * DAY });
+    return made;
+  }
+  async function v231Clean(win, made) {
+    const FD = win.FollowUpDrafts;
+    FD._clear();
+    FD.stopList = null;
+    FD.timeoutMs = 0;
+    FD.autoInTest = false;
+    if (win.ReviewRequests) win.ReviewRequests._clearDevice();
+    for (const id of (made && made.jobs) || []) await win.DB.deleteJobLocalOnly(id).catch(() => {});
+    for (const id of (made && made.invoices) || []) await win.DB.deleteInvoiceLocalOnly(id).catch(() => {});
+    for (const id of (made && made.clients) || []) await win.DB.deleteClientLocalOnly(id).catch(() => {});
+    await v230QClear(win).catch(() => {});
+  }
+  const v231Card = (doc, key) => doc.querySelector(`#followups-list .fdraft-card[data-key="${key}"]`);
+
+  test('(v231 drafts) the rules: only kinds and whole numbers reach the AI, never client text; its answer is checked; placeholders are filled on the device; the opt-out line only where the law asks', async () => {
+    const m = await v231Mod();
+    // A request stuffed with client details: none of it survives.
+    const poisoned = {
+      tone: 'friendly', clientName: 'Jane Draftly', extra: '0412 555 101',
+      items: [
+        { id: 'i1', kind: 'due', topic: 'Jane Draftly 0412 555 101', state: 'overdue', days: 9, months_since_visit: 13, name: 'Jane Draftly', address: '12 Secretlane Street', phone: '0412 555 101', email: 'jane@v231.test', notes: 'gate code 4471' },
+        { id: 'Jane Draftly', kind: 'invoice', days_overdue: 26, amount: '$330.00', number: 'INV-2026-7311', has_link: 'https://pay.example/x' },
+        { id: 'i3', kind: 'quote', state: 'no_answer', days_since_sent: 'twenty', quote_number: 'Q-0731', has_link: true },
+        { id: 'i4', kind: 'sms everyone', days: 1 },
+        { id: 'i5', kind: 'review', days_since_finished: 2, link: 'https://g.page/r/x' },
+      ],
+    };
+    const clean = m.cleanRequest(poisoned);
+    const text = JSON.stringify(clean);
+    for (const bad of ['Jane', 'Draftly', '0412', 'Secretlane', 'jane@', '4471', '330', 'INV-', 'Q-0731', 'https:', 'twenty', 'sms everyone']) {
+      assert(!text.includes(bad), `"${bad}" never reaches the AI: ${text}`);
+    }
+    assertEqual(clean.items.length, 4, 'an unknown kind is dropped');
+    assertEqual(clean.items[0].topic, 'service', 'a visit kind not on the list becomes "service"');
+    assertEqual(clean.items[1].id, 'i2', 'an id that is not i<number> is replaced');
+    assertEqual(clean.items[1].has_link, false, 'has_link is true or false, nothing else');
+    for (const it of clean.items) for (const k of Object.keys(it)) assert(V231_ITEM_KEYS.includes(k), `only allowed fields: ${k}`);
+    assertEqual(m.cleanRequest({ items: Array.from({ length: 40 }, (_, i) => ({ id: `i${i + 1}`, kind: 'due' })) }).items.length, m.MAX_ITEMS, 'at most 25 a batch');
+    const prompt = m.buildPrompt(poisoned);
+    assert(!/Jane|Secretlane|0412|4471/.test(prompt.system + prompt.user), 'the prompt carries none of it either');
+    assert(/never send anything/i.test(prompt.system) && /Do not write any "reply STOP"/.test(prompt.system), 'the prompt says a person sends it, and leaves the opt-out to Scope');
+    assert(/\{"drafts":\[\{"id":"i1","sms":"\.\.\.","subject":"\.\.\.","body":"\.\.\."\}\]\}/.test(prompt.system), 'and asks for strict JSON');
+    assert(/professional/i.test(m.buildPrompt({ tone: 'professional', items: [] }).system), 'the tone goes in');
+
+    // The answer, checked.
+    const due = clean.items[0];
+    const good = { sms: 'Hi {first_name}, your {service} at {address} is due. {sender}', subject: 'Your {service}', body: 'Hi {first_name},\n\nYour {service} is due.\n\n{sender}' };
+    assert(m.validateDraft(good, due), 'good words pass');
+    const bads = {
+      'a phone number': { ...good, sms: 'Hi {first_name}, call 0400 123 456 to book a time today.' },
+      'an email': { ...good, body: 'Write to office@example.com to book your service please.' },
+      'a link': { ...good, sms: 'Hi {first_name}, book online at https://evil.example today please.' },
+      'an amount': { ...good, sms: 'Hi {first_name}, your service is only $99 this week, book now.' },
+      'markup': { ...good, body: 'Hi {first_name}, <img src=x onerror=alert(1)> your service is due.' },
+      'a placeholder it may not use': { ...good, sms: 'Hi {client_name}, your {service} at {address} is due now.' },
+      'a broken placeholder': { ...good, sms: 'Hi {first_name, your {service} at {address} is due now.' },
+      'too long': { ...good, sms: `Hi {first_name}, ${'very '.repeat(60)}long.` },
+      'a link on a due visit': { ...good, sms: 'Hi {first_name}, your service is due, book here {link} please.' },
+    };
+    for (const [why, d] of Object.entries(bads)) assert(!m.validateDraft(d, due), `refused: ${why}`);
+    const review = clean.items[3];
+    assert(!m.validateDraft({ sms: 'Hi {first_name}, would you leave us a review please?', subject: 'A review', body: 'Hi {first_name}, a review please, it helps.' }, review), 'a review request with no link is refused');
+    const stopped = m.validateDraft({ ...good, sms: 'Hi {first_name}, your {service} is due. Reply STOP to opt out.' }, due);
+    assert(stopped && !/STOP/i.test(stopped.sms), `an opt-out line the AI wrote is taken out (Scope adds its own): ${stopped && stopped.sms}`);
+    const out = m.validateOutput(m.parseModelText('```json\n{"drafts":[{"id":"i1","sms":"Hi {first_name}, your {service} is due now. {sender}","subject":"Your {service}","body":"Hi {first_name}, your {service} is due now."},{"id":"i99","sms":"x","subject":"x","body":"x"},{"id":"i2","sms":"Pay 0400 123 456","subject":"x","body":"x"}]}\n```'), clean.items);
+    assertEqual(Object.keys(out).join(','), 'i1', 'only good drafts for real ids come back');
+    assertEqual(m.parseModelText('not json at all'), null, 'an answer that is not JSON is nothing');
+
+    // Filled on the device, as plain text; missing details take their words with them.
+    const filled = m.fill('Hi {first_name}, your {service} at {address} is due. Call {phone} to book a time. {nonsense}', { first_name: 'Jane', service: 'termite inspection', address: '12 Smith St', phone: '02 0000 0000' });
+    assertEqual(filled, 'Hi Jane, your termite inspection at 12 Smith St is due. Call 02 0000 0000 to book a time.', 'filled');
+    assertEqual(m.fill('Hi {first_name}, your {service} at {address} is due. Call {phone} to book a time.', { service: 'service' }),
+      'Hi there, your service is due. Reply to this message to book a time.', 'with nothing to fill in');
+    // The opt-out line: on visits due, service reminders and review requests; never on invoices or quotes.
+    const values = { first_name: 'Jane', business: 'Sample Pest Co', sender: 'Sam', phone: '02 0000 0000', address: '12 Smith Street, Camden', service: 'termite inspection', due_date: '4 Dec 2026', quote_number: 'Q-0004', quote_total: '$2,475.00', invoice_number: 'INV-0042', amount: '$330.00', link: 'https://g.page/r/x/review' };
+    const kinds = [{ kind: 'due', state: 'overdue', topic: 'termite inspection' }, { kind: 'service', state: 'overdue', topic: 'reticulation refill' }, { kind: 'quote', state: 'no_answer' }, { kind: 'quote', state: 'ended' }, { kind: 'invoice' }, { kind: 'review' }];
+    for (const tone of m.TONES) {
+      for (const raw of kinds) {
+        const item = m.cleanItem({ ...raw, id: 'i1' }, 0);
+        for (const [name, d] of [['standard', m.fallbackDraft(item, tone)], ['demo', m.demoDraft(item, tone)]]) {
+          assert(m.validateDraft(d, item), `${name} ${item.kind} (${tone}) passes the same checks`);
+          const f = m.finish(d, item.kind, values, 'Licensed since 2005');
+          const marketing = item.kind === 'due' || item.kind === 'service' || item.kind === 'review';
+          assertEqual(f.sms.endsWith(m.STOP_SMS), marketing, `${name} ${item.kind}: the text ${marketing ? 'ends with' : 'has no'} "Reply STOP": ${f.sms}`);
+          assertEqual(f.body.endsWith(m.STOP_EMAIL), marketing, `${name} ${item.kind}: the email ${marketing ? 'ends with' : 'has no'} the opt-out sentence`);
+          assert(f.body.includes('Licensed since 2005') && !f.sms.includes('Licensed since 2005'), 'the sign-off line goes on the email');
+          assert(f.sms.length <= m.SMS_MAX, `${name} ${item.kind} (${tone}): the text is under ${m.SMS_MAX} characters (${f.sms.length})`);
+          assert(!/\{[a-z_]+\}/.test(f.sms + f.subject + f.body), 'every placeholder filled');
+        }
+      }
+    }
+    // The function: the same rules, one AI call a batch, the business's people only, nothing logged.
+    const fn = await (await fetch('../supabase/functions/followup-drafts/index.ts', { cache: 'reload' })).text();
+    assert(/from '\.\.\/_shared\/followup-drafts\.js'/.test(fn) && /cleanRequest\(body\)/.test(fn) && /validateOutput\(parsed, prompt\.items\)/.test(fn), 'the function uses the shared rules on the way in and out');
+    assert(/callerAccess\(supabaseClient\)/.test(fn) && /mayUse\(access, 'business'\)/.test(fn) && /auth\.getUser\(\)/.test(fn), 'signed in, and one of the business\'s own people (as schedule-agent)');
+    assertEqual((fn.match(/takeAiCall\(/g) || []).length, 1, 'one allowance check');
+    assert(/takeAiCall\(supabaseClient, 'followup-drafts', 'batch'\)/.test(fn), 'one batch counts as one AI call');
+    assert(/AbortController/.test(fn) && /aiFailed: true/.test(fn), 'a slow or failed AI call answers "use the standard wording"');
+    assert(/pg_cron/.test(fn), 'the header says a nightly run needs pg_cron');
+    const logs = fn.split('\n').filter((l) => /console\.(log|error|warn)/.test(l));
+    assert(logs.length && logs.every((l) => !/body|prompt|text\)|request|items|parsed|user\b/.test(l.replace(/'[^']*'/g, ''))), `nothing it logs carries the request or the answer: ${logs.join(' | ')}`);
+    assert(!/\.from\(|\.insert\(|\.update\(|send-client-message/.test(fn), 'it reads and writes no table and sends nothing');
+    const app = await (await fetch('../followup-drafts.js', { cache: 'reload' })).text();
+    assert(!/saveReport|updateReport|send-client-message|send-report-email/.test(app.replace(/\/\/.*$/gm, '')), 'the app side never writes a report and sends nothing through Scope\'s server');
+  });
+
+  test('(v231 drafts) what leaves the phone: one batch to followup-drafts with no names, phones, emails, addresses or record numbers; never a client who opted out, texted STOP, was offboarded or stopped; written once a day', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const FD = win.FollowUpDrafts;
+    const DAY = 86400000;
+    let made = null;
+    let stub = null;
+    try {
+      FD._clear();
+      FD.saveSettings({ on: true });
+      made = await v231Seed(win);
+      FD.stopList = async () => ['412555104'];
+      // The AI writes the invoice's words with a phone number in them: the
+      // app checks again, and uses the standard wording for that one.
+      stub = v231Stub(win, (body) => {
+        const drafts = v231Answer(body.items);
+        const inv = body.items.find((i) => i.kind === 'invoice');
+        if (inv) drafts[inv.id] = { sms: 'Pay now on 0400 123 456 please, {first_name}.', subject: 'x', body: 'Pay now on 0400 123 456 please.' };
+        drafts.i99 = { sms: '<script>alert(1)</script>', subject: 'x', body: 'x' };
+        return { data: { drafts }, error: null };
+      });
+      const keys = (await FD.collect()).map((e) => e.key);
+      assert(keys.includes(`due:${made.jane.id}`), 'the customer due is drafted');
+      assert(keys.includes(`invoice:${made.invoice.id}`), 'the overdue invoice');
+      assert(keys.includes(`quote:${made.quote.id}`), 'the quote with no answer');
+      assert(keys.includes(`review:${made.rita.id}`), 'the review request (switched on)');
+      for (const [who, j] of [['asked for no messages', made.quiet], ['offboarded', made.off], ['follow-ups stopped', made.stopped], ['texted STOP (the server\'s list)', made.stoplist]]) {
+        assert(!keys.some((k) => k.endsWith(`:${j.id}`)), `never a client who ${who}`);
+      }
+      const day = await FD.ensureToday();
+      assertEqual(stub.calls.length, 1, 'one call for the day');
+      assertEqual(stub.calls[0].name, 'followup-drafts', 'to the followup-drafts function');
+      const body = stub.calls[0].body;
+      assertEqual(Object.keys(body).sort().join(','), 'items,tone', 'only the tone and the items');
+      assertEqual(body.items.length, Math.min(25, keys.length), 'one item per customer, up to 25');
+      for (const it of body.items) {
+        for (const [k, v] of Object.entries(it)) {
+          assert(V231_ITEM_KEYS.includes(k), `only allowed fields leave the phone: ${k}`);
+          assert(typeof v === 'number' || typeof v === 'boolean' || /^(i\d+|due|service|quote|invoice|review|overdue|due_soon|no_answer|ended|termite inspection|pest treatment|termite monitoring check|termite system check|reticulation refill|service)$/.test(v), `${k}: "${v}" is from a fixed list`);
+        }
+      }
+      const sent = JSON.stringify(body);
+      const secrets = ['Jane', 'Draftly', 'Secretlane', 'Camden', '0412', '555', 'v231.test', 'Ivan', 'Hiddenway', 'Narellan', 'INV-2026-7311', '330', 'Quinn', 'Unseen', 'Q-0731', '247', 'Rita', 'Starry', 'g.page', made.jane.id, made.invoice.id, made.quote.id, made.rita.id];
+      for (const s of secrets) assert(!sent.includes(s), `"${s}" never leaves the phone: ${sent.slice(0, 300)}`);
+      assert(!/@|https?:/.test(sent), 'no email or link');
+      const dueItem = body.items[keys.indexOf(`due:${made.jane.id}`)];
+      assertEqual(JSON.stringify(dueItem), JSON.stringify({ id: dueItem.id, kind: 'due', topic: 'termite inspection', state: 'overdue', days: 9, months_since_visit: 12 }), 'a visit due: its kind, overdue, days and months only');
+      assert(day && day.source === 'ai', 'the day is kept as written by the AI');
+
+      // Filled in on the device, shown in Follow-ups > Drafts.
+      await win.FollowUpsUI.open('drafts');
+      await waitFor(() => v231Card(doc, `due:${made.jane.id}`), 'Drafts lists the customer due');
+      const chip = doc.querySelector('#followups-tabs [data-tab="drafts"]');
+      assert(chip && chip.classList.contains('active') && /^Drafts \(\d+\)$/.test(chip.textContent), `the Drafts tab, counted: ${chip && chip.textContent}`);
+      const jane = v231Card(doc, `due:${made.jane.id}`);
+      const janeSms = jane.querySelector('.fdraft-sms').value;
+      assert(janeSms.startsWith('AI words: Jane, your termite inspection at 12 Secretlane Street, Camden is due.'), `the AI's words, filled in here: ${janeSms}`);
+      assert(janeSms.endsWith('Reply STOP to opt out.'), 'a visit due ends with the opt-out line');
+      assert(jane.querySelector('.fdraft-body').value.endsWith(win.FollowUpDrafts ? 'If you would rather not get these messages, reply and let us know and we will stop.' : ''), 'and so does its email');
+      assert(/AI draft/.test(jane.textContent), 'marked as an AI draft');
+      assertEqual(jane.querySelector('.fdraft-subject').value, 'AI: your termite inspection', 'the email subject, filled in');
+      const ivan = v231Card(doc, `invoice:${made.invoice.id}`);
+      const ivanSms = ivan.querySelector('.fdraft-sms').value;
+      assert(!/0400 123 456/.test(ivanSms) && /INV-2026-7311 for \$330\.00/.test(ivanSms), `the AI's bad words are not used: Scope's own, filled in: ${ivanSms}`);
+      assert(!/STOP/.test(ivanSms) && !/rather not get these messages/.test(ivan.querySelector('.fdraft-body').value), 'an invoice reminder has no opt-out line');
+      assert(!/AI draft/.test(ivan.textContent), 'and is not marked as an AI draft');
+      const quinn = v231Card(doc, `quote:${made.quote.id}`);
+      assert(/quote Q-0731/.test(quinn.querySelector('.fdraft-sms').value) && !/STOP/.test(quinn.querySelector('.fdraft-sms').value), 'a quote: its number, no opt-out line');
+      const rita = v231Card(doc, `review:${made.rita.id}`);
+      assert(/https:\/\/g\.page\/r\/v231probe\/review/.test(rita.querySelector('.fdraft-sms').value) && /Reply STOP to opt out\.$/.test(rita.querySelector('.fdraft-sms').value), 'a review request: the link, and the opt-out line');
+      assert(!doc.querySelector('#followups-list script') && !/<script>/.test(doc.getElementById('followups-list').textContent), 'nothing the AI wrote for an id it was not given is shown');
+      assert(/One uses Scope's standard wording/.test(doc.getElementById('fdraft-state').textContent), `the status says one is standard wording: ${doc.getElementById('fdraft-state').textContent}`);
+
+      // Once a day: opening again, or asking again, does not call again.
+      FD.autoInTest = true;
+      await FD.ensureToday();
+      await win.FollowUpsUI.open('drafts');
+      await wait(300);
+      assertEqual(stub.calls.length, 1, 'kept for the day: no second call');
+      // "Write fresh drafts": one more.
+      doc.getElementById('fdraft-fresh').click();
+      doc.getElementById('fdraft-fresh').click();
+      await waitFor(() => stub.calls.length === 2 && !FD.isWriting(), '"Write fresh drafts" writes them again');
+      await wait(200);
+      assertEqual(stub.calls.length, 2, 'a double tap writes them once');
+      // The next day: a new batch.
+      await FD.ensureToday({ now: Date.now() + DAY });
+      assertEqual(stub.calls.length, 3, 'the next day, a new batch');
+    } finally {
+      if (stub) stub.restore();
+      await v231Clean(win, made);
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(100);
+    }
+  });
+
+  test('(v231 drafts) when Scope\'s AI fails, is slow, is over its allowance or there is no sign-in: Scope\'s standard wording, the screen still works, and the AI is tried again later', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const FD = win.FollowUpDrafts;
+    let made = null;
+    let stub = null;
+    const cases = [
+      ['an error', () => ({ data: null, error: new Error('boom') }), /could not be reached/],
+      ['a throw', () => { throw new Error('network'); }, /could not be reached/],
+      ['the AI failing', () => ({ data: { drafts: {}, aiFailed: true }, error: null }), /could not write them just now/],
+      ['words that fail every check', (body) => ({ data: { drafts: Object.fromEntries(body.items.map((i) => [i.id, { sms: 'Call 0400 123 456', subject: '', body: '' }])) }, error: null }), /could not write them just now/],
+      ['too slow', () => new Promise(() => {}), /took too long/],
+      ['its allowance', () => ({ data: null, error: { message: 'limited', context: { json: async () => ({ error: 'Your business has used the AI\'s daily allowance (2000 checks in 24 hours across everyone).', limited: true }) } } }), /daily allowance/],
+    ];
+    try {
+      FD._clear();
+      FD.saveSettings({ on: true });
+      FD.timeoutMs = 200;
+      made = await v231Seed(win, { only: 'due' });
+      for (const [what, handler, words] of cases) {
+        if (stub) stub.restore();
+        stub = v231Stub(win, handler);
+        const day = await FD.ensureToday({ fresh: true });
+        assertEqual(stub.calls.length, 1, `${what}: asked once`);
+        assert(day && day.drafts[`due:${made.jane.id}`] && day.drafts[`due:${made.jane.id}`].source === 'template', `${what}: standard wording kept`);
+        await win.FollowUpsUI.open('drafts');
+        await waitFor(() => v231Card(doc, `due:${made.jane.id}`), `${what}: the card is still drawn`);
+        const sms = v231Card(doc, `due:${made.jane.id}`).querySelector('.fdraft-sms').value;
+        assert(/^Hi Jane, it's .*Your termite inspection at 12 Secretlane Street, Camden is now due\. Would you like us to book a time\?/.test(sms), `${what}: Scope's standard words: ${sms}`);
+        assert(words.test(doc.getElementById('fdraft-state').textContent), `${what}: it says why: ${doc.getElementById('fdraft-state').textContent}`);
+      }
+      // No sign-in: nothing is called, and the next open with one tries.
+      stub.restore();
+      stub = null;
+      const had = Object.prototype.hasOwnProperty.call(win, 'supabaseClient');
+      const real = win.supabaseClient;
+      delete win.supabaseClient;
+      try {
+        FD._clear();
+        FD.saveSettings({ on: true });
+        const day = await FD.ensureToday();
+        assert(day && !day.aiTried && day.note === 'signed-out', 'signed out: standard wording, the AI not tried');
+        await win.FollowUpsUI.open('drafts');
+        await waitFor(() => v231Card(doc, `due:${made.jane.id}`), 'still drawn');
+        assert(/sign in/i.test(doc.getElementById('fdraft-state').textContent), 'and it says to sign in');
+      } finally {
+        if (had) win.supabaseClient = real;
+      }
+      stub = v231Stub(win);
+      await FD.ensureToday();
+      assertEqual(stub.calls.length, 1, 'signed in again: the AI is asked on the next open');
+    } finally {
+      if (stub) stub.restore();
+      await v231Clean(win, made);
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(100);
+    }
+  });
+
+  test('(v231 drafts) by real taps at 375 px: change the words and open in Messages (recorded on the job and its chase log), an invoice in email, a quote copied, a review skipped; a double tap opens once; opted out since: nothing opens; Done today says who', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const FD = win.FollowUpDrafts;
+    const SR = win.ServiceReminders;
+    let made = null;
+    let stub = null;
+    try {
+      FD._clear();
+      FD.saveSettings({ on: true });
+      made = await v231Seed(win);
+      const lena = await win.DB.addJob({ name: 'Lena Late', address: '5 Latecomer Lane, Camden', clientPhone: '0412 555 109', jobType: 'termite' });
+      made.jobs.push(lena.id);
+      await win.DB.updateJob(lena.id, { status: 'completed', inspectionEndedAt: Date.now() - 400 * 86400000, nextDueAt: Date.now() - 3 * 86400000 });
+      stub = v231Stub(win);
+      await frameViewport(win, 375);
+      await FD.ensureToday();
+      await win.FollowUpsUI.open('drafts');
+      await waitFor(() => v231Card(doc, `due:${made.jane.id}`), 'Drafts at 375 px');
+      for (const b of doc.querySelectorAll('#followups-list .fdraft-actions button, #fdraft-fresh')) assert(v231Tall(b) >= 44, `"${b.textContent}" is ${Math.round(v231Tall(b))} px tall`);
+      const opened = SR.opened.length;
+
+      // Jane: the words changed, then Messages, tapped twice.
+      let card = v231Card(doc, `due:${made.jane.id}`);
+      const smsBox = card.querySelector('.fdraft-sms');
+      setTextInput(win, smsBox, 'Hi Jane, Sam here. Your termite inspection is due, shall I book you in? Reply STOP to opt out.');
+      assert(/^\d+ characters$/.test(card.querySelector('.fdraft-count').textContent), 'the characters are counted');
+      // A redraw keeps what was typed.
+      await win.FollowUpsUI.render();
+      card = v231Card(doc, `due:${made.jane.id}`);
+      assert(/shall I book you in\?/.test(card.querySelector('.fdraft-sms').value), 'a redraw keeps the changed words');
+      const smsBtn = card.querySelector('[data-action="draft-sms"]');
+      assert(smsBtn.classList.contains('btn-primary') && card.querySelector('.fdraft-actions button') === smsBtn, 'on a phone, Open in Messages comes first');
+      v231ClearToast(doc);
+      smsBtn.click();
+      smsBtn.click();
+      await waitFor(() => !v231Card(doc, `due:${made.jane.id}`), 'opened: the card leaves the list');
+      assertEqual(SR.opened.length, opened + 1, 'a double tap opens it once');
+      const href = SR.opened[SR.opened.length - 1];
+      assert(href.startsWith('sms:0412555101?&body=') && decodeURIComponent(href).includes('shall I book you in?'), `Messages opens with the changed words: ${href.slice(0, 60)}`);
+      assert(/Messages is open with the words\. Press send there\./.test(v231Toast(doc)), `it says to press send: ${v231Toast(doc)}`);
+      let job = await win.DB.getJob(made.jane.id);
+      const rec = (job.followUp.ownMessages || []).slice(-1)[0];
+      assert(rec && rec.kind === 'followup' && rec.topic === 'due' && rec.via === 'text', `recorded on the job: ${JSON.stringify(rec)}`);
+      const log = job.followUp.log.slice(-1)[0];
+      assert(log && log.outcome === 'message' && log.note === 'by text', 'and as a try in its chase log');
+      const done = doc.getElementById('fdraft-done');
+      assert(done && /Jane Draftly: Opened in Messages by you at /.test(done.textContent), `Done today says who and when: ${done && done.textContent}`);
+      assert(!(await FD.collect()).some((e) => e.key === `due:${made.jane.id}`), 'chased today: not drafted again for a week');
+
+      // Ivan's invoice: email.
+      card = v231Card(doc, `invoice:${made.invoice.id}`);
+      card.querySelector('[data-action="draft-email"]').click();
+      await waitFor(() => !v231Card(doc, `invoice:${made.invoice.id}`), 'the invoice reminder opened');
+      const mail = SR.opened[SR.opened.length - 1];
+      assert(mail.startsWith('mailto:ivan.invoicee%40v231.test?subject=') && /INV-2026-7311/.test(decodeURIComponent(mail)), `email opens to the invoice's address: ${mail.slice(0, 60)}`);
+      job = await win.DB.getJob(made.ivan.id);
+      const inv = job.followUp.ownMessages.slice(-1)[0];
+      assert(inv.kind === 'followup' && inv.topic === 'invoice' && inv.ref === made.invoice.id && inv.via === 'email', 'recorded on the invoice\'s job');
+      const hist = win.QuickTexts.historyEntries(job);
+      assert(hist.some((h) => h.title === 'Invoice reminder opened in email'), 'the client\'s history says so');
+
+      // Quinn's quote: copied, which counts as a chase.
+      card = v231Card(doc, `quote:${made.quote.id}`);
+      card.querySelector('[data-action="draft-copy"]').click();
+      await waitFor(() => !v231Card(doc, `quote:${made.quote.id}`), 'the quote follow-up copied');
+      assert(SR.opened[SR.opened.length - 1].startsWith('copy:') && /Q-0731/.test(SR.opened[SR.opened.length - 1]), 'the words were copied');
+      const q = await win.Quotes.get(made.quote.id);
+      assertEqual(q.chase.count, 1, 'the quote counts it as a chase');
+
+      // Rita's review request: skipped, nothing opened.
+      const before = SR.opened.length;
+      v231ClearToast(doc);
+      v231Card(doc, `review:${made.rita.id}`).querySelector('[data-action="draft-skip"]').click();
+      await waitFor(() => !v231Card(doc, `review:${made.rita.id}`), 'Skip takes it off today\'s list');
+      assertEqual(SR.opened.length, before, 'nothing opened');
+      assert(/Nothing was sent/.test(v231Toast(doc)), 'and it says nothing was sent');
+
+      // Lena asks for no messages after the list was drawn: nothing opens.
+      await win.DB.updateJob(lena.id, { commsOptOut: true });
+      card = v231Card(doc, `due:${lena.id}`);
+      assert(card, 'Lena was listed when it was drawn');
+      v231ClearToast(doc);
+      card.querySelector('[data-action="draft-sms"]').click();
+      await waitFor(() => /asked not to get messages/.test(v231Toast(doc)), 'checked again at the tap');
+      assertEqual(SR.opened.length, before, 'nothing opened for her');
+      await waitFor(() => !v231Card(doc, `due:${lena.id}`), 'and she leaves the list');
+
+      // The Overdue card shows the chase.
+      doc.querySelector('#followups-tabs [data-tab="overdue"]').click();
+      await waitFor(() => Array.from(doc.querySelectorAll('#followups-list .followup-card')).some((c) => /Jane Draftly/.test(c.textContent)), 'Jane on Overdue');
+      const overdue = Array.from(doc.querySelectorAll('#followups-list .followup-card')).find((c) => /Jane Draftly/.test(c.textContent));
+      assert(/Message opened \(by text\)/.test(overdue.querySelector('.followup-chase').textContent), `Overdue shows the message: ${overdue.querySelector('.followup-chase').textContent}`);
+      // Back to Drafts later: Done today still lists all four.
+      doc.querySelector('#followups-tabs [data-tab="drafts"]').click();
+      await waitFor(() => doc.getElementById('fdraft-done'), 'Drafts again');
+      const lines = doc.getElementById('fdraft-done').textContent;
+      for (const w of ['Jane Draftly: Opened in Messages', 'Ivan Invoicee: Opened in email', 'Quinn Quotely: Text copied', 'Rita Reviewer: Skipped']) assert(lines.includes(w), `Done today: ${w}`);
+    } finally {
+      if (stub) stub.restore();
+      frame.style.width = '';
+      await v231Clean(win, made);
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(100);
+    }
+  });
+
+  test('(v231 drafts) fits 320 px at 125% text and a PC; Settings > Follow-up drafts: on or off, Professional, a sign-off line; off, the tab goes', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const FD = win.FollowUpDrafts;
+    let made = null;
+    let stub = null;
+    const realSave = win.Org.save;
+    win.Org.save = async (changes) => ({ ...win.Org.get(), ...changes });
+    try {
+      FD._clear();
+      made = await v231Seed(win);
+      stub = v231Stub(win);
+      assert(!FD.mayDraft(), 'off in the suite until a test turns it on');
+      // Settings, as the owner.
+      await win.openBusinessDetails();
+      const on = doc.getElementById('business-drafts-on');
+      const tone = doc.getElementById('business-drafts-tone');
+      const sign = doc.getElementById('business-drafts-signoff');
+      assert(on && tone && sign, 'Settings has Follow-up drafts');
+      assert(v231Tall(on.closest('label')) >= 44 && v231Tall(tone) >= 44 && v231Tall(sign) >= 44, 'its switch and boxes are 44 px');
+      on.click();
+      tone.value = 'professional';
+      tone.dispatchEvent(new win.Event('change', { bubbles: true }));
+      setTextInput(win, sign, 'Licensed pest control since 2005');
+      const nameBox = doc.getElementById('business-name');
+      if (nameBox && !nameBox.value) nameBox.value = 'Probe Pest Pty Ltd';
+      const panel = doc.getElementById('business-panel');
+      Array.from(panel.querySelectorAll('button')).find((x) => x.textContent === 'Save').click();
+      await waitFor(() => !doc.getElementById('business-panel'), 'saved');
+      const s = FD.settings();
+      assert(s.on && s.tone === 'professional' && s.signOff === 'Licensed pest control since 2005', `kept: ${JSON.stringify(s)}`);
+      await FD.ensureToday();
+      assertEqual(stub.calls[0].body.tone, 'professional', 'the tone goes to the AI');
+
+      // 320 px at 125% text.
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await win.FollowUpsUI.open('drafts');
+      await waitFor(() => v231Card(doc, `due:${made.jane.id}`), 'Drafts at 320 px');
+      const jane = v231Card(doc, `due:${made.jane.id}`);
+      assert(jane.querySelector('.fdraft-body').value.includes('Licensed pest control since 2005'), 'the sign-off line is on the email');
+      const fits = (el, what) => assert(el.scrollWidth <= el.clientWidth + 1, `${what} fits 320 px at 125% text: ${el.scrollWidth} in ${el.clientWidth}`);
+      fits(doc.querySelector('#view-followups .content'), 'Follow-ups');
+      for (const c of doc.querySelectorAll('#followups-list .fdraft-card')) {
+        fits(c, c.dataset.key);
+        for (const b of c.querySelectorAll('.fdraft-actions button')) {
+          const r = b.getBoundingClientRect();
+          const box = c.getBoundingClientRect();
+          assert(r.right <= box.right + 1 && b.scrollWidth <= b.clientWidth + 1, `"${b.textContent}" fits its card`);
+        }
+      }
+      const fresh = doc.getElementById('fdraft-fresh');
+      const at = fresh.getBoundingClientRect();
+      assert(doc.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2) === fresh, '"Write fresh drafts" is on top where it is drawn');
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      win.hideAllAppViews();
+
+      // A PC.
+      await deskOn(win, doc);
+      await win.FollowUpsUI.open('drafts');
+      await waitFor(() => deskShown(win, doc.getElementById('view-followups')) && v231Card(doc, `invoice:${made.invoice.id}`), 'Drafts on a PC');
+      const ivan = v231Card(doc, `invoice:${made.invoice.id}`);
+      const first = ivan.querySelector('.fdraft-actions button');
+      assert(first.classList.contains('btn-primary'), 'one main button');
+      assert(ivan.getBoundingClientRect().width <= 901, 'a card is no wider than 900 px on a PC');
+      await deskOff(win, doc);
+
+      // Off: the tab goes, and nothing is written.
+      FD.saveSettings({ on: false });
+      await win.FollowUpsUI.open('drafts');
+      await waitFor(() => doc.querySelector('#followups-tabs [data-tab="overdue"].active'), 'off: Follow-ups opens on Overdue');
+      assert(!doc.querySelector('#followups-tabs [data-tab="drafts"]'), 'and has no Drafts');
+      const calls = stub.calls.length;
+      assertEqual(await FD.ensureToday({ fresh: true }), null, 'nothing is written');
+      assertEqual(stub.calls.length, calls, 'and nothing is asked');
+      // Never on a subcontractor's phone, nor with Follow-ups switched off for the business.
+      FD.saveSettings({ on: true });
+      const realSub = win.Subcontractor.isSub;
+      win.Subcontractor.isSub = () => true;
+      try { assert(!FD.mayDraft(), 'never a subcontractor'); } finally { win.Subcontractor.isSub = realSub; }
+      const realParts = win.Parts.isOn;
+      win.Parts.isOn = (id) => id !== 'followups';
+      try { assert(!FD.mayDraft(), 'never with Follow-ups switched off'); } finally { win.Parts.isOn = realParts; }
+    } finally {
+      win.Org.save = realSave;
+      doc.documentElement.style.fontSize = '';
+      const p = doc.getElementById('business-panel');
+      if (p) p.remove();
+      if (stub) stub.restore();
+      await deskOff(win, doc).catch(() => {});
+      frame.style.width = '';
+      await v231Clean(win, made);
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(100);
+    }
+  });
+
+  test('(v231 drafts) registered: loaded before Follow-ups and cached for no signal (with its shared rules); the demo writes sample drafts and calls nothing', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    assert(scripts.includes('followup-drafts.js') && scripts.indexOf('followup-drafts.js') < scripts.indexOf('followups-ui.js'), 'loaded before followups-ui.js');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./followup-drafts.js'") && sw.includes("'./supabase/functions/_shared/followup-drafts.js'"), 'both cached for offline use');
+    const win = frame.contentWindow;
+    const FD = win.FollowUpDrafts;
+    let made = null;
+    let stub = null;
+    const realDemo = win.IS_DEMO;
+    try {
+      FD._clear();
+      FD.saveSettings({ on: true });
+      made = await v231Seed(win, { only: 'due' });
+      stub = v231Stub(win, () => { throw new Error('the demo must not call the function'); });
+      win.IS_DEMO = true;
+      const day = await FD.ensureToday();
+      assertEqual(stub.calls.length, 0, 'the demo calls nothing');
+      assert(day.source === 'demo' && day.drafts[`due:${made.jane.id}`].source === 'demo', 'sample drafts');
+      const m = await v231Mod();
+      assertEqual(day.drafts[`due:${made.jane.id}`].sms, m.demoDraft({ kind: 'due', state: 'overdue' }, 'friendly').sms, 'the hand-written demo words');
+      const src = await (await fetch('../followup-drafts.js', { cache: 'reload' })).text();
+      assert(/Demo: your \$\{app\} app would open with these words\. Nothing is sent from the demo\./.test(src), 'the demo says nothing is sent');
+      assert(/Sample drafts for the demo\. Nothing is sent from the demo\./.test(src), 'and its status line says so too');
+      assert(!/send all|sendAll/i.test(src.replace(/\/\/.*$/gm, '')), 'there is no "send all"');
+    } finally {
+      win.IS_DEMO = realDemo;
+      if (stub) stub.restore();
+      await v231Clean(win, made);
+    }
+  });
+
+  // ---------- v231: the Standard check (standard-check.js; Tal's to-do list
+  // 2.1: '"Standard check" before signing: a list of every AS 4349.3 /
+  // AS 3660 item still missing, with a green tick when complete, printed as
+  // a small "checked against the Standard" line'). Advisory: it never stops
+  // a signature; the line it prints is kept on the report at signing.
+  // The demo's own sample reports, built here without the demo: demo.js
+  // keeps them inside itself, so its text is run once with them handed out.
+  let k231KitCache = null;
+  async function k231Kit(win) {
+    if (k231KitCache && k231KitCache.win === win) return k231KitCache;
+    const src = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    const patched = src.replace('if (!window.IS_DEMO) return;', '')
+      .replace("window.addEventListener('load', async () => {", "window.__k231Demo = { REPORTS, REPORT_DOCUMENT, SEED_JOBS, buildMedia }; return; window.addEventListener('load', async () => {");
+    assert(patched !== src && patched.includes('__k231Demo'), 'the demo\'s sample reports can be reached');
+    // Only the handing out runs: it returns before the banner and the
+    // seeding (the load listener is never added).
+    new Function('window', 'DB', 'document', patched)(win, win.DB, win.document);
+    const K = win.__k231Demo;
+    delete win.__k231Demo;
+    assert(K && K.REPORTS && K.SEED_JOBS, 'the demo kit');
+    k231KitCache = { win, K };
+    return k231KitCache;
+  }
+  // A demo report by its key ('hartley' etc.): { job, report } as plain
+  // objects, not saved. `signed` gives it a finalizedAt (as the old code
+  // signed it: no Standard check kept).
+  async function k231Demo(win, key, opts) {
+    const { K } = await k231Kit(win);
+    const spec = K.SEED_JOBS.find((s) => s.key === key);
+    assert(spec && spec.report, `a demo job ${key}`);
+    const media = await K.buildMedia(spec);
+    const sections = K.REPORTS[spec.report](spec, media, { seeded: new Map() });
+    const report = { jobId: `k231-${key}`, sections, schemaVersion: win.REPORT_SCHEMA_VERSION, documentType: K.REPORT_DOCUMENT[spec.report],
+      finalizedAt: opts && opts.signed ? Date.now() - 86400000 : null, auditLog: [] };
+    return { spec, job: { id: report.jobId, name: spec.name, address: spec.address, jobType: spec.jobType }, report };
+  }
+  // A walk with one area finished: what says which areas were inspected
+  // (v231 review R3-2). The demo's sample reports have no walk.
+  function k231Walked(report) {
+    report.sections.walkthrough = { ...(report.sections.walkthrough || {}), results: { k231Area: { r: 'ok', at: 1 } } };
+    return report;
+  }
+  // The termite demo report with the items it leaves out answered.
+  function k231Complete(report) {
+    report.sections.access.highRiskDetails = 'Subfloor to the rear: open the lattice panel next visit.';
+    report.sections.findings.majorSafetyHazard = 'No';
+    return k231Walked(report);
+  }
+  const k231Ids = (r) => r.items.map((i) => i.id).join(',');
+  const k231Left = (r) => r.items.filter((i) => !i.done).map((i) => i.id).join(',');
+  const k231Tall = (el) => el.getBoundingClientRect().height;
+
+  test('Standard check (v231 standard 1): which document each demo report is checked against, its items in Scope\'s own words, and done or not', async () => {
+    const win = frame.contentWindow;
+    const SC = win.StandardCheck;
+    assert(SC, 'standard-check.js is loaded');
+    // v231 review: the areas inspected and the system in place added (R3-2);
+    // borers and the safety hazard only for AS 4349.3 (R3-3).
+    const INSPECTION = 'agreement,areas,when,weather,address,building,obstructions,restricted,highRisk,invasive,cut,termites,nest,workings,decay,moisture,drainage,ventilation,bridging,gardenBeds,timberInGround,storedTimber,system,previous,susceptibility,interval,inspector';
+    // A regular inspection: AS 3660.2.
+    const clean = await k231Demo(win, 'hartley');
+    let r = SC.check(clean.report, clean.job);
+    assertEqual(r.doc.id, 'as3660_2', 'a regular inspection is checked against AS 3660.2');
+    assertEqual(k231Ids(r), INSPECTION, 'its items (no species: no live termites; no special purpose: not a special inspection)');
+    assertEqual(k231Left(r), 'areas,highRisk', 'the demo has no walk (which areas were inspected) and leaves out the high-risk details');
+    const areas = r.items.find((i) => i.id === 'areas');
+    assert(areas.noGo && /walk-through/.test(areas.note), `nothing to tap for the areas: the walk records them: ${areas.note}`);
+    const hr = r.items.find((i) => i.id === 'highRisk');
+    assertEqual(`${hr.where.sectionId}.${hr.where.fieldId}`, 'access.highRiskDetails', 'and says where: the box that is empty');
+    assert(!r.complete && r.missingCount === 2 && r.total === 27, `2 of 27: ${r.missingCount} of ${r.total}`);
+    k231Complete(clean.report);
+    r = SC.check(clean.report, clean.job);
+    assert(r.complete && r.missingCount === 0, 'answered: complete');
+    // Borers and the hazard question are AS 4349.3's, not AS 3660.2's (R3-3);
+    // the hazard question only once damage is found.
+    assert(!r.items.some((i) => i.id === 'borers' || i.id === 'hazard'), 'AS 3660.2: no borers, no safety hazard item');
+    const nothing = await k231Demo(win, 'hartley');
+    nothing.report.sections.clientDetails.inspectionClassification = 'Pre-purchase / one-off inspection';
+    assert(SC.check(nothing.report, nothing.job).items.some((i) => i.id === 'hazard'), 'AS 4349.3 with damage found: the hazard item');
+    nothing.report.sections.findings.workingsFound = 'No';
+    assert(!SC.check(nothing.report, nothing.job).items.some((i) => i.id === 'hazard'), 'no damage found: no hazard item');
+    // Live termites: the species too.
+    const live = await k231Demo(win, 'okafor');
+    r = SC.check(live.report, live.job);
+    assert(r.items.some((i) => i.id === 'species') && /species@|species/.test(k231Left(r)), `live termites: the species and samples are asked: ${k231Left(r)}`);
+    // A pre-purchase inspection: AS 4349.3, the same items.
+    clean.report.sections.clientDetails.inspectionClassification = 'Pre-purchase / one-off inspection';
+    r = SC.check(clean.report, clean.job);
+    assertEqual(r.doc.id, 'as4349', 'pre-purchase: AS 4349.3');
+    assertEqual(r.doc.line, 'Checked in Scope against the items AS 4349.3 asks an inspection report to cover.', 'the line it prints');
+    // Each item's words, then a blank answer, item by item.
+    clean.report.sections.clientDetails.weather = '';
+    r = SC.check(clean.report, clean.job);
+    assertEqual(k231Left(r), 'weather', 'no weather: one item missing');
+    assertEqual(r.items.find((i) => i.id === 'weather').words, 'The weather at the time', 'in plain words');
+    // A certificate: the part of AS 3660 it says.
+    const retic = await k231Demo(win, 'moffatInstall');
+    r = SC.check(retic.report, retic.job);
+    assertEqual(r.doc.id, 'as3660_2_cert', 'a reticulation certificate to AS 3660.2');
+    assertEqual(k231Ids(r), 'property,standard,system,date,areas,products,serviceLife,quantities,retic,limitations,diagram,floor,notice,reapply,nextInspection,maintenance,installer', 'its items (no under-slab item: not drilled under the whole slab)');
+    assert(r.complete, `the demo certificate is complete: ${k231Left(r)}`);
+    retic.report.sections.installation.standardApplied = 'AS 3660.1-2014 — new construction';
+    // R3-6: the list follows AS 3660.2; nothing prints for AS 3660.1 until Tal checks it.
+    const one = SC.check(retic.report, retic.job);
+    assert(one.doc.id === 'as3660_1_cert' && one.missingCount === 0 && !one.complete && one.line === '' && /AS 3660\.1/.test(one.noLine), `AS 3660.1: the card, but no line: ${one.noLine}`);
+    assertEqual(SC.stamp(one, 1).line, '', 'and nothing kept to print');
+    retic.report.sections.installation.reticMaxPressure = '';
+    assertEqual(k231Left(SC.check(retic.report, retic.job)), 'retic', 'no refill pressure: the reticulation item');
+    const bait = await k231Demo(win, 'bellamy');
+    r = SC.check(bait.report, bait.job);
+    assert(r.doc.id === 'as3660_2_cert' && !r.items.some((i) => i.id === 'retic') && r.complete, `a bait certificate: no reticulation item: ${k231Ids(r)}`);
+    // A treatment: the NSW pesticide application record.
+    const pest = await k231Demo(win, 'minto');
+    r = SC.check(pest.report, pest.job);
+    assertEqual(r.doc.id, 'nsw_pesticides', 'a treatment: the NSW Pesticides Regulation record');
+    assertEqual(k231Ids(r), 'when,address,applicator,applicatorAddress,equipment,products,rate,amount,area,wind', 'its items (R3-1: the equipment and the applicator\'s address too)');
+    assert(r.complete, `the demo treatment is complete: ${k231Left(r)}`);
+    assertEqual(r.doc.doneWords, 'The main details the Regulation asks for are recorded.', 'the tick names the Regulation, and claims only the main details');
+    assert(/main details/.test(r.doc.line), 'so does the line');
+    const row = pest.report.sections.chemicals.products.find((p) => win.PestProducts.needsConcentrate(p.productName));
+    assert(row, 'the demo treatment has a diluted product');
+    row.dilutionRate = ''; row.concentrateUsed = '';
+    assertEqual(k231Left(SC.check(pest.report, pest.job)), 'rate,amount', 'no rate or concentrate: the rate and the amount');
+    // Action plans and monitoring visits: no list yet.
+    for (const key of ['okaforPlan', 'moffat']) {
+      const d = await k231Demo(win, key);
+      assertEqual(SC.check(d.report, d.job), null, `${d.report.documentType}: no check`);
+    }
+    // Scope's own words: short, never a clause number or a Standard's "shall".
+    for (const doc of Object.values(SC.DOCS)) {
+      const items = SC.itemsFor(doc);
+      assertEqual(new Set(items.map((i) => i.id)).size, items.length, `${doc.id}: ids are unique`);
+      for (const i of items) {
+        assert(i.words.length <= 90 && !/\bshall\b|\bclause\b|\bcl\.? ?\d/i.test(i.words), `${doc.id}.${i.id}: "${i.words}"`);
+      }
+    }
+    // What is kept at signing, and what prints from it.
+    const stamp = SC.stamp(SC.check(k231Complete((await k231Demo(win, 'hartley')).report), clean.job), 123);
+    assertEqual(JSON.stringify(stamp), JSON.stringify({ v: 1, doc: 'as3660_2', cite: 'AS 3660.2', complete: true, total: 27, missing: [], line: 'Checked in Scope against the items AS 3660.2 asks an inspection report to cover.', at: 123 }), 'the kept record');
+    assertEqual(SC.printedLine({ sections: { standardCheck: stamp } }), '', 'nothing prints before it is signed');
+    assertEqual(SC.printedLine({ finalizedAt: 1, sections: { standardCheck: stamp } }), stamp.line, 'signed: the kept line');
+    assertEqual(SC.printedLine({ finalizedAt: 1, sections: { standardCheck: { ...stamp, complete: false } } }), '', 'not when items were missing');
+    assertEqual(SC.printedLine({ finalizedAt: 1, sections: {} }), '', 'nor a report signed before v231');
+  });
+
+  test('Standard check (v231 standard 2): on Check and sign by real taps at 375 px: above Sign, nothing already Needed listed twice, a tap opens the question and comes back, and a note by Sign', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'K231 Check Sign', address: '4 Standard St', jobType: 'termite' });
+    const view = () => doc.getElementById('view-check-sign');
+    const stored = () => win.DB.getReport(job.id);
+    try {
+      await frameViewport(win, 375);
+      await win.ReportUI.recordWalkState(job.id, { set: 2, results: {}, skipped: [], answers: { subfloor: 'no', roof: 'yes' } });
+      const r0 = await stored();
+      const demo = await k231Demo(win, 'hartley');
+      // The demo's answers, with the timber pest questions not answered (so
+      // None found is Needed on the page) and the high-risk details empty.
+      for (const [sec, vals] of Object.entries(demo.report.sections)) {
+        if (sec === 'walkthrough') continue;
+        r0.sections[sec] = { ...(r0.sections[sec] || {}), ...vals };
+      }
+      for (const f of ['liveTermitesFound', 'nestFound', 'workingsFound', 'borersFound']) delete r0.sections.findings[f];
+      delete r0.sections.conducive.fungalDecayFound;
+      await win.DB.saveReport(r0);
+      assert(await win.ReportUI.openCheckAndSign(job.id), 'Check and sign opens');
+      await waitFor(() => doc.getElementById('cs-standard'), 'the Standard check card is on the page');
+      const card = () => doc.getElementById('cs-standard');
+      const order = Array.from(view().querySelectorAll('#cs-answers, #cs-standard, #cs-sign')).map((e) => e.id).join(',');
+      assertEqual(order, 'cs-answers,cs-standard,cs-sign', 'between the answers and Sign');
+      assert(/^Standard check: \d+ of \d+ still needed$/.test(doc.getElementById('cs-standard-title').textContent), `its title: ${doc.getElementById('cs-standard-title').textContent}`);
+      assert(/Checking against AS 3660\.2/.test(card().textContent) && !/Checked against/.test(card().textContent), 'it says which Standard, and that it has not passed yet (R2-7)');
+      // None found is Needed above: its five questions are not listed again.
+      assert(view().querySelector('[data-row="none-found"]').classList.contains('cs-missing'), 'None found is Needed above');
+      for (const id of ['termites', 'nest', 'workings', 'borers', 'decay']) {
+        assert(!card().querySelector(`[data-sc-item="${id}"]`), `${id} is not listed twice`);
+      }
+      const elsewhere = card().querySelector('[data-sc-elsewhere]');
+      assert(elsewhere && Number(elsewhere.dataset.scElsewhere) >= 4 && /marked Needed above/.test(elsewhere.textContent), `the count of those: ${elsewhere && elsewhere.textContent}`);
+      // Every red row's question is in none of the listed items.
+      const listed = Array.from(card().querySelectorAll('[data-sc-item]')).map((b) => b.dataset.scItem);
+      assert(listed.includes('highRisk'), `the high-risk details are listed: ${listed}`);
+      assert(!card().querySelector('.cs-missing'), 'nothing in it is red (it never stops Sign)');
+      for (const b of card().querySelectorAll('button')) assert(k231Tall(b) >= 44, `${b.textContent} is ${Math.round(k231Tall(b))} px tall`);
+      assert(/You can still sign/.test(doc.getElementById('cs-std-note').textContent), 'a note by Sign says it can still be signed');
+      assert(doc.getElementById('cs-sign').contains(doc.getElementById('cs-std-note')), 'in the Sign card');
+      // A tap opens the question on its own; Save comes back.
+      card().querySelector('[data-sc-item="highRisk"]').click();
+      await waitFor(() => !doc.getElementById('view-report-section').classList.contains('hidden'), 'the question opens');
+      assertEqual(doc.getElementById('section-title').textContent, 'Check and sign', 'as part of Check and sign');
+      const box = doc.querySelector('[data-field-row="highRiskDetails"] textarea');
+      assert(box && box.offsetParent, 'with the high-risk details box shown');
+      box.value = 'Rear subfloor: lift the lattice next visit.';
+      box.dispatchEvent(new win.Event('input', { bubbles: true }));
+      doc.getElementById('finish-next-btn').click();
+      await waitFor(() => !view().classList.contains('hidden') && doc.getElementById('cs-standard'), 'back on Check and sign');
+      await waitFor(async () => /lattice/.test((await stored()).sections.access.highRiskDetails || ''), 'saved');
+      await waitFor(() => !doc.querySelector('#cs-standard [data-sc-item="highRisk"]'), 'and no longer listed');
+      assertEqual(view().scrollWidth <= view().clientWidth + 1, true, 'nothing wider than the screen');
+      // 320 px at 125% text.
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await win.ReportUI.openCheckAndSign(job.id);
+      await waitFor(() => doc.getElementById('cs-standard'), 'drawn again');
+      const fits = (el, what) => assert(el.scrollWidth <= el.clientWidth + 1, `${what} fits 320 px at 125% text: ${el.scrollWidth} in ${el.clientWidth}`);
+      fits(view(), 'the page');
+      fits(doc.getElementById('cs-standard'), 'the card');
+      for (const b of doc.querySelectorAll('#cs-standard button')) {
+        fits(b, 'an item');
+        assert(k231Tall(b) >= 44, `${b.textContent} is ${Math.round(k231Tall(b))} px tall at 125%`);
+      }
+    } finally {
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Standard check (v231 standard 3): the report screen card by real taps (a treatment, a report with no Check and sign), the sign dialog\'s count, and the printed line only when complete, frozen at signing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const made = [];
+    const realConfirm = win.Dialog.confirm;
+    const realCheck = win.StandardCheck.check;
+    const realOutstanding = win.PhotoWalk.outstanding;
+    const said = [];
+    const strip = (h) => String(h).replace(/blob:[^"')\s]+/g, 'blob:x');
+    const save = async (d) => {
+      const job = await win.DB.addJob({ name: d.job.name, address: d.job.address, jobType: d.job.jobType });
+      made.push(job.id);
+      await win.DB.saveReport({ ...d.report, jobId: job.id });
+      return job;
+    };
+    const sign = async (job) => {
+      await waitFor(() => !doc.getElementById('finalize-report-btn').disabled, 'the report can be signed');
+      doc.getElementById('finalize-report-btn').click();
+      await waitFor(async () => !!(await win.DB.getReport(job.id)).finalizedAt, 'signed', 8000);
+      return win.DB.getReport(job.id);
+    };
+    try {
+      win.Dialog.confirm = (m) => { said.push(String(m)); return Promise.resolve(true); };
+      // A termite report with no Check and sign: one item left.
+      const d = await k231Demo(win, 'hartley');
+      d.report.sections.findings.majorSafetyHazard = 'No';
+      // One walk area finished says which areas were inspected; the rest of
+      // the walk is not what this test is about, so it waits on nothing.
+      k231Walked(d.report);
+      win.PhotoWalk.outstanding = () => [];
+      const job = await save(d);
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.getElementById('report-standard'), 'the card is on the report screen');
+      const card = () => doc.getElementById('report-standard');
+      assertEqual(card().previousElementSibling && card().previousElementSibling.id, 'report-progress', 'under the progress');
+      assertEqual(doc.getElementById('report-standard-title').textContent, 'Standard check: 1 of 27 still needed', 'one of 27');
+      for (const b of card().querySelectorAll('button')) assert(k231Tall(b) >= 44, `${b.textContent} is 44 px`);
+      card().querySelector('[data-sc-item="highRisk"]').click();
+      await waitFor(() => !doc.getElementById('view-report-section').classList.contains('hidden'), 'the section opens');
+      const row = doc.querySelector('[data-field-row="highRiskDetails"]');
+      assert(row && row.classList.contains('field-missing'), 'at the box, marked');
+      const box = row.querySelector('textarea');
+      assertEqual(doc.activeElement, box, 'with the cursor in it');
+      box.value = 'Rear subfloor: lift the lattice next visit.';
+      box.dispatchEvent(new win.Event('input', { bubbles: true }));
+      doc.getElementById('section-save-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden') && doc.getElementById('report-standard-done'), 'back on the report: the green tick');
+      assertEqual(doc.getElementById('report-standard-done').textContent, '✓ Everything the Standard asks for is recorded.', 'in words');
+      assert(card().classList.contains('sc-complete'), 'and green');
+      assert(/the report will say: "Checked in Scope against the items AS 3660\.2 asks an inspection report to cover\."/.test(card().textContent), 'it says what the report will say');
+      // Signed complete: no count in the dialog; the line kept and printed.
+      const rep = await sign(job);
+      assert(!/Standard check/.test(said[said.length - 1]), 'nothing missing: the dialog says nothing about it');
+      const kept = rep.sections.standardCheck;
+      assert(kept && kept.complete === true && kept.doc === 'as3660_2' && kept.line === 'Checked in Scope against the items AS 3660.2 asks an inspection report to cover.', `kept on the report: ${JSON.stringify(kept)}`);
+      const html = win.ReportClient.buildHtml(job, rep, {});
+      assertEqual(html.split(kept.line).length - 1, 1, 'printed once');
+      assert(html.indexOf(kept.line) > html.indexOf("Inspector's signature"), 'beside the signature');
+      await waitFor(() => doc.getElementById('report-standard') && card().classList.contains('sc-signed'), 'the signed card');
+      assert(/Checked against AS 3660\.2 when it was signed/.test(card().textContent), `signed: ${card().textContent}`);
+      // Frozen: a later list that finds things missing does not change it.
+      win.StandardCheck.check = () => ({ doc: win.StandardCheck.DOCS.as3660_2, items: [{ id: 'x', words: 'New', done: false, missingKeys: ['a.b'], where: { sectionId: 'access', fieldId: 'x' } }], total: 1, missingCount: 1, complete: false });
+      assertEqual(strip(win.ReportClient.buildHtml(job, rep, {})), strip(html), 'a later change to the list never changes a signed report');
+      win.StandardCheck.check = realCheck;
+
+      // Signed with an item missing: the dialog counts it, signing goes on,
+      // nothing prints, and the owner sees it.
+      const d2 = await k231Demo(win, 'hartley');
+      d2.report.sections.findings.majorSafetyHazard = 'No';
+      const job2 = await save(d2);
+      await win.ReportUI.openReview(job2.id);
+      await waitFor(() => doc.getElementById('report-standard-title') && /2 of 27/.test(doc.getElementById('report-standard-title').textContent), 'two missing');
+      const rep2 = await sign(job2);
+      const asked = said[said.length - 1];
+      assert(/^Standard check: 2 of 27 still needed\. You can still sign\. The report will not say it was checked against AS 3660\.2\.\nStill needed: Which areas were inspected; High-risk areas/.test(asked), `the dialog counts them: ${asked}`);
+      assert(rep2.sections.standardCheck.complete === false && rep2.sections.standardCheck.line === '' && rep2.sections.standardCheck.missing.map((m) => m.id).join() === 'areas,highRisk', 'kept as not complete');
+      const html2 = win.ReportClient.buildHtml(job2, rep2, {});
+      assert(!/Checked in Scope/.test(html2), 'nothing printed');
+      const noStamp = { ...rep2, sections: { ...rep2.sections } };
+      delete noStamp.sections.standardCheck;
+      assertEqual(strip(html2), strip(win.ReportClient.buildHtml(job2, noStamp, {})), 'printed exactly as with no check at all');
+      await waitFor(() => doc.getElementById('report-standard') && /Signed with 2 items AS 3660\.2 asks for not recorded/.test(card().textContent), 'the signed card lists what was missing');
+
+      // A treatment: the Regulation's record. Its items are all ones the
+      // form requires too, so one missing is counted, not listed again.
+      const p = await k231Demo(win, 'minto');
+      p.report.sections.safety = { ...(p.report.sections.safety || {}), windSpeed: '' };
+      const pjob = await save(p);
+      await win.ReportUI.openReview(pjob.id);
+      await waitFor(() => doc.getElementById('report-standard-title') && /^Pesticide record check: 1 of 10 still needed$/.test(doc.getElementById('report-standard-title').textContent), 'a treatment: the record check');
+      assert(/Checking against the NSW Pesticides Regulation, for a pesticide application record\./.test(card().textContent), 'naming "the NSW Pesticides Regulation" (R2-7)');
+      assert(!card().querySelector('[data-sc-item]'), 'nothing listed twice');
+      assertEqual(card().querySelector('[data-sc-elsewhere]').textContent, '1 more is among the questions left to answer.', 'it says where it is');
+      const pr = await win.DB.getReport(pjob.id);
+      pr.sections.safety.windSpeed = '9';
+      await win.DB.saveReport(pr);
+      await win.ReportUI.openReview(pjob.id);
+      await waitFor(() => doc.getElementById('report-standard-done'), 'answered: the tick');
+      assertEqual(doc.getElementById('report-standard-done').textContent, '✓ The main details the Regulation asks for are recorded.', 'naming the Regulation');
+      const prep = await sign(pjob);
+      assert(!/record check/.test(said[said.length - 1]), 'the dialog says nothing about it');
+      const pline = win.StandardCheck.DOCS.nsw_pesticides.line;
+      assertEqual(prep.sections.standardCheck.line, pline, 'kept');
+      const ph = win.ReportPrint.buildBodyHtml(pjob, prep, []);
+      assertEqual(ph.split(pline).length - 1, 1, 'printed once');
+      assert(ph.indexOf(pline) > ph.indexOf('Technician Name'), 'in the technician\'s section');
+      const pOld = { ...prep, sections: { ...prep.sections } };
+      delete pOld.sections.standardCheck;
+      assert(!/Checked in Scope/.test(win.ReportPrint.buildBodyHtml(pjob, pOld, [])), 'and not without it');
+    } finally {
+      win.Dialog.confirm = realConfirm;
+      win.StandardCheck.check = realCheck;
+      win.PhotoWalk.outstanding = realOutstanding;
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('Standard check (v231 standard 4): every demo report signed before v231 prints exactly as before; the line is the only addition, and only from a complete kept check', async () => {
+    const win = frame.contentWindow;
+    const strip = (h) => String(h).replace(/blob:[^"')\s]+/g, 'blob:x');
+    const { K } = await k231Kit(win);
+    let n = 0;
+    for (const spec of K.SEED_JOBS.filter((s) => s.report)) {
+      const d = await k231Demo(win, spec.key, { signed: true });
+      const client = win.ReportClient.supports && win.ReportClient.supports(d.report);
+      const print = (rep) => strip(client ? win.ReportClient.buildHtml(d.job, rep, {}) : win.ReportPrint.buildBodyHtml(d.job, rep, []));
+      const old = print(d.report);
+      assert(!/Checked in Scope/.test(old), `${spec.key}: signed before v231, no line`);
+      const withSc = (sc, extra) => ({ ...d.report, ...(extra || {}), sections: { ...d.report.sections, standardCheck: sc } });
+      const line = 'Checked in Scope against the items AS 3660.2 asks an inspection report to cover.';
+      assertEqual(print(withSc({ v: 1, doc: 'as3660_2', cite: 'AS 3660.2', complete: false, total: 2, missing: [{ id: 'a', words: 'A' }], line: '', at: 1 })), old, `${spec.key}: a check kept with items missing changes nothing`);
+      assertEqual(print(withSc({ v: 1, complete: true, line, at: 1 }, { finalizedAt: null })), old, `${spec.key}: nor before it is signed`);
+      const added = print(withSc({ v: 1, complete: true, line, at: 1 }));
+      const at = added.indexOf(line);
+      assert(at > 0, `${spec.key}: a complete one prints the line`);
+      const para = added.lastIndexOf('<p', at);
+      const end = added.indexOf('</p>', at) + 4;
+      assertEqual(added.slice(0, para) + added.slice(end), old, `${spec.key}: and nothing else changes`);
+      n++;
+    }
+    assert(n >= 10, `every demo report: ${n}`);
+  });
+
+  test('Standard check (v231 standard 5): the owner sees reports signed in the last 30 days with items missing, on Business figures and Home, and a tap opens one', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SC = win.StandardCheck;
+    const DAY = 86400000;
+    const now = Date.now();
+    const sc = (complete, missing) => ({ v: 1, doc: 'as3660_2', cite: 'AS 3660.2', complete, total: 27, missing, line: complete ? 'x' : '', at: 1 });
+    const gap = [{ id: 'weather', words: 'The weather at the time' }];
+    const reports = [
+      { jobId: 'k5-a', finalizedAt: now - 2 * DAY, sections: { standardCheck: sc(false, gap) } },
+      { jobId: 'k5-b', finalizedAt: now - 1 * DAY, sections: { standardCheck: sc(false, gap.concat({ id: 'interval', words: 'How often' })) } },
+      { jobId: 'k5-c', finalizedAt: now - 40 * DAY, sections: { standardCheck: sc(false, gap) } },
+      { jobId: 'k5-d', finalizedAt: now - DAY, sections: { standardCheck: sc(true, []) } },
+      { jobId: 'k5-e', finalizedAt: now - DAY, sections: {} },
+      { jobId: 'k5-f', finalizedAt: null, sections: { standardCheck: sc(false, gap) } },
+    ];
+    assertEqual(SC.signedWithGaps(reports, now).map((r) => r.jobId).join(), 'k5-b,k5-a', 'the last 30 days, signed, with items missing, newest first; never a report signed before v231');
+    const made = [];
+    try {
+      // Saved, for Business figures.
+      const d = await k231Demo(win, 'hartley');
+      const job = await win.DB.addJob({ name: 'K231 Owner Follow Up', address: '5 Gap St', jobType: 'termite' });
+      made.push(job.id);
+      await win.DB.saveReport({ ...d.report, jobId: job.id, finalizedAt: now - DAY, sections: { ...d.report.sections, standardCheck: sc(false, gap) } });
+      await win.BusinessUI.open();
+      await waitFor(() => doc.getElementById('business-std-card'), 'Business figures shows the card');
+      const rowB = doc.querySelector(`#business-std-card .business-std-row[data-std-job="${job.id}"]`);
+      assert(rowB && /K231 Owner Follow Up/.test(rowB.textContent) && /1 item missing · signed yesterday/.test(rowB.textContent), `the row: ${rowB && rowB.textContent}`);
+      assert(k231Tall(rowB) >= 44, 'a 44 px tap');
+      rowB.click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden') && doc.getElementById('report-standard'), 'the report opens');
+      assert(/Signed with 1 item AS 3660\.2 asks for not recorded/.test(doc.getElementById('report-standard').textContent) && /The weather at the time/.test(doc.getElementById('report-standard').textContent), 'saying what was missing');
+      win.hideAllAppViews();
+      // Home on a PC: Needs attention.
+      await deskOn(win, doc);
+      win.HomeUI.build().classList.remove('hidden');
+      win.HomeUI.render({ jobs: [await win.DB.getJob(job.id)], reports: [await win.DB.getReport(job.id)], invoices: [], clients: [], leads: [] }, now);
+      const attn = doc.querySelector('#home-attention .home-attn[data-attn="standard-gaps"]');
+      assert(attn && attn.querySelector('.home-attn-count').textContent === '1' && /signed report with Standard items missing/.test(attn.textContent), `Needs attention: ${attn && attn.textContent}`);
+      attn.click();
+      await waitFor(() => doc.getElementById('home-pick-panel'), 'the list opens');
+      const pickRow = doc.querySelector('#home-pick-panel .home-pick-row');
+      assert(/K231 Owner Follow Up/.test(pickRow.textContent) && /1 item missing/.test(pickRow.textContent), `the row: ${pickRow.textContent}`);
+      pickRow.click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'the report opens');
+      win.HomeUI.render({ jobs: [], reports: [], invoices: [], clients: [], leads: [] }, now);
+      assert(!doc.querySelector('#home-attention .home-attn[data-attn="standard-gaps"]'), 'none: no row');
+    } finally {
+      await deskOff(win, doc);
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('Standard check (v231 standard 6): registered in index.html and sw.js; the report code keeps the line from the kept check only', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(/<script src="standard-check\.js"><\/script>\s*\n<script src="report-terms\.js">/.test(html), 'index.html loads it before the report code');
+    assert(sw.includes("'./standard-check.js',"), 'sw.js keeps it for offline use');
+    for (const f of ['report-client.js', 'report-print.js']) {
+      const src = await (await fetch(`../${f}`, { cache: 'reload' })).text();
+      assert(/sections\.standardCheck/.test(src) && /complete === true/.test(src) && !/StandardCheck\.check\(/.test(src), `${f} prints only the kept line, never the list as it is now`);
+    }
+    const rj = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(/signedReport\.sections\.standardCheck = kept/.test(rj), 'signing keeps it on the report');
+    assert(rj.indexOf('signedReport.sections.standardCheck = kept') < rj.indexOf('signedReport.finalizedAt = Date.now()'), 'before the report is marked signed');
+  });
+
+  // ---------- v231 review fixes (R1, R2, R3) ----------
+  test('(v231 drafts) review R1: the batch is asked in parts with thinking off and a cut-off answer keeps its whole drafts; made-up links, numbers, offers, dates and names are refused', async () => {
+    const m = await v231Mod();
+    // R1-1: the function asks CHUNK items at a time, side by side, thinking off,
+    // within a time the app waits longer than.
+    const fn = await (await fetch('../supabase/functions/followup-drafts/index.ts', { cache: 'reload' })).text();
+    assertEqual(m.CHUNK, 5, 'five items a part');
+    assert(/for \(let i = 0; i < request\.items\.length; i \+= CHUNK\)/.test(fn) && /await Promise\.all\(parts\.map\(/.test(fn), 'the batch is split into parts asked side by side');
+    assert(/thinking: \{ type: 'disabled' \}/.test(fn) && /effort: 'low'/.test(fn), 'thinking off, low effort');
+    assert(/stop_reason === 'max_tokens'/.test(fn), 'a cut-off answer is noticed');
+    assert(/answers\.every\(\(a\) => !a\)\) return json\(\{ drafts: \{\}, aiFailed: true \}\)/.test(fn), 'only when no part gives anything is the batch lost');
+    const fnMs = Number((/const AI_TIMEOUT_MS = (\d+);/.exec(fn) || [])[1]);
+    const app = await (await fetch('../followup-drafts.js', { cache: 'reload' })).text();
+    const appMs = Number((/const TIMEOUT_MS = (\d+);/.exec(app) || [])[1]);
+    assert(fnMs >= 30000 && appMs > fnMs + 10000, `the app waits longer than the function's parts: ${fnMs} / ${appMs}`);
+    assert(/under 500 characters/.test(m.buildPrompt({ items: [{ id: 'i1', kind: 'due' }] }).system), 'the email is asked to be short');
+    // A cut-off answer: every whole draft is kept, the one cut off is not.
+    const whole = JSON.stringify({ drafts: [1, 2, 3].map((n) => ({ id: `i${n}`, sms: `Hi {first_name}, "quote" {quote_number} check ${n}. {sender}`, subject: 'Your quote {quote_number}', body: `Hi {first_name},\n\nJust checking quote {quote_number} ${n}.\n\n{sender}` })) });
+    const cut = m.parseModelText(whole.slice(0, whole.length - 30));
+    assertEqual(cut && cut.drafts.map((d) => d.id).join(), 'i1,i2', `cut off in the third: the first two kept: ${JSON.stringify(cut)}`);
+    const items = [1, 2, 3].map((n) => m.cleanItem({ id: `i${n}`, kind: 'quote', state: 'no_answer' }, n - 1));
+    assertEqual(Object.keys(m.validateOutput(cut, items)).join(), 'i1,i2', 'and they pass the checks');
+    assertEqual(m.parseModelText('{"drafts":[{"id":"i1","sms":"Hi'), null, 'nothing whole: nothing');
+    // R1-2: what the AI might make up, refused.
+    const quote = m.cleanItem({ id: 'i1', kind: 'quote', state: 'no_answer' }, 0);
+    const good = { sms: 'Hi {first_name}, any questions about quote {quote_number}? {sender}', subject: 'Your quote {quote_number}', body: 'Hi {first_name},\n\nJust checking our quote {quote_number} for {quote_total} reached you. Feel free to call.\n\n{sender}' };
+    assert(m.validateDraft(good, quote), 'good words still pass ("feel free" is not an offer)');
+    for (const bad of ['Ring Sam on 0412.345.678', 'See arcadianpest.net/quote', 'Details at bit.ly/3abcd', 'Visit pestsafe.org.nz', 'get 20% off the price', 'It comes to 450 dollars', 'The quote ends on 3 January', 'Our technician Bruce will come round', 'We can come on Monday', 'Call (02) 4655 1234 today', 'This is Sam from the office', 'a free inspection with it']) {
+      assert(!m.validateDraft({ ...good, sms: `Hi {first_name}, ${bad}. {sender}` }, quote), `refused: "${bad}"`);
+      assert(!m.validateDraft({ ...good, body: `Hi {first_name},\n\n${bad}.\n\n{sender}` }, quote), `refused in the email too: "${bad}"`);
+    }
+    // R2-6: a subject that starts with the service starts with a capital.
+    const svc = m.cleanItem({ id: 'i1', kind: 'service', topic: 'reticulation refill', state: 'overdue' }, 0);
+    assertEqual(m.finish(m.fallbackDraft(svc, 'friendly'), 'service', { service: 'commercial rodent stations' }).subject, 'Commercial rodent stations: time to book again', 'a capital to start the subject');
+    const shared = await (await fetch('../supabase/functions/_shared/followup-drafts.js', { cache: 'reload' })).text();
+    assert(!/no links, emails, phone numbers, dollar figures or markup/.test(shared) && /a net, not a\n\/\/\s+promise/.test(shared), 'the header no longer promises "no links"; it says a person always reads it');
+  });
+
+  test('(v231 drafts) review R1-1: a batch that answers too late is tried again on a later open (not every open, at most 3 a day); over the allowance waits', async () => {
+    const win = frame.contentWindow;
+    const FD = win.FollowUpDrafts;
+    const MIN = 60000;
+    let made = null;
+    let stub = null;
+    try {
+      FD._clear();
+      FD.saveSettings({ on: true });
+      FD.timeoutMs = 200;
+      made = await v231Seed(win);
+      let answer = 'late';
+      // A big batch, and an answer only after the app stopped waiting.
+      stub = v231Stub(win, (body) => (answer === 'late'
+        ? new Promise((resolve) => setTimeout(() => resolve({ data: { drafts: v231Answer(body.items) }, error: null }), 600))
+        : { data: { drafts: v231Answer(body.items) }, error: null }));
+      const t0 = Date.now();
+      let day = await FD.ensureToday({ now: t0 });
+      assertEqual(stub.calls.length, 1, 'asked once');
+      assert(day.note === 'slow' && day.tries === 1 && day.retryAt > t0, `too slow: kept as a try to repeat: ${JSON.stringify({ note: day.note, tries: day.tries })}`);
+      await FD.ensureToday({ now: t0 + MIN });
+      assertEqual(stub.calls.length, 1, 'not on every open: a minute later, not asked again');
+      answer = 'quick';
+      day = await FD.ensureToday({ now: t0 + 6 * MIN });
+      assertEqual(stub.calls.length, 2, 'an open more than 5 minutes later asks again');
+      assert(day.source === 'ai' && !day.retryAt, 'and this time the AI\'s drafts are kept, with nothing left to retry');
+      await FD.ensureToday({ now: t0 + 20 * MIN });
+      assertEqual(stub.calls.length, 2, 'written: not asked again that day');
+      // At most three tries a day.
+      FD._clear();
+      FD.saveSettings({ on: true });
+      answer = 'late';
+      for (let i = 0; i < 5; i++) await FD.ensureToday({ now: t0 + i * 6 * MIN });
+      assertEqual(stub.calls.length, 5, `three tries, then no more that day: ${stub.calls.length - 2}`);
+      // Over the allowance: not tried again until "Write fresh drafts" or tomorrow.
+      stub.restore();
+      stub = v231Stub(win, () => ({ data: null, error: { message: 'limited', context: { json: async () => ({ error: 'Your business has used the AI\'s daily allowance.', limited: true }) } } }));
+      FD._clear();
+      FD.saveSettings({ on: true });
+      await FD.ensureToday({ now: t0 });
+      await FD.ensureToday({ now: t0 + 10 * MIN });
+      assertEqual(stub.calls.length, 1, 'over the allowance: no retry');
+    } finally {
+      if (stub) stub.restore();
+      await v231Clean(win, made);
+    }
+  });
+
+  test('(v231 drafts) review R2 by real taps at 375 px: a service reminder opened is marked sent when it went; Write fresh drafts keeps changed words; typing survives drafts arriving; Skip can be undone; all done says so; Reset demo clears drafts', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const FD = win.FollowUpDrafts;
+    const SR = win.ServiceReminders;
+    const DAY = 86400000;
+    let made = null;
+    let stub = null;
+    const realConfirm = win.confirm;
+    try {
+      FD._clear();
+      FD.saveSettings({ on: true });
+      made = await v231Seed(win);
+      // Two client reminders a service set, due to send (one goes, one not yet).
+      const rem = async (name, phone) => {
+        const j = await srFinishedJob(win, { name, address: `${name.length} Reminder Road, Camden`, dueAt: Date.now() - 2 * DAY, extra: { serviceName: 'Commercial rodent stations - set up / refill' } });
+        made.jobs.push(j.id);
+        await win.DB.updateJob(j.id, { clientPhone: phone });
+        return win.DB.getJob(j.id);
+      };
+      const went = await rem('Wendy Went', '0412 555 131');
+      const notYet = await rem('Nate Notyet', '0412 555 132');
+      // Scope's own wording for this test (the AI "fails").
+      stub = v231Stub(win, () => ({ data: { drafts: {}, aiFailed: true }, error: null }));
+      await frameViewport(win, 375);
+      await FD.ensureToday();
+      await win.FollowUpsUI.open('drafts');
+      await waitFor(() => v231Card(doc, `service:${went.id}`) && v231Card(doc, `due:${made.jane.id}`), 'Drafts lists the reminders and Jane');
+
+      // R2-6: the service's short name, and a capital to start the subject.
+      const wCard = v231Card(doc, `service:${went.id}`);
+      assert(!/set up \/ refill/.test(wCard.querySelector('.fdraft-sms').value), `no long service tail in the words: ${wCard.querySelector('.fdraft-sms').value}`);
+      const jane0 = v231Card(doc, `due:${made.jane.id}`);
+      assertEqual(jane0.querySelector('.fdraft-subject').value, 'Time to book your termite inspection', 'the visit due uses its own short name');
+
+      // R2-3: typing when the drafts arrive: the box keeps the cursor.
+      let box = jane0.querySelector('.fdraft-sms');
+      box.focus();
+      setTextInput(win, box, `${box.value} Thanks`);
+      box.setSelectionRange(box.value.length, box.value.length);
+      const old = box;
+      doc.dispatchEvent(new win.CustomEvent('scope-followup-drafts', { detail: { written: true } }));
+      await waitFor(() => !old.isConnected && v231Card(doc, `due:${made.jane.id}`), 'drawn again');
+      box = v231Card(doc, `due:${made.jane.id}`).querySelector('.fdraft-sms');
+      assertEqual(doc.activeElement, box, 'the same box has the cursor after the drafts arrive');
+      assert(box.value.endsWith(' Thanks') && box.selectionStart === box.value.length, 'with what was typed, and the cursor at the end of it');
+
+      // R2-2: Write fresh drafts keeps the words changed.
+      v231ClearToast(doc);
+      stub.restore();
+      stub = v231Stub(win);
+      doc.getElementById('fdraft-fresh').click();
+      await waitFor(() => stub.calls.length === 1 && !FD.isWriting() && /keeps your words/.test(v231Toast(doc)), 'fresh drafts written');
+      await waitFor(() => v231Card(doc, `quote:${made.quote.id}`) && /AI draft/.test(v231Card(doc, `quote:${made.quote.id}`).textContent), 'the untouched ones rewritten by the AI');
+      assert(v231Card(doc, `due:${made.jane.id}`).querySelector('.fdraft-sms').value.endsWith(' Thanks'), 'Jane\'s changed words are kept');
+
+      // R2-1: a service reminder opened: "Did it go?" Yes marks it sent.
+      let answer = true;
+      let asked = '';
+      win.confirm = (msg) => { asked = String(msg); return answer; };
+      v231ClearToast(doc);
+      v231Card(doc, `service:${went.id}`).querySelector('[data-action="draft-sms"]').click();
+      await waitFor(() => !v231Card(doc, `service:${went.id}`), 'opened');
+      assert(/Did the reminder go to Wendy Went\?/.test(asked), `it asks whether it went: ${asked}`);
+      await waitFor(async () => !!SR.recordOf(await win.DB.getJob(went.id)).sentAt, 'marked sent');
+      assertEqual(SR.recordOf(await win.DB.getJob(went.id)).sentBy, 'text', 'by text');
+      await waitFor(() => /Marked as sent/.test(v231Toast(doc)), 'it says so');
+      answer = false;
+      asked = '';
+      v231Card(doc, `service:${notYet.id}`).querySelector('[data-action="draft-sms"]').click();
+      await waitFor(() => !v231Card(doc, `service:${notYet.id}`) && asked, 'the second opened');
+      await wait(200);
+      assert(!SR.recordOf(await win.DB.getJob(notYet.id)).sentAt, '"Not yet": not marked sent');
+      win.confirm = realConfirm;
+      doc.querySelector('#followups-tabs [data-tab="overdue"]').click();
+      await waitFor(() => doc.querySelector('#followups-tabs [data-tab="overdue"].active'), 'Overdue');
+      await wait(200);
+      const cards = Array.from(doc.querySelectorAll('#followups-list .followup-card'));
+      assert(!cards.some((c) => /Wendy Went/.test(c.textContent) && /reminder to send/.test(c.textContent)), 'Wendy is no longer a reminder to send');
+      assert(cards.some((c) => /Nate Notyet/.test(c.textContent) && /reminder to send/.test(c.textContent)), 'Nate still is');
+      assert(/1 reminder to send/.test(doc.getElementById('followups-subtitle').textContent), `the count: ${doc.getElementById('followups-subtitle').textContent}`);
+
+      // R2-5: Skip, then Bring back.
+      doc.querySelector('#followups-tabs [data-tab="drafts"]').click();
+      await waitFor(() => v231Card(doc, `review:${made.rita.id}`), 'Drafts again');
+      v231Card(doc, `review:${made.rita.id}`).querySelector('[data-action="draft-skip"]').click();
+      await waitFor(() => !v231Card(doc, `review:${made.rita.id}`) && doc.querySelector('#fdraft-done [data-action="draft-bring-back"]'), 'skipped: Bring back on its line');
+      const back = doc.querySelector('#fdraft-done [data-action="draft-bring-back"]');
+      assert(v231Tall(back) >= 44 && /Rita Reviewer/.test(back.closest('.fdraft-done-row').textContent), 'a 44 px Bring back beside Rita\'s line');
+      assertEqual(doc.querySelectorAll('#fdraft-done [data-action="draft-bring-back"]').length, 1, 'only a skip can be brought back (not one opened)');
+      v231ClearToast(doc);
+      back.click();
+      await waitFor(() => v231Card(doc, `review:${made.rita.id}`), 'Rita is back on the list');
+      assert(/Back on today's list/.test(v231Toast(doc)), 'it says so');
+
+      // R2-8: everything done: "All done for today", not "Nobody to chase".
+      for (let i = 0; i < 20; i++) {
+        const c = doc.querySelector('#followups-list .fdraft-card');
+        if (!c) break;
+        const key = c.dataset.key;
+        c.querySelector('[data-action="draft-skip"]').click();
+        await waitFor(() => !v231Card(doc, key), `skipped ${key}`);
+      }
+      await waitFor(() => /^All done for today\./.test((doc.querySelector('#followups-list .empty-hint') || {}).textContent || ''), 'all done says so');
+      assert(!/Nobody to chase/.test(doc.getElementById('followups-list').textContent), 'never "Nobody to chase" after a day\'s work');
+
+      // R2-9: Reset demo clears what drafts keep on the device.
+      FD.saveSettings({ on: true, tone: 'professional', signOff: 'Since 2005' });
+      assert(FD.readDay(), 'today kept');
+      FD.clearDevice();
+      assert(!FD.readDay() && FD.settings().signOff === '', 'cleared: no day, default settings');
+      const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+      const from = demo.indexOf("reset.textContent = 'Reset demo';");
+      const reset = demo.slice(from, demo.indexOf('location.reload();', from));
+      assert(/FollowUpDrafts\.clearDevice\(\)/.test(reset), 'Reset demo calls it before the reload');
+    } finally {
+      win.confirm = realConfirm;
+      if (stub) stub.restore();
+      frame.style.width = '';
+      await v231Clean(win, made);
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(100);
+    }
+  });
+
+  test('Standard check (v231 standard 7): review fixes: an agreement signed after the inspection began never counts (and opens nothing); the pesticide record\'s equipment, address, rate and state; AS 3660.1 prints nothing; one question\'s Back names Save', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SC = win.StandardCheck;
+    const T = Date.now();
+    // R3-5 / R2-4: the agreement, by the dates and by the time it was signed.
+    const d = await k231Demo(win, 'hartley');
+    k231Complete(d.report);
+    assert(SC.check(d.report, d.job).complete, `the complete report: ${k231Left(SC.check(d.report, d.job))}`);
+    const visit = d.report.sections.clientDetails.inspectionDate;
+    const a = d.report.sections.agreement;
+    const dayAfter = (iso) => { const x = new Date(`${iso}T12:00:00`); x.setDate(x.getDate() + 1); return v231Iso(x.getTime()); };
+    a.agreementAcceptedAt = dayAfter(visit);
+    let r = SC.check(d.report, d.job);
+    let ag = r.items.find((i) => i.id === 'agreement');
+    assert(!ag.done && ag.noGo && /signed after the inspection began/.test(ag.note) && !r.complete, `agreed a day after the inspection: not counted: ${ag.note}`);
+    a.agreementAcceptedAt = visit;
+    const started = { ...d.job, inspectionStartedAt: T - 3600000 };
+    a.agreementSignedAt = T - 600000;
+    ag = SC.check(d.report, started).items.find((i) => i.id === 'agreement');
+    assert(!ag.done && ag.noGo, 'the same day, signed after the start: not counted');
+    a.agreementSignedAt = T - 7200000;
+    assert(SC.check(d.report, started).items.find((i) => i.id === 'agreement').done, 'signed before the start: counted');
+    delete a.agreementSignature;
+    ag = SC.check(d.report, started).items.find((i) => i.id === 'agreement');
+    assert(!ag.done && ag.noGo && /cannot count/.test(ag.note), 'not signed and the inspection begun: nothing to tap, it says why');
+    assert(SC.split(SC.check(d.report, started), new Set(['agreement.agreementSignature'])).listed.some((i) => i.id === 'agreement'), 'listed even where the page asks for the signature, so the note is seen');
+
+    // R3-1, R2-11, R3-6: the pesticide record.
+    const p = await k231Demo(win, 'minto');
+    assert(SC.check(p.report, p.job).complete, `the demo treatment: ${k231Left(SC.check(p.report, p.job))}`);
+    const realGet = win.Org.get;
+    try {
+      const ins = p.report.sections.inspector;
+      const keptAddr = ins.inspectorAddress;
+      ins.inspectorAddress = '';
+      win.Org.get = () => ({ ...realGet(), address: '' });
+      assert(/applicatorAddress/.test(k231Left(SC.check(p.report, p.job))), 'no address for the applicator or the business: missing');
+      win.Org.get = () => ({ ...realGet(), address: '1 Example Street, Sampleton NSW 2000' });
+      assert(!/applicatorAddress/.test(k231Left(SC.check(p.report, p.job))), 'the business\'s address counts');
+      ins.inspectorAddress = keptAddr;
+    } finally { win.Org.get = realGet; }
+    const td = p.report.sections.treatmentDetails;
+    const keptEq = td.equipmentUsed;
+    td.equipmentUsed = [];
+    assert(/equipment/.test(k231Left(SC.check(p.report, p.job))), 'no equipment: missing');
+    td.equipmentUsed = keptEq;
+    const row = p.report.sections.chemicals.products.find((x) => win.PestProducts.needsConcentrate(x.productName));
+    const kept = { ...row };
+    Object.assign(row, { concentrateUsed: '60 mL', totalMixApplied: '10 L', dilutionRate: '60 mL / 5 L' });
+    r = SC.check(p.report, p.job);
+    const rate = r.items.find((i) => i.id === 'rate');
+    assert(!rate.done && /does not match/.test(rate.note), `60 mL in 10 L is not "60 mL / 5 L": ${rate.note}`);
+    row.totalMixApplied = '5 L';
+    assert(SC.check(p.report, p.job).items.find((i) => i.id === 'rate').done, '60 mL in 5 L matches');
+    Object.assign(row, kept);
+    p.report.sections.clientDetails.propertyAddress = '9 Smith Street, Fitzroy VIC 3065';
+    r = SC.check(p.report, { ...p.job, address: '9 Smith Street, Fitzroy VIC 3065' });
+    assert(r.missingCount === 0 && !r.complete && r.line === '' && /not shown as in NSW/.test(r.noLine), `outside NSW: the card, but no NSW line: ${r.noLine}`);
+    assertEqual(SC.stamp(r, 1).line, '', 'nothing kept to print');
+    for (const [addr, nsw] of [['2 Airds Road, Minto NSW 2566', true], ['1 Main St, Camden 2570', true], ['1 Northbourne Ave, Canberra ACT 2600', false], ['3 Crawford St, Queanbeyan 2620', true], ['5 Collins St, Melbourne VIC 3000', false], ['', false]]) {
+      assertEqual(SC.inNsw(addr), nsw, `NSW? ${addr}`);
+    }
+
+    // R2-10: one question opened from Check and sign: Back names Save.
+    const job = await win.DB.addJob({ name: 'K231 Back Words', address: '4 Standard St', jobType: 'termite' });
+    const realConfirm = win.confirm;
+    let said = '';
+    try {
+      await frameViewport(win, 375);
+      await win.ReportUI.recordWalkState(job.id, { set: 2, results: {}, skipped: [], answers: { subfloor: 'no', roof: 'yes' } });
+      const r0 = await win.DB.getReport(job.id);
+      const demo = await k231Demo(win, 'hartley');
+      for (const [sec, vals] of Object.entries(demo.report.sections)) if (sec !== 'walkthrough') r0.sections[sec] = { ...(r0.sections[sec] || {}), ...vals };
+      await win.DB.saveReport(r0);
+      await win.ReportUI.openCheckAndSign(job.id);
+      await waitFor(() => doc.querySelector('#cs-standard [data-sc-item="highRisk"]'), 'the item');
+      // R3-2: the areas (no walk area finished): words, not a button.
+      const areas = doc.querySelector('#cs-standard [data-sc-item="areas"]');
+      assert(areas && areas.tagName !== 'BUTTON' && /walk-through/.test(areas.closest('li').textContent), 'which areas were inspected: listed, with why, nothing to tap');
+      doc.querySelector('#cs-standard [data-sc-item="highRisk"]').click();
+      await waitFor(() => doc.querySelector('[data-field-row="highRiskDetails"] textarea'), 'the question');
+      setTextInput(win, doc.querySelector('[data-field-row="highRiskDetails"] textarea'), 'Half typed');
+      win.confirm = (msg) => { said = String(msg); return false; };
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => said, 'Back asks first');
+      assert(/Tap Cancel, then Save\./.test(said) && !/Save & Back to Report/.test(said), `it names the button that is there: ${said}`);
+    } finally {
+      win.confirm = realConfirm;
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('Standard check (v231 standard 8): review fixes by real taps: the agreement signature keeps when it was drawn; an amendment that leaves an item missing takes the line off a signed report; the signed card names "the NSW Pesticides Regulation"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SC = win.StandardCheck;
+    const made = [];
+    const realPrompt = win.prompt;
+    const realConfirm = win.confirm;
+    try {
+      // The agreement signed in its section: the time is kept beside it.
+      const job = await win.DB.addJob({ name: 'K231 Agreement Time', jobType: 'termite' });
+      made.push(job.id);
+      const sections = fillRequired(win, win.REPORT_SCHEMA);
+      sections.clientDetails.clientName = 'Jo Client';
+      sections.agreement = { agreementStatus: 'Signed by the client' };
+      await win.DB.saveReport({ jobId: job.id, sections, documentType: 'timber_pest_inspection', finalizedAt: null, auditLog: [] });
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report');
+      openReportSection(doc, 'About Our Agreement');
+      await waitFor(() => doc.querySelector('#report-section-fields [data-field-row="agreementSignature"] canvas'), 'the pad');
+      const before = Date.now();
+      signPad(win, doc.querySelector('#report-section-fields [data-field-row="agreementSignature"] canvas'));
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => !!((await win.DB.getReport(job.id)).sections.agreement || {}).agreementSignature, 'signed and saved');
+      const at = (await win.DB.getReport(job.id)).sections.agreement.agreementSignedAt;
+      assert(typeof at === 'number' && at >= before && at <= Date.now(), `when it was signed is kept: ${at}`);
+      // From the client's own link: the time they signed.
+      const job2 = await win.DB.addJob({ name: 'K231 Agreement Link', jobType: 'termite' });
+      made.push(job2.id);
+      const when = Date.now() - 3 * 86400000;
+      await win.ReportUI.applyClientAgreement(job2.id, { signature: 'data:image/png;base64,AAAA', name: 'Lin Client', at: when });
+      assertEqual((await win.DB.getReport(job2.id)).sections.agreement.agreementSignedAt, when, 'the link\'s time is kept');
+
+      // R3-4: signed complete, then amended to leave the high-risk details empty.
+      const d = await k231Demo(win, 'hartley');
+      k231Complete(d.report);
+      const j3 = await win.DB.addJob({ name: d.job.name, address: d.job.address, jobType: 'termite' });
+      made.push(j3.id);
+      const kept = SC.stamp(SC.check(d.report, d.job), 1);
+      assert(kept.complete, 'kept as complete at signing');
+      await win.DB.saveReport({ ...d.report, jobId: j3.id, finalizedAt: Date.now() - 86400000, sections: { ...d.report.sections, standardCheck: kept } });
+      await win.ReportUI.openReview(j3.id);
+      await waitFor(() => doc.getElementById('report-standard') && doc.getElementById('report-standard').classList.contains('sc-complete'), 'the signed card, complete');
+      openReportSection(doc, 'Areas We Were Unable to Inspect');
+      await waitFor(() => doc.querySelector('#report-section-fields [data-field-row="highRiskDetails"] textarea'), 'the box');
+      setTextInput(win, doc.querySelector('#report-section-fields [data-field-row="highRiskDetails"] textarea'), '');
+      win.prompt = () => 'Details were for another property';
+      win.confirm = () => true;
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => (await win.DB.getReport(j3.id)).sections.standardCheck.complete === false, 'the kept check is taken down');
+      const rep = await win.DB.getReport(j3.id);
+      const sc = rep.sections.standardCheck;
+      assert(sc.line === '' && sc.amendedAt && sc.missing.map((m) => m.id).join() === 'highRisk', `only what the amendment left missing: ${JSON.stringify(sc.missing)}`);
+      assertEqual(SC.printedLine(rep), '', 'the line no longer prints');
+      assert(!/Checked in Scope/.test(win.ReportClient.buildHtml(await win.DB.getJob(j3.id), rep, {})), 'not on the printed report');
+      const audit = rep.auditLog.find((e) => e.event === 'standard-check-changed');
+      assert(audit && /no longer complete after amendment: Details were for another property/.test(audit.reason), 'the audit trail says why');
+      await waitFor(() => /Changed after signing: 1 item AS 3660\.2 asks for is no longer recorded/.test((doc.getElementById('report-standard') || {}).textContent || ''), 'the signed card says so');
+      // Never put back on by a later amendment; one elsewhere leaves it.
+      assertEqual(SC.afterAmendment(sc, SC.check(k231Complete((await k231Demo(win, 'hartley')).report), d.job), 'access'), null, 'a stamp taken down is never put back');
+      assertEqual(SC.afterAmendment(kept, SC.check(d.report, d.job), 'clientDetails'), null, 'an amendment that opens no gap leaves it');
+
+      // R2-7: the signed card of a treatment.
+      const p = await k231Demo(win, 'minto');
+      const j4 = await win.DB.addJob({ name: p.job.name, address: p.job.address, jobType: 'pest_treatment' });
+      made.push(j4.id);
+      await win.DB.saveReport({ ...p.report, jobId: j4.id, finalizedAt: Date.now() - 86400000, sections: { ...p.report.sections, standardCheck: SC.stamp(SC.check(p.report, p.job), 1) } });
+      await win.ReportUI.openReview(j4.id);
+      await waitFor(() => /✓ Checked against the NSW Pesticides Regulation when it was signed/.test((doc.getElementById('report-standard') || {}).textContent || ''), 'the signed card: "the NSW Pesticides Regulation"');
+    } finally {
+      win.prompt = realPrompt;
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+      await win.showJobListView();
     }
   });
 

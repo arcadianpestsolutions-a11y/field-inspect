@@ -2383,6 +2383,8 @@
       section.agreementAcceptedBy = name;
       section.agreementAcceptedAt = date;
       section.agreementSignature = agreement.signature;
+      // v231 review (R3-5): when the client signed, for the Standard check.
+      section.agreementSignedAt = Number.isFinite(at.getTime()) ? at.getTime() : Date.now();
       // A signature that arrives after "No client agreement" was picked
       // (v161) makes it signed: otherwise it would be stored and hidden.
       section.agreementStatus = 'Signed by the client';
@@ -4275,6 +4277,8 @@
     }
 
     renderReportProgress(doneCount, displayNumber, firstOpen);
+    // v231: under it, the Standard check.
+    renderStandardCard();
     renderSectionsToggle(doneCount, displayNumber);
     renderCarriedNote();
     renderWalkTodo();
@@ -4553,9 +4557,18 @@
       // v229: and what the walk itself contradicts (report-assurance.js).
       .concat((window.ReportAssurance && window.ReportAssurance.contradictions)
         ? window.ReportAssurance.contradictions(currentReport, currentJob).map((c) => c.text) : []);
-    const checkFirst = clashes.length
+    // v231: the Standard check's count, when anything is missing, after
+    // the answers that disagree. Never a block (Check and sign says the same
+    // on its page instead).
+    const std = fromCheckSign ? null : standardCheckFor();
+    let stdFirst = '';
+    if (std && std.missingCount) {
+      const left = std.items.filter((i) => !i.done).map((i) => i.words);
+      stdFirst = `${standardSignWords(std)}\nStill needed: ${left.slice(0, 3).join('; ')}${left.length > 3 ? `; and ${left.length - 3} more` : ''}.\n\n`;
+    }
+    const checkFirst = (clashes.length
       ? `Check these answers first. They seem to disagree:\n• ${clashes.join('\n• ')}\nTap Cancel to change them, or sign if they are right.\n\n`
-      : '';
+      : '') + stdFirst;
     if (!fromCheckSign && !await askConfirm(
       checkFirst + (asSub
         ? `This signs the report as yours and gives it to ${subHost} to review and send to the client. You will not be able to change it after this unless they send it back to you.`
@@ -4637,6 +4650,20 @@
     const signedReport = currentReport;
     const signedJobId = currentJobId;
     const signedJob = currentJob;
+    // v231: the Standard check as it stands at signing, kept on the report
+    // (under sections, like the terms, so it syncs; no schema has a section
+    // called this, so nothing prints it as a page). The printout's line comes
+    // from this alone, so a later change to the list never changes a signed
+    // report. A document with no list keeps nothing.
+    if (window.StandardCheck && signedReport.sections) {
+      try {
+        const kept = window.StandardCheck.stamp(standardCheckFor());
+        if (kept) signedReport.sections.standardCheck = kept;
+        else delete signedReport.sections.standardCheck;
+      } catch (e) {
+        console.warn('[report] could not keep the Standard check with the report:', e.message || e);
+      }
+    }
     signedReport.finalizedAt = Date.now();
     await DB.saveReport(signedReport);
     let { dueAt, intervalMonths } = computeNextDueAt(signedJob, signedReport);
@@ -6698,6 +6725,17 @@
     }
     body.appendChild(answers);
 
+    // ---- v231: the Standard check, before Sign. Advisory: nothing in it is
+    // red, and what is already Needed above is not listed again. ----
+    const std = checkSignStandard(m);
+    if (std) {
+      body.appendChild(standardCardEl(std, {
+        id: 'cs-standard',
+        elsewhereWords: (n) => `${n} more ${n === 1 ? 'is' : 'are'} marked Needed above.`,
+        onGo: (where) => standardAskOne(where),
+      }));
+    }
+
     // ---- 3. Sign ----
     const signCard = csEl('section', 'card cs-card');
     signCard.id = 'cs-sign';
@@ -6769,6 +6807,13 @@
       signCard.appendChild(tickRow);
     }
     const asSub = isSubUser();
+    // v231: what the sign dialog says on other reports, said here: this page
+    // has no dialog.
+    if (std && std.result.missingCount) {
+      const note = csEl('p', 'cs-std-note', standardSignWords(std.result));
+      note.id = 'cs-std-note';
+      signCard.appendChild(note);
+    }
     const signBtn = csButton('btn btn-primary full cs-sign-btn',
       asSub ? `Sign and submit to ${window.Subcontractor.hostName()}` : 'Sign and finish', 'sign', () => checkSignSign(signBtn));
     signBtn.id = 'cs-sign-btn';
@@ -6844,6 +6889,215 @@
       if (checkSign) checkSign.busy = false;
       if (btn) btn.disabled = false;
     }
+  }
+
+  // ---------- The Standard check (v231) ----------
+  // Tal's to-do list 2.1: before signing, every item the Standard asks the
+  // report to hold that is still missing, each one tap to its place, and a
+  // green tick when there are none (standard-check.js decides what the items
+  // are). Advisory: signing still waits only on what the form requires. It is
+  // shown on Check and sign (above Sign), on the report screen for a report
+  // that has no Check and sign (an older walk, a report typed up, a treatment
+  // record, a certificate), and counted in the sign dialog. What it found is
+  // kept on the report at signing (sections.standardCheck): the printout's
+  // one line comes from that, never from the list as it is later.
+  function standardCheckFor(filled) {
+    const SC = window.StandardCheck;
+    if (!SC || !currentReport) return null;
+    try {
+      return SC.check(currentReport, currentJob, { schema: currentSchema(), filled: filled || [] });
+    } catch (e) {
+      console.warn('[report] the Standard check could not be worked out:', e.message || e);
+      return null;
+    }
+  }
+  // What the form itself still needs (not the client's signatures), as keys.
+  function formNeededKeys() {
+    const out = new Set();
+    for (const q of finishQuestions()) {
+      if (q.soft) continue;
+      for (const e of q.missing) out.add(`${q.sectionId}.${e.fieldId}`);
+    }
+    return out;
+  }
+  // On Check and sign: everything the page marks Needed is not listed again,
+  // and the inspector's signature, name and licence count as given: the Sign
+  // card below asks for them (or puts on the ones kept on this phone), and
+  // nothing is signed without them.
+  function checkSignStandard(m) {
+    const SC = window.StandardCheck;
+    if (!SC) return null;
+    const needed = formNeededKeys();
+    const add = (s, f) => { if (s && f) needed.add(`${s}.${f}`); };
+    for (const r of m.rows) {
+      if (r.missing) add(r.sectionId, r.fieldId);
+      if (r.with && r.with.missing) add(r.with.sectionId, r.with.fieldId);
+    }
+    for (const a of m.also) add(a.sectionId, a.fieldId);
+    for (const i of m.noneFound.open) add(i.sectionId, i.fieldId);
+    for (const l of m.walkLines) if (l.missing) add(l.sectionId, l.fieldId);
+    const result = standardCheckFor(['inspector.inspectorSignature', 'inspector.inspectorName', 'inspector.inspectorLicence']);
+    return result ? { result, ...SC.split(result, needed) } : null;
+  }
+  // "You can still sign" in words for the document (the Regulation is not a
+  // Standard).
+  function standardSignWords(result) {
+    const n = result.missingCount;
+    return `${result.doc.title}: ${n} of ${result.total} still needed. You can still sign. `
+      + `The report will not say it was checked against ${result.doc.cite === 'NSW Pesticides Regulation' ? 'the Regulation' : result.doc.cite}.`;
+  }
+
+  // The card. `view`: { result, listed, elsewhere }; opts: { id, onGo(where),
+  // elsewhereWords(n) }.
+  function standardCardEl(view, opts) {
+    const r = view.result;
+    const card = csEl('section', 'card sc-card' + (r.missingCount ? '' : ' sc-complete'));
+    card.id = opts.id;
+    card.dataset.doc = r.doc.id;
+    const title = csEl('h2', 'sc-title', r.missingCount ? `${r.doc.title}: ${r.missingCount} of ${r.total} still needed` : r.doc.title);
+    title.id = `${opts.id}-title`;
+    card.appendChild(title);
+    // v231 review (R2-7): "Checking" while items are missing (it has not
+    // passed yet), and "the NSW Pesticides Regulation".
+    const cite = r.doc.citeThe || r.doc.cite;
+    card.appendChild(csEl('p', 'sc-against', r.missingCount ? `Checking against ${cite}, for ${r.doc.what}.` : `Checked against ${cite}, for ${r.doc.what}.`));
+    if (!r.missingCount) {
+      const done = csEl('p', 'sc-done', `✓ ${r.doc.doneWords}`);
+      done.id = `${opts.id}-done`;
+      card.appendChild(done);
+      if (r.complete) card.appendChild(csEl('p', 'sc-note', `When it is signed, the report will say: "${r.line || r.doc.line}"`));
+      else if (r.noLine) card.appendChild(csEl('p', 'sc-note', r.noLine));
+      return card;
+    }
+    if (view.listed.length) {
+      const list = csEl('ul', 'sc-list');
+      for (const item of view.listed) {
+        const li = document.createElement('li');
+        // One that cannot be put right from here (an agreement signed after
+        // the inspection began, the areas the walk records) is words, not a
+        // button (v231 review R2-4, R3-2).
+        if (item.noGo) {
+          const row = csEl('div', 'sc-item sc-item-fixed');
+          row.dataset.scItem = item.id;
+          row.appendChild(csEl('span', 'sc-item-words', item.words));
+          li.appendChild(row);
+        } else {
+          const b = csButton('sc-item', null, `sc-${item.id}`, () => opts.onGo(item.where));
+          b.dataset.scItem = item.id;
+          b.append(csEl('span', 'sc-item-words', item.words), csEl('span', 'sc-item-go', '›'));
+          b.querySelector('.sc-item-go').setAttribute('aria-hidden', 'true');
+          li.appendChild(b);
+        }
+        if (item.note) {
+          const note = csEl('p', 'sc-item-note', item.note);
+          note.dataset.scNote = item.id;
+          li.appendChild(note);
+        }
+        list.appendChild(li);
+      }
+      card.appendChild(list);
+    }
+    if (view.elsewhere) {
+      const more = csEl('p', 'sc-note', opts.elsewhereWords(view.elsewhere));
+      more.dataset.scElsewhere = String(view.elsewhere);
+      card.appendChild(more);
+    }
+    card.appendChild(csEl('p', 'sc-hint', 'Not needed to sign. Only a report with nothing missing says it was checked.'));
+    return card;
+  }
+
+  // The time the agreement signature was drawn (ms), onto the values being
+  // saved: now for a new signature, the one kept for the same signature,
+  // none without one.
+  function keepAgreementSignedAt(before, values) {
+    const was = String((before && before.agreementSignature) || '').trim();
+    const now = String((values && values.agreementSignature) || '').trim();
+    if (!now) { delete values.agreementSignedAt; return; }
+    if (now !== was) { values.agreementSignedAt = Date.now(); return; }
+    if (before && typeof before.agreementSignedAt === 'number') values.agreementSignedAt = before.agreementSignedAt;
+  }
+  // After an amendment saved on a signed report (in commitSection): the
+  // kept check, taken down when the change left an item missing, with an
+  // audit line saying so.
+  function standardAfterAmendment(sectionId, reason) {
+    const SC = window.StandardCheck;
+    const kept = currentReport && currentReport.sections && currentReport.sections.standardCheck;
+    if (!SC || !SC.afterAmendment || !kept || kept.complete !== true) return;
+    const next = SC.afterAmendment(kept, standardCheckFor(), sectionId);
+    if (!next) return;
+    currentReport.sections.standardCheck = next;
+    appendAudit(currentReport, {
+      event: 'standard-check-changed', sectionId: 'standardCheck', fieldId: 'complete',
+      from: 'complete', to: `not complete: ${next.missing.map((m) => m.words).join('; ')}`.slice(0, 300),
+      reason: `Standard check no longer complete after amendment${reason ? `: ${reason}` : ''}`,
+    });
+  }
+
+  // One tap from Check and sign: the question that owns the field, on its
+  // own, then back.
+  function standardAskOne(where) {
+    const section = findSection(where.sectionId);
+    if (!section || !window.FinishStep) return;
+    const owner = window.FinishStep.ownerOf(section, where.fieldId);
+    askOne(where.sectionId, owner ? owner.id : where.fieldId);
+  }
+  // One tap from the report screen: the section, scrolled to the field.
+  async function standardGoTo(where) {
+    if (!currentReport || !findSection(where.sectionId)) return;
+    await openSectionEditor(where.sectionId);
+    const row = sectionFieldsEl ? sectionFieldsEl.querySelector(`[data-field-row="${CSS.escape(where.fieldId)}"]`) : null;
+    if (!row) return;
+    row.classList.add('field-missing');
+    row.scrollIntoView({ block: 'center' });
+    const focusable = row.querySelector('input, select, textarea, button');
+    if (focusable) focusable.focus({ preventScroll: true });
+  }
+
+  // The card on the report screen. Not signed: the live check (not on a
+  // report whose Check and sign shows it). Signed from v231: what was kept
+  // at signing. Signed before: nothing, as before.
+  function renderStandardCard() {
+    const old = document.getElementById('report-standard');
+    const progress = document.getElementById('report-progress');
+    if (!currentReport || !window.StandardCheck || !progress || !progress.parentNode) { if (old) old.remove(); return; }
+    let card = null;
+    if (currentReport.finalizedAt) {
+      const sc = currentReport.sections && currentReport.sections.standardCheck;
+      if (sc && typeof sc === 'object' && sc.v) {
+        const doc = Object.values(window.StandardCheck.DOCS).find((d) => d.id === sc.doc) || { title: 'Standard check', cite: sc.cite || 'the Standard' };
+        card = csEl('section', 'card sc-card sc-signed' + (sc.complete ? ' sc-complete' : ''));
+        card.appendChild(csEl('h2', 'sc-title', doc.title));
+        const missing = Array.isArray(sc.missing) ? sc.missing : [];
+        const cite = doc.citeThe || sc.cite;
+        if (sc.complete) {
+          card.appendChild(csEl('p', 'sc-done', `✓ Checked against ${cite} when it was signed. The report says so beside the signature.`));
+        } else if (sc.amendedAt) {
+          // v231 review (R3-4): an amendment opened a gap; the line is off.
+          card.appendChild(csEl('p', 'sc-against', `Changed after signing: ${missing.length} item${missing.length === 1 ? '' : 's'} ${cite} asks for ${missing.length === 1 ? 'is' : 'are'} no longer recorded, so the report no longer says it was checked:`));
+          const ul = csEl('ul', 'sc-signed-list');
+          for (const m of missing) ul.appendChild(csEl('li', '', String(m.words || m.id || '')));
+          card.appendChild(ul);
+        } else {
+          card.appendChild(csEl('p', 'sc-against', `Signed with ${missing.length} item${missing.length === 1 ? '' : 's'} ${cite} asks for not recorded:`));
+          const ul = csEl('ul', 'sc-signed-list');
+          for (const m of missing) ul.appendChild(csEl('li', '', String(m.words || m.id || '')));
+          card.appendChild(ul);
+        }
+      }
+    } else if (!checkSignApplies(currentReport)) {
+      const result = standardCheckFor();
+      if (result) {
+        const view = { result, ...window.StandardCheck.split(result, formNeededKeys()) };
+        card = standardCardEl(view, {
+          id: 'report-standard',
+          elsewhereWords: (n) => `${n} more ${n === 1 ? 'is' : 'are'} among the questions left to answer.`,
+          onGo: (where) => standardGoTo(where),
+        });
+      }
+    }
+    if (!card) { if (old) old.remove(); return; }
+    if (!card.id) card.id = 'report-standard';
+    if (old) old.replaceWith(card); else progress.parentNode.insertBefore(card, progress.nextSibling);
   }
 
   // ---------- The house (v229, Option A) ----------
@@ -8958,6 +9212,11 @@
       Object.assign(pendingSectionValues, signedOnly);
     }
     const changes = diffSection(section, currentReport.sections[currentSectionId], pendingSectionValues);
+    // v231 review (R2-4, R3-5): when the client's agreement signature was
+    // drawn, kept beside it, so the Standard check can tell one signed
+    // before the inspection began from one signed after. Not on the form,
+    // never printed.
+    if (currentSectionId === 'agreement') keepAgreementSignedAt(currentReport.sections.agreement, pendingSectionValues);
 
     // Signed and submitted: it is with the business now (v166). The server
     // would refuse the save, so say so here rather than let it look saved.
@@ -9060,6 +9319,9 @@
     if (currentReport.finalizedAt && currentSectionId === 'installation' && changes.some((c) => c.fieldId === 'baitStationCounts')) {
       registerWords = await followRegisterCounts(currentJob, currentReport, reason);
     }
+    // v231 review (R3-4): an amendment that opens a gap in the Standard
+    // check takes its line off a signed report (never puts one on).
+    if (currentReport.finalizedAt && changes.length) standardAfterAmendment(currentSectionId, reason);
     await DB.saveReport(currentReport);
     stopAutosave();
     // v226 (OFF-2): unsaved work kept for later stays, while it still differs,
@@ -9223,9 +9485,12 @@
     // changes to discard (withoutUntouchedTicks).
     // v207: nor is a client name or date filled in for a signature not given.
     const changes = diffSection(section, currentReport.sections[currentSectionId], withoutUntouchedInspectorFill(withoutUnsignedPrefill(withoutUntouchedTicks(pendingSectionValues))));
+    // v231 review (R2-10): one question opened from Check and sign has
+    // only "Save", so the words name that.
+    const keepWith = finishRun && finishRun.only ? 'Tap Cancel, then Save.' : 'Tap Cancel to go back and use "Save & Back to Report" instead.';
     if (changes.length && !await askConfirm(
       `Discard ${changes.length} unsaved change${changes.length === 1 ? '' : 's'} to this section? `
-      + 'Tap Cancel to go back and use "Save & Back to Report" instead.',
+      + keepWith,
       { title: 'Discard unsaved work?', okLabel: 'Discard', danger: true }
     )) {
       return;

@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v230';
+const CACHE_NAME = 'field-inspect-v231';
 const APP_SHELL = [
   './',
   './index.html',
@@ -46,6 +46,7 @@ const APP_SHELL = [
   './qr-scan.js',
   './pipeline.js',
   './report-assurance.js',
+  './standard-check.js',
   './report-terms.js',
   './report-print.js',
   './report-sketch.js',
@@ -121,6 +122,10 @@ const APP_SHELL = [
   './tester.js',
   './followups.js',
   './booking-edit.js',
+  // v231: Follow-ups > Drafts, and its rules shared with the followup-drafts
+  // function (loaded with import(), so cached here for no signal).
+  './followup-drafts.js',
+  './supabase/functions/_shared/followup-drafts.js',
   './followups-ui.js',
   './reminders-ui.js',
   './reminder-nudge.js',
