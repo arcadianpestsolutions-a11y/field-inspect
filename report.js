@@ -6436,6 +6436,9 @@
       followIntervalChange(field, value);
       // v214: a "What we will do" tick offers "+ Add a price" under it.
       if (field.id === 'ourActions' && window.PlanOptions) window.PlanOptions.refreshOffers(sectionFieldsEl);
+      // v228 (VET-12): ticking or unticking baiting changes which products
+      // a proposal's list offers.
+      redrawProductListsFor(field.id);
       if (how === 'tap') finishTapped(field);
     },
 
@@ -6450,6 +6453,14 @@
   function renderField(field) {
     formRenderer.setSection(findSection(currentSectionId));
     return formRenderer.renderField(field);
+  }
+
+  // v228 (VET-12): product lists whose offer depends on this field.
+  function redrawProductListsFor(fieldId) {
+    if (!fieldId || !sectionFieldsEl) return;
+    for (const list of sectionFieldsEl.querySelectorAll('.product-list-field')) {
+      if (list.dataset.baitsOnlyWith === fieldId && typeof list.__redrawProducts === 'function') list.__redrawProducts();
+    }
   }
 
   function refreshVisibility() {
@@ -7102,7 +7113,26 @@
 
     const AREAS = ['Internal', 'External', 'Roof Void', 'Subfloor', 'Garden / Landscape', 'Bin area'];
 
+    // v228 (VET-12, the rest of it): on a proposal, termite baits are offered
+    // only when the method ticked in the same section is baiting
+    // (`baitsOnlyWith` on the field). Read each time the list is drawn, and
+    // the list is drawn again when the method changes (onFieldChange).
+    const baitRule = field.baitsOnlyWith && field.baitsOnlyWith.field ? field.baitsOnlyWith : null;
+    function baitsAllowed() {
+      if (!baitRule) return true;
+      const v = pendingSectionValues[baitRule.field];
+      const ticked = Array.isArray(v) ? v : (v ? [v] : []);
+      return ticked.some((m) => (baitRule.anyOf || []).includes(m));
+    }
+    const baitHint = document.createElement('p');
+    baitHint.className = 'field-help product-bait-hint';
+    if (baitRule) {
+      baitHint.textContent = 'Termite baits are offered once "' + ((baitRule.anyOf || [])[0] || 'baiting') + '" is ticked above.';
+    }
+
     function redraw() {
+      // Only beside a product pick, where it explains what is missing.
+      baitHint.hidden = !baitRule || !products.length || baitsAllowed();
       cardsWrap.innerHTML = '';
       if (!products.length) {
         cardsWrap.appendChild(Object.assign(document.createElement('p'), {
@@ -7144,8 +7174,10 @@
         // only (`termiteProducts` on the field), plus whatever this row
         // already holds, so a record made before still shows its product.
         const PP = window.PestProducts;
-        const catalogue = (window.PEST_PRODUCTS || []).filter((p) => !field.termiteProducts || !PP || !PP.isTermiteProduct
-          || PP.isTermiteProduct(p) || p.name === product.productName);
+        const baitsOk = baitsAllowed();
+        const catalogue = (window.PEST_PRODUCTS || []).filter((p) => p.name === product.productName
+          || ((!field.termiteProducts || !PP || !PP.isTermiteProduct || PP.isTermiteProduct(p))
+            && (baitsOk || p.form !== 'bait')));
         for (const p of catalogue) {
           const opt = document.createElement('option');
           opt.value = p.name;
@@ -7370,7 +7402,11 @@
     });
 
     wrap.appendChild(cardsWrap);
+    wrap.appendChild(baitHint);
     wrap.appendChild(addBtn);
+    // v228 (VET-12): the method above changed, so the picks are drawn again.
+    wrap.__redrawProducts = redraw;
+    wrap.dataset.baitsOnlyWith = baitRule ? baitRule.field : '';
     return wrap;
   }
 

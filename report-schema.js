@@ -626,7 +626,12 @@ const REPORT_SCHEMA = [
       },
       // v207 (Formitize comparison, group C): a proposal, so only the
       // product (and an optional note) is asked, as on the Action Plan.
-      { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true, termiteProducts: true },
+      // v228 (VET-12, the rest of it): termite baits only once baiting (or a
+      // combination) is ticked as the method. A bait already saved still shows.
+      {
+        id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true, termiteProducts: true,
+        baitsOnlyWith: { field: 'managementMethod', anyOf: ['Termite baiting system', 'Combination — see notes'] },
+      },
       {
         id: 'untreatableAreas', label: 'Areas that cannot be treated, and why',
         type: 'textarea', aiFillable: true,

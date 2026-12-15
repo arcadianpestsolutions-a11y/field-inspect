@@ -26,14 +26,28 @@
   const MAX_TOOL_ROUNDS = 8; // a stuck model must not loop forever on someone's data plan
 
   // The internal view of a working day, same as the scheduler's own grid:
-  // every day open 7am–6pm, half-hour steps, no lead time. availability.js
-  // ships narrower public-facing defaults, which is why these are stated here
-  // rather than relied on.
+  // half-hour steps, no lead time. availability.js ships narrower
+  // public-facing defaults, which is why these are stated here rather than
+  // relied on. v228: the days and hours are the business's own
+  // (working-hours.js, Settings > Working hours), every day 7am–6pm until
+  // the owner chooses; read each time, so a change reaches the next answer.
   const AVAIL_CONFIG = {
-    hours: [0, 1, 2, 3, 4, 5, 6].reduce((acc, d) => { acc[d] = [DAY_START_HOUR, DAY_END_HOUR]; return acc; }, {}),
+    get hours() {
+      if (window.WorkingHours) return window.WorkingHours.availHours();
+      return [0, 1, 2, 3, 4, 5, 6].reduce((acc, d) => { acc[d] = [DAY_START_HOUR, DAY_END_HOUR]; return acc; }, {});
+    },
     slotStepMins: 30,
     minLeadMins: 0,
   };
+  // v228: what the model is told about a day's hours: "8am–5pm", or
+  // "closed" for a day the business does not work.
+  function hoursWords(day) {
+    if (window.WorkingHours) {
+      const w = window.WorkingHours.forDay(day);
+      return w ? `${window.WorkingHours.fmt(w[0])}-${window.WorkingHours.fmt(w[1])}` : 'closed';
+    }
+    return `${DAY_START_HOUR > 12 ? DAY_START_HOUR - 12 : DAY_START_HOUR}am-${DAY_END_HOUR - 12}pm`;
+  }
 
   const { el } = window.Common;
   const panel = el('agent-panel');
@@ -143,7 +157,7 @@
       date,
       // So the model can say why a day has no room.
       blockedOut: offToday,
-      workingHours: `${DAY_START_HOUR > 12 ? DAY_START_HOUR - 12 : DAY_START_HOUR}am-${DAY_END_HOUR - 12}pm`,
+      workingHours: hoursWords(day),
       freeStartTimes: result.slots.map((s) => fmtTime(s.startAt)),
       alreadyBookedJobs: onDay.length,
       alreadyBookedHours: bookedMins / 60,
@@ -457,5 +471,7 @@
     reset: () => { history = []; logEl.innerHTML = ''; },
     demoDay,
     demoAnswer,
+    // v228: the suite reads what the assistant is told about a day's hours.
+    findFreeSlots: toolFindFreeSlots,
   };
 })();

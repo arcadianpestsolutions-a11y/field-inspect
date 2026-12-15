@@ -351,9 +351,12 @@
   // seen on jobs (latest first). Each carries where it came from (source:
   // 'main' | 'site' | 'job'), whether it is saved, and the visit counts
   // summarise() works out, so the card and a booking picker read one list.
-  function locationsOf(client, jobs) {
+  // v228: `properties` is summarise()'s list when the caller has it already
+  // (the client list, drawing thousands of rows), so the jobs are not gone
+  // through twice.
+  function locationsOf(client, jobs, properties) {
     if (!client) return [];
-    const props = summarise(client, jobs || []).properties;
+    const props = Array.isArray(properties) ? properties : summarise(client, jobs || []).properties;
     const byKey = new Map(props.map((p) => [addressKey(p.address), p]));
     const used = new Set();
     const counts = (key) => {

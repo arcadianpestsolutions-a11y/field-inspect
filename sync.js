@@ -1337,7 +1337,10 @@
   // here. Nothing is ever wiped to make room: there is no reliable way to know
   // that all of it reached the server.
   const OWNER_KEY = 'scope.device-owner.v1';
-  const PROFILE_KEYS = ['scope.org.v1', 'scope.me.v1', 'scope.roster.v1', 'field-inspect-last-rates', 'scope.sub.v1'];
+  // v228 review (R1-2): the review link and switch, and the working hours,
+  // kept on the device before the server had their columns, go too.
+  const PROFILE_KEYS = ['scope.org.v1', 'scope.me.v1', 'scope.roster.v1', 'field-inspect-last-rates', 'scope.sub.v1',
+    'scope.reviews.v1', 'scope.workingHours.v1'];
   const readOwner = () => { try { return localStorage.getItem(OWNER_KEY) || ''; } catch (e) { return ''; } };
   const writeOwner = (id) => { try { localStorage.setItem(OWNER_KEY, id); } catch (e) { /* private window: checked again next time */ } };
   let verifiedFor = null;   // the user id this device has been checked for
@@ -1393,7 +1396,10 @@
   // account's: the gap between signing in and the check is otherwise a gap
   // in which someone else's jobs could be uploaded.
   function isReady() {
-    return !!currentSession && isOnline()
+    // v228: nor while the sign-in waits for its two-step code, or is one
+    // that still needs it (a phone opened with no signal keeps working, but
+    // sends and fetches nothing until the code is given: twoStepWaiting).
+    return !!currentSession && isOnline() && !twoStepHold && !twoStepWaiting()
       && !!currentSession.user && verifiedFor === currentSession.user.id;
   }
   function currentUserId() { return currentSession && currentSession.user ? currentSession.user.id : null; }
@@ -1584,15 +1590,76 @@
       if (second == null) return;
       if (second !== first) { window.Common.toast('Those two did not match. Try again.'); continue; }
       const { error } = await supabaseClient.auth.updateUser({ password: first });
-      if (error) { window.Common.toast(`Password not saved: ${error.message}`); return; }
+      if (error) {
+        // v228 review (R1-3): a sign-in still waiting for its two-step code
+        // is told so in plain words (two-step.js), not Supabase's.
+        const plain = window.TwoStep && typeof window.TwoStep.passwordWords === 'function' ? window.TwoStep.passwordWords(error) : '';
+        window.Common.toast(plain || `Password not saved: ${error.message}`);
+        return;
+      }
       window.Common.toast('New password saved. Use it next time you sign in.');
       return;
     }
   }
 
+  // ---------- Two-step login (v228, two-step.js) ----------
+  // After the password, an account with two-step login on still needs its
+  // 6-digit code before the app opens and before anything syncs. Held here
+  // (twoStepHold) and app.js draws the code box (onTwoStepNeeded). Asked:
+  //   - at a real sign-in (the password was typed on this device just now);
+  //   - when the app is opened with signal on a sign-in that has not had
+  //     its code yet;
+  //   - always, once a code was asked for on this device and not given
+  //     (TwoStep.isPending), even with no signal.
+  // Not asked: a phone already signed in and opened with no signal (a code
+  // cannot be checked offline, and the work on the phone must go on), or a
+  // token refreshed mid-visit. Synchronous: no call back into the client
+  // from inside onAuthStateChange (TwoStep.needsCodeFor reads the session).
+  let twoStepHold = false;
+  let signInStartedAt = 0;
+  const twoStepListeners = [];
+  function twoStepGate(session, event) {
+    const T = window.TwoStep;
+    if (!session || !session.user || !T || typeof T.needsCodeFor !== 'function') { twoStepHold = false; return false; }
+    if (!T.needsCodeFor(session)) {
+      twoStepHold = false;
+      T.clearPending();
+      return false;
+    }
+    // v228 review (R1-1): two-step.js decides (a code box on screen holds
+    // too), so the suite can check it.
+    const hold = T.holdFor(session, event, { sinceSignIn: Date.now() - signInStartedAt, online: isOnline() });
+    if (hold) { twoStepHold = true; T.markPending(session.user.id); }
+    return hold;
+  }
+  function onTwoStepNeeded(fn) { twoStepListeners.push(fn); }
+  // A sign-in that still needs its code but was let open (no signal when the
+  // app opened, or the code was turned on from another phone since). Nothing
+  // syncs; "Sync now" asks for the code (app.js), never on its own in the
+  // middle of someone's work.
+  function twoStepWaiting() {
+    return !!currentSession && !!window.TwoStep && typeof window.TwoStep.needsCodeFor === 'function'
+      && window.TwoStep.needsCodeFor(currentSession);
+  }
+
   supabaseClient.auth.onAuthStateChange((_event, session) => {
     currentSession = session;
-    if (_event === 'PASSWORD_RECOVERY' && window.Common) setTimeout(() => { askForNewPassword().catch(() => {}); }, 800);
+    // v228 review (R1-3): a reset link on an account with two-step login
+    // asks for the new password after the code, not before (two-step.js).
+    const T = window.TwoStep;
+    const recovery = T && typeof T.recoveryStep === 'function'
+      ? T.recoveryStep(_event, session)
+      : (_event === 'PASSWORD_RECOVERY' ? 'ask' : '');
+    if (recovery === 'ask' && window.Common) setTimeout(() => { askForNewPassword().catch(() => {}); }, 800);
+    if (recovery === 'after-code' && window.Common) {
+      setTimeout(() => { askForNewPassword('Your code is right. Now type the new password you want (at least 8 characters).').catch(() => {}); }, 800);
+    }
+    // v228: the code first. Nothing below (device, role, the app opening)
+    // happens for a sign-in still waiting for it.
+    if (twoStepGate(session, _event)) {
+      twoStepListeners.forEach((fn) => { try { fn(session); } catch (e) { /* ignore listener errors */ } });
+      return;
+    }
     // Device first (v160): a session that belongs on another phone is signed
     // out before anything is drawn for it, and the listeners only ever hear
     // about the sign-out. Then role, then listeners: app.js rebuilds its UI
@@ -3389,6 +3456,8 @@
         else if (!clientExtrasMissing && f === 'contactType') row.contact_type = extras.contact_type;
         else if (!clientExtrasMissing && f === 'lastServiceAt') row.last_service_at = extras.last_service_at;
         else if (!clientExtrasMissing && f === 'nextDueAt') row.next_due_at = extras.next_due_at;
+        // v228 (contacts-import.js withRef): a "Same client" row's ref kept.
+        else if (!clientExtrasMissing && f === 'importRef') row.import_ref = extras.import_ref;
         // v227: locations a contact import added to a client already in
         // Scope go up as the list alone, like the fields it filled.
         else if (!clientSitesMissing && f === 'sites') row.sites = clientSitesOf(client);
@@ -3430,7 +3499,7 @@
         }
         if (error && !clientExtrasMissing && CLIENT_EXTRA_RE.test(String(error.message || ''))) {
           noteClientExtras(true);
-          delete row.contact_type; delete row.last_service_at; delete row.next_due_at;
+          delete row.contact_type; delete row.last_service_at; delete row.next_due_at; delete row.import_ref;
           ({ data, error } = await supabaseClient.from('clients').update(row).eq('id', client.id).select('id'));
         }
         if (error && 'sites' in row && !clientSitesMissing && CLIENT_SITES_RE.test(String(error.message || ''))) {
@@ -3844,6 +3913,11 @@
   let pulling = false;
   let pullAgain = false;
   async function pullAll() {
+    // v228: said in the sync bar, so "not synced" has a reason and a way out.
+    if (!pulling && !twoStepHold && isOnline() && twoStepWaiting()) {
+      setStatus({ state: 'error', error: 'Waiting for your two-step login code. Tap Sync now to type it.' });
+      return { ok: false, reason: 'two-step' };
+    }
     if (!isReady() || pulling) return { ok: false, reason: 'not-ready' };
     pulling = true;
     setStatus({ state: 'syncing' });
@@ -4073,6 +4147,9 @@
   async function getSession() {
     const { data } = await supabaseClient.auth.getSession();
     currentSession = data.session;
+    // v228: a sign-in still waiting for its two-step code opens nothing:
+    // app.js asks twoStepHeld() and draws the code box instead.
+    if (currentSession && twoStepGate(currentSession, 'RESTORE')) return currentSession;
     // A restored session skips onAuthStateChange, so without this the app
     // boots showing a technician every admin button until something else
     // happens to refresh it.
@@ -4085,6 +4162,9 @@
   }
 
   async function signIn(email, password) {
+    // v228: the SIGNED_IN that follows is a real sign-in, which asks for the
+    // two-step code (twoStepGate).
+    signInStartedAt = Date.now();
     const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
     if (error) throw error;
     currentSession = data.session;
@@ -4102,6 +4182,9 @@
   }
 
   async function signOut() {
+    // v228: a code asked for and never given is forgotten with the sign-in.
+    if (window.TwoStep) window.TwoStep.clearPending();
+    twoStepHold = false;
     await supabaseClient.auth.signOut();
     currentSession = null;
   }
@@ -4117,6 +4200,12 @@
     signIn,
     signOut,
     sendPasswordReset,
+    // v228: two-step login. Whether the sign-in waits for its code, and who
+    // to tell when it does (app.js draws the code box).
+    twoStepHeld: () => twoStepHold,
+    twoStepWaiting,
+    currentSessionForTwoStep: () => currentSession,
+    onTwoStepNeeded,
     // The Password button in the sync bar (v136).
     changePassword: () => askForNewPassword('Type the new password you want (at least 8 characters).'),
     onAuthChange,

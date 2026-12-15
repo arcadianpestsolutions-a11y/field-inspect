@@ -29,8 +29,13 @@
   // A pest-control working day. Slots are hourly because that is how jobs are
   // actually quoted and booked; CAPACITY is the point past which a day is
   // called full, used only to colour the load bar.
-  const DAY_START_HOUR = 7;
-  const DAY_END_HOUR = 18;
+  // v228: the grid's first and last hour follow the business's working hours
+  // (working-hours.js, Settings > Working hours): 7am to 6pm until the owner
+  // chooses, and never narrower, so an early start can still be booked on
+  // purpose. Closed time inside it is shaded (freeSlot), and booking into it
+  // asks first (confirmNoOverlap).
+  const dayStartHour = () => (window.WorkingHours ? window.WorkingHours.gridHours()[0] : 7);
+  const dayEndHour = () => (window.WorkingHours ? window.WorkingHours.gridHours()[1] : 18);
   const CAPACITY_MINS = 8 * 60;
   // The grid starts at 7am so an early start can be booked deliberately, but
   // one-tap Book should not put a client at 7am just because the day is
@@ -156,11 +161,12 @@
   // This is the internal view of the working day: the full 7am–6pm grid, no
   // lead time, and hourly steps because that is what the grid draws. The
   // public-facing defaults in availability.js are deliberately narrower.
-  const AVAIL_HOURS = { 0: [DAY_START_HOUR, DAY_END_HOUR], 1: [DAY_START_HOUR, DAY_END_HOUR],
-    2: [DAY_START_HOUR, DAY_END_HOUR], 3: [DAY_START_HOUR, DAY_END_HOUR],
-    4: [DAY_START_HOUR, DAY_END_HOUR], 5: [DAY_START_HOUR, DAY_END_HOUR],
-    6: [DAY_START_HOUR, DAY_END_HOUR] };
-  const AVAIL_CONFIG = { hours: AVAIL_HOURS, slotStepMins: 60, minLeadMins: 0 };
+  // v228: the business's own hours (working-hours.js), closed days as null;
+  // every day 7am-6pm until the owner chooses. Read each time, so a change
+  // in Settings reaches the next booking without a reload.
+  const AVAIL_HOURS_DEFAULT = { 0: [7, 18], 1: [7, 18], 2: [7, 18], 3: [7, 18], 4: [7, 18], 5: [7, 18], 6: [7, 18] };
+  const availHours = () => (window.WorkingHours ? window.WorkingHours.availHours() : AVAIL_HOURS_DEFAULT);
+  const AVAIL_CONFIG = { get hours() { return availHours(); }, slotStepMins: 60, minLeadMins: 0 };
 
   function hasCoords(job) {
     return !!job && typeof job.addressLat === 'number' && typeof job.addressLng === 'number';
@@ -419,11 +425,19 @@
     dayTitleEl.textContent = fmtDayLabel(selected);
     // v213 review (U11): "6 hrs of 16 hrs" read as a 16-hour day; whose
     // hours they are is said.
-    dayLoadEl.textContent = count
-      ? `${count} job${count === 1 ? '' : 's'} · ${fmtHours(minutes)} of ${fmtHours(capacity)}${people > 1 ? ` (${people} people)` : ''}`
-      : 'Nothing booked';
-    dayLoadEl.className = 'day-load'
-      + (minutes > capacity ? ' day-load-over' : minutes >= capacity * 0.75 ? ' day-load-tight' : '');
+    // v228 review (R2-3): a closed day offers no hours to fill ("1 hr of 16
+    // hrs" said there was room): what is booked, then "Closed".
+    const shut = closedDay(selected);
+    if (shut) {
+      dayLoadEl.textContent = (count ? `${count} job${count === 1 ? '' : 's'} · ${fmtHours(minutes)} · ` : '') + 'Closed';
+      dayLoadEl.className = 'day-load';
+    } else {
+      dayLoadEl.textContent = count
+        ? `${count} job${count === 1 ? '' : 's'} · ${fmtHours(minutes)} of ${fmtHours(capacity)}${people > 1 ? ` (${people} people)` : ''}`
+        : 'Nothing booked';
+      dayLoadEl.className = 'day-load'
+        + (minutes > capacity ? ' day-load-over' : minutes >= capacity * 0.75 ? ' day-load-tight' : '');
+    }
     if (viewMode === 'day') titleEl.textContent = fmtLongDay(selected);
 
     slotsEl.innerHTML = '';
@@ -632,7 +646,7 @@
     // Anything booked outside working hours still has to be visible.
     const outOfHours = list.filter((j) => {
       const h = new Date(j.scheduledAt).getHours();
-      return h < DAY_START_HOUR || h >= DAY_END_HOUR;
+      return h < dayStartHour() || h >= dayEndHour();
     });
     return { list, carried, person, mode, occupiedBy, clashesAt, outOfHours };
   }
@@ -825,7 +839,15 @@
     const free = document.createElement('button');
     free.type = 'button';
     const block = blockedFor(state, slot);
-    if (block) {
+    // v228: outside the business's working hours (working-hours.js), once
+    // the owner has chosen them. Shaded, still tappable: booking there asks
+    // first (confirmNoOverlap).
+    const closed = !block && window.WorkingHours && window.WorkingHours.closedAt(selected, slot);
+    if (closed) {
+      free.className = 'slot-free slot-closed';
+      free.textContent = onHour ? 'Closed' : '';
+      free.setAttribute('aria-label', `${fmtSlot(slot)}: outside working hours. Booking here asks first.`);
+    } else if (block) {
       // Still tappable: booking into it asks first (confirmNoOverlap).
       free.className = 'slot-free slot-blocked';
       free.textContent = onHour ? `Blocked out${block.reason ? ` · ${block.reason}` : ''}` : '';
@@ -918,7 +940,7 @@
       row.append(hourLabel(fmtHour(0), 'slot-hour-odd'), carriedBlock(job, minutes));
       rows.push(row);
     }
-    for (let slot = DAY_START_HOUR * 60; slot < DAY_END_HOUR * 60; slot += SLOT_MINS) {
+    for (let slot = dayStartHour() * 60; slot < dayEndHour() * 60; slot += SLOT_MINS) {
       const onHour = slot % 60 === 0;
       const row = document.createElement('div');
       row.className = 'slot-row' + (onHour ? '' : ' slot-row-half');
@@ -986,7 +1008,7 @@
       cols.forEach((c, i) => row.appendChild(cellOf(c, states[i].carried.map((x) => carriedBlock(x.job, x.minutes)))));
       slotsEl.appendChild(row);
     }
-    for (let slot = DAY_START_HOUR * 60; slot < DAY_END_HOUR * 60; slot += SLOT_MINS) {
+    for (let slot = dayStartHour() * 60; slot < dayEndHour() * 60; slot += SLOT_MINS) {
       const onHour = slot % 60 === 0;
       const row = document.createElement('div');
       row.className = 'slot-row slot-row-team' + (onHour ? '' : ' slot-row-half');
@@ -1102,8 +1124,8 @@
       toast(`${job.name} is finished, so the diary will not hand it to someone else. To change who did it, open the job.`);
       return null;
     }
-    const open = DAY_START_HOUR * 60;
-    const close = DAY_END_HOUR * 60;
+    const open = dayStartHour() * 60;
+    const close = dayEndHour() * 60;
     const oldStart = minsOfDay(job.scheduledAt);
     const oldEnd = oldStart + durationOf(job);
     // Inside working hours, unless the job already ran outside them.
@@ -1214,7 +1236,7 @@
         else if (mode === 'start') { drag.to = e0; drag.from = Math.min(e0 - SLOT_MINS, slot); }
         else {
           const len = e0 - s0;
-          const first = Math.max(DAY_START_HOUR * 60, Math.min(DAY_END_HOUR * 60 - len, slot - grabOffset));
+          const first = Math.max(dayStartHour() * 60, Math.min(dayEndHour() * 60 - len, slot - grabOffset));
           drag.from = first; drag.to = first + len;
         }
         paintPreview(drag.from, drag.to, drag.person);
@@ -1654,14 +1676,26 @@
         config: Object.assign({}, AVAIL_CONFIG, {
           // The grid opens at 7 so an early start can be chosen deliberately;
           // one tap should not put a client in at 7 just because it is empty.
-          hours: Object.keys(AVAIL_HOURS).reduce((acc, k) => {
-            acc[k] = [BOOK_DEFAULT_START_HOUR, DAY_END_HOUR];
+          // v228: inside the business's own hours, and never on a day it is
+          // closed (working-hours.js).
+          hours: (() => {
+            const open = availHours();
+            const acc = {};
+            for (let k = 0; k < 7; k++) {
+              const w = open[k];
+              acc[k] = w ? [Math.min(Math.max(BOOK_DEFAULT_START_HOUR, w[0]), Math.max(w[0], w[1] - 0.5)), w[1]] : null;
+            }
             return acc;
-          }, {}),
+          })(),
         }),
       });
     }
 
+    // v228: a day the business is closed says so, and how to book it anyway.
+    if (!slot && window.WorkingHours && window.WorkingHours.isSet() && !window.WorkingHours.forDay(selected)) {
+      toast(`The business is closed on ${window.WorkingHours.DAY_NAMES[new Date(selected).getDay()]}s (Settings > Working hours). To book it anyway, tap a time in the grid.`);
+      return;
+    }
     if (!slot) {
       toast(`No room on ${fmtDayLabel(selected)} for a ${fmtHours(mins)} job — pick a time from the grid or try another day`);
       return;
@@ -1697,6 +1731,12 @@
     // time gets it: the new-job form, the booking sheet, a drag in the
     // diary, the assistant's proposal. It was on two of the seven.
     if (window.BookingEdit && window.BookingEdit.confirmWhen && !(await window.BookingEdit.confirmWhen(scheduledAt))) return false;
+    // v228: outside the business's working hours (working-hours.js), once the
+    // owner has chosen them. Asked, never refused: an emergency at 7pm is
+    // real work. Starts on Cancel, like the other "Book anyway" questions.
+    const outside = window.WorkingHours ? window.WorkingHours.outsideWords(scheduledAt, durationMins) : '';
+    if (outside && !(await askConfirm(`${outside}\n\nBook it anyway?`,
+      { title: 'Outside working hours', okLabel: 'Book anyway', startOnCancel: true }))) return false;
     const all = await DB.getJobs();
     const team = !!window.Team && window.Team.isTeamMode(all);
     let person;
@@ -1850,6 +1890,10 @@
     let body = `${lines.join('\n')}\n\n`
       + `${fmtTravel(result.savingMins)} less driving. `
       + `Finishes ${fmtTravel(result.finishesEarlierMins)} earlier.`;
+    // v228: past the business's closing time (working-hours.js), said.
+    if (result.pastClosing && window.WorkingHours && window.WorkingHours.isSet()) {
+      body += `\n\nThe last job still finishes at ${fmtTime(result.after.finishesAt)}, after closing time (${window.WorkingHours.fmt((new Date(result.closesAt).getHours() * 60 + new Date(result.closesAt).getMinutes()) / 60)}).`;
+    }
     if (result.alreadyToldCount) {
       body += `\n\n📞 ${result.alreadyToldCount === 1
         ? 'One of these clients has already been told their time'
@@ -1944,7 +1988,12 @@
     return cols;
   }
 
+  // v228: a day outside the business's working hours (working-hours.js).
+  function closedDay(d) { return !!(window.WorkingHours && window.WorkingHours.isSet() && !window.WorkingHours.forDay(d)); }
   function offWords(d) {
+    // v228 review (R2-3): closed is said first, and on its own. "Alex off"
+    // on a day the business is shut read as if the others were working.
+    if (closedDay(d)) return 'Closed';
     const U = window.Unavailability;
     const off = U ? U.forDay(d) : [];
     if (!off.length) return '';
@@ -2074,8 +2123,8 @@
         for (let i = 1; i < spans; i++) busy.add(first + i * SLOT_MINS);
       }
       // Still going past 7am: those half hours are taken.
-      for (const c of carried) for (let m = DAY_START_HOUR * 60; m < c.minutes; m += SLOT_MINS) busy.add(m);
-      const outOfHours = list.filter((j) => { const h = new Date(j.scheduledAt).getHours(); return h < DAY_START_HOUR || h >= DAY_END_HOUR; });
+      for (const c of carried) for (let m = dayStartHour() * 60; m < c.minutes; m += SLOT_MINS) busy.add(m);
+      const outOfHours = list.filter((j) => { const h = new Date(j.scheduledAt).getHours(); return h < dayStartHour() || h >= dayEndHour(); });
       return { d, list, carried, starts, busy, outOfHours };
     });
     for (const { d, list, carried } of perDay) {
@@ -2114,7 +2163,7 @@
       b.addEventListener('click', () => openJob(j.id));
       return b;
     };
-    for (let slot = DAY_START_HOUR * 60; slot < DAY_END_HOUR * 60; slot += SLOT_MINS) {
+    for (let slot = dayStartHour() * 60; slot < dayEndHour() * 60; slot += SLOT_MINS) {
       const onHour = slot % 60 === 0;
       grid.appendChild(Object.assign(document.createElement('span'), { className: 'week-hour', textContent: onHour ? fmtHour(slot / 60) : '' }));
       for (const day of perDay) {
@@ -2122,6 +2171,8 @@
         cell.className = 'week-cell' + (onHour ? '' : ' week-cell-half');
         cell.dataset.day = dayId(day.d);
         cell.dataset.slot = String(slot);
+        // v228: outside the business's working hours, shaded.
+        if (window.WorkingHours && window.WorkingHours.closedAt(day.d, slot)) cell.classList.add('week-cell-closed');
         const starting = day.starts.get(slot) || [];
         if (starting.length) {
           starting.forEach((j) => cell.appendChild(block(j)));
@@ -2131,7 +2182,7 @@
           const free = document.createElement('button');
           free.type = 'button';
           free.className = 'week-free';
-          free.setAttribute('aria-label', `Book ${fmtDayLabel(day.d)} at ${fmtTime(new Date(day.d).setHours(0, slot, 0, 0))}`);
+          free.setAttribute('aria-label', `Book ${fmtDayLabel(day.d)} at ${fmtTime(new Date(day.d).setHours(0, slot, 0, 0))}${cell.classList.contains('week-cell-closed') ? ' (outside working hours)' : ''}`);
           free.addEventListener('click', () => {
             selected = startOfDay(day.d);
             openPicker(slot, person);
@@ -2261,6 +2312,11 @@
   }
   // Someone else's block arriving, or one made elsewhere: redraw if open.
   document.addEventListener('scope-unavailability', () => {
+    if (!view.classList.contains('hidden')) renderAll();
+  });
+  // v228: the working hours changed (Settings, or another phone's choice
+  // arriving with the business details): the shading moves with them.
+  document.addEventListener('scope-hours', () => {
     if (!view.classList.contains('hidden')) renderAll();
   });
   // The window widened to a PC or narrowed to a phone (desk.js): columns

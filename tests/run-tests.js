@@ -46259,7 +46259,9 @@
       for (const gel of ['Advion Cockroach Gel AEPMA', 'Advion Ant Gel', 'Maxforce Gold Cockroach Gel', 'Wasp Freeze', 'Contrac Blox']) {
         assert(!names.includes(gel), `"${gel}" is not offered on a termite plan (v225: it was)`);
       }
-      for (const t of ['Termidor HE Residual Termiticide', 'Trelona Termite Bait', 'Sentricon Always Active', 'Altriset', 'Premise 200 SC']) {
+      // v228 (VET-12): the termite baits only once baiting is ticked (see
+      // the v228 test); termite liquids, foams and dusts are offered.
+      for (const t of ['Termidor HE Residual Termiticide', 'Altriset', 'Premise 200 SC']) {
         assert(names.includes(t), `"${t}" is offered`);
       }
       assert(Array.from(doc.querySelector('#view-report-section [data-field-row="productsProposed"] select').options).some((o) => /Other product/.test(o.textContent)), 'and "Other product" is still there');
@@ -48686,6 +48688,1527 @@
       assert(k.items.some((i) => i.placeKnown) && /already one of their locations/.test(text2), `an address already saved for them says so (${k.items.map((i) => i.status).join()})`);
     } finally {
       await b214Cleanup(win, mine);
+    }
+  });
+
+  // =====================================================================
+  // v228 builder A: two-step login (two-step.js) and working hours
+  // (working-hours.js). The suite has no sign-in, so a stand-in Supabase
+  // client (TwoStep._useClient) answers every two-step call: nothing reaches
+  // a server. Working hours are kept on the test device (':test' key) and
+  // put back after each test.
+  // =====================================================================
+  // A sign-in token with the given level, as Supabase makes one (only the
+  // middle part is read).
+  function v228Token(win, aal) {
+    const b64 = (o) => win.btoa(JSON.stringify(o)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+    return `${b64({ alg: 'none' })}.${b64({ sub: 'u-v228', aal })}.sig`;
+  }
+  // A stand-in for supabase.auth.mfa. `right` is the only code it accepts.
+  function v228Client(opts) {
+    const o = opts || {};
+    const calls = [];
+    const factors = (o.factors || []).map((f) => ({ ...f }));
+    let next = 1;
+    const right = o.right || '123456';
+    const mfa = {
+      async listFactors() {
+        calls.push(['listFactors']);
+        if (o.offline) return { data: null, error: { message: 'Failed to fetch' } };
+        const all = factors.map((f) => ({ ...f }));
+        return { data: { all, totp: all.filter((f) => f.status === 'verified'), phone: [] }, error: null };
+      },
+      async enroll(p) {
+        calls.push(['enroll', p]);
+        const f = { id: `f-v228-${next++}`, factor_type: 'totp', status: 'unverified', friendly_name: p.friendlyName, created_at: '2026-12-15T01:00:00Z' };
+        factors.push(f);
+        return { data: { id: f.id, type: 'totp', totp: { secret: 'JBSWY3DPEHPK3PXP', uri: `otpauth://totp/Scope:sam?secret=JBSWY3DPEHPK3PXP&issuer=Scope`, qr_code: '' } }, error: null };
+      },
+      async challenge(p) { calls.push(['challenge', p.factorId]); return { data: { id: `c-${p.factorId}` }, error: null }; },
+      async verify(p) {
+        calls.push(['verify', p.factorId, p.code]);
+        if (p.code !== right) return { data: null, error: { code: 'mfa_verification_failed', status: 422, message: 'Invalid TOTP code entered' } };
+        const f = factors.find((x) => x.id === p.factorId);
+        if (f) f.status = 'verified';
+        return { data: { access_token: 'x' }, error: null };
+      },
+      async unenroll(p) {
+        calls.push(['unenroll', p.factorId]);
+        const i = factors.findIndex((x) => x.id === p.factorId);
+        if (i >= 0) factors.splice(i, 1);
+        return { data: { id: p.factorId }, error: null };
+      },
+      async getAuthenticatorAssuranceLevel() {
+        const on = factors.some((f) => f.status === 'verified');
+        return { data: { currentLevel: o.level || 'aal1', nextLevel: on ? 'aal2' : (o.level || 'aal1') }, error: null };
+      },
+    };
+    return { auth: { mfa }, calls, factors };
+  }
+  function v228Type(win, input, value) {
+    input.value = value;
+    input.dispatchEvent(new win.Event('input', { bubbles: true }));
+  }
+  // Answers the next in-app question (the suite's double or the real one)
+  // and keeps what it said.
+  function v228Answer(win, doc, label, yes) {
+    const said = { text: '', asked: false };
+    if (win.__realDialog) {
+      const real = win.confirm;
+      win.confirm = (m) => { said.asked = true; said.text = String(m); return yes; };
+      said.done = async () => {
+        const until = performance.now() + 3000;
+        while (!said.asked && performance.now() < until) await wait(20);
+        await wait(50);
+        win.confirm = real;
+      };
+    } else {
+      said.done = async () => {
+        await waitFor(() => dialogButton(doc, label), `asked: ${label}`);
+        said.asked = true;
+        const card = dialogCard(doc);
+        said.text = card ? card.textContent : '';
+        dialogButton(doc, label).click();
+      };
+    }
+    return said;
+  }
+  const v228Tall = (n) => n.getBoundingClientRect().height;
+
+  test('Two-step login (v228): set up from Settings with a QR code and the key, a wrong code says so, then turned off with a current code', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TwoStep;
+    assert(T, 'two-step.js is loaded');
+    // A setup left half done before (the app closed at the code) is cleared first.
+    const stub = v228Client({ factors: [{ id: 'f-old', factor_type: 'totp', status: 'unverified' }] });
+    T._useClient(stub);
+    try {
+      await win.openBusinessDetails();
+      const open = doc.getElementById('business-two-step-open');
+      assert(open, 'Settings has Two-step login');
+      await waitFor(() => /Off\. Recommended for owners/.test(doc.getElementById('business-two-step-state').textContent), 'it says it is off, and recommends it to the owner');
+      assertEqual(open.textContent, 'Set up two-step login', 'the button says what it does');
+      assert(v228Tall(open) >= 44, `the button is ${Math.round(v228Tall(open))} px tall`);
+      open.click();
+      await waitFor(() => doc.getElementById('two-step-start'), 'its screen opens, off');
+      assertEqual(doc.getElementById('two-step-state').textContent, 'Off.', 'it says Off');
+      doc.getElementById('two-step-start').click();
+      await waitFor(() => doc.getElementById('two-step-code'), 'the setup steps');
+      assert(stub.calls.some((c) => c[0] === 'unenroll' && c[1] === 'f-old'), 'the half-done setup was cleared first');
+      const enrol = stub.calls.find((c) => c[0] === 'enroll');
+      assert(enrol && enrol[1].factorType === 'totp' && enrol[1].issuer === 'Scope', 'an authenticator-app code, named Scope in the app');
+      const qr = doc.getElementById('two-step-qr');
+      assert(qr && !qr.classList.contains('hidden') && qr.querySelector('canvas, img'), 'a QR code is drawn');
+      assert(qr.getBoundingClientRect().width >= 150, `big enough to scan: ${Math.round(qr.getBoundingClientRect().width)} px`);
+      assertEqual(doc.getElementById('two-step-key').textContent, 'JBSW Y3DP EHPK 3PXP', 'and the key to type, in groups of four');
+      const steps = doc.querySelector('#two-step-panel .two-step-steps').textContent;
+      assert(/authenticator app/.test(steps) && /Scan this QR code/.test(steps) && /6-digit code/.test(steps), 'three plain steps');
+      // Not six numbers: said, and nothing is sent.
+      const code = doc.getElementById('two-step-code');
+      v228Type(win, code, '12a');
+      doc.getElementById('two-step-confirm').click();
+      const err = doc.getElementById('two-step-error');
+      await waitFor(() => /6 numbers/.test(err.textContent) && !err.classList.contains('hidden'), 'a code that is not 6 numbers is questioned');
+      assert(!stub.calls.some((c) => c[0] === 'verify'), 'and not sent');
+      // A wrong code: said plainly, and it stays off.
+      v228Type(win, code, '111 111');
+      doc.getElementById('two-step-confirm').click();
+      await waitFor(() => /That code is not right/.test(err.textContent), 'a wrong code says so');
+      assert(/every 30 seconds/.test(err.textContent), `and what to do: ${err.textContent}`);
+      assertEqual(stub.calls.filter((c) => c[0] === 'verify').pop()[2], '111111', 'spaces are taken out');
+      assert(!stub.factors.some((f) => f.status === 'verified'), 'still off');
+      // The right code: on.
+      const toastEl = doc.getElementById('toast');
+      if (toastEl) toastEl.textContent = '';
+      v228Type(win, code, '123456');
+      code.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await waitFor(() => doc.getElementById('two-step-state') && doc.getElementById('two-step-state').textContent === 'On.', 'Enter turns it on');
+      assert(/Two-step login is on/.test(doc.getElementById('toast').textContent), `it says so: ${doc.getElementById('toast').textContent}`);
+      assert(/Turned on 15 December 2026/.test(doc.getElementById('two-step-body').textContent), 'with when');
+      // Turning it off asks first (starting on Keep it on) ...
+      const ask1 = v228Answer(win, doc, 'Keep it on', false);
+      doc.getElementById('two-step-off').click();
+      await ask1.done();
+      assert(/Turn off two-step login\?/.test(ask1.text) && /without your phone/.test(ask1.text), `asked first: ${ask1.text}`);
+      assert(!doc.getElementById('two-step-off-code'), '"Keep it on" keeps it on');
+      // ... then needs a current code.
+      const ask2 = v228Answer(win, doc, 'Turn off', true);
+      doc.getElementById('two-step-off').click();
+      await ask2.done();
+      await waitFor(() => doc.getElementById('two-step-off-code'), 'a code is asked for');
+      v228Type(win, doc.getElementById('two-step-off-code'), '654321');
+      doc.getElementById('two-step-off-confirm').click();
+      await waitFor(() => /That code is not right/.test(doc.getElementById('two-step-error').textContent), 'a wrong code does not turn it off');
+      assert(stub.factors.some((f) => f.status === 'verified'), 'still on');
+      v228Type(win, doc.getElementById('two-step-off-code'), '123456');
+      doc.getElementById('two-step-off-confirm').click();
+      await waitFor(() => doc.getElementById('two-step-state') && doc.getElementById('two-step-state').textContent === 'Off.', 'off');
+      assertEqual(stub.factors.length, 0, 'the code key is gone from the account');
+      for (const b of doc.querySelectorAll('#two-step-panel button')) {
+        assert(v228Tall(b) >= 44, `"${b.textContent}" is ${Math.round(v228Tall(b))} px tall`);
+      }
+      // A setup started and then cancelled leaves nothing half done.
+      doc.getElementById('two-step-start').click();
+      await waitFor(() => doc.getElementById('two-step-cancel'), 'setup again');
+      const made = stub.factors[0].id;
+      doc.getElementById('two-step-cancel').click();
+      await waitFor(() => !doc.getElementById('two-step-panel'), 'Cancel closes it');
+      await waitFor(() => stub.calls.some((c) => c[0] === 'unenroll' && c[1] === made), 'and clears the half-done setup');
+    } finally {
+      T._useClient(null);
+      for (const id of ['two-step-panel', 'business-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
+    }
+  });
+
+  test('Two-step login (v228): with no signal it says so; the demo and an app with no sign-in explain it works on a real sign-in', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TwoStep;
+    try {
+      T._useClient(v228Client({ offline: true }));
+      await T.openSettings();
+      await waitFor(() => doc.getElementById('two-step-offline'), 'no signal');
+      assert(/needs signal|Failed to fetch|No signal/.test(doc.getElementById('two-step-offline').textContent), doc.getElementById('two-step-offline').textContent);
+      doc.getElementById('two-step-close').click();
+      await waitFor(() => !doc.getElementById('two-step-panel'), 'Close closes it');
+      T._useClient(null);
+      const wasDemo = win.IS_DEMO;
+      try {
+        win.IS_DEMO = true;
+        await T.openSettings();
+      } finally { win.IS_DEMO = wasDemo; }
+      const note = doc.getElementById('two-step-demo');
+      assert(note && /works when you sign in to Scope with your own account/.test(note.textContent) && /demo/.test(note.textContent), `the demo explains: ${note && note.textContent}`);
+      assert(!doc.getElementById('two-step-start'), 'and offers nothing to set up');
+      doc.getElementById('two-step-close').click();
+      await waitFor(() => !doc.getElementById('two-step-panel'), 'closes');
+    } finally {
+      T._useClient(null);
+      const p = doc.getElementById('two-step-panel');
+      if (p) p.remove();
+    }
+  });
+
+  test('Two-step login (v228): after the password, the code is asked for before the app opens; a wrong code says so; "Use a different account" goes back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TwoStep;
+    // Who needs a code, from the sign-in itself (no call to Supabase).
+    const sess = (aal, verified) => ({ access_token: v228Token(win, aal), user: { id: 'u-v228', factors: verified ? [{ id: 'f1', status: 'verified' }] : [] } });
+    assert(T.needsCodeFor(sess('aal1', true)), 'password only, with a code set up: needs the code');
+    assert(!T.needsCodeFor(sess('aal2', true)), 'code given: does not');
+    assert(!T.needsCodeFor(sess('aal1', false)), 'no code set up: does not (never forced)');
+    assert(!T.needsCodeFor(null), 'nobody signed in: does not');
+    const stub = v228Client({ factors: [{ id: 'f-on', factor_type: 'totp', status: 'verified' }] });
+    T._useClient(stub);
+    try {
+      win.showTwoStepView({ user: { email: 'owner.v228@example.test' } });
+      const step = doc.getElementById('two-step-signin');
+      assert(step, 'the code box is drawn');
+      const login = doc.getElementById('view-login');
+      assert(getComputedStyle(login).display !== 'none', 'on the sign-in screen');
+      assert(!doc.querySelector('section.view:not(.hidden):not(#view-login)'), 'with nothing else showing');
+      const pwd = doc.getElementById('login-password');
+      assert(getComputedStyle(pwd).display === 'none' || !pwd.offsetParent, 'the email and password are put away');
+      assert(/owner\.v228@example\.test/.test(step.textContent), 'it says which account');
+      const box = doc.getElementById('two-step-signin-code');
+      assertEqual(box.getAttribute('autocomplete'), 'one-time-code', 'the phone can offer the code');
+      assertEqual(box.inputMode, 'numeric', 'with the number keypad');
+      for (const b of step.querySelectorAll('button')) assert(v228Tall(b) >= 44, `"${b.textContent}" is ${Math.round(v228Tall(b))} px tall`);
+      // Wrong code.
+      v228Type(win, box, '000000');
+      doc.getElementById('two-step-signin-go').click();
+      const err = doc.getElementById('two-step-signin-error');
+      await waitFor(() => /That code is not right/.test(err.textContent) && getComputedStyle(err).display !== 'none', 'a wrong code says so, on screen');
+      assert(doc.getElementById('two-step-signin'), 'and the app does not open');
+      // Right code: Supabase upgrades the sign-in (sync.js then opens the app).
+      v228Type(win, box, '123 456');
+      doc.getElementById('two-step-signin-go').click();
+      await waitFor(() => /Opening Scope/.test(doc.getElementById('two-step-signin-go').textContent), 'the right code goes through');
+      assert(stub.calls.some((c) => c[0] === 'verify' && c[1] === 'f-on' && c[2] === '123456'), 'checked by Supabase against the account\'s code');
+      assert(!T.isPending(), 'nothing is left waiting on this device');
+      // The app's sign-out brings the email and password back.
+      win.showLoginView();
+      assert(!doc.getElementById('two-step-signin'), 'the code box is gone');
+      assert(getComputedStyle(doc.querySelector('#view-login .login-card')).display !== 'none', 'the email and password are back');
+      // "Use a different account" from the code box.
+      T.markPending('u-v228');
+      win.showTwoStepView({ user: { email: 'owner.v228@example.test' } });
+      doc.getElementById('two-step-signin-other').click();
+      await waitFor(() => !doc.getElementById('two-step-signin'), '"Use a different account" goes back to the sign-in');
+      assert(getComputedStyle(doc.querySelector('#view-login .login-card')).display !== 'none', 'to the email and password');
+      assert(!T.isPending(), 'and forgets the code that was waiting');
+    } finally {
+      T._useClient(null);
+      T.clearPending();
+      T.hideSignInStep();
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  test('Two-step login (v228): the code is asked before anything syncs, at a real sign-in or on opening with signal, never forced and never with no signal', async () => {
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(/if \(twoStepGate\(session, _event\)\) \{[\s\S]{0,200}return;\s*\}\s*\/\/ Device first/.test(sync), 'onAuthStateChange asks for the code before the device check, the role and the app opening');
+    assert(/return !!currentSession && isOnline\(\) && !twoStepHold/.test(sync), 'nothing syncs while the code is waited for');
+    assert(/if \(currentSession && twoStepGate\(currentSession, 'RESTORE'\)\) return currentSession;/.test(sync), 'opening the app on a sign-in still waiting asks too');
+    assert(/const hold = T\.holdFor\(session, event, \{ sinceSignIn: Date\.now\(\) - signInStartedAt, online: isOnline\(\) \}\);/.test(sync), 'sync.js holds when two-step.js says to');
+    {
+      // v228 review: the rule itself, now in two-step.js where the suite can ask it.
+      const T = frame.contentWindow.TwoStep;
+      const s = { access_token: v228Token(frame.contentWindow, 'aal1'), user: { id: 'u-v228', factors: [{ id: 'f1', status: 'verified' }] } };
+      T.clearPending();
+      T.hideSignInStep();
+      assert(T.holdFor(s, 'SIGNED_IN', { sinceSignIn: 1000, online: true }), 'asked at a real sign-in');
+      assert(T.holdFor(s, 'INITIAL_SESSION', { sinceSignIn: Infinity, online: true }), 'and on opening with signal');
+      assert(!T.holdFor(s, 'INITIAL_SESSION', { sinceSignIn: Infinity, online: false }), 'not offline on a phone already signed in');
+      assert(!T.holdFor(s, 'TOKEN_REFRESHED', { sinceSignIn: Infinity, online: true }), 'not on a token refreshed mid-visit');
+      T.markPending('u-v228');
+      assert(T.holdFor(s, 'TOKEN_REFRESHED', { sinceSignIn: Infinity, online: false }), 'always after an unanswered ask, even offline');
+      T.clearPending();
+      assert(!T.holdFor({ ...s, user: { id: 'u-v228', factors: [] } }, 'SIGNED_IN', { sinceSignIn: 1000, online: true }), 'never for an account without it');
+    }
+    assert(/signInStartedAt = Date\.now\(\);\s*const \{ data, error \} = await supabaseClient\.auth\.signInWithPassword/.test(sync), 'a typed password is a real sign-in');
+    assert(/window\.TwoStep\.clearPending\(\);\s*twoStepHold = false;\s*await supabaseClient\.auth\.signOut\(\);/.test(sync), 'signing out forgets the code that was waiting');
+    assert(/isOnline\(\) && !twoStepHold && !twoStepWaiting\(\)/.test(sync), 'a phone let open with no signal sends and fetches nothing until the code is given');
+    assert(/Waiting for your two-step login code\. Tap Sync now to type it\./.test(sync), 'and the sync bar says why, and what to tap');
+    // "Sync now" on such a phone asks for the code (and only then).
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const had = Object.prototype.hasOwnProperty.call(win, 'Sync');
+    const real = win.Sync;
+    let pulled = 0;
+    win.Sync = { twoStepWaiting: () => true, currentSessionForTwoStep: () => ({ user: { email: 'tech.v228@example.test' } }), pullAll: async () => { pulled++; return {}; } };
+    try {
+      doc.getElementById('sync-now-btn').click();
+      await waitFor(() => doc.getElementById('two-step-signin'), 'Sync now opens the code box');
+      assert(/tech\.v228@example\.test/.test(doc.getElementById('two-step-signin').textContent), 'for the account on the phone');
+      assertEqual(pulled, 0, 'and syncs nothing first');
+    } finally {
+      if (had) win.Sync = real; else delete win.Sync;
+      win.TwoStep.hideSignInStep();
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+    const app = await (await fetch('../app.js', { cache: 'reload' })).text();
+    assert(/Sync\.onTwoStepNeeded\(showTwoStepView\)/.test(app) && /if \(session && Sync\.twoStepHeld && Sync\.twoStepHeld\(\)\) \{\s*showTwoStepView\(session\);/.test(app), 'app.js draws the code box when told, and on opening');
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    assert(scripts.indexOf('two-step.js') > -1 && scripts.indexOf('two-step.js') < scripts.indexOf('sync.js'), 'two-step.js loads before sync.js');
+    assert(scripts.indexOf('working-hours.js') > scripts.indexOf('org.js') && scripts.indexOf('working-hours.js') < scripts.indexOf('scheduler.js'), 'working-hours.js loads after org.js and before the diary');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./two-step.js'") && sw.includes("'./working-hours.js'"), 'both are kept for use with no signal');
+  });
+
+  // ---------- working hours ----------
+  async function v228Hours(win, days) {
+    const value = { v: 1, days: {} };
+    for (let d = 0; d < 7; d++) value.days[d] = days[d] === undefined ? [7, 18] : days[d];
+    await win.WorkingHours.save(value);
+  }
+  function v228HoursDone(win) {
+    win.WorkingHours._clearDevice();
+    win.document.dispatchEvent(new win.Event('scope-hours'));
+  }
+
+  test('Working hours (v228): the owner sets the days and hours in Settings; 7am-6pm every day until then; a closing time before opening is questioned', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const W = win.WorkingHours;
+    W._clearDevice();
+    try {
+      assert(!W.isSet(), 'nothing chosen yet');
+      assertEqual(W.summary(), 'Mon–Sun 7am–6pm', 'every day 7am-6pm, as before');
+      assertEqual(W.outsideWords(new Date(2027, 0, 17, 21, 0).getTime(), 60), '', 'and nothing is questioned until the owner chooses');
+      await win.openBusinessDetails();
+      const open = doc.getElementById('business-hours-open');
+      assert(open, 'Settings has Working hours');
+      assert(/until you choose your own/.test(doc.getElementById('business-hours-state').textContent), 'it says nothing is chosen yet');
+      open.click();
+      await waitFor(() => doc.getElementById('working-hours-panel'), 'its screen opens');
+      const panel = doc.getElementById('working-hours-panel');
+      assert(doc.getElementById('working-hours-device-note'), 'with no column on the server, it says it is kept on this device for now');
+      const rows = Array.from(panel.querySelectorAll('.hours-row'));
+      assertEqual(rows.map((r) => r.dataset.day).join(), '1,2,3,4,5,6,0', 'Monday first, Sunday last');
+      // Sunday closed, Saturday 8 to 12, Monday 9 to 5, Tuesday wrong way round.
+      doc.getElementById('working-hours-open-0').click();
+      assert(getComputedStyle(rows[6].querySelector('.hours-times')).display === 'none' && /Closed/.test(rows[6].textContent), 'a closed day says Closed');
+      const set = (id, v) => { const s = doc.getElementById(id); s.value = String(v); s.dispatchEvent(new win.Event('change', { bubbles: true })); };
+      set('working-hours-from-6', 8); set('working-hours-to-6', 12);
+      set('working-hours-from-1', 9); set('working-hours-to-1', 17);
+      set('working-hours-from-2', 16); set('working-hours-to-2', 9);
+      doc.getElementById('working-hours-save').click();
+      const err = doc.getElementById('working-hours-error');
+      await waitFor(() => /On Tuesday, the closing time has to be after the opening time/.test(err.textContent) && getComputedStyle(err).display !== 'none', 'a closing time before opening is questioned');
+      assert(!W.isSet(), 'and nothing is saved');
+      set('working-hours-from-2', 7.5); set('working-hours-to-2', 16);
+      const toastEl = doc.getElementById('toast');
+      if (toastEl) toastEl.textContent = '';
+      doc.getElementById('working-hours-save').click();
+      await waitFor(() => !doc.getElementById('working-hours-panel'), 'Save closes it');
+      assert(W.isSet(), 'chosen');
+      assertEqual(W.summary(), 'Mon 9am–5pm, Tue 7:30am–4pm, Wed–Fri 7am–6pm, Sat 8am–12pm, Sun closed', 'as chosen');
+      assert(/Working hours saved on this device/.test(doc.getElementById('toast').textContent), `it says where: ${doc.getElementById('toast').textContent}`);
+      await waitFor(() => /^Mon 9am/.test(doc.getElementById('business-hours-state').textContent), 'Settings shows the new hours');
+      assertEqual(W.forDay(0), null, 'Sunday closed');
+      assertEqual(W.forDay(new Date(2027, 0, 19)).join(), '7.5,16', 'Tuesday 19 Jan 2027: 7:30 to 4');
+      // Opened again: what was chosen.
+      open.click();
+      await waitFor(() => doc.getElementById('working-hours-panel'), 'opens again');
+      assert(!doc.getElementById('working-hours-open-0').checked, 'Sunday still closed');
+      assertEqual(doc.getElementById('working-hours-from-2').value, '7.5', 'Tuesday opens 7:30');
+      // Taps and a narrow phone.
+      for (const s of doc.querySelectorAll('#working-hours-panel select, #working-hours-panel button, #working-hours-panel .business-toggle')) {
+        if (s.offsetParent) assert(v228Tall(s) >= 44, `${s.id || s.textContent.trim().slice(0, 20)} is ${Math.round(v228Tall(s))} px tall`);
+      }
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        const card = doc.querySelector('#working-hours-panel .business-card');
+        await waitFor(() => card.scrollWidth <= card.clientWidth + 1, `fits 320 px at 125% text: ${card.scrollWidth} in ${card.clientWidth}`);
+        const sel = doc.getElementById('working-hours-to-1');
+        sel.scrollIntoView({ block: 'center' });
+        const r = sel.getBoundingClientRect();
+        const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        assert(hit === sel || sel.contains(hit), `Monday's closing time is on top where it is drawn (${hit && (hit.id || hit.className)})`);
+      } finally {
+        doc.documentElement.style.fontSize = '';
+        frame.style.width = '';
+      }
+      // Cancel with a change asks first.
+      doc.getElementById('working-hours-open-3').click();
+      const ask = v228Answer(win, doc, 'Leave without saving', true);
+      doc.getElementById('working-hours-cancel').click();
+      await ask.done();
+      assert(/will be lost/.test(ask.text), `asked first: ${ask.text}`);
+      await waitFor(() => !doc.getElementById('working-hours-panel'), 'then closes');
+      assertEqual(W.forDay(3).join(), '7,18', 'and Wednesday is unchanged');
+    } finally {
+      v228HoursDone(win);
+      for (const id of ['working-hours-panel', 'business-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
+    }
+  });
+
+  test('Working hours (v228): kept with the business once the server has the column; the demo keeps them too; org.js and migration 073 add only', async () => {
+    const win = frame.contentWindow;
+    const W = win.WorkingHours;
+    const real = { get: win.Org.get, save: win.Org.save };
+    let profile = { ...real.get(), hoursSupported: true, workingHours: null };
+    let saved = null;
+    W._clearDevice();
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (changes) => { saved = changes; profile = { ...profile, ...changes }; win.document.dispatchEvent(new win.Event('scope-org')); return { ...profile }; };
+      win.document.dispatchEvent(new win.Event('scope-org'));
+      const where = await W.save({ v: 1, days: { 0: null, 1: [8, 17], 2: [8, 17], 3: [8, 17], 4: [8, 17], 5: [8, 17], 6: [8, 12] } });
+      assertEqual(where, 'business', 'saved with the business');
+      assert(saved && saved.workingHours && saved.workingHours.days[0] === null && saved.workingHours.days[6].join() === '8,12', 'as one value, closed days as null');
+      assertEqual(Object.keys(saved).join(), 'workingHours', 'and nothing else is sent with it');
+      assertEqual(W.summary(), 'Mon–Fri 8am–5pm, Sat 8am–12pm, Sun closed', 'read back from the business');
+      // A value from the server that is not sensible is not used.
+      assertEqual(W.clean({ days: { 1: [17, 8] } }), null, 'closing before opening is no value');
+      assertEqual(W.clean({ days: { 1: ['x', 9] } }), null, 'nor are words');
+      assertEqual(W.clean({ days: { 1: [7.3, 16.2] } }).days[1].join(), '7.5,16', 'times are kept to half hours');
+    } finally {
+      win.Org.get = real.get; win.Org.save = real.save;
+      v228HoursDone(win);
+    }
+    const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+    assert(org.includes("hoursSupported: Object.prototype.hasOwnProperty.call(orgRow, 'working_hours'),") && org.includes("if (org.hoursSupported && 'workingHours' in changes) {") && org.includes('row.working_hours = hoursValue(changes.workingHours);'), 'org.js reads and writes the column only when the server has it');
+    assert(/termsSupported: true,\s*\/\/ v228: and the working hours\.\s*hoursSupported: true,/.test(org), 'the demo keeps them (until Reset demo)');
+    const mig = await (await fetch('../supabase-migration-073-working-hours.sql', { cache: 'reload' })).text();
+    assert(/alter table public\.organisations add column if not exists working_hours jsonb;/.test(mig), 'migration 073: one column, null until chosen');
+    assert(/if not exists \(select 1 from pg_constraint where conname = 'organisations_working_hours_shape'\)/.test(mig), 'its check is added once (safe to run twice)');
+    assert(/grant select \(working_hours\), update \(working_hours\)\s+on public\.organisations to authenticated;/.test(mig), 'granted by name');
+    assert(!/\b(drop table|delete from|truncate|drop column)\b/i.test(mig.replace(/--.*$/gm, '')), 'and it only adds');
+  });
+
+  soloBusinessTest('Working hours (v228): the diary shades closed time, booking there asks first (never refuses), one-tap Book keeps to the hours', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const ids = [];
+    try {
+      // Sunday closed, Monday 9 to 5.
+      await v228Hours(win, { 0: null, 1: [9, 17] });
+      // Sunday 17 Jan 2027: every free half hour shaded and marked.
+      await v213OpenDay(win, doc, 2027, 0, 17);
+      await waitFor(() => doc.querySelector('#scheduler-slots .slot-row[data-slot="600"] button.slot-free'), 'Sunday is drawn');
+      const sun10 = doc.querySelector('#scheduler-slots .slot-row[data-slot="600"] button.slot-free');
+      assert(sun10.classList.contains('slot-closed') && sun10.textContent === 'Closed', 'Sunday 10am is closed');
+      assert(/repeating-linear-gradient/.test(getComputedStyle(sun10).backgroundImage), 'and drawn shaded');
+      assert(/outside working hours/.test(sun10.getAttribute('aria-label')), 'and says so to a screen reader');
+      // Monday 18 Jan 2027: before 9 and from 5 shaded, the rest open.
+      await v213OpenDay(win, doc, 2027, 0, 18);
+      await waitFor(() => doc.querySelector('#scheduler-slots .slot-row[data-slot="420"] button.slot-free'), 'Monday is drawn');
+      const at = (slot) => doc.querySelector(`#scheduler-slots .slot-row[data-slot="${slot}"] button.slot-free`);
+      assert(at(420).classList.contains('slot-closed') && at(510).classList.contains('slot-closed'), '7am and 8:30 are before opening');
+      assert(!at(540).classList.contains('slot-closed') && !at(990).classList.contains('slot-closed'), '9am and 4:30pm are open');
+      assert(at(1020).classList.contains('slot-closed'), '5pm is after closing');
+      assert(!/repeating-linear-gradient/.test(getComputedStyle(at(600)).backgroundImage), 'an open slot is not shaded');
+      // Booking at 7am asks first; Cancel books nothing.
+      const job = await win.DB.addJob({ name: 'V228 Early Bird', address: '1 Test St, Camden NSW 2570' });
+      ids.push(job.id);
+      await win.Scheduler.refresh();
+      const book = async (slot, yes) => {
+        await waitFor(() => at(slot), `the ${slot} slot`);
+        at(slot).click();
+        const picker = doc.getElementById('slot-picker-modal');
+        await waitFor(() => !picker.classList.contains('hidden') && Array.from(picker.querySelectorAll('.picker-row')).some((r) => /V228 Early Bird/.test(r.textContent)), 'the picker offers the job');
+        const ask = v228Answer(win, doc, yes ? 'Book anyway' : 'Cancel', yes);
+        Array.from(picker.querySelectorAll('.picker-row')).find((r) => /V228 Early Bird/.test(r.textContent)).click();
+        await ask.done();
+        return ask;
+      };
+      const no = await book(420, false);
+      assert(/Outside working hours/.test(no.text) && /That starts before you open \(9am on Mondays\)/.test(no.text) && /Book it anyway\?/.test(no.text), `asked: ${no.text}`);
+      await wait(150);
+      assertEqual((await win.DB.getJob(job.id)).scheduledAt || null, null, 'Cancel books nothing');
+      const picker = doc.getElementById('slot-picker-modal');
+      if (!picker.classList.contains('hidden')) doc.getElementById('slot-picker-cancel').click();
+      // "Book anyway" books it: a warning, never a block.
+      const yes = await book(420, true);
+      assert(yes.asked, 'asked again');
+      await waitFor(async () => (await win.DB.getJob(job.id)).scheduledAt === new Date(2027, 0, 18, 7, 0).getTime(), '"Book anyway" books 7am');
+      // One-tap Book keeps to the hours: 9am on Monday ...
+      const job2 = await win.DB.addJob({ name: 'V228 One Tap', address: '2 Test St, Camden NSW 2570', scheduledDurationMins: 60 });
+      ids.push(job2.id);
+      await win.Scheduler.refresh();
+      const tap = async () => {
+        await waitFor(() => Array.from(doc.querySelectorAll('#scheduler-backlog .backlog-row')).some((r) => /V228 One Tap/.test(r.textContent)), 'waiting to be booked');
+        Array.from(doc.querySelectorAll('#scheduler-backlog .backlog-row')).find((r) => /V228 One Tap/.test(r.textContent)).querySelector('.backlog-book').click();
+      };
+      await tap();
+      await waitFor(async () => (await win.DB.getJob(job2.id)).scheduledAt === new Date(2027, 0, 18, 9, 0).getTime(), 'one-tap Book puts it at 9am, when the business opens');
+      // ... and on Sunday it says the business is closed.
+      await win.DB.updateJob(job2.id, { scheduledAt: null });
+      await v213OpenDay(win, doc, 2027, 0, 17);
+      const toastEl = doc.getElementById('toast');
+      if (toastEl) toastEl.textContent = '';
+      await tap();
+      await waitFor(() => /closed on Sundays/.test(doc.getElementById('toast').textContent), 'on a closed day it says so');
+      assert(/tap a time in the grid/.test(doc.getElementById('toast').textContent), 'and how to book it anyway');
+      assertEqual((await win.DB.getJob(job2.id)).scheduledAt || null, null, 'and books nothing');
+      // The week says so too: a phone's list names the closed day ...
+      win.Scheduler.setView('week');
+      await waitFor(() => doc.querySelector('#scheduler-week-list .week-day[data-day="2027-01-17"]'), 'the week, as a list on a phone');
+      assert(/Closed/.test(doc.querySelector('.week-day[data-day="2027-01-17"] .week-day-load').textContent), 'Sunday says Closed');
+      assert(!/Closed/.test(doc.querySelector('.week-day[data-day="2027-01-11"] .week-day-load').textContent), 'Monday does not');
+      // ... and a PC's grid shades the closed half hours.
+      await deskOn(win, doc);
+      try {
+        win.Scheduler.openDay(new Date(2027, 0, 17));
+        win.Scheduler.setView('week');
+        await waitFor(() => doc.querySelector('.week-cell[data-day="2027-01-17"][data-slot="600"]'), 'a grid of the seven days on a PC');
+        assert(doc.querySelector('.week-cell[data-day="2027-01-17"][data-slot="600"]').classList.contains('week-cell-closed'), 'Sunday 10am is shaded');
+        assert(doc.querySelector('.week-cell[data-day="2027-01-11"][data-slot="480"]').classList.contains('week-cell-closed'), 'Monday 8am is shaded');
+        assert(!doc.querySelector('.week-cell[data-day="2027-01-11"][data-slot="600"]').classList.contains('week-cell-closed'), 'Monday 10am is not');
+      } finally {
+        await deskOff(win, doc);
+      }
+    } finally {
+      v228HoursDone(win);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  soloBusinessTest('Working hours (v228): the grid widens for an early start, the booking assistant and the day\'s better order use the business\'s hours', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const ids = [];
+    try {
+      // Until chosen: 7am to 6pm, as before.
+      assertEqual(win.WorkingHours.gridHours().join(), '7,18', 'the grid starts at 7 and ends at 6 until chosen');
+      // A business that starts at 5:30 on Mondays and works to 8pm Fridays.
+      await v228Hours(win, { 0: null, 1: [5.5, 15], 5: [7, 20] });
+      assertEqual(win.WorkingHours.gridHours().join(), '5,20', 'the grid widens to fit them');
+      await v213OpenDay(win, doc, 2027, 0, 18);
+      await waitFor(() => doc.querySelector('#scheduler-slots .slot-row[data-slot="330"] button.slot-free'), 'Monday 5:30am is in the grid');
+      assert(!doc.querySelector('#scheduler-slots .slot-row[data-slot="330"] button.slot-free').classList.contains('slot-closed'), 'and open');
+      assert(doc.querySelector('#scheduler-slots .slot-row[data-slot="300"] button.slot-free').classList.contains('slot-closed'), '5am is before opening');
+      assert(doc.querySelector('#scheduler-slots .slot-row[data-slot="1170"]'), 'the grid runs to 8pm');
+      // availability.js opens at the half hour (it used to drop it).
+      const slots = win.Availability.freeSlots({ jobs: [], durationMins: 60, from: new Date(2027, 0, 18).getTime(), to: new Date(2027, 0, 18, 23, 59).getTime(), now: new Date(2027, 0, 18).getTime(), policy: 'advisory', config: { hours: win.WorkingHours.availHours(), slotStepMins: 30, minLeadMins: 0 }, limit: 3 });
+      assertEqual(new Date(slots.slots[0].startAt).getHours() * 60 + new Date(slots.slots[0].startAt).getMinutes(), 330, 'the first free time on Monday is 5:30am');
+      // The booking assistant is told the day's hours, and a closed day.
+      const mon = await win.ScheduleAgent.findFreeSlots({ date: '2027-01-18', durationMins: 60 });
+      assertEqual(mon.workingHours, '5:30am-3pm', 'Monday\'s hours');
+      assert(/5:30/.test(mon.freeStartTimes[0] || ''), `the first time offered is 5:30: ${mon.freeStartTimes[0]}`);
+      const sun = await win.ScheduleAgent.findFreeSlots({ date: '2027-01-17', durationMins: 60 });
+      assertEqual(sun.workingHours, 'closed', 'Sunday is closed');
+      assertEqual(sun.freeStartTimes.length, 0, 'and nothing is offered');
+      // A better order that runs past closing says so (routing.js).
+      const pt = (lat, lng) => ({ addressLat: lat, addressLng: lng });
+      const day = (h, m) => new Date(2027, 0, 18, h, m).getTime();
+      const jobs = [
+        { id: 'r1', name: 'R1', scheduledAt: day(13, 0), scheduledDurationMins: 60, ...pt(-34.06, 150.69) },
+        { id: 'r2', name: 'R2', scheduledAt: day(14, 0), scheduledDurationMins: 60, ...pt(-33.75, 150.69) },
+        { id: 'r3', name: 'R3', scheduledAt: day(15, 0), scheduledDurationMins: 60, ...pt(-34.05, 150.70) },
+      ];
+      const r = win.Routing.optimiseDay({ jobs, config: { hours: win.WorkingHours.availHours(), slotStepMins: 60, minLeadMins: 0 } });
+      assert(r.ok, `a route: ${r.reason}`);
+      assertEqual(r.closesAt, day(15, 0), 'closing time is 3pm on Mondays');
+      assert(r.pastClosing, 'and the day runs past it');
+      const sched = await (await fetch('../scheduler.js', { cache: 'reload' })).text();
+      assert(/if \(result\.pastClosing && window\.WorkingHours && window\.WorkingHours\.isSet\(\)\)/.test(sched), 'the diary says so when the owner has chosen hours');
+      assert(!/const DAY_START_HOUR = 7;/.test(sched), 'the diary no longer has 7am written in');
+    } finally {
+      v228HoursDone(win);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  // ---------- v228 builder B: voice typing, "On my way", review requests ----------
+
+  // A stand-in for the browser's speech recogniser: nothing listens for
+  // real. Each one made is kept, so a test can hand it what was "said".
+  function v228FakeSpeech(win) {
+    const made = [];
+    class FakeRec {
+      constructor() { made.push(this); this.started = false; this.stopped = false; }
+      start() { this.started = true; }
+      stop() { this.stopped = true; setTimeout(() => { if (this.onend) this.onend(); }, 0); }
+      abort() { this.stopped = true; if (this.onend) this.onend(); }
+    }
+    const had = Object.prototype.hasOwnProperty.call(win, 'SpeechRecognition');
+    const before = win.SpeechRecognition;
+    win.SpeechRecognition = FakeRec;
+    const say = (rec, words) => {
+      const r = [{ transcript: words }];
+      r.isFinal = true;
+      rec.onresult({ resultIndex: 0, results: [r] });
+    };
+    const done = () => { if (had) win.SpeechRecognition = before; else delete win.SpeechRecognition; };
+    return { made, say, done };
+  }
+  const v228Toast = (doc) => (doc.getElementById('toast') || {}).textContent || '';
+  const v228ClearToast = (doc) => { const t = doc.getElementById('toast'); if (t) t.textContent = ''; };
+  function v228OnTop(doc, node) {
+    node.scrollIntoView({ block: 'center' });
+    const r = node.getBoundingClientRect();
+    const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return hit === node || node.contains(hit);
+  }
+
+  test('Voice typing (v228): a microphone in the notes box; the first tap explains who turns speech into text; words go in at the cursor; tap again to stop', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const V = win.VoiceTyping;
+    assert(V, 'voice-typing.js is loaded');
+    const fake = v228FakeSpeech(win);
+    win.localStorage.removeItem(V.NOTE_KEY);
+    const job = await win.DB.addJob({ name: 'Voice Probe', address: '1 Voice St, Camden', notes: '' });
+    try {
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-details-edit-btn'), 'the job is open');
+      doc.getElementById('job-details-edit-btn').click();
+      const box = doc.getElementById('jd-notes');
+      const mic = box.parentNode.querySelector('.voice-btn');
+      assert(mic && box.parentNode.classList.contains('voice-wrap'), 'the notes box has a microphone');
+      assert(/Voice typing \(Notes\)/.test(mic.getAttribute('aria-label')), `it says what it is for: ${mic.getAttribute('aria-label')}`);
+      assertEqual(mic.getAttribute('aria-pressed'), 'false', 'not listening yet');
+      assert(v228Tall(mic) >= 44 && mic.getBoundingClientRect().width >= 44, 'a 44 px target');
+      // Drawn inside the box's corner, and on top there.
+      const b = box.getBoundingClientRect();
+      const m = mic.getBoundingClientRect();
+      assert(m.left >= b.left && m.right <= b.right + 1 && m.top >= b.top && m.bottom <= b.bottom + 1, 'inside the box');
+      assert(v228OnTop(doc, mic), 'and nothing covers it');
+      const extra = doc.getElementById('jd-extra');
+      assert(!extra || !extra.closest('.voice-wrap'), 'not on the email addresses box');
+      // Words go where the cursor is.
+      box.value = 'Side gate. Key under the mat';
+      box.focus();
+      box.setSelectionRange(10, 10);
+      const ask = v228Answer(win, doc, 'Start speaking', true);
+      mic.click();
+      await ask.done();
+      assert(/Google/.test(ask.text) && /Apple/.test(ask.text) && /Chrome/.test(ask.text) && /Safari/.test(ask.text), `the first time, it says who turns speech into text: ${ask.text.slice(0, 80)}`);
+      await waitFor(() => fake.made.length === 1 && fake.made[0].started, 'then it listens');
+      const rec = fake.made[0];
+      assertEqual(rec.lang, 'en-AU', 'in Australian English');
+      assertEqual(mic.getAttribute('aria-pressed'), 'true', 'the button says it is listening');
+      assert(mic.classList.contains('voice-on') && getComputedStyle(mic).backgroundColor !== 'rgba(0, 0, 0, 0)', 'and looks it');
+      fake.say(rec, 'dog in the back yard.');
+      assertEqual(box.value, 'Side gate. Dog in the back yard. Key under the mat', 'in at the cursor, a capital after a full stop, spaces either side');
+      mic.click();
+      assert(rec.stopped, 'a second tap stops it');
+      await waitFor(() => mic.getAttribute('aria-pressed') === 'false', 'and the button goes back');
+      // Saved like typing.
+      doc.getElementById('jd-save').click();
+      await waitFor(async () => (await win.DB.getJob(job.id)).notes === 'Side gate. Dog in the back yard. Key under the mat', 'saved with the job');
+      // The note is only the first time.
+      doc.getElementById('job-details-edit-btn').click();
+      const mic2 = doc.getElementById('jd-notes').parentNode.querySelector('.voice-btn');
+      let askedAgain = false;
+      const realConfirm = win.confirm;
+      win.confirm = () => { askedAgain = true; return true; };
+      try { mic2.click(); await wait(50); } finally { win.confirm = realConfirm; }
+      assert(!askedAgain && fake.made.length === 2 && fake.made[1].started, 'the second time it just listens');
+      mic2.click();
+      // No signal: says so, and does not start.
+      Object.defineProperty(win.navigator, 'onLine', { configurable: true, get: () => false });
+      try {
+        v228ClearToast(doc);
+        mic2.click();
+        await waitFor(() => /Voice typing needs signal/.test(v228Toast(doc)), 'offline, it says it needs signal');
+        assertEqual(fake.made.length, 2, 'and nothing starts');
+      } finally { delete win.navigator.onLine; }
+      doc.getElementById('jd-cancel').click();
+    } finally {
+      fake.done();
+      win.localStorage.removeItem(V.NOTE_KEY);
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Voice typing (v228): on report and client note boxes and New Job notes; none where the browser cannot listen; full boxes are kept to their limit', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const V = win.VoiceTyping;
+    // A report's comment box (form-render.js draws reports and clients).
+    const host = doc.createElement('div');
+    doc.body.appendChild(host);
+    const values = {};
+    try {
+      const r = win.FormRender.create({ values, container: host });
+      r.renderSection({ id: 'v228-probe', fields: [{ id: 'findingsAdditionalComments', label: 'Additional Comments', type: 'textarea' }, { id: 'probeName', label: 'Name', type: 'text' }] });
+      const ta = host.querySelector('textarea');
+      const mic = host.querySelector('.voice-btn');
+      assert(ta && mic && mic.parentNode === ta.parentNode, 'a comment box has a microphone');
+      assertEqual(host.querySelectorAll('.voice-btn').length, 1, 'a one-line box does not');
+      assert(/Additional Comments/.test(mic.getAttribute('aria-label')), `named for its box: ${mic.getAttribute('aria-label')}`);
+      V.insertText(ta, 'subfloor clear');
+      assertEqual(values.findingsAdditionalComments, 'Subfloor clear', 'what is said is kept like typing');
+      // Kept to the box's limit.
+      ta.maxLength = 20;
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+      v228ClearToast(doc);
+      const put = V.insertText(ta, 'with no damage seen today');
+      assertEqual(ta.value.length, 20, `never longer than the box allows: "${ta.value}" (${put})`);
+      await waitFor(() => /as much as this box holds/.test(v228Toast(doc)), `and it says so, as for typing: "${v228Toast(doc)}"`);
+    } finally { host.remove(); }
+    // New Job notes: the wrapper keeps the form's other rows in order.
+    const notes = doc.getElementById('job-notes');
+    assert(notes.closest('.voice-wrap') && notes.closest('.voice-wrap').querySelector('.voice-btn'), 'New Job notes have a microphone');
+    assertEqual(notes.closest('.voice-wrap').parentNode, doc.getElementById('job-form'), 'and stay a row of the form');
+    // Where the browser cannot listen there is no button at all.
+    const had = { s: win.SpeechRecognition, w: win.webkitSpeechRecognition };
+    try {
+      win.SpeechRecognition = undefined;
+      win.webkitSpeechRecognition = undefined;
+      assert(!V.supported(), 'no recogniser: not supported');
+      const box = doc.createElement('textarea');
+      const holder = doc.createElement('div');
+      holder.appendChild(box);
+      doc.body.appendChild(holder);
+      assertEqual(V.attach(box), null, 'nothing is added');
+      assert(!holder.querySelector('.voice-btn') && box.parentNode === holder, 'and the box is left as it was');
+      holder.remove();
+    } finally {
+      win.SpeechRecognition = had.s;
+      win.webkitSpeechRecognition = had.w;
+    }
+    const src = await (await fetch('../voice-typing.js', { cache: 'reload' })).text();
+    assert(/rec\.lang = 'en-AU';/.test(src), 'Australian English');
+    assert(!/fetch\(|XMLHttpRequest|supabase/.test(src.replace(/\/\/.*$/gm, '')), 'Scope itself sends nothing anywhere');
+  });
+
+  soloBusinessTest('On my way (v228): on Today and the job, the text says when (from the drive), opens in Messages with it filled in, and the job records it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SR = win.ServiceReminders;
+    const real = { name: win.Org.businessName, me: win.Org.me };
+    win.Org.businessName = () => 'Sample Pest Co';
+    win.Org.me = () => ({ displayName: 'Sam Rivera', licenceNumber: '', phone: '', address: '' });
+    const ids = [];
+    const openedBefore = SR.opened.length;
+    try {
+      // The job before, about 20 km away, and the one to text about.
+      const prev = await win.DB.addJob({ name: 'Earlier Probe', address: '2 Earlier St, Narellan', scheduledAt: liveAt(8), addressLat: -34.04, addressLng: 150.73, clientPhone: '0400 111 222' });
+      ids.push(prev.id);
+      const job = await win.DB.addJob({ name: 'Jane Citizen', address: '9 Omw Rd, Picton', scheduledAt: liveAt(10), addressLat: -34.17, addressLng: 150.61, clientPhone: '0412 345 678' });
+      ids.push(job.id);
+      const land = await win.DB.addJob({ name: 'Landline Probe', address: '3 Land St, Camden', scheduledAt: liveAt(12), clientPhone: '02 4655 1234' });
+      ids.push(land.id);
+      const guess = win.OnMyWay.defaultMins(job, [prev, job, land]);
+      assert(guess.estimated && win.OnMyWay.CHOICES.includes(guess.mins) && guess.mins >= guess.est, `the starting guess is the drive, rounded up: ${guess.est} -> ${guess.mins}`);
+      assertEqual(win.OnMyWay.defaultMins(land, [prev, job, land]).mins, 30, 'with no map position, 30 minutes');
+      assert(!win.OnMyWay.canOffer(land, Date.now()), 'no mobile: not offered');
+      const realSub = win.Subcontractor.isSub;
+      win.Subcontractor.isSub = () => true;
+      try { assert(!win.OnMyWay.canOffer(job, Date.now()), 'never on a subcontractor\'s phone'); } finally { win.Subcontractor.isSub = realSub; }
+
+      win.localStorage.setItem('scope-home-tab', 'today');
+      win.showJobListView();
+      await wait(300);
+      await win.TodayUI.render();
+      const btn = () => doc.querySelector(`#today-panel [data-omw="${job.id}"]`);
+      await waitFor(() => btn(), 'Today offers "On my way"');
+      assert(!doc.querySelector(`#today-panel [data-omw="${land.id}"]`), 'not for the landline-only client');
+      assert(v228Tall(btn()) >= 44 && v228OnTop(doc, btn()), 'a 44 px button, on top where it is drawn');
+      btn().click();
+      await waitFor(() => doc.getElementById('quick-text-panel'), 'the text opens first');
+      assertEqual(doc.querySelector('#view-job:not(.hidden)'), null, 'and the job does not open behind it');
+      const words = doc.getElementById('quick-text-words');
+      const pressed = () => doc.querySelector('#quick-text-eta [aria-pressed="true"]');
+      assertEqual(pressed().dataset.mins, String(guess.mins), 'the drive picks the starting time');
+      assert(/^Hi Jane, it's Sam from Sample Pest Co\. I'm on my way and should be there about \d{1,2}(:\d\d)?(am|pm)\.$/.test(words.value), `the words: ${words.value}`);
+      assert(/To Jane Citizen: 0412 345 678/.test(doc.getElementById('quick-text-to').textContent), 'who it goes to');
+      assert(/Nothing is sent until you press send there/.test(doc.querySelector('.quick-text-how').textContent), 'and that the person sends it');
+      // A different time changes only the time, even after an edit.
+      words.value = words.value.replace("I'm on my way", "I'm on my way now");
+      const sixty = doc.querySelector('#quick-text-eta [data-mins="60"]');
+      sixty.click();
+      const eta60 = win.OnMyWay.etaAt(60);
+      const label = win.Today.timeLabel(eta60);
+      assert(words.value.endsWith(`about ${label}.`) && /on my way now/.test(words.value), `the new time, the edit kept: ${words.value}`);
+      assertEqual(sixty.getAttribute('aria-pressed'), 'true', 'and 60 is the one picked');
+      for (const b of doc.querySelectorAll('#quick-text-panel button')) if (b.offsetParent) assert(v228Tall(b) >= 44, `"${b.textContent}" is ${Math.round(v228Tall(b))} px tall`);
+      // Narrow phone, big text.
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        const card = doc.querySelector('#quick-text-panel .business-card');
+        await waitFor(() => card.scrollWidth <= card.clientWidth + 1, `fits 320 px at 125% text: ${card.scrollWidth} in ${card.clientWidth}`);
+        assert(v228OnTop(doc, doc.getElementById('quick-text-sms')), 'Open in Messages is on top where it is drawn');
+      } finally {
+        doc.documentElement.style.fontSize = '';
+        frame.style.width = '';
+      }
+      const sent = words.value;
+      doc.getElementById('quick-text-sms').click();
+      await waitFor(() => SR.opened.length === openedBefore + 1 && !doc.getElementById('quick-text-panel'), 'Messages opens, and the panel closes');
+      const href = SR.opened[SR.opened.length - 1];
+      assert(href.startsWith('sms:0412345678?&body='), `to the client's mobile: ${href.slice(0, 30)}`);
+      assertEqual(decodeURIComponent(href.slice(href.indexOf('&body=') + 6)), sent, 'with the words as they were left');
+      await waitFor(async () => win.QuickTexts.ownMessages(await win.DB.getJob(job.id)).length === 1, 'the job records it');
+      const rec = win.QuickTexts.ownMessages(await win.DB.getJob(job.id));
+      assertEqual(rec[0].kind, 'on_my_way', 'as "On my way"');
+      assertEqual(rec[0].via, 'text', 'opened in Messages');
+      assertEqual(rec[0].etaAt, eta60, 'and the time it said');
+      const todayCard = () => doc.querySelector(`#today-panel .today-item[data-job="${job.id}"]`);
+      await waitFor(() => todayCard() && /"On my way" opened at/.test(todayCard().textContent), 'Today says it was opened');
+      // The job screen offers it too, under the client's details, and says when.
+      await win.showJobViewById(job.id);
+      await waitFor(() => doc.getElementById('job-on-my-way'), 'the job offers "On my way"');
+      const order = win.JobLayout.orderOf();
+      assert(order.indexOf('job-details-card') >= 0 && order.indexOf('job-details-card') + 1 === order.indexOf('job-quick-texts'), `straight under the client's details: ${order.join(',')}`);
+      assert(/Opened in Messages at .+, saying about /.test(doc.getElementById('job-quick-texts').textContent), 'and says when it was opened');
+      assert(v228Tall(doc.getElementById('job-on-my-way')) >= 44, 'a 44 px button');
+      // Copy text (for a PC) records it too.
+      doc.getElementById('job-on-my-way').click();
+      await waitFor(() => doc.getElementById('quick-text-copy'), 'opens again');
+      doc.getElementById('quick-text-copy').click();
+      await waitFor(() => String(SR.opened[SR.opened.length - 1]).startsWith('copy:Hi Jane'), 'the words are copied');
+      await waitFor(async () => win.QuickTexts.ownMessages(await win.DB.getJob(job.id)).length === 2, 'and that is recorded');
+      assertEqual(win.QuickTexts.ownMessages(await win.DB.getJob(job.id))[1].via, 'copy', 'as copied');
+      // The client's history says so, in words.
+      const hist = win.QuickTexts.historyEntries(await win.DB.getJob(job.id));
+      assertEqual(hist[0].title, '"On my way" text opened in Messages', 'the client history names it');
+      // Once started, it is not offered.
+      await win.DB.updateJob(job.id, { status: 'in_progress' });
+      await win.showJobViewById(job.id);
+      await wait(250);
+      assert(!doc.getElementById('job-on-my-way'), 'a job under way does not offer it');
+    } finally {
+      win.Org.businessName = real.name;
+      win.Org.me = real.me;
+      const p = doc.getElementById('quick-text-panel');
+      if (p) p.remove();
+      win.localStorage.setItem('scope-home-tab', 'all');
+      for (const id of ids) await win.DB.deleteJob(id).catch(() => {});
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(150);
+    }
+  });
+
+  test('Review requests (v228): off until the owner turns it on with a Google review link; Settings questions a bad link', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RR = win.ReviewRequests;
+    assert(RR, 'quick-texts.js is loaded');
+    RR._clearDevice();
+    const realSave = win.Org.save;
+    let saved = null;
+    win.Org.save = async (changes) => { saved = changes; return { ...win.Org.get(), ...changes }; };
+    try {
+      assert(!RR.isOn(), 'off to begin with');
+      await win.openBusinessDetails();
+      const on = doc.getElementById('business-reviews-on');
+      const link = doc.getElementById('business-review-link');
+      assert(on && link, 'Settings has Review requests');
+      assert(!on.checked, 'switched off');
+      assert(doc.getElementById('business-reviews-device-note'), 'with no column on the server yet, it says it is kept on this device');
+      assert(v228Tall(link) >= 44 && v228Tall(on.closest('label')) >= 44, 'the link box and the switch are 44 px');
+      const nameBox = doc.getElementById('business-name');
+      if (nameBox && !nameBox.value) nameBox.value = 'Probe Pest Pty Ltd';
+      const panel = doc.getElementById('business-panel');
+      const saveBtn = Array.from(panel.querySelectorAll('button')).find((x) => x.textContent === 'Save');
+      on.click();
+      v228ClearToast(doc);
+      saveBtn.click();
+      await waitFor(() => /Add your Google review link, or turn review requests off/.test(v228Toast(doc)), 'on with no link is questioned');
+      assert(!saved, 'and nothing is saved');
+      link.value = 'http://g.page/r/probe/review';
+      v228ClearToast(doc);
+      saveBtn.click();
+      await waitFor(() => /should start with https:\/\//.test(v228Toast(doc)), 'a link that is not https is questioned');
+      link.value = 'https://g.page/r/probe/review';
+      saveBtn.click();
+      await waitFor(() => !doc.getElementById('business-panel'), 'then it saves');
+      assertEqual(saved.reviewRequestsOn, true, 'the switch goes with Settings');
+      assertEqual(saved.reviewLink, 'https://g.page/r/probe/review', 'and the link');
+      assert(RR.isOn(), 'on now (kept on this device until the server has the columns)');
+      assertEqual(RR.settings().link, 'https://g.page/r/probe/review', 'with the link');
+      const realSub = win.Subcontractor.isSub;
+      win.Subcontractor.isSub = () => true;
+      try { assert(!RR.isOn(), 'never on a subcontractor\'s phone'); } finally { win.Subcontractor.isSub = realSub; }
+    } finally {
+      win.Org.save = realSave;
+      RR._clearDevice();
+      const p = doc.getElementById('business-panel');
+      if (p) p.remove();
+    }
+    const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+    assert(org.includes("reviewsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'review_link'),") && org.includes("if (org.reviewsSupported && 'reviewRequestsOn' in changes) {"), 'org.js reads and writes the columns only when the server has them');
+    const mig = await (await fetch('../supabase-migration-073-working-hours.sql', { cache: 'reload' })).text();
+    assert(/add column if not exists review_link text;/.test(mig) && /add column if not exists review_requests_on boolean not null default false;/.test(mig), 'migration 073 adds the link and the switch, off');
+    assert(/grant select \(review_link, review_requests_on\), update \(review_link, review_requests_on\)\s+on public\.organisations to authenticated;/.test(mig), 'granted by name');
+    assert(/if not exists \(select 1 from pg_constraint where conname = 'organisations_review_link_shape'\)/.test(mig), 'its check is added once');
+  });
+
+  test('Review requests (v228): finished clients in Follow-ups, never one who asked for no messages; "Ask for a review" opens the text with the link and takes them off the list', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RR = win.ReviewRequests;
+    const SR = win.ServiceReminders;
+    const DAY = 86400000;
+    const ids = [];
+    const realName = win.Org.businessName;
+    win.Org.businessName = () => 'Sample Pest Co';
+    win.localStorage.setItem('scope.reviews.v1:test', JSON.stringify({ on: true, link: 'https://g.page/r/probe/review' }));
+    const openedBefore = SR.opened.length;
+    const finished = async (name, extra, sentDaysAgo) => {
+      const n = ids.length;
+      const j = await win.DB.addJob({ name, address: `${n + 1} Review Rd, Camden`, clientPhone: `0412 000 7${String(n).padStart(2, '0')}`, clientEmail: `${name.split(' ')[0].toLowerCase()}@example.com`, ...(extra || {}) });
+      ids.push(j.id);
+      await win.DB.updateJob(j.id, { status: 'completed' });
+      if (sentDaysAgo !== null) await win.DB.saveReport({ jobId: j.id, sections: {}, finalizedAt: Date.now() - sentDaysAgo * DAY, emailedAt: Date.now() - sentDaysAgo * DAY });
+      return win.DB.getJob(j.id);
+    };
+    try {
+      assert(RR.isOn(), 'switched on (this device)');
+      const ask = await finished('Rita Review', {}, 2);
+      const quiet = await finished('Quinn Quiet', { commsOptOut: true }, 1);
+      const old = await finished('Olga Old', {}, 20);
+      const skipMe = await finished('Sid Skip', {}, 3);
+      const notSent = await finished('Nora Notsent', {}, null);
+      // Paid, with no report sent: finished too (the pure rule).
+      const paidAt = Date.now() - DAY;
+      assertEqual(RR.finishedAt(notSent, null, [{ jobId: notSent.id, paidAt }]), paidAt, 'an invoice paid counts as finished');
+      assertEqual(RR.finishedAt(notSent, null, [{ jobId: notSent.id }]), null, 'an unpaid one does not');
+
+      await win.FollowUpsUI.open('reviews');
+      const chip = () => doc.querySelector('#followups-tabs [data-tab="reviews"]');
+      await waitFor(() => chip() && chip().classList.contains('active'), 'Follow-ups has Review requests');
+      const card = (id) => doc.querySelector(`#followups-list .followup-review[data-job-id="${id}"]`);
+      await waitFor(() => card(ask.id), 'a client finished two days ago is listed');
+      assert(/^report sent /.test(card(ask.id).querySelector('.followup-when').textContent), 'saying why');
+      assert(!card(quiet.id), 'never one who asked for no messages');
+      assert(!card(old.id), 'not after 14 days');
+      assert(!card(notSent.id), 'not before the report is sent or the invoice paid');
+      assert(card(skipMe.id), 'and the other');
+      assertEqual(chip().textContent, 'Review requests (2)', 'counted');
+      for (const x of card(ask.id).querySelectorAll('button')) assert(v228Tall(x) >= 44, `"${x.textContent}" is ${Math.round(v228Tall(x))} px tall`);
+      // Not this one: off the list, nothing opened.
+      card(skipMe.id).querySelector('[data-action="review-skip"]').click();
+      await waitFor(() => !card(skipMe.id), '"Not this one" takes them off');
+      assertEqual(SR.opened.length, openedBefore, 'without opening anything');
+      // Ask for a review.
+      card(ask.id).querySelector('[data-action="review-ask"]').click();
+      await waitFor(() => doc.getElementById('quick-text-panel'), 'the text opens first');
+      const words = doc.getElementById('quick-text-words').value;
+      assert(words.startsWith('Hi Rita, it\'s Sample Pest Co. Thanks for having us out.'), `the words: ${words}`);
+      assert(words.includes('https://g.page/r/probe/review'), 'with the review link');
+      assert(doc.getElementById('quick-text-sms') && doc.getElementById('quick-text-email'), 'Messages or email');
+      doc.getElementById('quick-text-email').click();
+      await waitFor(() => SR.opened.length === openedBefore + 1, 'email opens');
+      const href = SR.opened[SR.opened.length - 1];
+      assert(href.startsWith('mailto:rita%40example.com?subject='), `to the client's email: ${href.slice(0, 40)}`);
+      assert(decodeURIComponent(href).includes('https://g.page/r/probe/review'), 'with the link in it');
+      await waitFor(() => !card(ask.id), 'and they leave the list');
+      const rec = win.QuickTexts.ownMessages(await win.DB.getJob(ask.id)).pop();
+      assert(rec && rec.kind === 'review' && rec.via === 'email', 'the job records it');
+      // The job screen says so, and can ask again.
+      await win.showJobViewById(ask.id);
+      await waitFor(() => doc.getElementById('job-ask-review'), 'the finished job offers a review request');
+      assertEqual(doc.getElementById('job-ask-review').textContent, 'Ask for a review again', 'asked already, so "again"');
+      assert(/Review request opened in email on /.test(doc.getElementById('job-quick-texts').textContent), 'and says when');
+      await win.showJobViewById(quiet.id);
+      await wait(250);
+      assert(!doc.getElementById('job-ask-review'), 'not on the job of a client who asked for no messages');
+      // Switched off: gone from both.
+      win.localStorage.setItem('scope.reviews.v1:test', JSON.stringify({ on: false, link: 'https://g.page/r/probe/review' }));
+      await win.showJobViewById(ask.id);
+      await wait(250);
+      assert(!doc.getElementById('job-ask-review'), 'off: no button on the job');
+      await win.FollowUpsUI.open('reviews');
+      await waitFor(() => doc.querySelector('#followups-tabs [data-tab="overdue"].active'), 'off: Follow-ups goes back to Overdue');
+      assert(!chip(), 'and has no Review requests');
+      const src = await (await fetch('../quick-texts.js', { cache: 'reload' })).text();
+      assert(!/supabaseClient|functions\.invoke|send-client-message/.test(src.replace(/\/\/.*$/gm, '')), 'quick-texts.js sends nothing through Scope\'s server');
+    } finally {
+      win.Org.businessName = realName;
+      RR._clearDevice();
+      const p = doc.getElementById('quick-text-panel');
+      if (p) p.remove();
+      for (const id of ids) await win.DB.deleteJob(id).catch(() => {});
+      win.hideAllAppViews();
+      win.showJobListView();
+      await wait(150);
+    }
+  });
+
+  // ---------- v228 builder C: tidy-ups (VET-12, v227 gaps) ----------
+  test('Products (v228 VET-12): a termite plan offers termite baits only once "Termite baiting system" is ticked; a bait already on the plan still shows, is saved and prints', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'C228 Plan Baits', jobType: 'termite', preferredDocumentType: 'termite_action_plan', address: '28 Bait St, Testville' });
+    const realConfirm = win.confirm;
+    win.confirm = () => true;
+    const row = () => doc.querySelector('#view-report-section [data-field-row="productsProposed"]');
+    const pick = () => row() && row().querySelector('.product-card select');
+    const offered = () => Array.from(pick().options).map((o) => o.value);
+    const hint = () => row() && row().querySelector('.product-bait-hint');
+    const hintShown = () => !!hint() && !hint().hidden && win.getComputedStyle(hint()).display !== 'none' && hint().getClientRects().length > 0;
+    const baiting = () => Array.from(doc.querySelectorAll('#view-report-section [data-field-row="managementMethod"] label.checkbox-chip'))
+      .find((l) => /Termite baiting system/.test(l.textContent));
+    const add = () => Array.from(row() ? row().querySelectorAll('button') : []).find((b) => /Add Product/.test(b.textContent));
+    const BAITS = ['Trelona Termite Bait', 'Sentricon Always Active', 'Requiem Termite Bait', 'Nemesis Termite Bait'];
+    try {
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the plan is open');
+      openReportSection(doc, 'Proposed Management');
+      await waitFor(() => sectionEditorUp(doc) && add() && baiting(), 'Proposed Management is up');
+      assert(!hintShown(), 'no note while there is no product to pick');
+      add().click();
+      await waitFor(() => pick(), 'a product row');
+      let names = offered();
+      for (const bait of BAITS) assert(!names.includes(bait), `"${bait}" is not offered before baiting is ticked (v227: it was)`);
+      for (const t of ['Termidor HE Residual Termiticide', 'Altriset', 'Termidor Foam Termiticide & Insecticide', 'Termidor Dry']) {
+        assert(names.includes(t), `"${t}" is still offered`);
+      }
+      assert(!names.includes('Advion Cockroach Gel AEPMA'), 'and a cockroach gel never is');
+      assert(hintShown() && /Termite baits are offered once "Termite baiting system" is ticked above\./.test(hint().textContent), `a note says why the baits are not there: ${hint() && hint().textContent}`);
+      // Ticked by a real tap on the method.
+      baiting().querySelector('input').click();
+      await waitFor(() => offered().includes('Trelona Termite Bait'), 'the baits are offered once baiting is ticked');
+      names = offered();
+      for (const bait of BAITS) assert(names.includes(bait), `"${bait}" is offered with baiting ticked`);
+      assert(!hintShown(), 'the note goes');
+      const sel = pick();
+      sel.value = 'Requiem Termite Bait';
+      sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => pick() && pick().value === 'Requiem Termite Bait', 'Requiem is picked');
+      // Unticked: the other baits go, the one picked stays.
+      baiting().querySelector('input').click();
+      await waitFor(() => !offered().includes('Trelona Termite Bait'), 'unticked: the other baits are not offered');
+      assertEqual(pick().value, 'Requiem Termite Bait', 'the bait already on the row stays, never silently dropped');
+      assert(row().textContent.includes('Requiem Termite Bait'), 'and its card is titled with it');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => {
+        const r = await win.DB.getReport(job.id);
+        return r && r.sections && r.sections.proposedWorks && (r.sections.proposedWorks.productsProposed || []).some((p) => p.productName === 'Requiem Termite Bait');
+      }, 'saved with the bait');
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'back at the plan');
+      // Opened again, with baiting not ticked: still there, still picked.
+      openReportSection(doc, 'Proposed Management');
+      await waitFor(() => sectionEditorUp(doc) && pick(), 'opened again');
+      assertEqual(pick().value, 'Requiem Termite Bait', 'a bait saved on a plan still shows when baiting is not ticked');
+      assert(!offered().includes('Sentricon Always Active'), 'while the other baits are still held back');
+      assert(hintShown(), 'and the note says how to get them');
+      doc.getElementById('section-back-btn').click();
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'left');
+      const report = await win.DB.getReport(job.id);
+      const html = win.ReportPrint.buildBodyHtml(await win.DB.getJob(job.id), report, []);
+      assert(html.includes('Requiem Termite Bait'), 'and it prints');
+      // The inspection report's proposal follows the same rule, with a
+      // combination counting as baiting.
+      const insp = win.REPORT_SCHEMA.find((s) => s.fields.some((f) => f.id === 'productsProposed')).fields.find((f) => f.id === 'productsProposed');
+      assert(insp.baitsOnlyWith && insp.baitsOnlyWith.field === 'managementMethod'
+        && insp.baitsOnlyWith.anyOf.includes('Termite baiting system') && insp.baitsOnlyWith.anyOf.some((m) => /^Combination/.test(m)), 'the inspection report holds baits back too');
+      const methodField = win.REPORT_SCHEMA.find((s) => s.fields.some((f) => f.id === 'managementMethod')).fields.find((f) => f.id === 'managementMethod');
+      for (const m of insp.baitsOnlyWith.anyOf) assert(methodField.options.includes(m), `"${m}" is one of the method's own choices`);
+    } finally {
+      win.confirm = realConfirm;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('Clients (v228, v227 gap): the client list counts the main address and saved locations as the card does, not only job addresses', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const many0 = await win.DB.addClient({ name: 'C228 Many Places', phone: '0491 570 228', address: '1 Main St, Camden NSW 2570' });
+    const many = { ...many0, sites: [{ id: 'c228-s1', address: '2 Site Rd, Camden', addedAt: 1 }, { id: 'c228-s2', address: '3 Site Rd, Camden', addedAt: 2 }] };
+    await win.DB.saveClient(many);
+    const one = await win.DB.addClient({ name: 'C228 One Place', phone: '0491 570 229', address: '9 Only St, Camden' });
+    const jobs = [
+      await win.DB.addJob({ name: 'C228 Many Places', clientId: many.id, jobType: 'termite', address: '4 Job Ave, Camden' }),
+      await win.DB.addJob({ name: 'C228 One Place', clientId: one.id, jobType: 'termite', address: '9 Only Street Camden' }),
+    ];
+    const rowOf = (id) => doc.querySelector(`#clients-list li.client-row[data-client-id="${id}"]`);
+    try {
+      await win.ClientsUI.open();
+      setTextInput(win, doc.getElementById('clients-search'), 'C228');
+      await waitFor(() => rowOf(many.id) && rowOf(one.id), 'both clients are listed');
+      const sub = rowOf(many.id).querySelector('.section-sub').textContent;
+      assert(/4 properties/.test(sub), `the main address, two saved locations and a job address: 4 (v227 said 1): ${sub}`);
+      const col = rowOf(many.id).querySelector('.client-col-address');
+      assertEqual(col.textContent, '4 properties', 'the PC column says the same');
+      const oneSub = rowOf(one.id).querySelector('.section-sub').textContent;
+      assert(oneSub.includes('9 Only St, Camden') && !/properties/.test(oneSub), `one place, written once, by its main address: ${oneSub}`);
+      // The card lists the same four.
+      rowOf(many.id).click();
+      await waitFor(() => !doc.getElementById('view-client').classList.contains('hidden') && doc.querySelectorAll('#client-properties li.client-location').length, 'the client card');
+      assertEqual(doc.querySelectorAll('#client-properties li.client-location').length, 4, 'the card shows the same four places');
+      assertEqual(win.Clients.locationsOf(many, [jobs[0]], win.Clients.summarise(many, [jobs[0]]).properties).length, 4, 'the list\'s shortcut gives what the card works out');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of jobs) await win.DB.deleteJob(j.id).catch(() => {});
+      await win.DB.deleteClient(many.id).catch(() => {});
+      await win.DB.deleteClient(one.id).catch(() => {});
+    }
+  });
+
+  test('Contact import (v228, v227 gap): "Same client" for a row at an address that is already theirs is remembered, so the same file again is a sure match; an imported client keeps its own ref first; the refs stay within the column\'s 140 characters', () => {
+    const W = frame.contentWindow;
+    const CI = W.ContactsImport;
+    const map = ['name', 'phone', 'address'];
+    // Made by hand: a row with her phone under another name, at her own address.
+    let H = { id: 'H228', name: 'Gumleaf Realty C228', phone: '0491570228', address: '12 Office St, Camden NSW 2570', importRef: '', sites: [] };
+    const rows = [['Priya Nand C228', '0491 570 228', '12 Office Street Camden 2570']];
+    const p1 = CI.plan({ headers: [], rows }, map, [H], {});
+    assertEqual(`${p1.items[0].status} ${p1.items[0].choice}`, 'possible new', 'asked, "different" to start with');
+    const p2 = CI.plan({ headers: [], rows }, map, [H], { choices: { [p1.items[0].choiceKey]: 'same' } });
+    const it = p2.items[0];
+    assertEqual(`${it.site}|${it.fills.join()}|${it.keepRef}|${p2.counts.refOnly}|${p2.counts.existingWork}`, '||true|1|0', 'nothing to add, but the row is to be remembered');
+    const got = CI.applyRow(H, it, 'imp-20261215-1000-c228');
+    assertEqual(`${got.fields.join()} ${got.sites}`, 'importRef 0', 'only the ref is kept');
+    assertEqual(got.client.importRef, it.client.importRef, 'a client made by hand takes the row\'s ref');
+    H = got.client;
+    const again = CI.plan({ headers: [], rows }, map, [H], {});
+    assertEqual(`${again.items[0].status} ${again.items[0].how} ${again.counts.possible} ${again.counts.makes} ${again.counts.refOnly}`, 'match ref 0 0 0',
+      'the same file again: a sure match, not asked again (v227 asked every time)');
+    assert(CI.nowInScope(CI.scopeIndex([H]), again.items[0].client), 'and the import\'s last check knows it too');
+    assertEqual(CI.applyRow(H, it, 'imp-x').fields.join(), '', 'kept once');
+
+    // A client from an earlier import keeps its own ref first.
+    const map4 = ['ref', 'name', 'phone', 'address'];
+    let I = { id: 'I228', name: 'Harbour Lane C228', phone: '0491570229', address: '5 Quay St, Camden', importRef: 'id:F-228', sites: [] };
+    const rowsI = [['', 'Ben Ruiz C228', '0491 570 229', '5 Quay Street Camden']];
+    const q1 = CI.plan({ headers: [], rows: rowsI }, map4, [I], {});
+    const q2 = CI.plan({ headers: [], rows: rowsI }, map4, [I], { choices: { [q1.items[0].choiceKey]: 'same' } });
+    I = CI.applyRow(I, q2.items[0], 'imp-20261215-1001-c228').client;
+    assertEqual(CI.refsOf(I).join(' + '), `id:F-228 + ${q2.items[0].client.importRef}`, 'its own ref first, the row\'s after');
+    assertEqual(CI.plan({ headers: [], rows: rowsI }, map4, [I], {}).items[0].status, 'match', 'that row is a sure match now');
+    assertEqual(CI.plan({ headers: [], rows: [['F-228', 'Harbour Lane C228', '0491 570 229', '5 Quay St, Camden']] }, map4, [I], {}).items[0].how, 'ref', 'and its own row is still found by its number');
+
+    // Many rows remembered: the oldest extra goes first, its own never does.
+    let K = I;
+    for (let i = 0; i < 20; i++) K = CI.withRef(K, `row:${String(i).padStart(8, '0')}`) || K;
+    const refs = CI.refsOf(K);
+    assert(K.importRef.length <= 140, `within the column's 140 characters (${K.importRef.length})`);
+    assert(refs[0] === 'id:F-228' && refs.includes('row:00000019') && !refs.includes('row:00000000'), `own ref kept, newest kept, oldest dropped: ${refs.join(' ')}`);
+    assertEqual(CI.withRef(K, 'row:00000019'), null, 'a ref already kept is not added twice');
+    assertEqual(CI.withRef(K, 'bad\nref'), null, 'a ref with a line break is never kept');
+  });
+
+  test('Contact import (v228, v227 gap): by real taps, "Same client" for a row with nothing new can be saved, says so, and the same file again asks nothing and has nothing to import', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const mine = (c) => /C228/.test(c.name || '');
+    const h0 = await win.DB.addClient({ name: 'Gumleaf Realty C228', phone: '0491 570 238', address: '12 Office St, Camden NSW 2570' });
+    let watch = null;
+    const csv = b214Csv(['Name,Phone,Address', 'Priya Nand C228,0491 570 238,"12 Office Street, Camden NSW 2570"']);
+    const card = (name) => Array.from(doc.querySelectorAll('#contacts-import-possible-list .import-possible')).find((c) => c.querySelector('.import-possible-side .import-possible-name').textContent === name);
+    const picked = (name) => { const r = card(name) && card(name).querySelector('.import-possible-choice.active input[type="radio"]:checked'); return r ? r.value : ''; };
+    const go = () => doc.getElementById('contacts-import-go');
+    try {
+      await b214ToPreview(win, doc, b214File(win, 'c228.csv', csv));
+      await waitFor(() => card('Priya Nand C228'), 'Priya is asked about');
+      assertEqual(picked('Priya Nand C228'), 'new', '"Different client" to start with');
+      card('Priya Nand C228').querySelector('input[value="same"]').click();
+      await waitFor(() => picked('Priya Nand C228') === 'same', 'Same client, by a real tap');
+      assert(/Scope remembers this row is them, so this file will not ask again/.test(card('Priya Nand C228').textContent), `it says what "same" does: ${card('Priya Nand C228').textContent}`);
+      assert(!go().disabled && /Remember 1 row as the same client/.test(go().textContent), `there is something to save (v227: "Nothing to import"): ${go().textContent}`);
+      assert(go().getBoundingClientRect().height >= 44, 'a 44px tap');
+      watch = b214WatchSends(win);
+      await b214Import(win, doc);
+      watch.stop();
+      const sent = watch.calls.join(' | ');
+      watch = null;
+      const done = doc.getElementById('contacts-import-done-words').textContent;
+      assert(/Your "Same client" choice is saved for 1 client already in Scope/.test(done) && !/had empty details filled/.test(done), `the end says so, and nothing was "filled": ${done}`);
+      const h1 = await win.DB.getClient(h0.id);
+      assert(/^row:[0-9a-f]{8}$/.test(h1.importRef || ''), `the row's ref is on the client: ${h1.importRef}`);
+      assertEqual(`${h1.name}|${h1.phone}|${h1.address}|${win.Clients.sitesOf(h1).length}`, 'Gumleaf Realty C228|0491 570 238|12 Office St, Camden NSW 2570|0', 'nothing else of theirs changed');
+      assertEqual((await win.DB.getClients()).filter(mine).length, 1, 'nobody new');
+      assertEqual(sent, '', 'not one call to anything that could send or alert');
+      // The same file again.
+      await b214ToPreview(win, doc, b214File(win, 'c228.csv', csv));
+      const k = win.ContactsImportUI.state().plan.counts;
+      assertEqual(`${k.possible} ${k.match} ${k.makes} ${k.refOnly}`, '0 1 0 0', `again: a sure match, nothing asked (${JSON.stringify(k)})`);
+      assert(!card('Priya Nand C228'), 'Priya is not asked about again');
+      assert(go().disabled && /Nothing to import/.test(go().textContent), 'and there is nothing to import');
+    } finally {
+      if (watch) watch.stop();
+      await b214Cleanup(win, mine);
+    }
+  });
+
+  // ---------- v228 review fixes ----------
+  test('Two-step login (v228 review R1-1): the code box stays while the person fetches the code from their authenticator app and comes back; Sync now remembers it asked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TwoStep;
+    const sess = { access_token: v228Token(win, 'aal1'), user: { id: 'u-v228', email: 'tech.v228@example.test', factors: [{ id: 'f1', status: 'verified' }] } };
+    T._useClient(v228Client({ factors: [{ id: 'f1', factor_type: 'totp', status: 'verified' }] }));
+    T.clearPending();
+    const had = Object.prototype.hasOwnProperty.call(win, 'Sync');
+    const real = win.Sync;
+    try {
+      // Sync now on a phone let open without its code: the box, remembered.
+      win.Sync = { twoStepWaiting: () => true, twoStepHeld: () => false, currentSessionForTwoStep: () => sess, pullAll: async () => ({}) };
+      doc.getElementById('sync-now-btn').click();
+      await waitFor(() => doc.getElementById('two-step-signin'), 'Sync now opens the code box');
+      assert(T.isPending('u-v228'), 'and remembers the code was asked for');
+      T.clearPending();
+      // Back from the authenticator app: Supabase sends SIGNED_IN or
+      // TOKEN_REFRESHED. Not a fresh sign-in, nothing pending: the box on
+      // screen holds it.
+      assert(T.holdFor(sess, 'SIGNED_IN', { sinceSignIn: Infinity, online: true }), 'SIGNED_IN on coming back is held while the box is up');
+      assert(T.holdFor(sess, 'TOKEN_REFRESHED', { sinceSignIn: Infinity, online: true }), 'and so is TOKEN_REFRESHED');
+      // A late "signed in" reaching the app does not take the box away.
+      const box = doc.getElementById('two-step-signin-code');
+      v228Type(win, box, '12');
+      win.authSessionChanged(sess);
+      await wait(100);
+      assert(doc.getElementById('two-step-signin'), 'the code box is still there');
+      assertEqual(doc.getElementById('two-step-signin-code'), box, 'the same box, with what was typed');
+      assertEqual(box.value, '12', 'nothing typed is lost');
+      assert(getComputedStyle(doc.getElementById('view-login')).display !== 'none', 'still on the sign-in screen');
+      assert(!doc.querySelector('section.view:not(.hidden):not(#view-login)'), 'with nothing opened behind it');
+      // Once the code is given (aal2), nothing holds.
+      const done = { ...sess, access_token: v228Token(win, 'aal2') };
+      assert(!T.holdFor(done, 'MFA_CHALLENGE_VERIFIED', { sinceSignIn: Infinity, online: true }), 'the code given: the app opens');
+    } finally {
+      if (had) win.Sync = real; else delete win.Sync;
+      T._useClient(null);
+      T.clearPending();
+      T.hideSignInStep();
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  test('Two-step login (v228 review R1-3): a reset-password link on an account with two-step login asks for the new password after the code, not before; Supabase\'s refusal is said plainly', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TwoStep;
+    const waiting = { access_token: v228Token(win, 'aal1'), user: { id: 'u-v228', factors: [{ id: 'f1', status: 'verified' }] } };
+    const given = { ...waiting, access_token: v228Token(win, 'aal2') };
+    const plain = { access_token: v228Token(win, 'aal1'), user: { id: 'u-v228', factors: [] } };
+    T.recoveryStep('SIGNED_OUT', null);
+    assertEqual(T.recoveryStep('PASSWORD_RECOVERY', plain), 'ask', 'no two-step login: asked straight away, as before');
+    assertEqual(T.recoveryStep('PASSWORD_RECOVERY', waiting), 'wait', 'with it: not until the code is given');
+    assertEqual(T.recoveryStep('TOKEN_REFRESHED', waiting), '', 'still waiting for the code');
+    assertEqual(T.recoveryStep('MFA_CHALLENGE_VERIFIED', given), 'after-code', 'the code given: asked now');
+    assertEqual(T.recoveryStep('TOKEN_REFRESHED', given), '', 'and only once');
+    T.recoveryStep('PASSWORD_RECOVERY', waiting);
+    assertEqual(T.recoveryStep('SIGNED_OUT', null), '', 'signing out instead forgets it');
+    assertEqual(T.recoveryStep('MFA_CHALLENGE_VERIFIED', given), '', 'so a later sign-in is not asked');
+    // Supabase's refusal, in words a technician knows.
+    const words = T.passwordWords({ code: 'insufficient_aal', message: 'AAL2 session is required to update email or password when MFA is enabled.' });
+    assert(/type your two-step login code first/.test(words) && !/AAL2/.test(words), `said plainly: ${words}`);
+    assertEqual(T.passwordWords({ message: 'Password should be at least 8 characters.' }), '', 'other errors keep their own words');
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(/const recovery = T && typeof T\.recoveryStep === 'function'[\s\S]{0,900}if \(twoStepGate\(session, _event\)\)/.test(sync), 'sync.js asks two-step.js before the code gate');
+    assert(!/if \(_event === 'PASSWORD_RECOVERY' && window\.Common\) setTimeout/.test(sync), 'and no longer asks for the password over the code box');
+    assert(/window\.TwoStep\.passwordWords\(error\)/.test(sync), 'and says the refusal plainly');
+    void doc;
+  });
+
+  test('Review requests and working hours (v228 review R1-2): what one business kept on a device is never used for, or sent up into, another business signed in there', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RR = win.ReviewRequests;
+    const WH = win.WorkingHours;
+    const realGet = win.Org.get;
+    let as = { id: 'org-v228-b' };
+    win.Org.get = () => ({ ...realGet(), ...as });
+    const hoursKey = 'scope.workingHours.v1:test';
+    const reviewsKey = 'scope.reviews.v1:test';
+    const redraw = () => { doc.dispatchEvent(new win.Event('scope-hours')); doc.dispatchEvent(new win.Event('scope-org')); };
+    try {
+      // Business A's copy, left on the device.
+      win.localStorage.setItem(reviewsKey, JSON.stringify({ on: true, link: 'https://g.page/r/A/review', org: 'org-v228-a' }));
+      win.localStorage.setItem(hoursKey, JSON.stringify({ v: 1, days: { 0: null, 1: [9, 15], 2: [9, 15], 3: [9, 15], 4: [9, 15], 5: [9, 15], 6: null }, org: 'org-v228-a' }));
+      redraw();
+      assert(!RR.isOn(), 'business B is not offered A\'s review requests');
+      assertEqual(RR.settings().link, '', 'and never sees A\'s link');
+      assert(!WH.isSet(), 'nor A\'s working hours');
+      await win.FollowUpsUI.open('reviews');
+      await waitFor(() => doc.querySelector('#followups-tabs [data-tab="overdue"].active'), 'Follow-ups opens on Overdue');
+      assert(!doc.querySelector('#followups-tabs [data-tab="reviews"]'), 'with no Review requests for B');
+      // B's own choice, saved from Settings, is kept as B's.
+      const s = RR.settingsSection();
+      s.node.querySelector('#business-reviews-on').checked = true;
+      s.node.querySelector('#business-review-link').value = 'https://g.page/r/B/review';
+      s.afterSave();
+      assertEqual(JSON.parse(win.localStorage.getItem(reviewsKey)).org, 'org-v228-b', 'kept with B\'s name on it');
+      assert(RR.isOn() && RR.settings().link === 'https://g.page/r/B/review', 'and B has it');
+      await WH.save({ v: 1, days: { 0: null, 1: [8, 16], 2: [8, 16], 3: [8, 16], 4: [8, 16], 5: [8, 16], 6: null } });
+      assertEqual(JSON.parse(win.localStorage.getItem(hoursKey)).org, 'org-v228-b', 'the hours too');
+      assert(WH.isSet() && WH.forDay(1).join() === '8,16', 'B\'s hours');
+      // Another business signs in on this device: neither follows.
+      as = { id: 'org-v228-c' };
+      redraw();
+      assert(!RR.isOn() && !WH.isSet(), 'business C gets neither');
+      // Once the server keeps them, the business's choice is final: off with
+      // no link stays off, whatever an older device copy says.
+      as = { id: 'org-v228-b', reviewsSupported: true, reviewRequestsOn: false, reviewLink: '' };
+      redraw();
+      assert(!RR.isOn(), 'switched off at the business: off');
+      const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+      assert(/const PROFILE_KEYS = \[[^\]]*'scope\.reviews\.v1'[^\]]*'scope\.workingHours\.v1'\]/.test(sync), 'a new owner on an empty device starts without them');
+      const qt = await (await fetch('../quick-texts.js', { cache: 'reload' })).text();
+      const wh = await (await fetch('../working-hours.js', { cache: 'reload' })).text();
+      assert(/if \(o\.reviewRequestsOn \|\| cleanLink\(o\.reviewLink\)\) \{ keepOnDevice\(null\); return; \}/.test(qt), 'a device copy is dropped, never sent, once the business has its own');
+      assert(/if \(clean\(o\.workingHours\)\) \{ keepOnDevice\(null\); forget\(\); return; \}/.test(wh), 'the hours too');
+    } finally {
+      win.Org.get = realGet;
+      RR._clearDevice();
+      WH._clearDevice();
+      redraw();
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  test('Review requests (v228 review R1-4): a link typed "Https://" (a phone\'s capitals) is saved as "https://", which the server\'s check takes', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RR = win.ReviewRequests;
+    RR._clearDevice();
+    assertEqual(RR.cleanLink('HTTPS://g.page/r/Caps/review'), 'https://g.page/r/Caps/review', 'the scheme in small letters, the rest as typed');
+    const realSave = win.Org.save;
+    let saved = null;
+    win.Org.save = async (changes) => { saved = changes; return { ...win.Org.get(), ...changes }; };
+    try {
+      await win.openBusinessDetails();
+      const on = doc.getElementById('business-reviews-on');
+      const link = doc.getElementById('business-review-link');
+      const nameBox = doc.getElementById('business-name');
+      if (nameBox && !nameBox.value) nameBox.value = 'Probe Pest Pty Ltd';
+      on.click();
+      link.value = 'Https://g.page/r/Caps/review';
+      Array.from(doc.getElementById('business-panel').querySelectorAll('button')).find((x) => x.textContent === 'Save').click();
+      await waitFor(() => !doc.getElementById('business-panel'), 'it saves');
+      assertEqual(saved.reviewLink, 'https://g.page/r/Caps/review', 'sent as https://');
+      assert(RR.isOn(), 'and on');
+    } finally {
+      win.Org.save = realSave;
+      RR._clearDevice();
+      const p = doc.getElementById('business-panel');
+      if (p) p.remove();
+    }
+    const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+    assert(/row\.review_link = String\(changes\.reviewLink \|\| ''\)\.trim\(\)\.replace\(\/\^https:\\\/\\\/\/i, 'https:\/\/'\)/.test(org), 'org.js sends it that way too');
+    const mig = await (await fetch('../supabase-migration-073-working-hours.sql', { cache: 'reload' })).text();
+    assert(/review_link ~\* '\^https:\/\/'/.test(mig) && !/review_link ~ '/.test(mig), 'and the server\'s check does not mind the capitals');
+  });
+
+  test('Voice typing (v228 review R2-1): leaving the box\'s screen stops listening at once, and nothing said afterwards goes into the hidden box', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const V = win.VoiceTyping;
+    const fake = v228FakeSpeech(win);
+    win.localStorage.setItem(V.NOTE_KEY, '1');
+    // A screen that is put away, not rebuilt (as the report section editor is).
+    const host = doc.createElement('div');
+    const ta = doc.createElement('textarea');
+    ta.id = 'v228-review-box';
+    host.appendChild(ta);
+    doc.body.appendChild(host);
+    try {
+      const mic = V.attach(ta);
+      mic.click();
+      await waitFor(() => fake.made.length === 1 && fake.made[0].started, 'it listens');
+      const rec = fake.made[0];
+      fake.say(rec, 'no access to the roof void');
+      assertEqual(ta.value, 'No access to the roof void', 'while the box is on screen, words go in');
+      host.classList.add('hidden');
+      await waitFor(() => !V.listening(), 'put away: listening stops by itself');
+      assert(rec.stopped, 'the recogniser is told to stop');
+      assertEqual(mic.getAttribute('aria-pressed'), 'false', 'and the button says so');
+      fake.say(rec, 'words spoken after leaving');
+      assertEqual(ta.value, 'No access to the roof void', 'nothing said afterwards goes in');
+      host.classList.remove('hidden');
+      host.remove();
+
+      // New Job: the microphone on, then Cancel.
+      win.showJobListView();
+      await wait(150);
+      doc.getElementById('new-job-btn').click();
+      const notes = doc.getElementById('job-notes');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job is open');
+      const nmic = notes.closest('.voice-wrap').querySelector('.voice-btn');
+      nmic.click();
+      await waitFor(() => fake.made.length === 2 && fake.made[1].started && V.listening(), 'New Job notes listen');
+      const rec2 = fake.made[1];
+      await d218CloseNewJob(win, doc);
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'New Job closes');
+      await waitFor(() => !V.listening(), 'and listening stops with it');
+      fake.say(rec2, 'stray words');
+      assert(!/stray words/i.test(notes.value), `nothing goes into the closed form: "${notes.value}"`);
+      doc.getElementById('new-job-btn').click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job again');
+      assertEqual(nmic.getAttribute('aria-pressed'), 'false', 'its microphone is not left on');
+      assert(!/stray words/i.test(doc.getElementById('job-notes').value), 'and its notes are clean');
+      await d218CloseNewJob(win, doc);
+    } finally {
+      V.stop();
+      fake.done();
+      if (host.isConnected) host.remove();
+      win.localStorage.removeItem(V.NOTE_KEY);
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  test('Review requests (v228 review R2-2): an invoice paid in Xero long ago is not "paid today" because its row was touched today', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RR = win.ReviewRequests;
+    const DAY = 86400000;
+    const now = Date.now();
+    const iso = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+    const midnight = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+    const oldJob = { id: 'v228r-old', name: 'Helen Oldpaid', clientPhone: '0412 000 801', status: 'completed' };
+    const newJob = { id: 'v228r-new', name: 'Nick Newpaid', clientPhone: '0412 000 802', status: 'completed' };
+    const oldInv = { jobId: oldJob.id, xeroStatus: 'PAID', issueDate: '2024-03-01', createdAt: new Date(2024, 2, 1).getTime(), updatedAt: now };
+    const newInv = { jobId: newJob.id, xeroStatus: 'PAID', issueDate: iso(now - 3 * DAY), createdAt: now - 3 * DAY, updatedAt: now };
+    assertEqual(RR.finishedAt(oldJob, null, [oldInv]), new Date(2024, 2, 1).getTime(), 'paid in Xero with no paid date: its issue date, never the row\'s last change');
+    assertEqual(RR.finishedAt(newJob, null, [newInv]), midnight(now - 3 * DAY), 'a recent one: its issue date');
+    assertEqual(RR.finishedAt(newJob, null, [{ ...newInv, paidAt: now - DAY }]), now - DAY, 'a paid date kept is used first');
+    const list = RR.items([oldJob, newJob], [], [], [oldInv, newInv], now).map((x) => x.job.id);
+    assertEqual(list.join(), newJob.id, 'only the recent one is on the list');
+    // Drawn: Follow-ups.
+    win.localStorage.setItem('scope.reviews.v1:test', JSON.stringify({ on: true, link: 'https://g.page/r/probe/review' }));
+    const ids = [];
+    const invIds = [];
+    try {
+      const j1 = await win.DB.addJob({ name: 'Helen Oldpaid', address: '1 Old Rd, Camden', clientPhone: '0412 000 801' });
+      const j2 = await win.DB.addJob({ name: 'Nick Newpaid', address: '2 New Rd, Camden', clientPhone: '0412 000 802' });
+      ids.push(j1.id, j2.id);
+      for (const [j, inv] of [[j1, oldInv], [j2, newInv]]) {
+        await win.DB.updateJob(j.id, { status: 'completed' });
+        const id = win.DB.uid();
+        invIds.push(id);
+        await win.DB.saveInvoice({ ...inv, id, jobId: j.id, number: `INV-V228R-${invIds.length}`, dueDate: inv.issueDate, lineItems: [], status: 'sent', xeroInvoiceId: `x-${id}` });
+      }
+      await win.FollowUpsUI.open('reviews');
+      const card = (id) => doc.querySelector(`#followups-list .followup-review[data-job-id="${id}"]`);
+      await waitFor(() => card(j2.id), 'the recently paid client is listed');
+      assert(!card(j1.id), 'the one paid in 2024 is not');
+      const when = card(j2.id).querySelector('.followup-when').textContent;
+      const shown = new Date(now - 3 * DAY).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' });
+      assert(/^paid /.test(when) && when.includes(shown.replace(/\.$/, '')), `with the day it was paid, not today: "${when}" (${shown})`);
+    } finally {
+      win.ReviewRequests._clearDevice();
+      for (const id of invIds) await win.DB.deleteInvoiceLocalOnly(id).catch(() => {});
+      for (const id of ids) await win.DB.deleteJob(id).catch(() => {});
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  soloBusinessTest('Working hours (v228 review R2-3): a closed day says "Closed" even with someone blocked out, and its header offers no hours to fill', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const keep = v213Keep(win);
+    const ids = [];
+    try {
+      // Saturday and Sunday closed.
+      await v228Hours(win, { 0: null, 6: null });
+      win.Unavailability._reset();
+      const alexOff = await win.Unavailability.add({ personEmail: 'alex.v228@example.test', startsAt: new Date(2027, 0, 16).getTime(), endsAt: new Date(2027, 0, 17).getTime(), allDay: true, reason: 'Leave' });
+      assert(alexOff && win.Unavailability.forDay(new Date(2027, 0, 16)).length === 1, 'Alex is off on Saturday 16 Jan 2027');
+      const job = await win.DB.addJob({ name: 'V228R Sunday Job', address: '1 Closed St, Camden NSW 2570', scheduledAt: new Date(2027, 0, 17, 10).getTime(), scheduledDurationMins: 60 });
+      ids.push(job.id);
+      await win.Scheduler.refresh();
+      // Sunday 17: the day header.
+      await v213OpenDay(win, doc, 2027, 0, 17);
+      const load = doc.getElementById('scheduler-day-load');
+      await waitFor(() => /Closed/.test(load.textContent), `Sunday's header says Closed: "${load.textContent}"`);
+      assert(/^1 job · 1 hr · Closed$/.test(load.textContent), `what is booked, then Closed: "${load.textContent}"`);
+      assert(!/ of /.test(load.textContent), 'no "of 8 hrs" to fill');
+      // The week: Saturday says Closed, not only who is off.
+      win.Scheduler.setView('week');
+      await waitFor(() => doc.querySelector('#scheduler-week-list .week-day[data-day="2027-01-16"]'), 'the week, as a list on a phone');
+      const sat = doc.querySelector('.week-day[data-day="2027-01-16"] .week-day-load').textContent;
+      assert(/Closed/.test(sat), `Saturday says Closed: "${sat}"`);
+      assert(!/off/.test(sat), `and not only who is off: "${sat}"`);
+    } finally {
+      win.Unavailability._reset();
+      v228HoursDone(win);
+      await v213Done(win, doc, ids, keep);
+    }
+  });
+
+  test('On my way (v228 review R2-4): Back, Esc or Cancel on a changed message asks before the words are lost; a time picked alone is not a change', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const open = () => win.QuickTexts.openComposer({
+      title: 'On my way', name: 'Jane Citizen', mobile: '0412 345 678',
+      text: 'Hi Jane, it\'s Sam. I\'m on my way and should be there about 10:30am.', timeWords: '10:30am',
+      choices: { list: [15, 30], picked: 30, onPick: (m) => ({ timeWords: m === 15 ? '10:15am' : '10:30am' }) },
+    });
+    let closed = null;
+    try {
+      // Only a time picked: Esc closes with no question.
+      let p = open();
+      await waitFor(() => doc.getElementById('quick-text-panel'), 'the message opens');
+      doc.querySelector('#quick-text-eta [data-mins="15"]').click();
+      assert(/10:15am\.$/.test(doc.getElementById('quick-text-words').value), 'the time changes');
+      assertEqual(win.NavHistory.escape(), 'closed quick-text-panel', 'Esc closes it');
+      closed = await p;
+      assertEqual(closed, null, 'with nothing opened');
+      assert(!doc.getElementById('quick-text-panel') && !dialogCard(doc), 'and nothing asked');
+      // Words added: asked first.
+      p = open();
+      await waitFor(() => doc.getElementById('quick-text-panel'), 'opens again');
+      const words = doc.getElementById('quick-text-words');
+      v228Type(win, words, words.value + ' Gate is open.');
+      const keepEditing = v228Answer(win, doc, 'Keep editing', false);
+      win.NavHistory.escape();
+      await keepEditing.done();
+      assert(/Leave without sending\?|changes to the message will be lost/.test(keepEditing.text), `asked: ${keepEditing.text}`);
+      await wait(100);
+      assert(doc.getElementById('quick-text-panel'), 'Keep editing keeps it open');
+      assert(/Gate is open\.$/.test(doc.getElementById('quick-text-words').value), 'with the words');
+      const leave = v228Answer(win, doc, 'Leave', true);
+      doc.getElementById('quick-text-cancel').click();
+      await leave.done();
+      await waitFor(() => !doc.getElementById('quick-text-panel'), 'Leave closes it');
+      assertEqual(await p, null, 'with nothing opened');
+    } finally {
+      const panel = doc.getElementById('quick-text-panel');
+      if (panel) { panel.remove(); if (panel.__resolve) panel.__resolve(null); }
     }
   });
 

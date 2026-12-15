@@ -346,6 +346,8 @@
         if (columnMissing) parts.push(el('p', { class: 'calendar-feed-hint', id: 'jd-extra-local', text: 'This list stays on this device for now: the online database has not been updated for it yet.' }));
       }
       parts.forEach((p) => form.appendChild(p));
+      // v228: speak the notes instead of typing them (voice-typing.js).
+      if (window.VoiceTyping) window.VoiceTyping.attach(form.querySelector('#jd-notes'));
 
       // A problem is drawn red (v212 review: it was the grey of a hint).
       const note = el('p', { class: 'calendar-feed-hint jd-problem', id: 'jd-hint', text: '', role: 'alert' });

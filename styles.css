@@ -5187,6 +5187,79 @@ button.import-count > span { max-width: 100%; min-width: 0; }
 .job-location-save-row { display: flex; align-items: center; gap: 8px; min-height: 44px; margin-top: 4px; font-size: 0.85rem; cursor: pointer; }
 .job-location-save-row input { width: 22px; height: 22px; flex: none; }
 
+/* ---------- v228: two-step login (two-step.js) ---------- */
+.two-step-settings, .working-hours-settings { margin-top: 4px; }
+.two-step-settings .btn, .working-hours-settings .btn { margin-bottom: 18px; }
+.two-step-state { margin: 0 0 8px; font-weight: 700; }
+.two-step-state.two-step-on { color: var(--accent); }
+.two-step-steps { margin: 0 0 12px; padding-left: 1.3em; font-size: 0.9rem; line-height: 1.45; }
+.two-step-steps li + li { margin-top: 6px; }
+/* White behind the code whatever the theme: a phone's camera reads dark on light. */
+.two-step-qr { display: flex; justify-content: center; margin: 0 auto 12px; padding: 10px; background: #ffffff; border-radius: 10px; width: max-content; max-width: 100%; box-sizing: border-box; }
+.two-step-qr img, .two-step-qr canvas { display: block; max-width: 100%; height: auto; }
+.two-step-key { font-family: ui-monospace, Consolas, monospace; font-size: 1rem; letter-spacing: 0.06em; word-break: break-all; user-select: all; margin: 4px 0 14px; }
+.two-step-code { font-size: 1.3rem; letter-spacing: 0.25em; text-align: center; min-height: 48px; margin-bottom: 8px; font-variant-numeric: tabular-nums; }
+.two-step-error { color: var(--danger); font-size: 0.88rem; margin: 0 0 10px; }
+.two-step-actions { margin-top: 8px; }
+.two-step-actions .btn, .two-step-off, #two-step-start, #two-step-signin-go, #two-step-signin-other { min-height: 44px; }
+.two-step-signin .login-forgot { min-height: 44px; }
+
+/* ---------- v228: working hours (working-hours.js) ---------- */
+.hours-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.hours-row { padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; }
+.hours-row .business-toggle { margin: 0; font-weight: 700; }
+.hours-times { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 4px; }
+.hours-time { display: flex; flex-direction: column; min-width: 0; }
+.hours-select { min-height: 44px; min-width: 0; }
+.hours-closed { margin: 0; color: var(--text-dim); font-size: 0.88rem; }
+.hours-reset { min-height: 44px; margin: 0 0 8px; }
+/* The diary: time outside the hours is shaded, still tappable (booking asks first). */
+.slot-free.slot-closed {
+  color: var(--text-dim);
+  background-image: repeating-linear-gradient(45deg, transparent 0 6px, rgba(148, 163, 184, 0.18) 6px 9px);
+}
+.week-cell-closed { background-image: repeating-linear-gradient(45deg, transparent 0 6px, rgba(148, 163, 184, 0.16) 6px 9px); border-radius: 4px; }
+
+/* ---------- v228: voice typing (voice-typing.js) ----------
+   The microphone sits in the box's bottom-right corner, so a report full of
+   comment boxes grows no taller. The box keeps room for it on the right. */
+.voice-wrap { position: relative; display: block; width: 100%; min-width: 0; }
+.voice-wrap > textarea.voice-box { display: block; width: 100%; box-sizing: border-box; padding-right: 52px; }
+.voice-btn {
+  position: absolute; right: 2px; bottom: 2px;
+  width: 44px; height: 44px; min-height: 44px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 50%; background: transparent; color: var(--text-dim); cursor: pointer;
+}
+.voice-btn:hover { color: var(--accent); }
+.voice-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.voice-btn.voice-on { background: var(--danger); color: var(--danger-ink); animation: voice-pulse 1.4s ease-in-out infinite; }
+@keyframes voice-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.45); } 50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); } }
+@media (prefers-reduced-motion: reduce) { .voice-btn.voice-on { animation: none; } }
+
+/* ---------- v228: "On my way" and review requests (quick-texts.js) ---------- */
+.quick-text-to { overflow-wrap: anywhere; margin-bottom: 10px; }
+.quick-text-eta-label { margin: 0 0 4px; }
+.quick-text-eta { display: grid; grid-template-columns: repeat(auto-fit, minmax(64px, 1fr)); gap: 6px; margin: 0 0 6px; }
+.quick-text-eta-btn {
+  min-height: 44px; padding: 0 4px; min-width: 0;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg); color: var(--text); font: inherit; font-weight: 700; font-size: 0.9rem; cursor: pointer;
+}
+.quick-text-eta-btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.quick-text-eta-note { margin: 0 0 10px; }
+.quick-text-field { margin: 8px 0 4px; }
+.quick-text-card textarea.quick-text-words { width: 100%; box-sizing: border-box; min-height: 120px; font: inherit; font-size: 0.95rem; line-height: 1.4; resize: vertical; }
+.quick-text-how { margin: 8px 0 4px; }
+.quick-text-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.quick-text-actions .btn { min-height: 44px; }
+.job-quick-texts { display: flex; flex-direction: column; gap: 10px; }
+.quick-text-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.quick-text-btn { min-height: 44px; flex: 1 1 auto; }
+.quick-text-state { margin: 0; flex: 1 1 100%; font-size: 0.86rem; color: var(--text-dim); }
+.review-settings { margin-top: 4px; }
+.review-settings .business-field input { min-height: 44px; box-sizing: border-box; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

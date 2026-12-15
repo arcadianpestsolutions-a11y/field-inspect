@@ -528,6 +528,37 @@
   const NEEDS_NAME = new Set(['email', 'phone']);
   const MATCH_WORDS = { ref: 'number in the old system', email: 'email', phone: 'phone number', nameAddr: 'name and address' };
 
+  // v228 (v227 gap): a row the owner said is the "Same client", at an
+  // address that is already theirs, added nothing, so nothing said the row
+  // was them and the same file chosen again asked again. Its ref is now
+  // kept on the client: in import_ref, after the client's own, one a line
+  // (a ref is one cell, tidied, so it holds no line break). No new column:
+  // import_ref already syncs, and its 140 characters hold the client's own
+  // ref and several row fingerprints (12 characters each). When full, the
+  // oldest extra goes first; the client's own ref is never dropped.
+  const REF_SEP = '\n';
+  const REF_MAX = 140;
+  function refsOf(c) {
+    const raw = String((c && c.importRef) || '');
+    if (!raw) return [];
+    if (!raw.includes(REF_SEP)) return [raw];
+    return raw.split(REF_SEP).filter(Boolean);
+  }
+  // The client with `ref` kept as one of theirs, or null when it already
+  // is, or cannot be kept.
+  function withRef(client, ref) {
+    const r = String(ref || '');
+    if (!client || !r || r.includes(REF_SEP) || r.length > REF_MAX) return null;
+    const refs = refsOf(client);
+    if (refs.includes(r)) return null;
+    if (!refs.length) return { ...client, importRef: r };
+    const own = refs[0];
+    const extras = refs.slice(1).concat([r]);
+    while (extras.length && [own].concat(extras).join(REF_SEP).length > REF_MAX) extras.shift();
+    if (!extras.includes(r)) return null;
+    return { ...client, importRef: [own].concat(extras).join(REF_SEP) };
+  }
+
   function indexOf(list) {
     const idx = { ref: new Map(), email: new Map(), phone: new Map(), nameAddr: new Map() };
     for (const c of list || []) {
@@ -537,6 +568,14 @@
         if (!k[how]) continue;
         const at = idx[how].get(k[how]);
         if (at) at.push(c); else idx[how].set(k[how], [c]);
+      }
+      // v228 (v227 gap): the other rows the owner said are this client, kept
+      // after the client's own ref (see withRef), are sure matches too, and
+      // the client's own ref still finds it on its own.
+      const refs = refsOf(c);
+      for (const ref of refs.length > 1 ? refs : []) {
+        const at = idx.ref.get(ref);
+        if (!at) idx.ref.set(ref, [c]); else if (!at.includes(c)) at.push(c);
       }
       // v227 (review R1-1): a row the owner said is the same client (or one
       // that added a location) left its import ref on the location it
@@ -763,6 +802,8 @@
       rows: 0, new: 0, match: 0, fill: 0, repeat: 0, noname: 0, skipped: 0, shares: 0, refClash: 0, pastDue: 0, oldDue: 0, dueDropped: 0,
       // v227
       possible: 0, possibleSame: 0, possibleNew: 0, possibleSkip: 0, site: 0, sites: 0, sitesExisting: 0, sitesNew: 0, makes: 0, existingWork: 0,
+      // v228
+      refOnly: 0,
     };
     const problems = { phone: 0, email: 0, date: 0 };
 
@@ -905,6 +946,9 @@
       } else if (item.status === 'possible' && item.choice === 'same') {
         if (item.into && item.into.client) item.fills = fillsFor(item.into.client, r.client);
         item.site = bring(item, true);
+        // v228 (v227 gap): with no location to add, the row's ref is still
+        // kept on the client (applyRow), so the import must visit it.
+        item.keepRef = !item.site;
       } else if (item.status === 'new') {
         counts.new++;
       }
@@ -920,6 +964,8 @@
       if (!it.into) continue;
       if (it.site) { counts.sites++; if (it.into.client) counts.sitesExisting++; else counts.sitesNew++; }
       if (it.into.client && (it.fills.length || it.site)) counts.existingWork++;
+      // v228: a "Same client" row with nothing to add but its ref.
+      else if (it.into.client && it.keepRef) counts.refOnly++;
     }
     counts.makes = counts.new + counts.possibleNew;
     return { items, counts, problems, dueChoice };
@@ -956,6 +1002,14 @@
     if (a && C && typeof C.addSite === 'function' && !hasPlace(next, a)) {
       const got = C.addSite(next, { address: a, importBatch: batchId, importRef: item.client.importRef || '' });
       if (got.added) { next = got.client; sites++; fields.push('sites'); }
+    }
+    // v228 (v227 gap): a row the owner said is the same client that added no
+    // location keeps its ref on the client, so the same file chosen again
+    // knows it (indexOf). A location it added already carries the ref.
+    const ref = item.client.importRef || '';
+    if (item.status === 'possible' && !sites && ref && !sitesList(next).some((s) => s && s.importRef === ref)) {
+      const kept = withRef(next, ref);
+      if (kept) { next = kept; fields.push('importRef'); }
     }
     return { client: next, fields, sites };
   }
@@ -1104,5 +1158,7 @@
     newBatchId, batchTime, newClient, batches, undoPlan, sampleCsv,
     // v227
     POSSIBLE_CHOICES, possibleKey, extrasForNew, applyRow, hasPlace,
+    // v228
+    refsOf, withRef,
   };
 })();

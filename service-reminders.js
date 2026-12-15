@@ -587,6 +587,9 @@
     changedDate, removed, sent, addMonthsKeepingDay, visitDateOf, nextVisitDates,
     renderJobRow, sendFromItem, changeDate, remove, openLink, opened, linkFor,
     optedOut, catchUp, copyWords, closeFor, staleDue,
+    // v228: the same "Hi Jane" / "Hi there" for the On my way and review
+    // texts (quick-texts.js).
+    greeting,
   };
 
   // A finished job that reached this device from elsewhere (a subcontractor's

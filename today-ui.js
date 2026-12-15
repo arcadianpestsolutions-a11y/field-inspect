@@ -208,6 +208,9 @@
     else if (item.tight) notes.push({ text: `Tight: ${T.durationLabel(item.travelMins)} drive, only ${T.durationLabel(item.gapMins)} between jobs`, level: 'warn' });
     else if (item.travelMins !== null) notes.push({ text: `${T.durationLabel(item.travelMins)} drive from the job before`, level: '' });
     if (item.lateByMins) notes.push({ text: `Not started, ${T.durationLabel(item.lateByMins)} past its time`, level: 'late' });
+    // v228: "On my way" was opened for it today (quick-texts.js).
+    const omwSent = window.OnMyWay ? window.OnMyWay.lastToday(job, Date.now()) : null;
+    if (omwSent) notes.push({ text: `"On my way" ${omwSent.via === 'copy' ? 'copied' : 'opened'} at ${T.timeLabel(omwSent.at)}${omwSent.etaAt ? `, saying about ${T.timeLabel(omwSent.etaAt)}` : ''}`, level: '' });
     notes.forEach((n) => body.appendChild(el('span', { class: `today-note${n.level ? ' today-note-' + n.level : ''}`, text: n.text })));
 
     const actions = el('div', { class: 'today-actions' });
@@ -228,6 +231,18 @@
       if (tel) actions.appendChild(linkButton('Call', tel, `Call ${job.name || 'the client'}`));
       const dir = window.JobDetails.directionsUrl(job);
       if (dir) actions.appendChild(linkButton('Directions', dir, `Directions to ${job.address || job.name || 'the job'}`));
+    }
+    // v228: "On my way" for a job not started yet with a mobile on file
+    // (quick-texts.js): the text opens in the phone's own Messages; the
+    // person presses send. Never for a subcontractor.
+    if (window.OnMyWay && window.OnMyWay.canOffer(job, Date.now())) {
+      const omw = el('button', { type: 'button', class: 'today-btn today-omw', 'data-omw': job.id || '', text: 'On my way', 'aria-label': `On my way: text ${job.name || 'the client'} when you will get there` });
+      omw.addEventListener('click', (e) => { e.stopPropagation(); window.OnMyWay.open(job.id); });
+      // Enter on it is for it, not for the card around it (which opens the job).
+      omw.addEventListener('keydown', (e) => e.stopPropagation());
+      actions.appendChild(omw);
+    }
+    if (window.JobDetails) {
       // A link inside a tappable card must not also open the job.
       actions.querySelectorAll('a').forEach((a) => a.addEventListener('click', (e) => e.stopPropagation()));
     }
@@ -522,6 +537,11 @@
   // had gone (the job given to you) did not show in "Your day" until you
   // changed tabs.
   document.addEventListener('scope-job-requests', () => {
+    const panel = document.getElementById('today-panel');
+    if (panel && panel.offsetParent !== null) render();
+  });
+  // v228: "On my way" was opened: the card says when.
+  document.addEventListener('scope-quick-texts', () => {
     const panel = document.getElementById('today-panel');
     if (panel && panel.offsetParent !== null) render();
   });

@@ -141,6 +141,9 @@
     for (const job of theirs) {
       const f = job.followUp && typeof job.followUp === 'object' ? job.followUp : null;
       calls(f, job.address);
+      // v228: "On my way" and review requests opened in the person's own
+      // Messages or email (quick-texts.js keeps the words for them).
+      if (window.QuickTexts && window.QuickTexts.historyEntries) out.push(...window.QuickTexts.historyEntries(job));
       const r = f && f.serviceReminder;
       if (r && typeof r.sentAt === 'number') {
         out.push({

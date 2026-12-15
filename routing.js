@@ -195,6 +195,15 @@
     const startAt = before[0].scheduledAt;
     const beforeTimes = timesFor(before, startAt, config);
     const afterTimes = timesFor(after, startAt, config);
+    // v228: the closing time that day, from the hours the caller passed (the
+    // diary passes the business's working hours), so a new order that runs
+    // past it can say so. null when the caller gave no hours or it is closed.
+    const callerHours = o.config && o.config.hours;
+    const firstDay = new Date(startAt);
+    const w = callerHours ? callerHours[firstDay.getDay()] : null;
+    const closesAt = Array.isArray(w)
+      ? new Date(firstDay.getFullYear(), firstDay.getMonth(), firstDay.getDate(), 0, Math.round(w[1] * 60), 0, 0).getTime()
+      : null;
 
     const moves = [];
     for (let i = 0; i < after.length; i++) {
@@ -226,6 +235,9 @@
       // travel total, because it is the difference between finishing at four
       // and finishing at five.
       finishesEarlierMins: Math.round((beforeTimes.finishesAt - afterTimes.finishesAt) / 60000),
+      // v228: whether the new order finishes after closing time.
+      closesAt,
+      pastClosing: closesAt !== null && afterTimes.finishesAt > closesAt,
       moves,
       alreadyToldCount: moves.filter((m) => m.toldClient).length,
       sameOrder: before.every((j, i) => j.id === after[i].id),

@@ -556,6 +556,9 @@
         ta.value = values[field.id] || '';
         ta.addEventListener('input', () => setValue(field, ta.value));
         row.appendChild(ta);
+        // v228: a microphone in the box's corner (voice-typing.js), where the
+        // phone's browser can turn speech into text. Nothing where it cannot.
+        if (window.VoiceTyping) window.VoiceTyping.attach(ta);
         addTemplatePicker(row, field, ta);
       } else if (field.type === 'date') {
         const input = document.createElement('input');

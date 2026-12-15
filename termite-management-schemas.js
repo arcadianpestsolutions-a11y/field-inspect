@@ -185,7 +185,13 @@
         // v207 (Formitize comparison, group C): `proposed` rows ask only for
         // the product and an optional note. The concentrate used and the mix
         // applied are not known for work that has not been done.
-        { id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true, termiteProducts: true },
+        // v228 (VET-12, the rest of it): termite baits are offered only once
+        // "Termite baiting system" is ticked above, so a mis-tap cannot put a
+        // bait on a chemical plan. A bait already on a plan still shows.
+        {
+          id: 'productsProposed', label: 'Products proposed', type: 'productList', required: true, proposed: true, termiteProducts: true,
+          baitsOnlyWith: { field: 'managementMethod', anyOf: ['Termite baiting system'] },
+        },
         { id: 'estimatedDuration', label: 'Estimated time on site', type: 'text', required: true, quickPicks: ['Half a day', '1 day', '2 days'] },
         // v9, AS 3660.2 cl 4.3.5: the plan SHALL give the expected time on
         // site, the number of visits, and any works or changes required

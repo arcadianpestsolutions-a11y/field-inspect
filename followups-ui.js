@@ -111,6 +111,20 @@
     // bury the customers Scope itself is chasing.
     const items = all.filter((i) => i.kind !== 'client');
     const suggest = F.offboardSuggestions(jobs, clients, now);
+    // v228: review requests (quick-texts.js), only once the owner has turned
+    // them on. The reports and invoices are read only then.
+    const RR = window.ReviewRequests;
+    const reviewsOn = !!(RR && RR.isOn());
+    let reviewItems = [];
+    if (reviewsOn) {
+      const [reports, invoices] = await Promise.all([
+        DB.getAllReports ? DB.getAllReports().catch(() => []) : [],
+        DB.getAllInvoices ? DB.getAllInvoices().catch(() => []) : [],
+      ]);
+      reviewItems = RR.items(jobs, clients, reports, invoices, now);
+    } else if (tab === 'reviews') {
+      tab = 'overdue';
+    }
     const groups = {
       overdue: items.filter((i) => i.level === 'overdue'),
       soon: items.filter((i) => i.level === 'soon'),
@@ -118,15 +132,18 @@
       later: F.upcomingReminders ? F.upcomingReminders(jobs, clients, now) : [],
       snoozed: items.filter((i) => i.level === 'snoozed'),
       imported: all.filter((i) => i.kind === 'client'),
+      reviews: reviewItems,
       cleanup: suggest,
     };
     if (tab !== drawnTab) { drawnTab = tab; pageShown = PAGE; }
     // "Reminders" only when there is something in it (or it is the tab open),
     // so a business with no reminders set sees the four chips it always had.
     // "Old system" the same way.
+    // v228: "Review requests" the same way, and only while they are on.
     const TABS = [
-      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['later', 'Reminders'], ['snoozed', 'Snoozed'], ['imported', 'Old system'], ['cleanup', 'Clean up'],
-    ].filter(([key]) => (key !== 'later' || groups.later.length || tab === 'later') && (key !== 'imported' || groups.imported.length || tab === 'imported'));
+      ['overdue', 'Overdue'], ['soon', 'Due in 30 days'], ['later', 'Reminders'], ['reviews', 'Review requests'], ['snoozed', 'Snoozed'], ['imported', 'Old system'], ['cleanup', 'Clean up'],
+    ].filter(([key]) => (key !== 'later' || groups.later.length || tab === 'later') && (key !== 'imported' || groups.imported.length || tab === 'imported')
+      && (key !== 'reviews' || (reviewsOn && (groups.reviews.length || tab === 'reviews'))));
     const sub = document.getElementById('followups-subtitle');
     // v210 review: a reminder waiting to be sent is not a customer overdue.
     const lateVisits = groups.overdue.filter((i) => i.kind !== 'service').length;
@@ -167,12 +184,18 @@
         later: 'No client reminders are set beyond the next 30 days, and none were sent lately.',
         snoozed: 'Nobody is snoozed.',
         imported: 'No clients from your old system are due.',
+        reviews: 'Nobody to ask just now. Clients show here for 14 days after their report is sent or their invoice is paid.',
         cleanup: 'Nobody looks inactive. Customers show here after "not interested", "moved away", months of no reply, or two years with no work.',
       }[tab]));
       return;
     }
     if (tab === 'imported') {
       list.appendChild(el('p', 'followups-hint', 'Clients whose next service date came from your old system, with no job in Scope yet: overdue first, then due in the next 30 days, then snoozed. Call or text them when you choose; nothing is sent from here. Once you book a job for one, the job takes over.'));
+    }
+    if (tab === 'reviews') {
+      list.appendChild(el('p', 'followups-hint', 'Clients whose job finished in the last 14 days (report sent or invoice paid). "Ask for a review" opens your own Messages or email with your link filled in, and takes them off this list. Nothing is sent until you press send there.'));
+      for (const r of shown) list.appendChild(reviewCard(r));
+      return;
     }
     if (tab === 'cleanup') {
       list.appendChild(el('p', 'followups-hint', 'These customers look finished with. Offboarding hides them from your client list and follow-ups and stops their reminders. Their jobs and reports are kept, and you can bring them back any time.'));
@@ -357,6 +380,31 @@
     const where = (item.job && item.job.address) || (item.kind === 'client' && item.client ? item.client.address : '') || '';
     return `Hi ${first}, it's ${biz}. Your ${what}${where ? ' at ' + where : ''} is ${item.level === 'overdue' ? 'now due' : 'coming up'}. `
       + `Would you like us to book a time? Just reply here${org.phone ? ' or call ' + org.phone : ''}.`;
+  }
+
+  // ---------- a review request (v228, quick-texts.js) ----------
+  // Who, where, and when it finished. "Ask for a review" opens the words in
+  // the person's own Messages or email; "Not this one" takes them off the
+  // list without a message. Either way they leave the list.
+  function reviewCard(item) {
+    const RR = window.ReviewRequests;
+    const { job } = item;
+    const c = el('div', 'followup-card followup-soon followup-review');
+    c.dataset.jobId = job.id;
+    const head = el('div', 'followup-head');
+    head.append(el('span', 'followup-name', nameOf(item)));
+    head.append(el('span', 'followup-when followup-when-soon', item.how === 'report' ? `report sent ${fmtShort(item.finishedAt)}` : `paid ${fmtShort(item.finishedAt)}`));
+    c.appendChild(head);
+    if (job.address) c.appendChild(el('div', 'followup-address', job.address));
+    const what = window.Home && window.Home.jobTypeLabel ? window.Home.jobTypeLabel(job) : '';
+    if (what) c.appendChild(el('div', 'followup-what', what));
+    const after = async () => { await render(); refreshBanner(); };
+    const row = el('div', 'followup-actions');
+    row.appendChild(btn('Ask for a review', 'btn-primary', async () => { if (await RR.compose(job.id)) await after(); }, 'review-ask'));
+    row.appendChild(btn('Not this one', 'btn-secondary', async () => { if (await RR.skip(job.id)) await after(); }, 'review-skip'));
+    row.appendChild(btn('Open job', 'btn-secondary', () => { if (window.showJobViewById) window.showJobViewById(job.id); }, 'review-open'));
+    c.appendChild(row);
+    return c;
   }
 
   // ---------- a service's client reminder (v210, service-reminders.js) ----------

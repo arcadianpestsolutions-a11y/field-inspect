@@ -123,6 +123,13 @@
         return at && at <= now ? Math.max(max, at) : max;
       }, 0);
       s = { ...window.Clients.summarise(client, theirs), lastDoneAt };
+      // v228 (v227 gap): the list counts what the card counts, the main
+      // address and saved locations as well as job addresses. It said
+      // "2 properties" for a client whose card listed four. Worked out only
+      // for rows drawn, from the summary just made.
+      s.places = window.Clients.locationsOf
+        ? window.Clients.locationsOf(client, theirs, s.properties).map((l) => l.address)
+        : s.properties.map((p) => p.address);
       summaries.set(client.id, s);
     }
     return s;
@@ -163,7 +170,8 @@
 
   function rowHtml(client) {
     const s = summaryOf(client);
-    const where = s.properties.length === 1 ? s.properties[0].address : `${s.properties.length} properties`;
+    const places = s.places || [];
+    const where = places.length === 1 ? places[0] : `${places.length} properties`;
     const type = typeLabel(client.contactType);
     const due = dueAtOf(client, s);
     const late = !!due && due < Date.now();
@@ -172,7 +180,7 @@
       s.jobCount ? `${s.jobCount} ${s.jobCount === 1 ? 'job' : 'jobs'}` : 'no jobs yet',
       // On a phone the due column is hidden: an overdue one is said here.
       late && !offboarded(client) ? `overdue since ${fmtDate(due)}` : '',
-      s.properties.length ? where : (client.address || ''),
+      places.length ? where : (client.address || ''),
       offboarded(client) ? `Offboarded${client.archivedReason ? ': ' + client.archivedReason : ''}` : '',
     ].filter(Boolean).join(' · ');
     const last = lastAtOf(client, s);
@@ -186,7 +194,7 @@
       + '</span>'
       + col('client-col-phone', client.phone)
       + col('client-col-email', client.email, client.email)
-      + col('client-col-address', s.properties.length ? where : client.address, s.properties.length ? where : client.address)
+      + col('client-col-address', places.length ? where : client.address, places.length ? where : client.address)
       + col('client-col-last', last ? fmtDate(last) : '')
       + `<span class="client-col client-col-due${late ? ' client-due-late' : ''}">${escapeHtml(due ? fmtDate(due) : '')}</span>`
       + `<span class="section-status ${late ? 'status-dot-yellow' : 'status-dot-green'}">›</span>`

@@ -291,8 +291,10 @@
         continue;
       }
 
-      const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), window[0], 0, 0, 0).getTime();
-      const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate(), window[1], 0, 0, 0).getTime();
+      // v228: in minutes, so a business's own hours can open at 7:30 (the
+      // Date constructor drops the half of an hour given as 7.5).
+      const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, Math.round(window[0] * 60), 0, 0).getTime();
+      const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, Math.round(window[1] * 60), 0, 0).getTime();
       const step = cfg.slotStepMins * 60000;
       const daySlots = [];
 

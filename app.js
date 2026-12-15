@@ -66,6 +66,11 @@
   const jobEmailInput = document.getElementById('job-email');
   const returningClientPanel = document.getElementById('returning-client-panel');
   const jobNotesInput = document.getElementById('job-notes');
+  // v228: speak the New Job notes instead of typing them (voice-typing.js).
+  // The box then sits in a small wrapper with the microphone, so anything
+  // placed beside the box goes beside the wrapper (jobNotesAnchor).
+  if (window.VoiceTyping && jobNotesInput) window.VoiceTyping.attach(jobNotesInput);
+  const jobNotesAnchor = () => (jobNotesInput && jobNotesInput.closest('.voice-wrap')) || jobNotesInput;
   const newJobBtn = document.getElementById('new-job-btn');
   const openArchiveBtn = document.getElementById('open-archive-btn');
   const jobFormCancel = document.getElementById('job-form-cancel');
@@ -600,11 +605,32 @@
     show(viewLogin);
     loginPasswordInput.value = '';
     hide(loginErrorEl);
+    // v228: the email and password again, not a code box left from before.
+    if (window.TwoStep) window.TwoStep.hideSignInStep();
   }
+
+  // v228: two-step login. The password was right and the account has
+  // two-step login on: the sign-in screen asks for the 6-digit code, and
+  // nothing else is shown until it is given (sync.js twoStepGate). "Use a
+  // different account" signs out, which brings the email and password back.
+  function showTwoStepView(session) {
+    if (!window.TwoStep) return;
+    document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
+    hide(syncBar);
+    show(viewLogin);
+    hide(loginErrorEl);
+    if (window.TwoStep.signInStepShowing()) return;
+    window.TwoStep.showSignInStep({
+      email: session && session.user ? session.user.email : '',
+      onOtherAccount: async () => { if (window.Sync) await window.Sync.signOut().catch(() => {}); },
+    });
+  }
+  window.showTwoStepView = showTwoStepView;
 
   function showLoggedInUI(session) {
     loggedInEmail = session && session.user ? session.user.email : '';
     hide(viewLogin);
+    if (window.TwoStep) window.TwoStep.hideSignInStep();
     show(syncBar);
     updateSyncBarText();
   }
@@ -709,6 +735,17 @@
 
   syncNowBtn.addEventListener('click', async () => {
     if (!window.Sync) return;
+    // v228: a sign-in still waiting for its two-step code syncs nothing
+    // (sync.js twoStepWaiting). Sync now is where the person asks, so the
+    // code box opens here, and only here: never in the middle of their work.
+    if (Sync.twoStepWaiting && Sync.twoStepWaiting() && navigator.onLine !== false) {
+      const waiting = Sync.currentSessionForTwoStep ? Sync.currentSessionForTwoStep() : null;
+      // v228 review (R1-1): asked now, so remembered as asked. A trip to the
+      // authenticator app and back must find the code box still there.
+      if (window.TwoStep && waiting && waiting.user && waiting.user.id) window.TwoStep.markPending(waiting.user.id);
+      showTwoStepView(waiting);
+      return;
+    }
     // v223: tapping Sync now means "try now": photos waiting after a failed
     // upload are sent in this sync, not after their wait.
     if (window.SyncUploadRetry && window.SyncUploadRetry.wake) window.SyncUploadRetry.wake();
@@ -864,10 +901,16 @@
           jobSubtitleEl.textContent = jobSubtitleText(saved);
           renderCommsRow(saved);
           renderBookingNotice(saved);
+          // v228: a new mobile can bring "On my way" (quick-texts.js).
+          if (window.QuickTexts) window.QuickTexts.renderJobRow(saved, { canEdit: !asSub && canEditJob(saved) });
           toast('Details saved');
         },
       });
     }
+    // v228: "On my way" for a job booked today, "Ask for a review" once it
+    // is finished (quick-texts.js). Each opens the person's own Messages or
+    // email; nothing is sent from Scope. Never for a subcontractor.
+    if (window.QuickTexts) window.QuickTexts.renderJobRow(job, { canEdit: !asSub && canEditJob(job) });
     // Cards in the order a technician needs them (next step first, settings last).
     if (window.JobLayout) window.JobLayout.arrange();
     activeZoneFilter = null;
@@ -2525,7 +2568,7 @@
       const anchor = document.getElementById('job-scheduled-date');
       const dateRow = anchor ? anchor.closest('.row') : null;
       if (dateRow && dateRow.parentNode === jobForm) jobForm.insertBefore(row, dateRow.nextSibling);
-      else jobForm.insertBefore(row, jobForm.querySelector('#job-notes') || null);
+      else { const notes = jobNotesAnchor(); jobForm.insertBefore(row, notes && notes.parentNode === jobForm ? notes : null); }
     }
     row.textContent = '';
     const label = document.createElement('div');
@@ -2588,7 +2631,7 @@
       hint = document.createElement('p');
       hint.id = 'job-notes-sub-hint';
       hint.className = 'calendar-feed-hint job-notes-sub-note';
-      jobNotesInput.insertAdjacentElement('afterend', hint);
+      jobNotesAnchor().insertAdjacentElement('afterend', hint);
     }
     hint.textContent = text;
   }
@@ -4872,6 +4915,13 @@
       card.append(head, about, open);
     }
 
+    // v228: Settings > Working hours (working-hours.js): the days and times
+    // the business takes bookings. The owner's alone, like Services, with
+    // its own screen and its own Save.
+    if (window.WorkingHours && isAdminUser() && !isSubUser()) {
+      card.appendChild(window.WorkingHours.settingsSection().node);
+    }
+
     // Settings > Terms on your reports (v214, report-terms.js): the owner's
     // alone, like Services, with its own screen and its own Save. A
     // technician sees nothing here: the terms are the business's.
@@ -5062,6 +5112,22 @@
       });
     }
 
+    // v228: Review requests (quick-texts.js): the owner's switch, off until
+    // turned on, and the business's Google review link. Saved with the rest
+    // of Settings. Each request is sent by a person from their own phone.
+    let reviewSection = null;
+    if (window.ReviewRequests && isAdminUser() && !isSubUser()) {
+      reviewSection = window.ReviewRequests.settingsSection();
+      card.appendChild(reviewSection.node);
+    }
+
+    // v228: Two-step login (two-step.js). Everyone's own choice for their
+    // own sign-in, owner or technician; recommended to the owner. Its own
+    // screen, which saves as it goes, so nothing here waits for Save.
+    if (window.TwoStep) {
+      card.appendChild(window.TwoStep.settingsSection({ owner: isAdminUser() }).node);
+    }
+
     const actions = document.createElement('div');
     actions.className = 'row gap';
     const cancel = document.createElement('button');
@@ -5114,6 +5180,11 @@
         if (officeProblem) { toast(officeProblem); save.disabled = false; return; }
         Object.assign(changes, officeSection.value());
       }
+      if (reviewSection) {
+        const reviewProblem = reviewSection.problem();
+        if (reviewProblem) { toast(reviewProblem); save.disabled = false; const box = document.getElementById('business-review-link'); if (box) box.focus(); return; }
+        Object.assign(changes, reviewSection.value());
+      }
       if (!changes.name) { toast('A registered business name is required.'); save.disabled = false; return; }
       // v226 (BREAK-7): an ABN that can't be right is questioned before it
       // goes on every tax invoice. "Fix it" is the safe answer.
@@ -5126,6 +5197,8 @@
       }
       try {
         await window.Org.save(changes);
+        // v228: kept on this device too while the server has no columns.
+        if (reviewSection) reviewSection.afterSave();
         toast('Settings saved');
         panel.remove();
       } catch (e) {
@@ -5575,6 +5648,15 @@
   // time, closing the open invoice, report or inspection walk.
   let authUserId = '';
   function authSessionChanged(session) {
+    // v228 review (R1-1): this runs after sync.js's device and role checks,
+    // so it can land after the code box was drawn for a later event. A
+    // sign-in still waiting for its code keeps the code box.
+    const T = window.TwoStep;
+    if (session && T && ((window.Sync && Sync.twoStepHeld && Sync.twoStepHeld())
+      || (T.signInStepShowing() && T.needsCodeFor(session)))) {
+      showTwoStepView(session);
+      return;
+    }
     if (session) {
       const uid = (session.user && session.user.id) || '';
       const fromSignIn = !viewLogin.classList.contains('hidden') || !document.querySelector('section.view:not(.hidden)');
@@ -5664,9 +5746,14 @@
     Sync.onStatusChange(redrawAfterRefusedDelete);
 
     Sync.onAuthChange(authSessionChanged);
+    // v228: two-step login. A sign-in waiting for its code shows the code
+    // box, at a real sign-in or when the app opens on one.
+    if (Sync.onTwoStepNeeded) Sync.onTwoStepNeeded(showTwoStepView);
 
     const session = await Sync.getSession();
-    if (session) {
+    if (session && Sync.twoStepHeld && Sync.twoStepHeld()) {
+      showTwoStepView(session);
+    } else if (session) {
       authUserId = (session.user && session.user.id) || '';
       showLoggedInUI(session);
       showStartView();

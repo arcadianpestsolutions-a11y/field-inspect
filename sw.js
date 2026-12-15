@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v227';
+const CACHE_NAME = 'field-inspect-v228';
 const APP_SHELL = [
   './',
   './index.html',
@@ -16,6 +16,7 @@ const APP_SHELL = [
   './undo-delete.js',
   './dialog.js',
   './common.js',
+  './voice-typing.js',
   './motion.js',
   './photo-prep.js',
   './save-to-phone.js',
@@ -51,10 +52,13 @@ const APP_SHELL = [
   './report.js',
   './report-client.js',
   './sync-merge.js',
+  './two-step.js',
   './sync.js',
   './org.js',
+  './working-hours.js',
   './services.js',
   './service-reminders.js',
+  './quick-texts.js',
   './parts.js',
   './subcontractor.js',
   './subcontractors-ui.js',

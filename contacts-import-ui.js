@@ -477,6 +477,10 @@
       const adds = [];
       if (item.fills.length) adds.push(`their empty ${item.fills.map((k) => CI.FILL_WORDS[k]).join(', ')}`);
       if (item.site) adds.push(`the address as a location`);
+      // v228 (v227 gap): nothing to add, but the choice is kept.
+      if (!adds.length && item.keepRef) {
+        return `${why} You chose the same client. Nothing new to add to ${intoWords(item)}; Scope remembers this row is them, so this file will not ask again.`;
+      }
       return `${why} You chose the same client: adds ${adds.length ? adds.join(' and ') : 'nothing new'} to ${intoWords(item)}. Nothing they have is changed.`;
     }
     return `${why} Added as a new client unless you choose otherwise. Nothing of theirs is changed.`;
@@ -761,8 +765,11 @@
     if (k.makes) label = `Import ${plural(k.makes, 'client')}`;
     else if (touch && k.sitesExisting) label = `Add the new details to ${plural(touch, 'client')}`;
     else if (touch) label = `Add the missing details to ${plural(touch, 'client')}`;
+    // v228 (v227 gap): "Same client" rows with nothing new still need saving,
+    // or the same file chosen again asks about them again.
+    else if (k.refOnly) label = `Remember ${plural(k.refOnly, 'row')} as the same client`;
     const go = button(label, 'btn-primary full', runImport, 'contacts-import-go');
-    go.disabled = !k.makes && !touch;
+    go.disabled = !k.makes && !touch && !k.refOnly;
     bar.appendChild(go);
     bar.appendChild(button('Back to the columns', 'btn-secondary full', () => goTo('columns'), 'contacts-import-back-cols'));
     body.appendChild(bar);
@@ -864,7 +871,9 @@
       // client"; work on clients already in Scope includes the locations a
       // row adds and the rows the owner said are the same client.
       const newOnes = fresh.items.filter((i) => i.into && i.into.line === i.line);
-      const filling = fresh.items.filter((i) => i.into && i.into.client && (i.fills.length || i.site));
+      // v228 (v227 gap): and a "Same client" row that only leaves its ref on
+      // the client (`keepRef`), so the same file again is a sure match.
+      const filling = fresh.items.filter((i) => i.into && i.into.client && (i.fills.length || i.site || i.keepRef));
       const extras = CI.extrasForNew(fresh);
       const carried = continuingBatch(fresh.counts.rows);
       const batchId = carried || CI.newBatchId();
@@ -872,7 +881,7 @@
       const before = carried ? (readMemory()[carried] || {}) : {};
       st.result = {
         batchId, total: newOnes.length + filling.length, done: 0, made: 0, filled: 0, stopped: false, offline: false, startedAt,
-        slow: 0, notSent: 0, addedMeanwhile: 0, carried: !!carried, sitesAdded: 0, sitesNew: 0,
+        slow: 0, notSent: 0, addedMeanwhile: 0, carried: !!carried, sitesAdded: 0, sitesNew: 0, refsKept: 0,
       };
       const memo = () => ({
         fileName: st.fileName, at: startedAt, rows: fresh.counts.rows,
@@ -917,7 +926,9 @@
         // eslint-disable-next-line no-await-in-loop
         const sent = await Promise.race([going, sleep(15000).then(() => ({ ok: false, slow: true }))]);
         tally(sent, list.length);
-        st.result.filled += list.filter((x) => x.fields.some((f) => f !== 'sites')).length;
+        // v228: a kept ref is bookkeeping, not a detail filled.
+        st.result.filled += list.filter((x) => x.fields.some((f) => f !== 'sites' && f !== 'importRef')).length;
+        st.result.refsKept += list.filter((x) => x.fields.includes('importRef')).length;
         st.result.sitesAdded += list.reduce((t, x) => t + x.sites, 0);
         st.result.done += chunk.length;
         showProgress();
@@ -983,6 +994,8 @@
     // v227
     if (r.sitesAdded) lines.push(`${plural(r.sitesAdded, 'location')} added to clients already in Scope.`);
     if (r.sitesNew) lines.push(`${plural(r.sitesNew, 'more location')} saved with the new clients (the same person at another address).`);
+    // v228 (v227 gap)
+    if (r.refsKept) lines.push(`Your "Same client" choice${r.refsKept === 1 ? ' is' : 's are'} saved for ${plural(r.refsKept, 'client')} already in Scope, so choosing this file again will not ask again.`);
     if (r.stopped) lines.push(`Stopped after ${n(r.done)} of ${n(r.total)}. Choose the same file again to bring in the rest: nobody is added twice.`);
     if (r.failed) lines.push(`${r.failed} What was saved is kept. Choose the same file again to carry on: nobody is added twice.`);
     if (r.carried) lines.push('This carried on the import of the same file that was stopped, so it counts as one import.');

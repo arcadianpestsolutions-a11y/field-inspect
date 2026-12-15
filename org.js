@@ -70,6 +70,17 @@
     // the rest of the business details can never switch it back on.
     // aiLearningChangedAt: when it was last switched, stamped by the server.
     aiLearningSupported: false, aiLearningOff: false, aiLearningChangedAt: null,
+    // The business's working hours (v228, migration 073, working-hours.js):
+    // { v, days: { 0..6: [opens, closes] or null } }, null until the owner
+    // chooses (every day 7am-6pm). hoursSupported: whether the server has
+    // the column, as above.
+    hoursSupported: false, workingHours: null,
+    // Review requests (v228, migration 073, quick-texts.js): the business's
+    // Google review link, and whether Scope suggests asking finished clients
+    // for a review. Off until the owner turns it on; a person sends each one
+    // from their own phone. reviewsSupported: whether the server has the
+    // columns, as above.
+    reviewsSupported: false, reviewLink: '', reviewRequestsOn: false,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -112,6 +123,10 @@
     officeCopySupported: true, officeCopyOn: true,
     // v214: the terms can be changed for the session too.
     termsSupported: true,
+    // v228: and the working hours.
+    hoursSupported: true,
+    // v228: and review requests (off until switched on, as for a business).
+    reviewsSupported: true,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -194,6 +209,12 @@
     if (!v || typeof v !== 'object') return null;
     if (window.ReportTerms && typeof window.ReportTerms.clean === 'function') return window.ReportTerms.clean(v);
     return v.texts && typeof v.texts === 'object' ? v : null;
+  }
+  // v228: the stored working hours as working-hours.js keeps them, or null.
+  function hoursValue(v) {
+    if (!v || typeof v !== 'object') return null;
+    if (window.WorkingHours && typeof window.WorkingHours.clean === 'function') return window.WorkingHours.clean(v);
+    return v.days && typeof v.days === 'object' ? v : null;
   }
 
   // What a document should show as the provider. tradingName first: a company
@@ -431,6 +452,13 @@
             aiLearningChangedAt: Number.isFinite(Number(orgRow.ai_learning_changed_at)) && orgRow.ai_learning_changed_at != null ? Number(orgRow.ai_learning_changed_at) : null,
             remindersOn: orgRow.due_reminders_on === true,
             remindersSince: Number.isFinite(Number(orgRow.due_reminders_since)) && orgRow.due_reminders_since != null ? Number(orgRow.due_reminders_since) : null,
+            // v228 (migration 073): the working hours, null until chosen.
+            hoursSupported: Object.prototype.hasOwnProperty.call(orgRow, 'working_hours'),
+            workingHours: hoursValue(orgRow.working_hours),
+            // v228 (migration 073): review requests, off until switched on.
+            reviewsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'review_link'),
+            reviewLink: typeof orgRow.review_link === 'string' ? orgRow.review_link : '',
+            reviewRequestsOn: orgRow.review_requests_on === true,
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -587,6 +615,19 @@
       if (org.aiLearningSupported && 'aiLearningOff' in changes) {
         row.ai_learning_off = changes.aiLearningOff === true;
         if (row.ai_learning_off !== (org.aiLearningOff === true)) changes = { ...changes, aiLearningChangedAt: Date.now() };
+      }
+      // v228 (migration 073): the working hours, only from the Working hours
+      // screen, and only to a database that has the column.
+      if (org.hoursSupported && 'workingHours' in changes) {
+        row.working_hours = hoursValue(changes.workingHours);
+      }
+      // v228 (migration 073): review requests, only from Settings and only
+      // to a database that has the columns. The link within its limit.
+      if (org.reviewsSupported && 'reviewRequestsOn' in changes) {
+        row.review_requests_on = changes.reviewRequestsOn === true;
+        // v228 review (R1-4): "Https://" (a phone's auto-capitals) is sent
+        // as "https://", so the rest of Settings is never refused for it.
+        row.review_link = String(changes.reviewLink || '').trim().replace(/^https:\/\//i, 'https://').slice(0, 500) || null;
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');

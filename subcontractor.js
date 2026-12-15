@@ -323,6 +323,9 @@
     }
     const note = el('p', { class: 'calendar-feed-hint', id: 'sub-my-hint', text: '' });
     card.appendChild(note);
+    // v228: two-step login is everyone's own choice for their own sign-in,
+    // a subcontractor's too (two-step.js).
+    if (window.TwoStep) card.appendChild(window.TwoStep.settingsSection({ owner: false }).node);
     const cancel = el('button', { type: 'button', class: 'btn btn-secondary flex1', id: 'sub-my-cancel', text: 'Cancel' });
     const save = el('button', { type: 'button', class: 'btn btn-primary flex1', id: 'sub-my-save', text: 'Save' });
     card.appendChild(el('div', { class: 'row gap' }, [cancel, save]));
