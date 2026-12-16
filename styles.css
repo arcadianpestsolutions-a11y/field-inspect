@@ -5652,6 +5652,12 @@ body.desk .client-page-link-actions { display: grid; grid-template-columns: repe
 .rt-preview-later { margin: 0; }
 body.desk .rt-card, body.desk .rt-preview-card { width: min(820px, 92vw); }
 
+/* ---------- v234: the frozen copy of each signed version (kept-copies.js) ---------- */
+.audit-entry.audit-kept { border-left-color: #0a6b37; }
+.audit-entry .kept-copy-open { min-height: 44px; margin-top: 8px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.kept-none { margin: 0 0 8px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.kept-sha { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; word-break: break-all; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

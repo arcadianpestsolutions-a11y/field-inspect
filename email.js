@@ -65,7 +65,10 @@
   // record. The answer then lists every address (data.results); a server
   // older than v212 sends to the client only and lists nothing, which the
   // send sheet says plainly (SendSheet.outcome).
-  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob, extras, extraEmails, officeCopy, quoteId, portalBase, validUntilText }) {
+  // invoiceId (v234 review, SEC-2): which invoice, so the server can note
+  // it was emailed to the address on it (the client's page lists only
+  // those). Only the id: the server reads the rest from the invoice's row.
+  async function sendReportEmail({ recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBlob, extras, extraEmails, officeCopy, quoteId, portalBase, validUntilText, invoiceId }) {
     const pdfBase64 = await blobToBase64(pdfBlob);
     const body = { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBase64 };
     // v230: a stand-alone quote. The server reads the client's link from the
@@ -76,6 +79,7 @@
       if (portalBase) body.portalBase = String(portalBase);
       if (validUntilText) body.validUntilText = String(validUntilText);
     }
+    if (documentKind === 'invoice' && invoiceId) body.invoiceId = String(invoiceId);
     if (extras && typeof extras === 'object' && Object.keys(extras).length) body.extras = extras;
     if (Array.isArray(extraEmails) && extraEmails.length) body.extraEmails = extraEmails.slice(0, 3).map(String);
     if (officeCopy === true) body.officeCopy = true;

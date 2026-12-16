@@ -21,8 +21,23 @@
 // hands a job id to the server (comms.js); the server holds the address and
 // decides whether the client may be emailed at all.
 //
-// EXPOSES: window.BookingNotice = { needsSending, summaryLines, ask, offer,
-//          renderReminder }
+// v234 "Client has been told": for a booking made by phone or in person.
+// The reminder offers it beside "Send booking details". After a question it
+// records, on the job's follow-up record (jobs.follow_up, migration 046, so
+// it syncs with no new column):
+//   followUp.clientToldForAt = the booking time they were told about
+//   followUp.ownMessages += { kind: 'booking_told', via: 'phone', at, by,
+//                             forAt } (the job's history, quick-texts.js)
+// Told for THAT time: the reminder goes, and the client page
+// (portal.html?c=, _shared/client-links.js) shows the visit. A time changed
+// afterwards needs telling again. Nothing is sent to anyone.
+//
+// v234 review: the booking question offers "They already know (told by
+// phone)" too (R3-6), and a client with automated messages off still gets
+// the "Client has been told" button on the job (R3-2). Nothing is sent.
+//
+// EXPOSES: window.BookingNotice = { needsSending, needsTelling, summaryLines,
+//          ask, offer, renderReminder, toldFor, markTold }
 (() => {
   'use strict';
 
@@ -32,13 +47,59 @@
     return !!(job && EMAIL_SHAPE.test(String(job.clientEmail || '').trim()));
   }
 
+  // v234: the booking time the office marked the client as told about, or
+  // null.
+  function toldFor(job) {
+    const f = job && job.followUp && typeof job.followUp === 'object' ? job.followUp : null;
+    const at = f ? Number(f.clientToldForAt) : NaN;
+    return Number.isFinite(at) && at > 0 ? at : null;
+  }
+
   // Whether this job has an appointment ahead that the client has not been
-  // sent. A client who turned automated messages off is never chased.
+  // sent. A client who turned automated messages off is never chased. v234:
+  // nor one the office marked as told about this time.
   function needsSending(job, now) {
     if (!job || !job.scheduledAt) return false;
     if (job.status === 'completed' || job.commsOptOut) return false;
     if (job.scheduledAt <= (typeof now === 'number' ? now : Date.now())) return false;
+    if (toldFor(job) === job.scheduledAt) return false;
     return job.confirmationSentForAt !== job.scheduledAt;
+  }
+
+  function myEmail() {
+    try {
+      const u = window.Sync && typeof window.Sync.currentUser === 'function' ? window.Sync.currentUser() : null;
+      return u && u.email ? String(u.email).trim().toLowerCase() : '';
+    } catch (e) { return ''; }
+  }
+
+  // v234 review (R3-2): whether the office could still mark this booking as
+  // told. Unlike needsSending, also for a client who turned automated
+  // messages off (they are never chased, but the office still phones them,
+  // and their client page shows a visit only once they were told).
+  function needsTelling(job, now) {
+    if (!job || !job.scheduledAt || job.status === 'completed') return false;
+    if (job.scheduledAt <= (typeof now === 'number' ? now : Date.now())) return false;
+    if (toldFor(job) === job.scheduledAt) return false;
+    return job.confirmationSentForAt !== job.scheduledAt && job.dayBeforeSentForAt !== job.scheduledAt;
+  }
+
+  // v234: records that the client has been told about the booking as it now
+  // stands (by phone or in person). Read fresh, so nothing else on the
+  // follow-up record is lost, and only for the time the job has NOW: a job
+  // moved meanwhile is not marked. Resolves to the saved job, or null.
+  async function markTold(jobId, forAt, now) {
+    const fresh = await window.DB.getJob(jobId);
+    if (!fresh || !fresh.scheduledAt || fresh.scheduledAt !== forAt) return null;
+    const f = { ...(fresh.followUp && typeof fresh.followUp === 'object' ? fresh.followUp : {}) };
+    const at = typeof now === 'number' ? now : Date.now();
+    const list = (Array.isArray(f.ownMessages) ? f.ownMessages : []).filter((e) => e && typeof e === 'object');
+    list.push({ kind: 'booking_told', via: 'phone', at, by: myEmail(), forAt });
+    f.ownMessages = list.slice(-20);
+    f.clientToldForAt = forAt;
+    const saved = await window.DB.updateJob(fresh.id, { followUp: f });
+    document.dispatchEvent(new CustomEvent('scope-quick-texts', { detail: { jobId: fresh.id } }));
+    return saved || null;
   }
 
   function fmtWhen(ts) {
@@ -66,7 +127,8 @@
     return node;
   }
 
-  // The question. Resolves 'send', 'later' or 'edit'. Own DOM, like
+  // The question. Resolves 'send', 'later', 'edit' or (v234 review, R3-6)
+  // 'told': booked by phone, they already know. Own DOM, like
   // dialog.js, so it works whichever index.html the device has cached.
   function ask(job) {
     return new Promise((resolve) => {
@@ -114,10 +176,12 @@
         // emailed the client. Sending is one deliberate tap away, and the
         // job keeps reminding until it is done, so nothing is forgotten.
         first = add('Not yet', 'btn btn-primary full', 'later');
+        add('They already know (told by phone)', 'btn btn-outline full booking-told', 'told');
         add('Let me change the details', 'btn btn-outline full', 'edit');
         add('Yes, send it to the client', 'btn btn-outline full booking-send', 'send');
       } else {
         first = add('Add the email', 'btn btn-primary full', 'edit');
+        add('They already know (told by phone)', 'btn btn-outline full booking-told', 'told');
         add('Not now', 'btn btn-outline full', 'later');
       }
       card.appendChild(row);
@@ -154,6 +218,14 @@
     if (choice === 'send') {
       if (typeof send !== 'function') { say('Not sent: this copy of Scope cannot send email.'); return choice; }
       await send(job, { agreement: !!o.agreement });
+    } else if (choice === 'told') {
+      // v234 review (R3-6): answered now, by the person who told them.
+      // Nothing is sent; the time is the one shown in the question.
+      let saved = null;
+      try { saved = await markTold(job.id, job.scheduledAt); } catch (e) {
+        if (window.ErrorLog) window.ErrorLog.note(e, 'booking: client told');
+      }
+      say(saved ? 'Noted: the client has been told about this booking. Nothing was sent.' : 'Not noted: the booking time changed. Look at the job again.');
     } else if (choice === 'edit') {
       if (typeof openJob === 'function') await openJob(job.id);
       const editBtn = document.getElementById('job-details-edit-btn');
@@ -175,25 +247,55 @@
     const o = opts || {};
     const existing = document.getElementById('booking-notice-row');
     if (existing) existing.remove();
-    if (!needsSending(job, o.now)) return null;
+    // v234 review (R3-2): automated messages off: nothing to send, but the
+    // office can still note they told the client (phone, in person).
+    const tellOnly = !needsSending(job, o.now) && !!job && !!job.commsOptOut && needsTelling(job, o.now);
+    if (!needsSending(job, o.now) && !tellOnly) return null;
     const anchor = o.anchor || document.getElementById('job-comms-row') || document.getElementById('job-subtitle');
     if (!anchor || !anchor.parentNode) return null;
-    const row = el('div', 'booking-notice-row');
+    const row = el('div', `booking-notice-row${tellOnly ? ' booking-notice-tell-only' : ''}`);
     row.id = 'booking-notice-row';
-    row.appendChild(el('span', 'booking-notice-text', hasEmail(job)
-      ? 'Booking details have not been sent to the client.'
-      : 'Booking details not sent: no client email on this job.'));
-    const b = el('button', 'btn btn-outline booking-notice-send', hasEmail(job) ? 'Send booking details' : 'Add the email');
-    b.type = 'button';
-    b.disabled = o.canEdit === false;
-    b.addEventListener('click', async () => {
-      await offer(job, o);
-      if (typeof o.after === 'function') o.after();
+    row.appendChild(el('span', 'booking-notice-text', tellOnly
+      ? 'Automated messages are off for this client. Nothing is sent to them.'
+      : hasEmail(job)
+        ? 'Booking details have not been sent to the client.'
+        : 'Booking details not sent: no client email on this job.'));
+    if (!tellOnly) {
+      const b = el('button', 'btn btn-outline booking-notice-send', hasEmail(job) ? 'Send booking details' : 'Add the email');
+      b.type = 'button';
+      b.disabled = o.canEdit === false;
+      b.addEventListener('click', async () => {
+        await offer(job, o);
+        if (typeof o.after === 'function') o.after();
+      });
+      row.appendChild(b);
+    }
+    // v234: a booking made by phone or in person: the client already knows.
+    const told = el('button', 'btn btn-outline booking-notice-told', 'Client has been told');
+    told.type = 'button';
+    told.disabled = o.canEdit === false;
+    let telling = false;
+    told.addEventListener('click', async () => {
+      if (telling) return;
+      telling = true;
+      try {
+        const forAt = job.scheduledAt;
+        const ask2 = window.Common && window.Common.askConfirm;
+        const yes = ask2 ? await ask2(`Only if you have told them yourself, by phone or in person, that you are coming ${fmtWhen(forAt)}. Nothing is sent to them. Their client page will show this visit.`,
+          { title: 'Has the client been told?', okLabel: 'Yes, they know', cancelLabel: 'Not yet' }) : true;
+        if (!yes) return;
+        const saved = await markTold(job.id, forAt);
+        say(saved ? 'Noted: the client has been told about this booking.' : 'Not noted: the booking time changed. Look at the job again.');
+        if (typeof o.after === 'function') await o.after();
+      } catch (e) {
+        if (window.ErrorLog) window.ErrorLog.note(e, 'booking: client told');
+        say('Could not note that. Try again.');
+      } finally { telling = false; }
     });
-    row.appendChild(b);
+    row.appendChild(told);
     anchor.parentNode.insertBefore(row, anchor.nextSibling);
     return row;
   }
 
-  window.BookingNotice = { needsSending, summaryLines, ask, offer, renderReminder };
+  window.BookingNotice = { needsSending, needsTelling, summaryLines, ask, offer, renderReminder, toldFor, markTold };
 })();

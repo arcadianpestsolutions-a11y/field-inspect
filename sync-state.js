@@ -48,9 +48,14 @@
   function describe(input) {
     const i = input || {};
     const status = i.status || { state: 'idle' };
-    const pending = Math.max(0, i.pending || 0);
+    // v234: signed copies of reports (kept-copies.js) still to upload are
+    // counted too, after the photos, by their own name.
+    const photoCount = Math.max(0, i.pending || 0);
+    const copies = Math.max(0, i.copies || 0);
+    const pending = photoCount + copies;
     const now = i.now || Date.now();
-    const photos = pending ? plural(pending, 'photo') : '';
+    const photos = [photoCount ? plural(photoCount, 'photo') : '', copies ? plural(copies, 'signed copy', 'signed copies') : '']
+      .filter(Boolean).join(' and ');
 
     if (i.online === false) {
       return {
@@ -120,6 +125,11 @@
     return n;
   }
   const pending = () => pendingCount;
+  // v234: signed copies of reports waiting on this device (kept-copies.js).
+  let copiesCount = 0;
+  async function countCopies() {
+    try { return window.KeptCopies && window.KeptCopies.pendingCount ? await window.KeptCopies.pendingCount() : 0; } catch (e) { return 0; }
+  }
 
   // ---------- Live input ----------
   let testInput = null;
@@ -131,6 +141,7 @@
       online: navigator.onLine !== false,
       status: window.Sync && window.Sync.getStatus ? window.Sync.getStatus() : { state: 'idle' },
       pending: pendingCount,
+      copies: copiesCount,
       now: Date.now(),
     };
   }
@@ -198,6 +209,7 @@
           pendingAgain = false;
           await new Promise((r) => setTimeout(r, 250));
           pendingCount = await countPending();
+          copiesCount = await countCopies();
         } while (pendingAgain);
         update();
       } finally {

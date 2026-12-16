@@ -17,6 +17,11 @@
 // WHAT      One .zip, built on this device (no server needed):
 //             00-Contents.html     every file, its size and SHA-256, who made
 //                                  the pack, when, and with which build
+//             01-Signed copy 1 - as signed <day>.pdf, 01-Version 2 - as
+//                                  changed <day>.pdf (v234, kept-copies.js):
+//                                  the PDFs kept at the time, exactly as kept
+//                                  (this device, else Scope's cloud), each
+//                                  checked against its recorded SHA-256
 //             01-Report as kept now  the PDF drawn again, when the pack is
 //                                  made, from the report as it stands now
 //                                  (with any changes made after signing); the
@@ -319,16 +324,47 @@
     'register-left': 'Station register left as it was',
     'register-rebuilt': 'Station register updated',
     'standard-check-changed': 'Standard check changed',
+    // v234 (kept-copies.js)
+    'copy-kept': 'Copy of the report kept',
+    'emailed-copy': 'Report emailed',
   };
+  const K = () => window.KeptCopies || null;
   const eventWords = (e) => {
+    if (e.event === 'copy-kept' && K()) return `${K().label(e)} kept`;
     const w = EVENT_WORDS[e.event] || String(e.event || 'Event').replace(/[-_]/g, ' ');
     return e.event === 'field-changed' && e.afterFinalize ? 'Answer changed after signing' : w;
   };
+  // v234: what a kept copy's line and an email's line say in the history.
+  // v234 review (R3-3): where the copy is, as far as this pack found out
+  // (where: SHA-256 -> 'cloud', 'device', 'conflict' or nothing known), and
+  // only what is true of it: once uploaded nobody using Scope can change or
+  // delete it; Scope's own server key still could.
+  function keptDetail(e, where) {
+    const k = K();
+    if (e.event === 'copy-kept') {
+      const at = where && typeof where.get === 'function' ? where.get(str(e.sha256)) : '';
+      const place = at === 'cloud'
+        ? `In Scope's cloud as ${str(e.path)}: nobody using Scope can change or delete it there.`
+        : at === 'device'
+          ? `Kept on the device it was made on, waiting to upload (its name in Scope's cloud: ${str(e.path)}).`
+          : at === 'conflict'
+            ? `Kept on the device it was made on only: a different file already had its name in Scope's cloud (${str(e.path)}), so it was not uploaded.`
+            : `Its name in Scope's cloud: ${str(e.path)}. Where it is was not checked when this pack was made.`;
+      return `${k ? k.title(e) : `Version ${e.version || ''}`}. SHA-256 ${str(e.sha256)}, ${fmtSize(Number(e.size) || 0)}. ${place}`;
+    }
+    if (e.event === 'emailed-copy') {
+      const from = e.version
+        ? `The PDF emailed was drawn from the report as kept in ${k ? k.label(e) : `version ${e.version}`}${e.sameFile ? ' and is that same file' : ', drawn again for the email, so it is not the same file'}.`
+        : 'The PDF emailed was drawn from the report as it stood then. No kept copy matches it.';
+      return `${from} SHA-256 of the PDF emailed: ${str(e.sha256)}.`;
+    }
+    return null;
+  }
   const auditLogOf = (report) => (report && Array.isArray(report.auditLog) ? report.auditLog.filter((e) => e && typeof e === 'object') : []);
   const isoUtc = (ms) => (Number.isFinite(Number(ms)) && ms ? new Date(Number(ms)).toISOString() : '');
 
   // One row per history entry, oldest first (the order they happened).
-  function historyRows(report) {
+  function historyRows(report, where) {
     return auditLogOf(report).map((e, i) => ({ e, i })).sort((a, b) => ((a.e.at || 0) - (b.e.at || 0)) || (a.i - b.i)).map(({ e }) => ({
       at: Number(e.at) || 0,
       local: when(e.at),
@@ -339,7 +375,7 @@
       section: str(e.sectionTitle) || str(e.sectionId),
       question: str(e.label) || str(e.fieldId),
       from: e.from == null ? '' : String(e.from),
-      to: e.to != null ? String(e.to) : (e.statement ? String(e.statement) : (e.note ? String(e.note) : '')),
+      to: keptDetail(e, where) != null ? keptDetail(e, where) : e.to != null ? String(e.to) : (e.statement ? String(e.statement) : (e.note ? String(e.note) : '')),
       reason: str(e.reason) || (e.event === 'returned' ? str(e.note) : ''),
       afterSigning: e.afterFinalize ? 'Yes' : 'No',
       via: str(e.via),
@@ -509,9 +545,13 @@
   // What the report PDF (file 01) really is, said once on the contents page
   // and again against the file. Never "the copy as signed": it is drawn again
   // when the pack is made, from the report as it stands now.
-  function reportStatement({ report, made, amended, firstChangeAt, photosMissing }) {
+  function reportStatement({ report, made, amended, firstChangeAt, photosMissing, keptFiles }) {
     const n = Number(amended) || 0;
-    let out = `The report PDF (file 01) is drawn again on ${when(made)} from the report as kept now. `;
+    // v234: with kept copies in the pack there is more than one file 01, so
+    // the one drawn again is named.
+    let out = keptFiles
+      ? `The report PDF "01-Report as kept now" is drawn again on ${when(made)} from the report as kept now. `
+      : `The report PDF (file 01) is drawn again on ${when(made)} from the report as kept now. `;
     out += n
       ? `It includes the ${n === 1 ? 'change' : `${n} changes`} made after signing (listed on its last page and in the history), so it is not the copy as first signed.`
       : 'Nothing in it was changed after it was signed.';
@@ -523,6 +563,44 @@
     const m = Number(photosMissing) || 0;
     if (m) out += ` It is missing ${m === 1 ? '1 photo' : `${m} photos`} of the report that ${m === 1 ? 'was' : 'were'} not on this device (listed under "Missing from this pack").`;
     return out;
+  }
+
+  // v234: what the pack holds of the copies Scope kept as the report was
+  // signed and changed (kept-copies.js), said plainly on the contents page.
+  // kept: [{ entry, blob, file, reason, why }] in the order kept.
+  // v234 review (R2-2): why there is no copy is said only when true
+  // (KeptCopies.noneReason: signed before v234, a subcontractor's report not
+  // yet reviewed, or none has reached this device). job is optional.
+  function keptStatement({ report, kept, job }) {
+    const list = kept || [];
+    const k = K();
+    const titleOf = (e) => (k ? k.title(e) : `Version ${e.version || ''}`);
+    const hasSigned = list.some((x) => x.entry.kind === 'signed' && x.entry.of === (report && report.finalizedAt));
+    const why = k && k.noneReason ? k.noneReason(report, job) : 'before';
+    if (!list.length) {
+      if (why === 'before') return 'Scope holds no kept copy of this report: copies are kept for reports signed from December 2026 (Scope v234) on, so this pack has only the report drawn again.';
+      return `Scope holds no kept copy of this report: ${k.noneWhy(why)}. This pack has only the report drawn again.`;
+    }
+    const inPack = list.filter((x) => x.file);
+    const out = [];
+    if (inPack.length) {
+      out.push(`${inPack.length === 1 ? 'The file' : 'The files'} ${inPack.map((x) => `"${x.file}"`).join(', ')} ${inPack.length === 1 ? 'is the PDF' : 'are the PDFs'} Scope kept at the time, exactly as kept: ${inPack.map((x) => titleOf(x.entry)).join('; ')}. Each one's SHA-256 matches the one recorded in the history when it was kept.`);
+    }
+    if (!hasSigned) {
+      const first = list[0] && list[0].entry;
+      if (why === 'before') out.push('There is no copy as first signed: the report was signed before Scope began keeping copies (December 2026), so the kept copies start from the first change after that.');
+      else if (first && first.kind === 'reviewed') out.push('There is no copy as first signed: this is a subcontractor\'s report, and its first copy was kept when the business reviewed it or sent it to the client.');
+      else out.push('There is no copy as first signed: the first copy kept was drawn after a change was saved (the change came before the copy as signed could be drawn).');
+    }
+    for (const x of list.filter((y) => !y.file)) {
+      const why = x.reason === 'offline'
+        ? 'it is kept in Scope\'s cloud and the pack was made without signal or signed out'
+        : x.reason === 'mismatch'
+          ? 'the file found did not match the SHA-256 recorded when it was kept, so it was left out'
+          : 'it could not be found (it may not have uploaded yet from the device it was made on)';
+      out.push(`${titleOf(x.entry)} is not in this pack: ${why}. Make the pack again signed in, with signal, to add it.`);
+    }
+    return out.join(' ');
   }
 
   // ---------- Building ----------
@@ -560,6 +638,9 @@
     // test sets these to read serverRecords itself.
     online: () => online(),
     serverWaitMs: 0,
+    // v234: whether the kept copies may come from Scope's cloud (signed in
+    // and online); a test sets it.
+    keptCloud: () => online(),
   };
 
   // Downloads what this device does not hold yet, saying how far it has got,
@@ -704,11 +785,55 @@
     if (!isBlob(pdf) || !pdf.size) throw new Error('The signed report\'s PDF came out empty. Try again.');
     check();
     const signedDay = isoDay(report.finalizedAt);
-    const rows = historyRows(report);
+    let rows = historyRows(report);
     const changedAfter = rows.filter((r) => r.eventId === 'field-changed' && r.afterSigning === 'Yes');
     const amended = changedAfter.length;
     const reportPhotosMissing = items.filter((it) => it.from === 'report' && it.name && !it.blob).length;
-    const pdfSays = reportStatement({ report, made, amended, firstChangeAt: amended ? changedAfter[0].at : null, photosMissing: reportPhotosMissing });
+
+    // v234: the copies kept as the report was signed and changed, exactly as
+    // kept (this device first, then Scope's cloud), before the one drawn again.
+    step('Adding the kept copies', 0.4);
+    const kept = window.KeptCopies ? await window.KeptCopies.forPack(jobId, report, { cloud: !!io.keptCloud() }) : [];
+    check();
+    // v234 review (SEC-1): the server's own list of the files kept for this
+    // job (the owner, signed in, with signal): who uploaded each and when,
+    // by the server's record, and any file no history line names.
+    const cloudList = window.KeptCopies && window.KeptCopies.serverList && io.keptCloud() ? await window.KeptCopies.serverList(jobId) : null;
+    check();
+    const cloudByName = new Map((cloudList || []).map((f) => [f.name, f]));
+    const where = new Map();
+    for (const x of kept) {
+      const sha = str(x.entry.sha256);
+      if (x.conflict) where.set(sha, 'conflict');
+      else if (x.from === 'cloud' || cloudByName.has(str(x.entry.path))) where.set(sha, 'cloud');
+      else if (x.from === 'device') where.set(sha, 'device');
+    }
+    rows = historyRows(report, where);
+    for (const x of kept) {
+      if (!x.blob) continue;
+      const up = cloudByName.get(str(x.entry.path));
+      const byWho = up
+        ? `uploaded to Scope's cloud ${when(up.uploadedAt)} by ${up.uploadedBy || 'an account no longer in Scope'} (the server's own record)`
+        : `kept by ${x.entry.userEmail || 'unknown'} (as the device that kept it recorded)`;
+      const info = await add(`01-${window.KeptCopies.fileName(x.entry)}`, x.blob,
+        `${window.KeptCopies.title(x.entry)}: the PDF Scope kept at the time, exactly as kept, ${byWho}. Its SHA-256 is the one recorded in the history then.`,
+        Number(x.entry.at) || made);
+      // Checked again as it went in: never a file that differs from the one kept.
+      if (info.sha256 && info.sha256 !== x.entry.sha256) throw new Error(`${window.KeptCopies.label(x.entry)} changed while the pack was made. Try again.`);
+      x.file = info.name;
+    }
+    const keptSays = window.KeptCopies ? keptStatement({ report, kept, job }) : '';
+    // Files in the cloud that no line of the history names (SEC-1): listed,
+    // never put in the pack as if kept.
+    const named = new Set(kept.map((x) => str(x.entry.path)));
+    const strays = (cloudList || []).filter((f) => !named.has(f.name));
+    // Why there is no copy as first signed, only the reason that is true (R2-2).
+    const whyNone = window.KeptCopies && window.KeptCopies.noneReason ? window.KeptCopies.noneReason(report, job) : 'before';
+    const firstSignedWhy = whyNone === 'before' ? 'it was signed before Scope began keeping one (December 2026)'
+      : kept.some((x) => x.entry.kind === 'reviewed') ? 'this is a subcontractor\'s report, and its first copy was kept when the business reviewed it or sent it to the client'
+        : kept.length ? 'the first copy kept was drawn after a change was saved'
+          : window.KeptCopies.noneWhy(whyNone);
+    const pdfSays = reportStatement({ report, made, amended, firstChangeAt: amended ? changedAfter[0].at : null, photosMissing: reportPhotosMissing, keptFiles: kept.some((x) => x.file) });
     await add(`01-Report as kept now - ${safeName(title, 60, 'Report')} - signed ${signedDay}.pdf`, pdf, pdfSays);
 
     step('Reading the server\'s records', 0.45);
@@ -735,7 +860,9 @@
     const head = `${esc(addressOf(job, report))} &middot; ${esc(title)} &middot; signed ${esc(when(report.finalizedAt))}`;
     const historyHtml = page('History of the report', head,
       `<p>${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}, oldest first. ${amended ? `<span class="flag">${amended} answer${amended === 1 ? '' : 's'} changed after signing</span>, each with the reason given.` : 'No answer was changed after signing.'}</p>`
-      + `<p class="muted">Scope keeps the report as it stands now. It does not keep a separate copy of each earlier version: every change is listed here with what the answer was before and after (long answers are shortened to 140 characters).</p>`
+      + (kept.length
+        ? `<p class="muted">Every change is listed here with what the answer was before and after (long answers are shortened to 140 characters). Scope also kept a PDF of the report ${kept.some((x) => x.entry.kind === 'signed') ? 'as signed and ' : ''}after each change saved since December 2026: those lines say "kept", and the copies are files 01 of this pack.</p>`
+        : `<p class="muted">Scope keeps the report as it stands now. It does not keep a separate copy of each earlier version: every change is listed here with what the answer was before and after (long answers are shortened to 140 characters).</p>`)
       + table(['When', 'What happened', 'Who', 'Details', 'After signing'], rows.map((r) => [esc(r.local), esc(r.event), esc(r.who), detailHtml(r), r.afterSigning === 'Yes' ? '<span class="flag">Yes</span>' : 'No']))
       + `<h2>Records packs made before this one</h2>${packsBefore.length ? `<ul>${packsBefore.map((p) => `<li>${esc(packLine(p))}</li>`).join('')}</ul>` : '<p class="muted">None.</p>'}`);
     await add('02-History.html', historyHtml, 'Every entry in the report\'s history, readable.');
@@ -937,7 +1064,7 @@
     const business = (window.Org && window.Org.businessName && window.Org.businessName()) || B.name || '';
     const nPhotos = files.filter((f) => f.name.startsWith('photos/')).length;
     const contents = page('Records pack', `${esc(business)}${B.abn ? ` &middot; ABN ${esc(B.abn)}` : ''}`,
-      `<p class="statement">${esc(STATEMENT)} ${esc(pdfSays)}</p>`
+      `<p class="statement">${esc(STATEMENT)} ${keptSays && kept.some((x) => x.file) ? `${esc(keptSays)} ${esc(pdfSays)}` : `${esc(pdfSays)}${keptSays ? ` ${esc(keptSays)}` : ''}`}</p>`
       + '<h2>The job</h2>' + kv([
         ['Client', str(cd.clientName) || str(job.name)],
         ['Property', addressOf(job, report)],
@@ -945,6 +1072,9 @@
         ['Signed', `${when(report.finalizedAt)}${str(insp.inspectorName) ? ` by ${str(insp.inspectorName)}` : ''}${str(insp.inspectorLicence) ? ` (licence ${str(insp.inspectorLicence)})` : ''}`],
         ['Emailed to the client', when(report.emailedAt)],
         ['Changed after signing', amended ? `${amended} time${amended === 1 ? '' : 's'}, each listed in the history` : 'No'],
+        ['Copies kept as signed and changed', window.KeptCopies ? (kept.length
+          ? `${kept.length}: ${kept.map((x) => `${window.KeptCopies.title(x.entry)}${x.file ? '' : ' (not in this pack)'}`).join('; ')}`
+          : `None (${{ before: 'signed before Scope kept copies, December 2026', sub: 'a subcontractor\'s report not yet reviewed', unknown: 'none has reached this device' }[window.KeptCopies.noneReason ? window.KeptCopies.noneReason(report, job) : 'before'] || 'none has reached this device'})`) : ''],
         ['Scope job number', String(job.id || '')],
       ])
       + '<h2>This pack</h2>' + kv([
@@ -959,16 +1089,25 @@
         .map((r, i) => [`<span class="file">${esc(r[0])}</span>`, esc(r[1]), i ? esc(r[2]) : '', r[3] ? `<code>${esc(r[3])}</code>` : '']))
       + (sameAs.length ? `<p class="muted">${sameAs.length} of the job's photo${sameAs.length === 1 ? ' is' : 's are'} the same picture filed into the report, so ${sameAs.length === 1 ? 'it is' : 'they are'} in the pack once, under photos/report.</p>` : '')
       + '<h2>Missing from this pack</h2>'
+      + (kept.some((x) => !x.file)
+        ? `<p class="flag">${kept.filter((x) => !x.file).length === 1 ? 'A kept copy is' : 'Kept copies are'} not in this pack:</p><ul>${kept.filter((x) => !x.file).map((x) => `<li>${esc(window.KeptCopies.title(x.entry))}: ${esc(x.why || 'not found')}</li>`).join('')}</ul>`
+        : '')
+      + (strays.length
+        ? `<p class="flag">${strays.length === 1 ? 'A file is' : `${strays.length} files are`} in Scope's store of kept copies for this job that no line of the report's history names. ${strays.length === 1 ? 'It is' : 'They are'} not in this pack and ${strays.length === 1 ? 'is' : 'are'} not a kept copy of this report:</p><ul>${strays.map((f) => `<li>${esc(f.name)}: ${esc(fmtSize(f.size))}, uploaded ${esc(when(f.uploadedAt))} by ${esc(f.uploadedBy || 'an account no longer in Scope')} (the server's own record)</li>`).join('')}</ul>`
+        : '')
       + (server.failed && server.failed.length
         ? `<p class="flag">${server.failed.length === 1 ? 'This server record' : 'These server records'} could not be read when the pack was made (an error, or no answer in 8 seconds). Make the pack again with signal to add ${server.failed.length === 1 ? 'it' : 'them'}.</p><ul>${server.failed.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>`
         : '')
       + (stillMissing.length
         ? `<p class="flag">${stillMissing.length} file${stillMissing.length === 1 ? ' was' : 's were'} not on this device and could not be downloaded when the pack was made. The person making it chose to go ahead without ${stillMissing.length === 1 ? 'it' : 'them'}.</p>`
           + table(['Would have been', 'What', 'Why'], stillMissing.map((it) => [it.name, it.where, it.path ? 'Could not be downloaded (no signal, or the photo store did not answer)' : 'Not uploaded yet from the phone it was taken on'].map(esc)))
-        : `<p>${server.failed && server.failed.length ? 'No photos are missing: ' : 'Nothing: '}every photo of the report and the job is in the pack.</p>`)
+        : `<p>${(server.failed && server.failed.length) || kept.some((x) => !x.file) ? 'No photos are missing: ' : 'Nothing: '}every photo of the report and the job is in the pack.</p>`)
       + '<h2>What Scope does not keep</h2><ul>'
-      + '<li>A separate copy of the report as it was first signed. Scope keeps the report as it stands now, and every change made after signing is listed in the history with what it said before and after, who changed it, when and why (long answers shortened to 140 characters).</li>'
-      + `<li>The exact PDF file attached to each email. Scope keeps when the report was emailed, to whom and what the email service said about delivery. The report PDF in this pack is drawn again today from the report as kept now; Scope's report layout has changed over time, so it may look different from the copy emailed.${server.clientCopy ? ' The copy stored for the client\'s link is included exactly as stored.' : ''}</li>`
+      // v234: a report signed from v234 on has its copy as signed kept.
+      + (kept.some((x) => x.entry.kind === 'signed' && x.entry.of === report.finalizedAt)
+        ? ''
+        : `<li>A separate copy of the report as it was first signed, for this report: ${esc(firstSignedWhy)}. Scope keeps the report as it stands now, and every change made after signing is listed in the history with what it said before and after, who changed it, when and why (long answers shortened to 140 characters).</li>`)
+      + `<li>The exact PDF file attached to each email. Scope keeps when the report was emailed, to whom and what the email service said about delivery${kept.length ? ', and (from December 2026) which kept copy the emailed PDF was drawn from and that PDF\'s SHA-256, in the history' : ''}. The report PDF ${kept.some((x) => x.file) ? '"01-Report as kept now"' : 'in this pack'} is drawn again today from the report as kept now; Scope's report layout has changed over time, so it may look different from the copy emailed.${server.clientCopy ? ' The copy stored for the client\'s link is included exactly as stored.' : ''}</li>`
       + '<li>The words of texts and emails opened in the person\'s own Messages or email app ("On my way", review requests, follow-ups). Scope records their kind, when and by whom.</li>'
       + '<li>What was said on phone calls. Scope keeps the outcome chosen and any note typed.</li>'
       + (server.asked ? '' : server.demo ? '<li>This is the demo: the pack was made from the demo\'s records on this device, and nothing was read from a server.</li>' : '<li>This pack was made without the server\'s own records (signed out, the demo, or no signal): its record of each signing and email, the client\'s acceptance by link with their internet address and device, booking notices and text replies. Make it again signed in, with signal, to add them.</li>')
@@ -984,8 +1123,8 @@
   }
 
   // Everything sent, opened or logged for this job, oldest first.
-  const VIA = { text: 'Opened in Messages', email: 'Opened in email', copy: 'Copied to send', skipped: 'Skipped (nothing sent)' };
-  const KIND = { on_my_way: '"On my way" text', review: 'Review request', followup: 'Follow-up' };
+  const VIA = { text: 'Opened in Messages', email: 'Opened in email', copy: 'Copied to send', skipped: 'Skipped (nothing sent)', phone: 'Told by phone or in person (nothing sent)' };
+  const KIND = { on_my_way: '"On my way" text', review: 'Review request', followup: 'Follow-up', booking_told: 'Client marked as told of the booking' };
   const TOPIC = { due: 'Follow-up', service: 'Service reminder', invoice: 'Invoice reminder' };
   function messageRows(job, report, invoices, quotes, server) {
     const out = [];
@@ -1010,7 +1149,7 @@
     for (const e of (Array.isArray(f.ownMessages) ? f.ownMessages : [])) {
       if (!e || !Number.isFinite(e.at)) continue;
       const what = e.kind === 'followup' ? (TOPIC[e.topic] || 'Follow-up') : (KIND[e.kind] || str(e.kind));
-      out.push({ at: e.at, what, how: VIA[e.via] || str(e.via), by: str(e.by), detail: Number.isFinite(e.etaAt) ? `Said about ${when(e.etaAt)}` : '', status: '' });
+      out.push({ at: e.at, what, how: VIA[e.via] || str(e.via), by: str(e.by), detail: Number.isFinite(e.etaAt) ? `Said about ${when(e.etaAt)}` : (Number.isFinite(e.forAt) ? `For the visit ${when(e.forAt)}` : ''), status: '' });
     }
     for (const e of (Array.isArray(f.log) ? f.log : [])) {
       if (!e || !Number.isFinite(e.at)) continue;
@@ -1030,7 +1169,7 @@
 
   window.RecordsPack = {
     mayMake, safeName, packName, fmtSize, photoItems, historyRows, historyCsv, csvCell, build, record, packsOf, packLine,
-    messageRows, reportStatement, serverRecords, EVENT_WORDS, STATEMENT, ZONE_NOTE, TZ, FAILED, when, isoDay, Cancelled, _io: io,
+    messageRows, reportStatement, keptStatement, serverRecords, EVENT_WORDS, STATEMENT, ZONE_NOTE, TZ, FAILED, when, isoDay, Cancelled, _io: io,
   };
 
   // =========================================================================
@@ -1202,7 +1341,10 @@
     const what = make('ul', 'records-pack-list');
     what.id = 'records-pack-list';
     const has = (re) => result.files.some((f) => re.test(f.name));
+    const keptIn = result.files.filter((f) => /^01-(Signed copy|Reviewed copy|Version) \d+ - /.test(f.name)).length;
     const lines = [
+      // v234: the copies kept as it was signed and changed, exactly as kept.
+      keptIn ? `${keptIn} cop${keptIn === 1 ? 'y' : 'ies'} kept as signed and changed (PDF)` : '',
       'The report as kept now (PDF)',
       `${result.photos} photo${result.photos === 1 ? '' : 's'}`,
       'History of the report (page and spreadsheet)',

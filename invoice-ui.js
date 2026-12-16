@@ -1488,11 +1488,23 @@
       // The Square copy is made first when the business copies invoices to
       // Square, so the email can carry its link: up to 20 seconds.
       const extras = await I.emailExtras(inv, window.SquareCopy && window.SquareCopy.on() ? 20000 : undefined);
+      // v234 review (SEC-2): the server notes an invoice as emailed to the
+      // client only from its own copy of the invoice, so this one is sent
+      // up first (up to 8 seconds; the email goes either way).
+      if (window.Sync && typeof window.Sync.pushInvoice === 'function') {
+        let t = null;
+        await Promise.race([
+          Promise.resolve().then(() => window.Sync.pushInvoice(inv)).catch(() => null),
+          new Promise((r) => { t = setTimeout(r, 8000); }),
+        ]);
+        clearTimeout(t);
+      }
       const sendResult = await window.EmailService.sendReportEmail({
         recipientEmail: to,
         recipientName: inv.clientName,
         jobName: `${inv.number}`,
         documentKind: 'invoice',
+        invoiceId: inv.id,
         taxInvoice: totals.gstRegistered,
         pdfBlob,
         extras,

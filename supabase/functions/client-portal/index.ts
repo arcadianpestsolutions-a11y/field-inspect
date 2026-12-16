@@ -650,9 +650,12 @@ async function handleQuotePost(req: Request) {
 // leaves. What goes out: the jobs whose live per-job link has already been
 // opened (their ?t= tokens, so each opens its own page as before), the quotes
 // already sent with a live link (their ?q= tokens), the booked visits still
-// to come (day, time, service name; the address only when they are at more
-// than one) and the business's five. Nothing else:
-// no technician, notes, prices of jobs, photos, invoices, other clients.
+// to come that the client has been told about for that time (v234: day,
+// time, service name; the address only when they are at more than one), the
+// invoices already emailed to them (v234: number, date, total, paid or due,
+// and the pay-online link only when that email carried it) and the
+// business's five. Nothing else: no technician, notes, prices of jobs,
+// photos, line items, other clients.
 //
 // Revoked, expired or made up: the standard refusal (with who to call when
 // the link was real), exactly as ?t= does. Until 076 is applied there is no
@@ -661,7 +664,26 @@ async function handleQuotePost(req: Request) {
 const CLIENT_LINK_COLUMNS = 'id, org_id, client_id, token, expires_at, revoked_at, view_count';
 // Named columns only; never *. org_id and client_id are read to be checked
 // again in clientView() and are never returned.
-const CLIENT_JOB_COLUMNS = 'id, org_id, client_id, address, job_type, service_name, inspection_date, inspection_ended_at, scheduled_at, scheduled_duration_mins, status';
+// v234: and whether the client was told of each visit at its time: the two
+// server stamps (migration 019) and the office's "Client has been told",
+// which lives in the job's follow-up record (one number read out of it, not
+// the record: client_told_for_at is follow_up->clientToldForAt). name and
+// client_email say which invoices are billed to this client
+// (billedToClient), as the ?t= path; neither is returned.
+const CLIENT_JOB_COLUMNS = 'id, org_id, client_id, address, job_type, service_name, inspection_date, inspection_ended_at, scheduled_at, scheduled_duration_mins, status, confirmation_sent_for_at, day_before_sent_for_at, client_told_for_at:follow_up->clientToldForAt, name, client_email';
+// v234: the client's live acceptances of the inspection agreement, and the
+// start each was for (one number out of what was presented). Not the name,
+// signature, address, IP or device.
+const CLIENT_AGREEMENT_COLUMNS = 'job_id, org_id, kind, superseded_at, agreed_for:presented->scheduledAt';
+// v234: the invoices of the client's jobs that the server emailed to the
+// client (v234 review, SEC-2: client_emailed_to / client_emailed_at, written
+// only by send-report-email, migration 079). line_items only to total them
+// here; client_email and client_emailed_to only to check the address;
+// sent_changes only for when each change was made. None of those leaves.
+// Until 079 is applied the read fails and no invoice is listed.
+const CLIENT_INVOICE_COLUMNS = 'id, org_id, job_id, number, issue_date, due_date, property_address, line_items, gst_registered, status, xero_status, email_status, paid_at, square_status, square_public_url, sent_changes, client_email, client_emailed_to, client_emailed_at, pay_link_sent_at';
+const columnMissing = (e: Row | null, col: string) => !!e && (e.code === '42703' || e.code === 'PGRST204' || /does not exist|could not find/i.test(String(e.message || '')))
+  && String(e.message || '').includes(col);
 // A client with more jobs than this (a large strata) shows the newest.
 const CLIENT_MAX_JOBS_READ = 300;
 const CLIENT_IN_CHUNK = 100;
@@ -753,7 +775,43 @@ async function handleClientGet(req: Request) {
     } else quotes = (data || []) as Row[];
   }
 
-  const view = clientView({ link, business: biz, jobs: jobs || [], access, reports, quotes, nowMs: now });
+  // v234: the inspection agreements accepted for the visits still to come,
+  // of this business. One that cannot be read tells nothing (the visit
+  // waits for another proof); it never stops the page.
+  const agreements: Row[] = [];
+  const comingIds = (jobs || [])
+    .filter((j: Row) => String(j.status || 'new') === 'new' && Number(j.scheduled_at) > now - 86400000)
+    .map((j: Row) => String(j.id));
+  for (const part of chunks(comingIds, CLIENT_IN_CHUNK)) {
+    const { data, error: agreeError } = await admin.from('client_acceptances')
+      .select(CLIENT_AGREEMENT_COLUMNS)
+      .eq('org_id', org)
+      .eq('kind', 'agreement')
+      .is('superseded_at', null)
+      .in('job_id', part);
+    if (agreeError) { console.error('[client-portal] client agreements read failed', agreeError.message); break; }
+    agreements.push(...((data || []) as Row[]));
+  }
+
+  // v234: the invoices of these jobs that were emailed, of this business.
+  // One that cannot be read leaves the list empty; it never stops the page.
+  const invoices: Row[] = [];
+  for (const part of chunks(jobIds, CLIENT_IN_CHUNK)) {
+    const { data, error: invoiceError } = await admin.from('invoices').select(CLIENT_INVOICE_COLUMNS)
+      .eq('org_id', org)
+      .in('job_id', part)
+      .not('client_emailed_at', 'is', null)
+      .order('client_emailed_at', { ascending: false })
+      .limit(200);
+    if (invoiceError) {
+      if (!columnMissing(invoiceError, 'client_emailed')) console.error('[client-portal] client invoices read failed', invoiceError.message);
+      invoices.length = 0;
+      break;
+    }
+    invoices.push(...((data || []) as Row[]));
+  }
+
+  const view = clientView({ link, business: biz, jobs: jobs || [], access, reports, quotes, agreements, invoices, nowMs: now });
   if (!view) return json(REFUSAL, 404);
 
   // Best effort, as ?t= does: a counter that fails never stops the page.

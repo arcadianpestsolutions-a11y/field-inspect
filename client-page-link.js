@@ -13,8 +13,10 @@
 //           What the page shows: their jobs that already have a live link of
 //           their own (each opens that job's page as before), their quotes
 //           sent with a live link, their booked visits (day, time, service)
-//           and the business's details. Nothing else, and nothing new: a
-//           job never sent to them stays off it.
+//           once they have been told about them for that time (v234), the
+//           invoices emailed to them (v234) and the business's details.
+//           Nothing else, and nothing new: a job never sent to them stays
+//           off it.
 // HERE      Owner only (admin, never a technician or subcontractor; the
 //           server's rules say the same, migration 076). Make a client link
 //           (works 12 months), Copy link, Send to client (the person's own
@@ -219,7 +221,7 @@
     const SR = window.ServiceReminders;
     const hi = SR && SR.greeting ? SR.greeting({}, client) : 'Hi there';
     const biz = bizName();
-    return `${hi}, this link has your reports, quotes and booked visits${biz ? ` with ${biz}` : ''} in one place: ${url}`;
+    return `${hi}, this link has your reports, quotes, invoices and booked visits${biz ? ` with ${biz}` : ''} in one place: ${url}`;
   }
 
   // ---------- The card's section ----------
@@ -317,7 +319,7 @@
     };
 
     if (!row) {
-      hint.textContent = 'One page where this client sees their booked visits, the quotes you have sent them, and each report whose own link they have already opened. '
+      hint.textContent = 'One page where this client sees the visits they have been told about, the quotes and invoices you have emailed them, and each report whose own link they have already opened. '
         + `It works for 12 months and you can turn it off at any time. Making it needs signal.`;
       const mk = button('Make a client page link', 'btn-outline', 'client-page-link-make');
       mk.addEventListener('click', async () => {
@@ -363,7 +365,7 @@
     const shared = make$('p', 'business-hint client-page-link-shared', sharedLine(row));
     shared.id = 'client-page-link-shared';
     shared.classList.toggle('hidden', !shared.textContent);
-    const warn = make$('p', 'business-hint client-page-link-warn', 'Anyone with this link can see these, so send it to this client only.');
+    const warn = make$('p', 'business-hint client-page-link-warn', 'It shows the visits they have been told about, the quotes and invoices you have emailed them, and each report whose own link they have already opened. Anyone with this link can see these, so send it to this client only.');
 
     const actions = make$('div', 'client-page-link-actions');
     const copy = button('Copy link', 'btn-secondary', 'client-page-link-copy');

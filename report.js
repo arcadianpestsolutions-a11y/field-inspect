@@ -765,6 +765,9 @@
       schemaVersion: window.REPORT_SCHEMA_VERSION || null,
       ...entry,
     });
+    // v234: an answer changed on a signed report. Its frozen copy is made
+    // once the report is saved with it (kept-copies.js).
+    if (entry && entry.event === 'field-changed' && report.finalizedAt && window.KeptCopies) window.KeptCopies.noteAmended(report);
     return report.auditLog;
   }
 
@@ -3037,7 +3040,14 @@
     if (photosNotHere(job, report).length) { markPortalDue(jobId, true); return null; }
     portalUploading.add(jobId);
     try {
-      const blob = await generateReportPdfBlob(job, report, opts);
+      // v234: the frozen copy of this same version, when this device still
+      // holds it, is the client's copy too (one drawing, the same file).
+      let blob = null;
+      if (window.KeptCopies) {
+        await window.KeptCopies.idle(jobId);
+        blob = await window.KeptCopies.blobFor(jobId, report);
+      }
+      if (!blob) blob = await generateReportPdfBlob(job, report, opts);
       if (!blob) return null;
       const path = await window.Media.uploadBlob(`${jobId}/report/report.pdf`, blob);
       if (path) notePortalCopy(jobId, portalPdfSig(report));
@@ -3503,6 +3513,24 @@
         + (entry.note ? `<br><span class="audit-reason">Reason: ${escapeHtml(entry.note)}</span>` : '');
     }
     if (entry.event === 'reviewed') return `<strong>Reviewed by the business</strong> — ${when} by ${who}`;
+    // v234: a frozen copy of the report kept (kept-copies.js). Not an
+    // amendment: the report itself did not change.
+    if (entry.event === 'copy-kept' && window.KeptCopies) {
+      const K = window.KeptCopies;
+      return `<strong>${escapeHtml(K.label(entry))} kept</strong> — ${escapeHtml(K.whenWords(entry))}<br>`
+        // v234 review (R3-3): only what is true wherever it is now. Uploaded,
+        // nobody using Scope can change or delete it; until then it is on
+        // the device that made it (keptExtra says so on that device).
+        + `<span class="audit-meta">Kept by ${who}, ${when}. A PDF of the report exactly as it was then. Once it is in Scope's cloud, nobody using Scope can change or delete it.</span>`;
+    }
+    if (entry.event === 'emailed-copy' && window.KeptCopies) {
+      const K = window.KeptCopies;
+      const from = entry.version
+        ? `The PDF emailed was drawn from the report as kept in ${escapeHtml(K.label(entry))}${entry.sameFile ? ' and is that same file' : ', drawn again for the email, so it is not the same file'}.`
+        : 'The PDF emailed was drawn from the report as it stood then. No kept copy matches it.';
+      return `<strong>Report emailed</strong> — ${when} by ${who}<br>`
+        + `<span class="audit-meta">${from} Its SHA-256: <span class="kept-sha">${escapeHtml(String(entry.sha256 || ''))}</span></span>`;
+    }
     // v223: a photo taken before signing whose upload had failed, sent later
     // by sync. Not an amendment: only the cloud copy of the picture is new.
     if (entry.event === 'photo-backed-up') {
@@ -3617,21 +3645,70 @@
 
     // Newest first: when something is disputed, the most recent change is
     // almost always the one being asked about.
+    // v234: each kept copy can be opened by the owner; one still on this
+    // device says so. A signed report with none says that plainly.
+    const K = window.KeptCopies;
+    const owner = !!(K && K.mayOpen());
+    // v234 review (R2-2): why there is no copy, only the reason that is true.
+    const noneWords = (code) => (code === 'before'
+      ? 'No copy of this report as signed is kept. Scope keeps one for each report signed from December 2026 (Scope v234) on. Every change since signing is listed below.'
+      : code === 'sub'
+        ? 'No copy of this report is kept yet. A subcontractor\'s report is kept when you mark it reviewed or send it to the client. Every change since signing is listed below.'
+        : 'No copy of this report as signed has reached this device yet. It is made on the device the report was signed on and uploads when that device has signal; a report signed on a version of Scope older than v234 has none. Every change since signing is listed below.');
+    const keptExtra = (entry) => {
+      if (!K || entry.event !== 'copy-kept') return '';
+      const sha = escapeHtml(String(entry.sha256 || ''));
+      // v234 review (SEC-3): its name in the cloud is held by a different
+      // file. v234 review (R3-7): the button saves the file (Downloads, or
+      // the share sheet on an iPhone), so it says Save, not Open.
+      return (K.isWaiting(entry.sha256) ? '<br><span class="audit-meta kept-waiting">On this device, waiting to upload.</span>' : '')
+        + (K.isConflict && K.isConflict(entry.sha256) ? '<br><span class="audit-meta kept-waiting kept-conflict">On this device only: a different file already has its name in Scope\'s cloud, so it was not uploaded. Keep this device until the owner has saved a copy.</span>' : '')
+        + (owner ? `<br><button type="button" class="btn btn-outline kept-copy-open" data-kept-open="${sha}">Save ${escapeHtml(K.label(entry))}</button>` : '');
+    };
     const rows = [...log].sort((a, b) => b.at - a.at).map((entry) => (
-      `<li class="audit-entry${entry.afterFinalize ? ' audit-amendment' : ''}">`
+      `<li class="audit-entry${entry.afterFinalize ? ' audit-amendment' : ''}${entry.event === 'copy-kept' ? ' audit-kept' : ''}">`
       + (entry.afterFinalize ? '<span class="audit-flag">AMENDED AFTER FINALIZING</span>' : '')
       + auditEntryLine(entry)
+      + keptExtra(entry)
       + '</li>'
     )).join('');
+    let none = '';
+    if (K && currentReport.finalizedAt && !log.some((e) => e && e.event === 'copy-kept')) {
+      const st = K.statusFor(currentReport.jobId);
+      none = `<p class="kept-none" id="kept-none">${st === 'drawing'
+        ? 'Keeping a copy of the report as signed. It takes a few seconds.'
+        : st === 'due'
+          ? 'A copy of the report as signed will be kept once all its photos are on this device (after the next sync).'
+          : noneWords(K.noneReason(currentReport, currentJob))}</p>`;
+    }
 
-    auditBody.innerHTML = `<ul class="audit-list">${rows}</ul>`;
+    auditBody.innerHTML = `${none}<ul class="audit-list">${rows}</ul>`;
   }
 
   if (auditToggleBtn && auditBody) {
     auditToggleBtn.addEventListener('click', () => {
       auditBody.classList.toggle('hidden');
     });
+    // v234: Open a kept copy (the owner). One at a time (KeptCopies.open).
+    auditBody.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('[data-kept-open]') : null;
+      if (!btn || !currentReport || !window.KeptCopies) return;
+      window.KeptCopies.open(currentReport.jobId, btn.getAttribute('data-kept-open'));
+    });
   }
+  // v234: a copy kept a moment after signing (or a change) goes onto the
+  // report this screen holds too, so a save from here never drops its line.
+  window.addEventListener('scope:copy-kept', (e) => {
+    const d = (e && e.detail) || {};
+    if (!d.entry || !currentReport || currentReport.jobId !== d.jobId) return;
+    if (!Array.isArray(currentReport.auditLog)) currentReport.auditLog = [];
+    if (!currentReport.auditLog.some((x) => x && x.event === 'copy-kept' && x.sha256 === d.entry.sha256)) {
+      currentReport.auditLog.push(d.entry);
+      currentReport.auditLog.sort((a, b) => (Number(a && a.at) || 0) - (Number(b && b.at) || 0));
+    }
+    renderAuditTrail();
+  });
+  window.addEventListener('scope:kept-copies-changed', () => { if (currentReport && currentReport.finalizedAt) renderAuditTrail(); });
 
   // "Did they actually receive it?" — the row stays hidden until the report
   // has actually been emailed once (emailProviderId set in emailReport
@@ -4476,6 +4553,9 @@
           // phone's clock is behind the subcontractor's (subcontractor.js).
           appendAudit(currentReport, { event: 'reviewed', of: currentReport.finalizedAt });
           await DB.saveReport(currentReport);
+          // v234 review (R2-2): the subcontractor's phone keeps no copy; the
+          // business keeps one now, as reviewed (kept-copies.js).
+          if (window.KeptCopies) window.KeptCopies.keepSoon(reviewedJobId, 'reviewed');
           toast('Marked as reviewed');
           if (currentJobId === reviewedJobId) renderSectionList();
           // v218 (B18): checked, so it is now the client's copy. The
@@ -4686,6 +4766,10 @@
     }
     signedReport.finalizedAt = Date.now();
     await DB.saveReport(signedReport);
+    // v234: the frozen copy as signed, drawn quietly on this device a moment
+    // from now and kept here until it reaches the cloud. Never waited for:
+    // signing is done (kept-copies.js; none from a subcontractor's phone).
+    if (window.KeptCopies) window.KeptCopies.keepSoon(signedJobId, 'signing');
     let { dueAt, intervalMonths } = computeNextDueAt(signedJob, signedReport);
     // v207 review (group C): the same property's earlier visits that are
     // still waiting on a due date. See supersedeOlderDueDates.
@@ -5350,8 +5434,21 @@
         toast('Still sending the report… (' + waitedSeconds + 's)');
       }, 3000);
       let sendResult;
+      // v234: what the email carried (kept-copies.js emailNote), for its history line.
+      let emailedNote = null;
       try {
+        // v234 review (R2-1, R2-2): a copy still being drawn for this report
+        // is waited for, so the email names it; a subcontractor's report
+        // with no copy yet gets its copy as reviewed first (their phone
+        // keeps none, and sending it is the business reviewing it).
+        if (window.KeptCopies && window.KeptCopies.enabled()) {
+          try {
+            if (jobIsSubcontractors(job)) await window.KeptCopies.keepNow(jobId, 'reviewed');
+            await window.KeptCopies.idle(jobId);
+          } catch (e) { console.warn('[report] kept copy before the email:', (e && e.message) || e); }
+        }
         const pdfBlob = await generateReportPdfBlob(job, report);
+        if (window.KeptCopies) emailedNote = await window.KeptCopies.emailNote(report, pdfBlob);
         const clientDetails = report.sections.clientDetails || {};
         sendResult = await window.EmailService.sendReportEmail({
           recipientEmail: recipientEmail.trim(),
@@ -5399,6 +5496,9 @@
           if (subReviewedNow) {
             appendAudit(r, { event: 'reviewed', of: r.finalizedAt, via: 'sent to the client' });
           }
+          // v234: which kept copy the email's PDF was drawn from, and the
+          // SHA-256 of the file it carried. Not an amendment.
+          if (emailedNote && r.finalizedAt) appendAudit(r, { ...emailedNote, afterFinalize: false });
         });
         // v218 (B18): the business's copy for the client page, now it is
         // sent. v225: for every job, not only a subcontractor's: the client
@@ -9538,6 +9638,16 @@
   // shows the same words; see renderFixedTerms).
   window.ReportPrint.init({ reportTitleFor, schemaFor, visibleSchema, isFieldVisible, trackUrl, fmtAuditTime });
   const generateReportPdfBlob = (job, report, opts) => window.ReportPrint.generatePdfBlob(job, report, opts);
+  // v234: the frozen copy of each signed version (kept-copies.js) is drawn
+  // from the same content the client's copy follows, never with a photo left
+  // out, and its history line names who kept it.
+  if (window.KeptCopies) {
+    window.KeptCopies.init({
+      sig: (report) => portalPdfSig(report),
+      actor: () => auditActor(),
+      photosMissing: (job, report) => photosNotHere(job, report).length,
+    });
+  }
   // v226 (APPR-4): a double-click on ⤓ opened two print windows. One per
   // moment: a second real press within 1.5 s of the first does nothing (a
   // script's click, the tests', is never held back).

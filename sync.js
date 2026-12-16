@@ -2318,7 +2318,14 @@
     const merged = [];
     for (const entry of all) {
       if (!entry || typeof entry !== 'object') continue;
-      const key = `${entry.at}|${entry.event}|${entry.sectionId || ''}|${entry.fieldId || ''}|${entry.to || ''}`;
+      // v234 review (SEC-1): a kept copy's line and an email's line are
+      // told apart by what they record too (the server's merge, migration
+      // 078, does the same), so a line written with the same time can never
+      // stand in for one already kept.
+      const kept = entry.event === 'copy-kept' || entry.event === 'emailed-copy';
+      const key = kept
+        ? `${entry.at}|${entry.event}|${[entry.sha256, entry.path, entry.version, entry.kind, entry.of, entry.size, entry.keptSha256, entry.userId, entry.userEmail].map((v) => (v == null ? '' : String(v))).join('|')}`
+        : `${entry.at}|${entry.event}|${entry.sectionId || ''}|${entry.fieldId || ''}|${entry.to || ''}`;
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(entry);

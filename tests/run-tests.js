@@ -3838,7 +3838,7 @@
     assert(/Send client booking details\?/.test(q.box.textContent), 'it asks in Tal\'s words');
     assert(/client@example\.test/.test(q.box.textContent) && /1 Test St/.test(q.box.textContent) && /Notice Client/.test(q.box.textContent),
       'and shows who, where and the address it will go to, to be checked first');
-    assertEqual(q.box.querySelectorAll('[data-choice]').length, 3, 'yes, not yet, or change the details');
+    assertEqual(q.box.querySelectorAll('[data-choice]').length, 4, 'yes, not yet, they already know, or change the details');
     q.click();
     assertEqual(await asking, 'send');
     assertEqual(JSON.stringify(sent), '[["bn1",true]]', 'only Yes sends');
@@ -12160,7 +12160,8 @@
     const S = await SQ();
     const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
     assert(fn.includes("import { payButtonHtml, refreshLink, safePayUrl, squareApi } from '../_shared/square-invoice.js';"), 'the shared rules');
-    assert(fn.includes("const payHtml = isInvoice ? await payOnlineHtml(supabaseClient, admin, body.extras, biz.colour) : '';"), 'invoices only, read with the caller\'s own login');
+    // v234: and told which invoice the button was for (payCarried), to stamp pay_link_sent_at after the send.
+    assert(fn.includes("const payHtml = isInvoice ? await payOnlineHtml(supabaseClient, admin, body.extras, biz.colour, payCarried) : '';"), 'invoices only, read with the caller\'s own login');
     assert(/userClient\.from\('invoices'\)\s*\.select\('[^']*square_public_url[^']*'\)\s*\.eq\('id', id\)/.test(fn), 'the link comes from the invoice row, found by its id');
     // v209 final check: refreshLink can find the copy PAID and record it; with
     // these columns missing, eventChange marked a "different amount" copy paid
@@ -55744,7 +55745,14 @@
     assertEqual(R.clientView({ link: { ...link, revoked_at: now }, business: {}, jobs: [], access: [], reports: [], quotes: [], nowMs: now }), null, 'a refused link gets no view');
     assertEqual(R.LIFETIME_DAYS, 365, '12 months by default');
 
-    const job = (id, over) => ({ id, org_id: 'org-A', client_id: 'cli-1', address: '9 Other St', job_type: 'termite', service_name: '', inspection_date: '2026-11-02', inspection_ended_at: null, scheduled_at: null, scheduled_duration_mins: null, status: 'completed', archived_at: null, notes: 'SECRET NOTE', assigned_to: 'tech.surname@x.test', ...over });
+    // v234: a visit shows only once the client was told of it for that time;
+    // these visits were (a booking confirmation for that time), so the rules
+    // below are about what they always were.
+    const job = (id, over) => {
+      const j = { id, org_id: 'org-A', client_id: 'cli-1', address: '9 Other St', job_type: 'termite', service_name: '', inspection_date: '2026-11-02', inspection_ended_at: null, scheduled_at: null, scheduled_duration_mins: null, status: 'completed', archived_at: null, notes: 'SECRET NOTE', assigned_to: 'tech.surname@x.test', ...over };
+      if (j.scheduled_at != null && !('confirmation_sent_for_at' in (over || {}))) j.confirmation_sent_for_at = j.scheduled_at;
+      return j;
+    };
     const jobs = [
       job('job-shared', { service_name: 'Timber pest inspection', address: '12 Shared St' }),
       job('job-notshared'),
@@ -55782,7 +55790,7 @@
     assert(v.jobs[0].reportReady === true, 'the report is ready');
     assertEqual(Object.keys(v.jobs[0]).sort().join(','), 'address,date,reportReady,service,token', 'five fields for a job');
     assertEqual(Object.keys(v.business).sort().join(','), 'colour,email,logo,name,phone', 'the business: five fields');
-    assertEqual(Object.keys(v).sort().join(','), 'business,expiresAt,jobs,quotes,visits', 'and nothing else at the top');
+    assertEqual(Object.keys(v).sort().join(','), 'business,expiresAt,invoices,jobs,quotes,visits', 'and nothing else at the top (v234: and the invoices)');
     assertEqual(v.visits.length, 2, `two visits to come, this client's: ${JSON.stringify(v.visits)}`);
     for (const x of v.visits) assertEqual(Object.keys(x).sort().join(','), 'address,endAt,service,startAt', 'a visit: the start, the end, the service and (only at more than one place) the address');
     assert(v.visits.every((x) => x.address === ''), 'both visits at one address: no address shown');
@@ -55956,7 +55964,7 @@
     '054-unavailability', '055-security-limits', '056-team-details', '057-technician-invoices', '058-square', '059-services', '060-send-copies', '061-office-records',
     '062-team-permissions', '063-job-requests', '064-certificates-kept', '065-sent-invoice-changes', '066-sub-report-privacy', '067-finished-job-requests',
     '068-technician-photo-delete', '069-reminder-emails', '070-business-walls-files', '071-ai-learning-opt-out', '072-client-sites', '073-working-hours',
-    '074-chemical-stock', '075-quotes', '076-client-links',
+    '074-chemical-stock', '075-quotes', '076-client-links', '077-report-templates', '078-signed-copies', '079-client-page-invoices',
   ].map((n) => `supabase-migration-${n}.sql`));
   // table -> Set of columns, from every create table and add column.
   async function v232cSchemaColumns() {
@@ -56009,12 +56017,13 @@
     for (const m of body.matchAll(/\.from\('(\w+)'\)\s*\.select\(([^)]+)\)/g)) {
       let list = m[2].trim();
       if (/^'[^']*'$/.test(list)) list = list.slice(1, -1);
-      else if (/^[A-Z_]+$/.test(list)) list = constant(list);
+      else if (/^[A-Z0-9_]+$/.test(list)) list = constant(list); // v234: names with digits (..._BEFORE_079)
       else if (/^`\$\{([A-Z_]+)\}([^`]*)`$/.test(list)) { const t = /^`\$\{([A-Z_]+)\}([^`]*)`$/.exec(list); list = constant(t[1]) + t[2]; }
       else assert(false, `a select the test cannot read: ${list}`);
-      reads.push({ table: m[1], columns: list.split(',').map((c) => c.trim()).filter(Boolean) });
+      // v234: "alias:column->key" reads one key of a JSON column: the column is what must exist.
+      reads.push({ table: m[1], columns: list.split(',').map((c) => c.trim().replace(/^\w+:/, '').replace(/->.*$/, '')).filter(Boolean) });
     }
-    assertEqual(reads.map((r) => r.table).sort().join(','), 'client_access,client_links,jobs,quotes,reports', 'every table the handler reads');
+    assertEqual([...new Set(reads.map((r) => r.table))].sort().join(','), 'client_acceptances,client_access,client_links,invoices,jobs,quotes,reports', 'every table the handler reads (v234: and agreements and invoices)');
     for (const r of reads) {
       const have = cols.get(r.table);
       assert(have, `${r.table} is made somewhere`);
@@ -56049,7 +56058,7 @@
       assertEqual(asked.length, 1, 'one request');
       assertEqual(asked[0].url, `https://stub.invalid/client-portal?c=${v232cTok('c')}`, 'to the function, with the link\'s token');
       assertEqual(asked[0].method, 'GET', 'read only');
-      assertEqual(pd.querySelector('h1').textContent, 'Your reports and quotes', 'the heading');
+      assertEqual(pd.querySelector('h1').textContent, 'Your visits, reports, quotes and invoices', 'the heading (v234 review R3-5: it lists visits and invoices too)');
       const jobLinks = Array.from(pd.querySelectorAll('#client-jobs a'));
       assertEqual(jobLinks.map((a) => a.getAttribute('href')).join(' '), `?t=${v232cTok('d')} ?t=${v232cTok('e')}`, 'each job opens its own page; a bad token is left out');
       assert(/Report ready/.test(jobLinks[0].textContent) && /Report not finished yet/.test(jobLinks[1].textContent), 'whether each report is ready');
@@ -57496,6 +57505,1570 @@
       frame.style.width = '';
       T._forgetDevice();
       t233Start(win);
+    }
+  });
+
+  // =====================================================================
+  // v234: a frozen copy of every signed report (kept-copies.js, migration
+  // 078). Tal, 16 Dec 2026, asked "Keep a frozen copy of each report as
+  // signed?": "yes to all keep on".
+  // =====================================================================
+  async function v234On(win) {
+    win.KeptCopies._state.testOn = true;
+    await win.KeptCopies._reset();
+  }
+  async function v234Off(win) {
+    try { await win.KeptCopies.idle(); } catch (e) { /* nothing running */ }
+    await win.KeptCopies._reset().catch(() => {});
+    win.KeptCopies._state.testOn = false;
+  }
+  async function v234Hex(win, blob) {
+    const d = new Uint8Array(await win.crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+    return Array.from(d, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  // A stand-in report maker where a test is not about the drawing itself (the
+  // real one takes seconds): a different small PDF each time it is asked.
+  function v234Maker(win) {
+    const real = win.ReportPrint.generatePdfBlob;
+    const calls = [];
+    win.ReportPrint.generatePdfBlob = async (job, report, opts) => {
+      const blob = new win.Blob([`%PDF-1.4\n% v234 stand-in ${calls.length + 1} for ${job.id}\n%%EOF\n`], { type: 'application/pdf' });
+      calls.push({ job, report: JSON.parse(JSON.stringify(report, (k, v) => (k === 'blob' ? undefined : v))), opts, blob });
+      return blob;
+    };
+    return { calls, restore() { win.ReportPrint.generatePdfBlob = real; } };
+  }
+  // A report signed before v234: in the database, no copy kept.
+  async function v234Signed(win, over) {
+    const job = await win.DB.addJob({ name: 'Kelly Kept', address: '8 Frozen St, Camden NSW 2570', jobType: 'termite' });
+    const signedAt = Date.now() - 3600000;
+    await win.DB.saveReport({
+      jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: signedAt,
+      auditLog: [{ at: signedAt, userEmail: 'tech@v234.test', event: 'finalized', afterFinalize: false }],
+      sections: { clientDetails: { clientName: job.name, propertyAddress: job.address, inspectionDate: '2026-12-14' }, inspector: { inspectorName: 'Sam Tech' } },
+      ...(over || {}),
+    });
+    return { job, signedAt };
+  }
+  // A change saved after signing, the way report.js records one (appendAudit
+  // notes it, then the report is saved).
+  async function v234Change(win, jobId, to) {
+    const r = await win.DB.getReport(jobId);
+    const from = r.sections.clientDetails.clientName;
+    r.auditLog.push({ at: Date.now(), userEmail: 'owner@v234.test', event: 'field-changed', sectionId: 'clientDetails', sectionTitle: 'Client details',
+      fieldId: 'clientName', label: 'Client name', from, to, reason: 'Spelling', afterFinalize: true });
+    r.sections.clientDetails.clientName = to;
+    win.KeptCopies.noteAmended(r);
+    await win.DB.saveReport(r);
+  }
+  async function v234Kept(win, jobId, n, what) {
+    await waitFor(async () => (await win.KeptCopies.localFor(jobId)).length === n && !win.KeptCopies.statusFor(jobId), what || `${n} kept`, 20000);
+    await win.KeptCopies.idle(jobId);
+    return (await win.KeptCopies.localFor(jobId)).sort((a, b) => a.version - b.version);
+  }
+  const v234Hit = (doc, el) => {
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    const at = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    v234Hit.last = at ? `${at.tagName}#${at.id}.${String(at.className).slice(0, 60)} at ${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)} in ${doc.defaultView.innerWidth}x${doc.defaultView.innerHeight}` : `nothing at ${Math.round(r.left)},${Math.round(r.top)}`;
+    return !!at && (at === el || el.contains(at));
+  };
+  // The open report's history, drawn.
+  async function v234History(win, doc, jobId) {
+    // Panels an earlier test left open over the screen (seen in a full run:
+    // the business details and a subcontractor's own details).
+    for (const id of ['business-panel', 'sub-details-panel', 'help-panel', 'team-panel', 'home-pick-panel', 'unavailability-panel']) {
+      const p = doc.getElementById(id);
+      if (p) p.remove();
+    }
+    await win.ReportUI.openReview(jobId);
+    await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'the report is open');
+    const body = doc.getElementById('audit-trail-body');
+    if (body.classList.contains('hidden')) doc.getElementById('audit-toggle-btn').click();
+    await waitFor(() => !body.classList.contains('hidden') && body.getBoundingClientRect().height > 0, 'the history is open');
+    return body;
+  }
+
+  test('(v234 frozen 1) signing keeps exactly one copy, byte for byte the PDF the report maker drew at that moment, with its line in the history; the printout is unchanged; a save with nothing changed keeps no second; never on a subcontractor\'s phone', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const realGen = win.ReportPrint.generatePdfBlob;
+    const drawn = [];
+    let job = null;
+    await v234On(win);
+    win.ReportPrint.generatePdfBlob = async (j, r, o) => {
+      const blob = await realGen(j, r, o);
+      drawn.push({ opts: o, blob });
+      return blob;
+    };
+    const S = win.Subcontractor;
+    const realIsSub = S && S.isSub;
+    try {
+      job = await win.DB.addJob({ name: 'Frozen Monitoring', address: '3 Frozen St, Camden', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+      const sections = fillRequired(win, win.TERMITE_MONITORING_SCHEMA);
+      sections.clientDetails.inspectionDate = '2026-12-15';
+      sections.stations.stationRecords = [{ id: 's1', assetId: 'a1', stationNumber: '1', status: 'No activity', action: 'Nothing required' }];
+      sections.recommendations.monitoringInterval = 'Every 3 months (the maximum)';
+      sections.recommendations.nextServiceDue = '2027-03-15';
+      await win.DB.saveReport({ jobId: job.id, documentType: 'termite_monitoring', sections, finalizedAt: null });
+      const tapped = Date.now();
+      await signThroughScreen(win, doc, job.id);
+      const recs = await v234Kept(win, job.id, 1, 'a copy is kept a moment after signing');
+      const quiet = drawn.filter((d) => d.opts && d.opts.quiet);
+      assertEqual(quiet.length, 1, `the report maker was asked once, quietly (${drawn.length} drawing(s) in all)`);
+      const want = await v232Bytes(quiet[0].blob);
+      assert(v232Same(await v232Bytes(recs[0].blob), want), 'the kept file is byte for byte the PDF drawn at that moment');
+      assertEqual(new TextDecoder().decode(want.slice(0, 5)), '%PDF-', 'a real PDF');
+      const sha = await v234Hex(win, quiet[0].blob);
+      const report = await win.DB.getReport(job.id);
+      const lines = K.entriesOf(report);
+      assertEqual(lines.length, 1, 'one line in the history');
+      const e = lines[0];
+      assertEqual(e.sha256, sha, 'its SHA-256 is the file\'s');
+      assertEqual(e.size, want.length, 'its size');
+      assertEqual(`${e.version}:${e.kind}`, '1:signed', 'version 1, the copy as signed');
+      assertEqual(e.of, report.finalizedAt, 'of this signing');
+      assertEqual(e.path, `${job.id}/v01-${sha}.pdf`, 'kept at <job>/v01-<sha256>.pdf');
+      assertEqual(e.bucket, 'signed-copies', 'in its own bucket, never the client link\'s');
+      assertEqual(e.afterFinalize, false, 'not an amendment');
+      assert(e.at >= tapped && e.at <= Date.now(), 'when');
+      assertEqual(K.label(e), 'Signed copy 1', 'its name');
+      assert(/^signed \d{1,2} [A-Z][a-z]{2} \d{4} \d{1,2}:\d\d (am|pm) (AEDT|AEST)$/.test(K.whenWords(e)), `when it was signed, Sydney time: ${K.whenWords(e)}`);
+      assert(/^Signed copy 1 \(signed .+\)$/.test(K.title(e)), K.title(e));
+      assert(/^Signed copy 1 - as signed \d{1,2} [A-Z][a-z]{2} \d{4}\.pdf$/.test(K.fileName(e)), K.fileName(e));
+      // Reports print exactly as before: the kept line is never printed.
+      const j2 = await win.DB.getJob(job.id);
+      const without = { ...report, auditLog: report.auditLog.filter((x) => x.event !== 'copy-kept') };
+      assertEqual(win.ReportPrint.buildBodyHtml(j2, report, []), win.ReportPrint.buildBodyHtml(j2, without, []), 'the printout is the same with or without the kept line');
+      assertEqual(win.ReportPrint.buildAmendmentsAppendixHtml(report, j2), '', 'and lists no amendment');
+      // Saved again, nothing changed: no second copy.
+      await win.DB.saveReport(await win.DB.getReport(job.id));
+      await wait(1600);
+      await K.idle(job.id);
+      assertEqual((await K.localFor(job.id)).length, 1, 'a save with nothing changed keeps no second copy');
+      assertEqual(K.entriesOf(await win.DB.getReport(job.id)).length, 1, 'and adds no line');
+      // A line lost to an older copy of the report saved over it is put back.
+      const r3 = await win.DB.getReport(job.id);
+      await win.DB.saveReport({ ...r3, auditLog: r3.auditLog.filter((x) => x.event !== 'copy-kept') });
+      await waitFor(async () => K.entriesOf(await win.DB.getReport(job.id)).length === 1, 'the lost line is put back');
+      // A subcontractor's phone keeps none.
+      S.isSub = () => true;
+      assert(!K.enabled(), 'never on a subcontractor\'s phone');
+      K.keepSoon(job.id, 'signing');
+      assertEqual(K.statusFor(job.id), null, 'nothing started');
+      S.isSub = realIsSub;
+      await wait(1500);
+      assertEqual((await K.localFor(job.id)).length, 1, 'still one');
+    } finally {
+      if (S) S.isSub = realIsSub;
+      win.ReportPrint.generatePdfBlob = realGen;
+      win.hideAllAppViews();
+      await v234Off(win);
+      if (job) await win.DB.deleteJobLocalOnly(job.id).catch(() => {});
+    }
+  });
+
+  test('(v234 frozen 2) a change saved after signing keeps Version 2 and leaves Signed copy 1 untouched; a report signed before v234 never gets a copy "as signed": its first change is Version 1', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const maker = v234Maker(win);
+    const made = [];
+    await v234On(win);
+    try {
+      const job = await win.DB.addJob({ name: 'Audit Amend Kept' });
+      made.push(job);
+      await win.ReportUI.openReview(job.id);
+      await wait(200);
+      openReportSection(doc, 'Client Details');
+      await wait(200);
+      doc.getElementById('section-save-btn').click();
+      await wait(300);
+      const r0 = await win.DB.getReport(job.id);
+      r0.finalizedAt = Date.now();
+      await win.DB.saveReport(r0);
+      K.keepSoon(job.id, 'signing'); // as signReport does
+      const first = (await v234Kept(win, job.id, 1, 'the copy as signed'))[0];
+      const firstBytes = await v232Bytes(first.blob);
+
+      // Changed by hand on the signed report, with a reason.
+      await win.ReportUI.openReview(job.id);
+      await wait(250);
+      openReportSection(doc, 'Client Details');
+      await wait(200);
+      setTextInput(win, doc.querySelector('#report-section-fields input[type="text"]'), 'Corrected Kept Name');
+      const realPrompt = win.prompt;
+      win.prompt = () => 'Client spelled it for us';
+      try {
+        doc.getElementById('section-save-btn').click();
+        await waitFor(async () => (await win.DB.getReport(job.id)).auditLog.some((x) => x.to === 'Corrected Kept Name'), 'the change is saved');
+      } finally { win.prompt = realPrompt; }
+      const recs = await v234Kept(win, job.id, 2, 'a second copy after the change');
+      assertEqual(recs.map((r) => `${r.version}:${r.kind}`).join(','), '1:signed,2:changed', 'Signed copy 1, then Version 2');
+      assertEqual(recs[0].sha256, first.sha256, 'Signed copy 1 keeps its fingerprint');
+      assert(v232Same(await v232Bytes(recs[0].blob), firstBytes), 'and its bytes, untouched');
+      const rep = await win.DB.getReport(job.id);
+      const lines = K.entriesOf(rep);
+      assertEqual(lines.map((x) => K.label(x)).join(', '), 'Signed copy 1, Version 2', 'two lines in the history');
+      const change = rep.auditLog.find((x) => x.to === 'Corrected Kept Name');
+      assertEqual(lines[1].changedAt, change.at, 'Version 2 is "changed" when the answer was');
+      assert(/^Version 2 \(changed .+ (AEDT|AEST)\)$/.test(K.title(lines[1])), K.title(lines[1]));
+      assertEqual(lines[1].path, `${job.id}/v02-${lines[1].sha256}.pdf`, 'its own file');
+      assert(lines[0].sha256 !== lines[1].sha256 && lines[0].path !== lines[1].path, 'never the same file as version 1');
+      const v2 = maker.calls[maker.calls.length - 1];
+      assert(JSON.stringify(v2.report.sections).includes('Corrected Kept Name') && v2.opts && v2.opts.quiet, 'Version 2 is drawn, quietly, with the change in it');
+      assertEqual(rep.auditLog.filter((x) => x.afterFinalize).length, 1, 'the kept lines are not counted as changes after signing');
+      // Saved again with no new change: nothing more.
+      await win.DB.saveReport(await win.DB.getReport(job.id));
+      await wait(1600);
+      await K.idle(job.id);
+      assertEqual((await K.localFor(job.id)).length, 2, 'no third copy without a change');
+
+      // Signed before v234: nothing invented, ever.
+      const old = await v234Signed(win);
+      made.push(old.job);
+      await win.DB.saveReport(await win.DB.getReport(old.job.id));
+      await wait(1600);
+      await K.idle(old.job.id);
+      assertEqual((await K.localFor(old.job.id)).length, 0, 'a report signed before v234: no copy made up on a save');
+      await v234Change(win, old.job.id, 'Kelly Keptwell');
+      const oldRecs = await v234Kept(win, old.job.id, 1, 'kept after its first change');
+      assertEqual(`${K.label(oldRecs[0])}:${oldRecs[0].kind}`, 'Version 1:changed', 'its first kept copy is Version 1, changed, never "Signed copy"');
+      // The rule itself.
+      const base = { jobId: 'x', finalizedAt: 1000, auditLog: [] };
+      assertEqual(K.decide(base, 'saved', [], undefined), null, 'a save alone: nothing');
+      assertEqual(JSON.stringify(K.decide(base, 'signing', [], undefined)), JSON.stringify({ kind: 'signed', version: 1, amendments: 0, changedAt: null }), 'signing: Signed copy 1');
+      assertEqual(K.decide({ ...base, auditLog: [{ event: 'copy-kept', of: 1000, version: 1, amendments: 0, kind: 'signed' }] }, 'amended', [], undefined), null, 'no change since: nothing');
+      const ch = K.decide({ ...base, auditLog: [{ event: 'copy-kept', of: 1000, version: 1, amendments: 0, kind: 'signed' }, { event: 'field-changed', afterFinalize: true, at: 2000 }] }, 'amended', [], undefined);
+      assertEqual(`${ch.kind}:${ch.version}:${ch.changedAt}`, 'changed:2:2000', 'a change: Version 2, changed then');
+      assertEqual(K.decide({ ...base, auditLog: [{ event: 'field-changed', afterFinalize: true, at: 2000 }] }, 'signing', [], 0).kind, 'changed', 'a copy due from signing, drawn after a change: "changed", never "as signed"');
+    } finally {
+      maker.restore();
+      win.hideAllAppViews();
+      await v234Off(win);
+      for (const j of made) await win.DB.deleteJobLocalOnly(j.id).catch(() => {});
+    }
+  });
+
+  test('(v234 frozen 3) no signal: the copy waits on the device and the sync bar counts it; it uploads later and never asks to replace a file; a failure waits, then tries again; "already there" is done; photos not here yet: it waits for them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const io = K._io;
+    const real = { online: io.online, signedIn: io.signedIn, upload: io.upload };
+    const maker = v234Maker(win);
+    const made = [];
+    const hadClient = Object.prototype.hasOwnProperty.call(win, 'supabaseClient');
+    const realClient = win.supabaseClient;
+    await v234On(win);
+    try {
+      io.online = () => false;
+      io.signedIn = () => true;
+      const a = await v234Signed(win);
+      made.push(a.job);
+      K.keepSoon(a.job.id, 'signing');
+      const rec = (await v234Kept(win, a.job.id, 1, 'kept with no signal'))[0];
+      assert(rec.blob && !rec.uploadedAt, 'on this device, not uploaded');
+      assertEqual(await K.pendingCount(), 1, 'one signed copy to upload');
+      await waitFor(() => K.isWaiting(rec.sha256), 'the history knows it is waiting');
+      const SS = win.SyncState;
+      assertEqual(SS.describe({ online: false, status: { state: 'idle' }, pending: 0, copies: 1 }).text,
+        'Offline. 1 signed copy saved on this phone and will upload when you are back online', 'offline: said by its own name');
+      const now = Date.now();
+      assertEqual(SS.describe({ online: true, status: { state: 'synced', lastSyncedAt: now }, pending: 2, copies: 1, now }).text,
+        'Synced just now. 2 photos and 1 signed copy still to upload', 'after the photos');
+      assertEqual(SS.describe({ online: true, status: { state: 'synced', lastSyncedAt: now }, pending: 0, copies: 0, now }).text, 'All backed up, just now', 'nothing waiting: as before');
+      assertEqual(SS.describe({ online: true, status: { state: 'synced', lastSyncedAt: now }, pending: 3, now }).text, 'Synced just now. 3 photos still to upload', 'photos alone: as before');
+      win.dispatchEvent(new win.Event('scope-captures-changed'));
+      await waitFor(() => /1 signed copy/.test(doc.getElementById('sync-status-text').textContent), `the bar counts it: ${doc.getElementById('sync-status-text').textContent}`);
+
+      // Still no signal: nothing is tried.
+      const calls = [];
+      let answer = { ok: false, error: { message: 'Failed to fetch', status: null } };
+      io.upload = async (path, blob) => { calls.push({ path, blob }); return answer; };
+      await K.uploadPending(true);
+      assertEqual(calls.length, 0, 'no signal: not tried');
+      // Signal, but the upload fails: it waits, then tries again.
+      io.online = () => true;
+      let out = await K.uploadPending(true);
+      assertEqual(`${out.uploaded}/${out.failed}`, '0/1', 'one try, failed');
+      const waitingRec = (await K.localFor(a.job.id))[0];
+      assert(waitingRec.blob && waitingRec.fails === 1 && waitingRec.nextAt > Date.now(), 'still on the device, with a wait before the next try');
+      await K.uploadPending(false);
+      assertEqual(calls.length, 1, 'not tried again before its wait is up');
+      answer = { ok: true };
+      out = await K.uploadPending(true);
+      assertEqual(out.uploaded, 1, 'signal back: uploaded');
+      assertEqual(calls[1].path, rec.path, 'to its own name');
+      assertEqual(await v234Hex(win, calls[1].blob), rec.sha256, 'the kept bytes');
+      const done = (await K.localFor(a.job.id))[0];
+      assert(done.uploadedAt && !done.blob, 'in the cloud now: the bytes leave the device, the record stays');
+      assertEqual(await K.pendingCount(), 0, 'nothing left to upload');
+      win.dispatchEvent(new win.Event('scope-captures-changed'));
+      await waitFor(() => !/signed cop/.test(doc.getElementById('sync-status-text').textContent), 'the bar no longer counts it');
+
+      // The real upload: never asks to overwrite. v234 review (SEC-3):
+      // "already there" is not the upload done; it is checked first.
+      const seen = [];
+      win.supabaseClient = { storage: { from: (bucket) => ({ upload: async (path, blob, opts) => { seen.push({ bucket, path, opts }); return { error: { statusCode: '409', message: 'The resource already exists' } }; } }) } };
+      const r1 = await real.upload(`${a.job.id}/v01-${'a'.repeat(64)}.pdf`, new win.Blob(['%PDF-1.4'], { type: 'application/pdf' }));
+      assert(!r1.ok && r1.exists, 'already there: to be checked, not done');
+      assertEqual(`${seen[0].bucket}|${seen[0].opts.upsert}|${seen[0].opts.contentType}`, 'signed-copies|false|application/pdf', 'its own bucket, never upsert, a PDF');
+      win.supabaseClient = { storage: { from: () => ({ upload: async () => ({ error: { statusCode: '403', message: 'new row violates row-level security policy' } }) }) } };
+      const r2 = await real.upload(`${a.job.id}/v01-${'b'.repeat(64)}.pdf`, new win.Blob(['%PDF-1.4'], { type: 'application/pdf' }));
+      assert(!r2.ok && r2.error.statusCode === '403', 'a refusal is a failure (tried again later)');
+
+      // Photos not on this device yet: it waits for them (never a copy with one left out).
+      const b = await v234Signed(win);
+      made.push(b.job);
+      const rb = await win.DB.getReport(b.job.id);
+      rb.sections.property = { propertyPhotos: [{ id: 'v234-m', path: `${b.job.id}/report/property-propertyPhotos-v234-m.jpg` }] };
+      await win.DB.putReportRaw(rb);
+      const before = maker.calls.length;
+      K.keepSoon(b.job.id, 'signing');
+      await waitFor(() => K.statusFor(b.job.id) === 'due', 'due, waiting for its photo');
+      assertEqual(maker.calls.length, before, 'not drawn with the photo left out');
+      assertEqual((await K.localFor(b.job.id)).length, 0, 'nothing kept yet');
+      const rb2 = await win.DB.getReport(b.job.id);
+      rb2.sections.property.propertyPhotos[0].blob = await fakePhoto(win, 60, 40, '#335577');
+      await win.DB.putReportRaw(rb2);
+      K.runDue();
+      const got = await v234Kept(win, b.job.id, 1, 'made once the photo is here');
+      assertEqual(got[0].kind, 'signed', 'still the copy as signed: nothing changed meanwhile');
+    } finally {
+      io.online = real.online;
+      io.signedIn = real.signedIn;
+      io.upload = real.upload;
+      if (hadClient) win.supabaseClient = realClient; else delete win.supabaseClient;
+      maker.restore();
+      await v234Off(win);
+      for (const j of made) await win.DB.deleteJobLocalOnly(j.id).catch(() => {});
+      win.dispatchEvent(new win.Event('scope-captures-changed'));
+    }
+  });
+
+  test('(v234 frozen 4) nothing can replace or delete a kept copy: migration 078 is a private PDF bucket with an add rule and an owner read rule, no change or delete rule, and ends with a check; the app never overwrites or removes one; registered before report.js', async () => {
+    const win = frame.contentWindow;
+    const K = win.KeptCopies;
+    const sql = await (await fetch('../supabase-migration-078-signed-copies.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    assert(/insert into storage\.buckets[\s\S]*?'signed-copies', 'signed-copies', false, 52428800, array\['application\/pdf'\]/.test(code), 'a private bucket of its own: PDFs only, 50 MB');
+    assert(/on conflict \(id\) do update\s+set public = false/.test(code), 'run twice, still private');
+    const rules = (code.match(/create policy "[^"]+" on storage\.objects\s+for \w+/g) || []).map((p) => p.match(/for (\w+)$/)[1]);
+    assertEqual(rules.sort().join(','), 'insert,select', `only an add rule and a read rule: ${rules.join(',')}`);
+    assert(!/\bfor\s+(update|delete|all)\b/i.test(code), 'no rule lets anyone change or delete a file there');
+    assert(/for insert to authenticated\s+with check \(\s*bucket_id = 'signed-copies'\s+and public\.signed_copy_name_ok\(name\)\s+and public\.media_in_my_org\(name, false\)\s+and public\.job_report_signed\(split_part\(name, '\/', 1\)\)/.test(code),
+      'add: a signed report of this business, under the kept name');
+    assert(/for select to authenticated\s+using \(\s*bucket_id = 'signed-copies'\s+and public\.media_in_my_org\(name, true\)\s+and \(public\.is_admin\(\) or owner_id = \(select auth\.uid\(\)\)::text\)/.test(code),
+      'read: the owner of this business, or whoever uploaded it');
+    assert(/revoke execute on function public\.signed_copy_name_ok\(text\) from public, anon;\s*grant execute on function public\.signed_copy_name_ok\(text\) to authenticated, service_role;/.test(code), 'taken away before it is granted');
+    assert(!/\b(delete from|drop table|truncate|alter table)\b/i.test(code), 'deletes and alters nothing');
+    assert(/\nselect\s[\s\S]*change_rules_on_copies[\s\S]*change_rules_for_any_bucket[\s\S]*copies_now;\s*$/.test(code), 'ends with a read-only check');
+    // The name rule matches the app's names, and nothing else.
+    const re = new RegExp(code.match(/object_name ~ '([^']+)'/)[1]);
+    assert(re.test(K.pathFor('mabc12-x1y2z3', 1, 'f'.repeat(64))), `the app's name is taken: ${K.pathFor('mabc12-x1y2z3', 1, 'f'.repeat(64))}`);
+    assert(re.test(K.pathFor('mabc12-x1y2z3', 12, '0'.repeat(64))), 'version 12 too');
+    assert(!re.test('mabc12-x1y2z3/report/report.pdf') && !re.test(`a/b/v01-${'f'.repeat(64)}.pdf`) && !re.test(`mabc/v01-${'F'.repeat(64)}.pdf`), 'nothing else');
+    // The app: never upsert, never remove, move or update a file.
+    const js = await (await fetch('../kept-copies.js', { cache: 'reload' })).text();
+    const jsCode = js.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    assert(/\.upload\(path, blob, \{ upsert: false, contentType: 'application\/pdf' \}\)/.test(jsCode), 'the only upload asks never to overwrite');
+    assert(!/upsert:\s*true/.test(jsCode), 'never upsert: true');
+    assert(!/storage\.from\([^)]*\)\.(remove|move|update|copy)\(/.test(jsCode) && !/\.remove\(\[/.test(jsCode), 'never removes, moves or replaces a file');
+    assertEqual((jsCode.match(/storage\.from\(BUCKET\)\.(\w+)/g) || []).map((m) => m.split('.').pop()).sort().join(','), 'download,upload', 'only upload and download');
+    // The client's link copy stays in its own bucket and place.
+    const rep = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(rep.includes('window.Media.uploadBlob(`${jobId}/report/report.pdf`, blob)'), 'the client link copy is still report.pdf in the photo store');
+    assert(!/signed-copies/.test(await (await fetch('../media.js', { cache: 'reload' })).text()), 'the photo store never writes to the kept copies');
+    // Registered: loaded before report.js (which starts it) and kept for no signal.
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const at = html.indexOf('<script src="kept-copies.js"></script>');
+    assert(at > 0 && at < html.indexOf('<script src="report.js"></script>'), 'in index.html, before report.js');
+    assert(/'\.\/kept-copies\.js',/.test(await (await fetch('../sw.js', { cache: 'reload' })).text()), 'cached by the service worker');
+  });
+
+  test('(v234 frozen 5) the records pack holds every kept copy exactly as kept, with its SHA-256, and says which are kept and which is drawn again; one not reachable (no signal) or not matching is named; a report with none says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const io = K._io;
+    const pio = win.RecordsPack._io;
+    const real = { online: io.online, signedIn: io.signedIn, upload: io.upload, download: io.download, keptCloud: pio.keptCloud };
+    const maker = v234Maker(win);
+    let made = null;
+    await v234On(win);
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      // As signed (the seed's later change taken off), then the change saved.
+      const r = await win.DB.getReport(jobId);
+      const change = r.auditLog.pop();
+      await win.DB.saveReport(r);
+      K.keepSoon(jobId, 'signing');
+      await v234Kept(win, jobId, 1, 'Signed copy 1');
+      const r2 = await win.DB.getReport(jobId);
+      r2.auditLog.push({ ...change, at: Date.now() });
+      K.noteAmended(r2);
+      await win.DB.saveReport(r2);
+      const recs = await v234Kept(win, jobId, 2, 'Version 2');
+      const bytes = await Promise.all(recs.map((x) => v232Bytes(x.blob)));
+
+      const files = await v232ReadZip((await win.RecordsPack.build(jobId, {})).blob);
+      const names = files.map((f) => f.name);
+      const contents = new win.DOMParser().parseFromString(v232Text(files[0]), 'text/html');
+      const body = contents.body.textContent;
+      const entries = K.entriesOf(await win.DB.getReport(jobId));
+      const want = entries.map((e) => `01-${K.fileName(e)}`);
+      assert(/^01-Signed copy 1 - as signed \d{1,2} [A-Z][a-z]{2} \d{4}\.pdf$/.test(want[0]) && /^01-Version 2 - as changed \d{1,2} [A-Z][a-z]{2} \d{4}\.pdf$/.test(want[1]), want.join(' | '));
+      for (let i = 0; i < 2; i += 1) {
+        const f = files.find((x) => x.name === want[i]);
+        assert(f, `${want[i]} is in the pack: ${names.join(', ')}`);
+        assert(v232Same(f.data, bytes[i]), `${want[i]}: exactly as kept, byte for byte`);
+        const row = Array.from(contents.querySelectorAll('tr')).find((tr) => tr.querySelector('span.file') && tr.querySelector('span.file').textContent === want[i]);
+        assertEqual(row.querySelector('code').textContent, entries[i].sha256, `${want[i]}: the SHA-256 recorded when it was kept`);
+        assert(/exactly as kept/.test(row.textContent), 'said against the file');
+      }
+      assert(names.some((n) => /^01-Report as kept now - /.test(n)), 'and the report drawn again');
+      const st = contents.querySelector('.statement').textContent;
+      assert(/are the PDFs Scope kept at the time, exactly as kept: Signed copy 1 \(signed .+\); Version 2 \(changed .+\)\. Each one's SHA-256 matches the one recorded in the history when it was kept\./.test(st), `which are kept: ${st}`);
+      assert(/The report PDF "01-Report as kept now" is drawn again on .+ from the report as kept now\./.test(st), 'which is drawn again');
+      assert(!/There is no copy as first signed/.test(st), 'it has the copy as signed');
+      assert(!/separate copy of the report as it was first signed/.test(body), '"What Scope does not keep" no longer says it has none');
+      assert(/Copies kept as signed and changed2: Signed copy 1/.test(body), 'listed with the job');
+      const hist = v232Csv(v232Text(files.find((f) => f.name === '02-History.csv')));
+      assert(hist.some((row) => row[2] === 'Signed copy 1 kept' && row[7].includes(entries[0].sha256)) && hist.some((row) => row[2] === 'Version 2 kept'), 'the history lists them, with the SHA-256');
+
+      // Uploaded (the bytes left this device): with no signal they are named as missing.
+      io.online = () => true;
+      io.signedIn = () => true;
+      io.upload = async () => ({ ok: true });
+      await K.uploadPending(true);
+      assert((await K.localFor(jobId)).every((x) => !x.blob), 'only in the cloud now');
+      pio.keptCloud = () => false;
+      let pack = await v232ReadZip((await win.RecordsPack.build(jobId, {})).blob);
+      let c2 = new win.DOMParser().parseFromString(v232Text(pack[0]), 'text/html').body.textContent;
+      assert(!pack.some((f) => /^01-(Signed copy|Version)/.test(f.name)), 'not in the pack without signal');
+      assert(/Signed copy 1 \(signed [^)]+\) is not in this pack: it is kept in Scope's cloud and the pack was made without signal or signed out\./.test(c2), 'and said, plainly');
+      assert(/Kept copies are not in this pack/.test(c2) && /No photos are missing/.test(c2), 'under "Missing from this pack"');
+      // From the cloud, checked against its fingerprint.
+      const cloud = new Map(recs.map((x, i) => [x.path, new win.Blob([bytes[i]], { type: 'application/pdf' })]));
+      cloud.set(recs[1].path, new win.Blob(['%PDF-1.4 not the kept one'], { type: 'application/pdf' }));
+      pio.keptCloud = () => true;
+      io.download = async (path) => cloud.get(path) || null;
+      pack = await v232ReadZip((await win.RecordsPack.build(jobId, {})).blob);
+      c2 = new win.DOMParser().parseFromString(v232Text(pack[0]), 'text/html').body.textContent;
+      const one = pack.find((f) => f.name === want[0]);
+      assert(one && v232Same(one.data, bytes[0]), 'Signed copy 1 from the cloud, exactly as kept');
+      assert(!pack.some((f) => f.name === want[1]), 'a file that does not match its SHA-256 is left out');
+      assert(/Version 2 \(changed [^)]+\) is not in this pack: the file found did not match the SHA-256 recorded when it was kept/.test(c2), 'and said');
+
+      // A report with no kept copy says so (signed before v234: v234 review,
+      // R2-2, that reason only when it is true).
+      await K._reset();
+      const r3 = await win.DB.getReport(jobId);
+      await win.DB.putReportRaw({ ...r3, finalizedAt: K.SINCE - 86400000, auditLog: r3.auditLog.filter((x) => x.event !== 'copy-kept') });
+      pack = await v232ReadZip((await win.RecordsPack.build(jobId, {})).blob);
+      c2 = new win.DOMParser().parseFromString(v232Text(pack[0]), 'text/html').body.textContent;
+      assert(/Scope holds no kept copy of this report: copies are kept for reports signed from December 2026 \(Scope v234\) on/.test(c2), 'none kept: said');
+      assert(/Copies kept as signed and changedNone/.test(c2) && /separate copy of the report as it was first signed/.test(c2), 'and in what Scope does not keep');
+      assert(/The report PDF \(file 01\) is drawn again/.test(c2), 'file 01 is the one drawn again, as in v232');
+    } finally {
+      io.online = real.online;
+      io.signedIn = real.signedIn;
+      io.upload = real.upload;
+      io.download = real.download;
+      pio.keptCloud = real.keptCloud;
+      maker.restore();
+      await v234Off(win);
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v234 frozen 6) the history card: "Signed copy 1 kept" and "Version 2 kept" with who and when; the owner opens each, by real taps at 375 px and on a PC, getting that exact file; a double tap saves it once; a technician and a subcontractor get no Open; a report signed before v234 says it has none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const io = K._io;
+    const realDeliver = io.deliver;
+    const maker = v234Maker(win);
+    const realSync = win.Sync;
+    const made = [];
+    const got = [];
+    await v234On(win);
+    io.deliver = async (file) => { got.push(file); return 'downloaded'; };
+    try {
+      const a = await v234Signed(win);
+      made.push(a.job);
+      K.keepSoon(a.job.id, 'signing');
+      await v234Kept(win, a.job.id, 1);
+      await v234Change(win, a.job.id, 'Kelly Keptwell');
+      const recs = await v234Kept(win, a.job.id, 2);
+      await frameViewport(win, 375);
+      let body = await v234History(win, doc, a.job.id);
+      await waitFor(() => body.querySelectorAll('.audit-kept').length === 2, 'two kept lines');
+      const kept = Array.from(body.querySelectorAll('.audit-kept'));
+      assert(/^Version 2 kept — changed .+ (AEDT|AEST)/.test(kept[0].textContent), `newest first: ${kept[0].textContent}`);
+      assert(/^Signed copy 1 kept — signed .+ (AEDT|AEST)/.test(kept[1].textContent), kept[1].textContent);
+      assert(/Kept by .+, .+\. A PDF of the report exactly as it was then\. Once it is in Scope's cloud, nobody using Scope can change or delete it\./.test(kept[1].textContent), 'who, when, and what it is (v234 review R3-3: only what is true)');
+      assert(!kept[0].classList.contains('audit-amendment') && !/AMENDED/.test(kept[0].textContent), 'not flagged as an amendment');
+      assert(!doc.getElementById('kept-none'), 'no "none kept" note');
+      // Open, by a real tap: the exact file.
+      let btn = kept[1].querySelector('.kept-copy-open');
+      assertEqual(btn.textContent, 'Save Signed copy 1', 'Save, named (v234 review R3-7: it saves the file, it does not open it)');
+      assert(btn.getBoundingClientRect().height >= 44, `44 px: ${btn.getBoundingClientRect().height}`);
+      assert(v234Hit(doc, btn), `on top where it is drawn (375 px): ${v234Hit.last}`);
+      btn.click();
+      btn.click(); // a double tap
+      await waitFor(() => got.length >= 1, 'saved');
+      await wait(400);
+      assertEqual(got.length, 1, 'a double tap saves it once');
+      assert(v232Same(await v232Bytes(got[0]), await v232Bytes(recs[0].blob)), 'the exact file kept');
+      assert(/^8 Frozen St, Camden NSW 2570 - Signed copy 1 - as signed \d{1,2} [A-Z][a-z]{2} \d{4}\.pdf$/.test(got[0].name), `named: ${got[0].name}`);
+      assertEqual(got[0].type, 'application/pdf', 'a PDF');
+      // On a PC.
+      await deskOn(win, doc);
+      body = await v234History(win, doc, a.job.id);
+      await waitFor(() => body.querySelectorAll('.kept-copy-open').length === 2, 'Open on each');
+      btn = Array.from(body.querySelectorAll('.kept-copy-open')).find((b) => b.textContent === 'Save Version 2');
+      assert(btn && v234Hit(doc, btn), 'PC: on top');
+      btn.click();
+      await waitFor(() => got.length === 2, 'Version 2 saved');
+      assert(v232Same(await v232Bytes(got[1]), await v232Bytes(recs[1].blob)), 'Version 2, exactly as kept');
+      await deskOff(win, doc);
+      await frameViewport(win, 375);
+
+      // A technician: the lines, no Open; and refused if asked.
+      win.Sync = {
+        isAdmin: () => false, role: () => 'technician', currentUser: () => ({ id: 't1', email: 'tech@v234.test' }), permissions: () => ({}),
+        getStatus: () => ({ state: 'idle' }), onStatusChange: () => {}, onAuthChange: () => {},
+        pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushClient: () => {},
+      };
+      assert(!K.mayOpen(), 'a technician may not open one');
+      body = await v234History(win, doc, a.job.id);
+      await waitFor(() => body.querySelectorAll('.audit-kept').length === 2, 'the technician sees the lines');
+      assertEqual(body.querySelectorAll('.kept-copy-open').length, 0, 'but no Open');
+      await wait(1600);
+      const told = await catchToasts(win, async () => { assertEqual(await K.open(a.job.id, recs[0].sha256), null, 'refused'); });
+      assert(told.some((m) => /^Only the owner can open a kept copy/.test(m)), told.join(' | '));
+      win.Sync = realSync;
+      // A subcontractor: none.
+      const S = win.Subcontractor;
+      const realIsSub = S.isSub;
+      S.isSub = () => true;
+      try { assert(!K.mayOpen(), 'a subcontractor may not'); } finally { S.isSub = realIsSub; }
+
+      // Signed before v234: said plainly.
+      const old = await v234Signed(win, { finalizedAt: K.SINCE - 86400000 });
+      made.push(old.job);
+      body = await v234History(win, doc, old.job.id);
+      await waitFor(() => doc.getElementById('kept-none'), 'the note');
+      assertEqual(doc.getElementById('kept-none').textContent, 'No copy of this report as signed is kept. Scope keeps one for each report signed from December 2026 (Scope v234) on. Every change since signing is listed below.', 'never invented');
+      assertEqual(body.querySelectorAll('.audit-kept').length, 0, 'no kept line');
+    } finally {
+      win.Sync = realSync;
+      io.deliver = realDeliver;
+      maker.restore();
+      await deskOff(win, doc).catch(() => {});
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await v234Off(win);
+      for (const j of made) await win.DB.deleteJobLocalOnly(j.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('(v234 frozen 7) fits 320 px at 125% text: the kept lines, their long fingerprints and Open (44 px, on top) never wider than the screen; while it is being kept the history says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const maker = v234Maker(win);
+    const root = doc.documentElement;
+    const made = [];
+    await v234On(win);
+    try {
+      const a = await v234Signed(win);
+      made.push(a.job);
+      // Held part way: the history says it is being kept.
+      let release = null;
+      const held = new Promise((resolve) => { release = resolve; });
+      const fake = win.ReportPrint.generatePdfBlob;
+      win.ReportPrint.generatePdfBlob = async (...args) => { await held; return fake(...args); };
+      K.keepSoon(a.job.id, 'signing');
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      let body = await v234History(win, doc, a.job.id);
+      await waitFor(() => doc.getElementById('kept-none') && /Keeping a copy of the report as signed/.test(doc.getElementById('kept-none').textContent), 'it says it is keeping one');
+      release();
+      win.ReportPrint.generatePdfBlob = fake;
+      await v234Kept(win, a.job.id, 1);
+      await waitFor(() => body.querySelectorAll('.audit-kept').length === 1 && !doc.getElementById('kept-none'), 'the line replaces the note');
+      // An email line with its long fingerprint.
+      const r = await win.DB.getReport(a.job.id);
+      const note = await K.emailNote(r, new win.Blob(['%PDF-1.4 emailed'], { type: 'application/pdf' }));
+      r.auditLog.push({ at: Date.now(), userEmail: 'owner@v234.test', ...note });
+      await win.DB.saveReport(r);
+      body = await v234History(win, doc, a.job.id);
+      await waitFor(() => body.querySelector('.kept-sha'), 'the email line');
+      const card = doc.getElementById('audit-trail-card');
+      assert(card.scrollWidth <= card.clientWidth + 1, `the history fits: ${card.scrollWidth} in ${card.clientWidth}`);
+      for (const li of body.querySelectorAll('.audit-entry')) assert(li.scrollWidth <= li.clientWidth + 1, `a line fits: ${li.textContent.slice(0, 40)}`);
+      const btn = body.querySelector('.kept-copy-open');
+      assert(btn.getBoundingClientRect().height >= 44 && btn.scrollWidth <= btn.clientWidth + 1, 'Open: 44 px and its words fit');
+      assert(btn.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, 'inside the card');
+      assert(v234Hit(doc, btn), `on top: ${v234Hit.last}`);
+    } finally {
+      root.style.fontSize = '';
+      maker.restore();
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await v234Off(win);
+      for (const j of made) await win.DB.deleteJobLocalOnly(j.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('(v234 frozen 8) an email notes which kept copy its PDF was drawn from and the SHA-256 of the file it carried, honestly (drawn again, not the same file); one with no kept copy says so; nothing printed changes', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const stub = v212Stub(win);
+    const unOrg = v212Org(win, { email: 'biz@v234.test' });
+    const realGen = win.ReportPrint.generatePdfBlob;
+    let job = null;
+    let plain = null;
+    await v234On(win);
+    try {
+      job = await v212ReportJob(win, doc, { name: 'V234 Emailed', clientEmail: 'emailed@home.test' });
+      // Kept first (the report maker gives the kept copy its own bytes).
+      win.ReportPrint.generatePdfBlob = async () => new win.Blob(['%PDF-1.4 the copy kept at signing'], { type: 'application/pdf' });
+      K.keepSoon(job.id, 'signing');
+      const rec = (await v234Kept(win, job.id, 1))[0];
+      win.ReportPrint.generatePdfBlob = realGen;
+      win.ReportPrint.generatePdfBlob = async () => v212Pdf(win);
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => !doc.getElementById('view-report').classList.contains('hidden'), 'open');
+      await v212OpenSheet(doc);
+      await catchToasts(win, async (list) => {
+        doc.getElementById('send-sheet-send').click();
+        await waitFor(() => list.some((t) => t.startsWith('Report emailed to')), 'sent');
+      });
+      assertEqual(stub.calls.length, 1, 'one email');
+      const sentSha = await v234Hex(win, stub.calls[0].pdfBlob);
+      const rep = await win.DB.getReport(job.id);
+      const line = rep.auditLog.find((e) => e.event === 'emailed-copy');
+      assert(line, 'a line for the email');
+      assertEqual(line.sha256, sentSha, 'the SHA-256 of the very file the email carried');
+      assertEqual(`${line.version}:${line.kind}:${line.keptSha256}`, `1:signed:${rec.sha256}`, 'drawn from Signed copy 1 (the same report)');
+      assertEqual(line.sameFile, false, 'and honestly not the same file: it was drawn again for the email');
+      assertEqual(line.afterFinalize, false, 'not an amendment');
+      const body = await v234History(win, doc, job.id);
+      await waitFor(() => body.querySelector('.kept-sha'), 'shown');
+      const li = body.querySelector('.kept-sha').closest('li');
+      assert(/^Report emailed — .+The PDF emailed was drawn from the report as kept in Signed copy 1, drawn again for the email, so it is not the same file\. Its SHA-256: [0-9a-f]{64}$/.test(li.textContent), li.textContent);
+      // The printout: the same with or without these lines.
+      const j2 = await win.DB.getJob(job.id);
+      const without = { ...rep, auditLog: rep.auditLog.filter((e) => e.event !== 'copy-kept' && e.event !== 'emailed-copy') };
+      assertEqual(win.ReportPrint.buildBodyHtml(j2, rep, []), win.ReportPrint.buildBodyHtml(j2, without, []), 'nothing printed changes');
+      // A report with no kept copy: said so.
+      plain = await win.DB.addJob({ name: 'V234 Plain' });
+      await win.DB.saveReport({ jobId: plain.id, sections: {}, finalizedAt: Date.now() - 5000, auditLog: [] });
+      const n2 = await K.emailNote(await win.DB.getReport(plain.id), v212Pdf(win));
+      assertEqual(`${n2.version}:${n2.keptSha256}:${n2.sameFile}`, 'null:null:false', 'no kept copy matches');
+      assertEqual(n2.sha256, await v234Hex(win, v212Pdf(win)), 'its own SHA-256 still');
+      // A change after the copy: the email's PDF is not drawn from Signed copy 1.
+      const r4 = await win.DB.getReport(job.id);
+      r4.sections.clientDetails.clientName = 'Changed Since';
+      const n3 = await K.emailNote(r4, v212Pdf(win));
+      assertEqual(n3.version, null, 'a report changed since its last copy matches none');
+    } finally {
+      win.ReportPrint.generatePdfBlob = realGen;
+      stub.restore();
+      unOrg();
+      await v234Off(win);
+      await v212Done(win, doc, [job && job.id, plain && plain.id]);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // v234: the client page (portal.html?c=) shows a visit only once the client
+  // was told of it for that time, and lists the invoices already emailed to
+  // them. Tal, 16 Dec 2026, to "Should the client page only show visits
+  // after a booking confirmation has gone out?" and "Should it list invoices
+  // too?": "yes to all keep on".
+  // ---------------------------------------------------------------------------
+  const v234cShown = (win, el) => !!el && win.getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+  function v234cOnTop(doc, el) {
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    const at = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!at && (at === el || el.contains(at));
+  }
+
+  test('(v234 client page) visits: only once the client was told of that time (confirmation, day-before reminder, agreement accepted, or "Client has been told"); a moved visit waits for the new time; other clients and businesses never', async () => {
+    const R = await v232cRules();
+    const now = Date.now();
+    const DAY = v232cDay;
+    const T = now + 3 * DAY;
+    const link = { id: 'l1', org_id: 'org-A', client_id: 'cli-1', token: v232cTok('a'), expires_at: now + 30 * DAY, revoked_at: null, view_count: 0 };
+    const job = (id, over) => ({ id, org_id: 'org-A', client_id: 'cli-1', address: '1 Told St', job_type: 'termite', service_name: 'Termite inspection', status: 'new',
+      scheduled_at: T, scheduled_duration_mins: 60, confirmation_sent_for_at: null, day_before_sent_for_at: null, client_told_for_at: null,
+      name: 'Pat Told', client_email: 'pat@told.test', ...over });
+    const agree = (over) => ({ job_id: 'j1', org_id: 'org-A', kind: 'agreement', superseded_at: null, agreed_for: T, ...over });
+    const visits = (jobs, agreements) => R.clientView({ link, business: {}, jobs, access: [], reports: [], quotes: [], agreements, invoices: [], nowMs: now }).visits;
+
+    assertEqual(visits([job('j1')]).length, 0, 'booked but never told: not on the page');
+    assertEqual(visits([job('j1', { confirmation_sent_for_at: T })]).length, 1, 'a booking confirmation sent for that time: shown');
+    assertEqual(visits([job('j1', { day_before_sent_for_at: T })]).length, 1, 'the day-before reminder sent for that time: shown');
+    assertEqual(visits([job('j1', { client_told_for_at: T })]).length, 1, 'the office marked them told of that time: shown');
+    assertEqual(visits([job('j1')], [agree()]).length, 1, 'they accepted the inspection agreement for that time: shown');
+    // Moved after the notice: hidden until the new time is told.
+    const moved = { confirmation_sent_for_at: T - DAY, day_before_sent_for_at: T - DAY, client_told_for_at: T - DAY };
+    assertEqual(visits([job('j1', moved)], [agree({ agreed_for: T - DAY })]).length, 0, 'moved after every notice: not shown at the new time');
+    assertEqual(visits([job('j1', { ...moved, confirmation_sent_for_at: T })]).length, 1, 'a confirmation for the new time: shown again');
+    assertEqual(visits([job('j1', { ...moved, client_told_for_at: T })]).length, 1, 'told of the new time by phone: shown again');
+    // Agreements that prove nothing.
+    assertEqual(visits([job('j1')], [agree({ superseded_at: now - DAY })]).length, 0, 'an agreement replaced since: no');
+    assertEqual(visits([job('j1')], [agree({ org_id: 'org-B' })]).length, 0, 'another business\'s acceptance row: no');
+    assertEqual(visits([job('j1')], [agree({ kind: 'quote' })]).length, 0, 'a quote acceptance: no');
+    assertEqual(visits([job('j1')], [agree({ job_id: 'j2' })]).length, 0, 'another job\'s agreement: no');
+    assertEqual(visits([job('j1')], [agree({ agreed_for: null })]).length, 0, 'an agreement with no time: no');
+    // Told, but not this client's or this business's: never.
+    assertEqual(visits([job('j1', { confirmation_sent_for_at: T, client_id: 'cli-2' })]).length, 0, 'another client\'s visit: never');
+    assertEqual(visits([job('j1', { confirmation_sent_for_at: T, org_id: 'org-B' })]).length, 0, 'another business\'s visit: never');
+    // Told, but no longer a visit to come.
+    assertEqual(visits([job('j1', { confirmation_sent_for_at: T, status: 'cancelled' })]).length, 0, 'cancelled: no');
+    assertEqual(visits([job('j1', { scheduled_at: now - DAY, confirmation_sent_for_at: now - DAY })]).length, 0, 'been and gone: no');
+    // A number that came back as text from the database still matches.
+    assertEqual(visits([job('j1', { client_told_for_at: String(T) })]).length, 1, 'the stamp as text: the same time');
+    // What leaves: the four fields, nothing of how they were told.
+    const v = visits([job('j1', { confirmation_sent_for_at: T })], [agree()]);
+    assertEqual(Object.keys(v[0]).sort().join(','), 'address,endAt,service,startAt', 'a visit: four fields, as before');
+    const all = JSON.stringify(R.clientView({ link, business: {}, jobs: [job('j1', { client_told_for_at: T })], access: [], reports: [], quotes: [], agreements: [agree()], invoices: [], nowMs: now }));
+    for (const secret of ['pat@told.test', 'Pat Told', 'org-A', 'cli-1', '"j1"', 'agreement', 'told_for']) assert(!all.includes(secret), `never sent: ${secret}`);
+    // The one rule, on its own.
+    assert(R.toldOfVisit({ id: 'x', scheduled_at: T, client_told_for_at: T }, new Map()), 'toldOfVisit: the office\'s mark');
+    assert(!R.toldOfVisit({ id: 'x', scheduled_at: null, client_told_for_at: null }, new Map()), 'toldOfVisit: no time, nothing');
+    // Missing lists (a function older than v234 hands none): nothing told by an agreement, nothing breaks.
+    assertEqual(R.clientView({ link, business: {}, jobs: [job('j1')], access: [], reports: [], quotes: [], nowMs: now }).visits.length, 0, 'no agreements list: the visit waits');
+  });
+
+  test('(v234 client page) invoices: only those emailed to this client (never a draft, one only saved or pushed to Xero, one that bounced, cancelled or changed since); paid, due and overdue; the pay link only when the email carried it; newest first; other clients and businesses never', async () => {
+    const R = await v232cRules();
+    const P = await v230QPortal();
+    const win = frame.contentWindow;
+    const now = Date.now();
+    const DAY = v232cDay;
+    const link = { id: 'l1', org_id: 'org-A', client_id: 'cli-1', token: v232cTok('a'), expires_at: now + 30 * DAY, revoked_at: null, view_count: 0 };
+    const jobs = [
+      { id: 'j1', org_id: 'org-A', client_id: 'cli-1', address: '1 Bill St', status: 'completed', name: 'Pat Bill', client_email: 'pat@bill.test' },
+      { id: 'j2', org_id: 'org-A', client_id: 'cli-2', address: '2 Other St', status: 'completed', name: 'Someone Else', client_email: 'else@bill.test' },
+      { id: 'j3', org_id: 'org-B', client_id: 'cli-1', address: '3 Other Biz St', status: 'completed', name: 'Pat Bill', client_email: 'pat@bill.test' },
+    ];
+    const lines = [{ description: 'SECRET PRODUCT', quantity: 1, unitAmountCents: 20000 }];
+    const inv = (id, over) => ({ id, org_id: 'org-A', job_id: 'j1', number: `INV-2026-${id}`, issue_date: '2026-12-01', due_date: P.sydneyDay(now + 10 * DAY),
+      property_address: '1 Bill St', line_items: lines, gst_registered: true, status: 'sent', xero_status: null, emailed_at: now - 2 * DAY, email_status: 'delivered',
+      paid_at: null, square_status: null, square_public_url: null, sent_changes: null, client_name: 'Pat Bill', client_email: 'pat@bill.test', pay_link_sent_at: null,
+      // v234 review (SEC-2): the server's own record that it went to the client's address.
+      client_emailed_to: 'pat@bill.test', client_emailed_at: now - 2 * DAY, ...over });
+    const unsent = { emailed_at: null, client_emailed_to: null, client_emailed_at: null };
+    const list = (invoices) => R.clientView({ link, business: {}, jobs, access: [], reports: [], quotes: [], agreements: [], invoices, nowMs: now }).invoices;
+    const one = (over) => list([inv('0001', over)]);
+
+    const ok = one({});
+    assertEqual(ok.length, 1, 'emailed to the client: listed');
+    assertEqual(Object.keys(ok[0]).sort().join(','), 'address,date,dueDate,gstRegistered,number,payUrl,state,totalCents', 'eight fields, written out');
+    assertEqual(`${ok[0].number}|${ok[0].date}|${ok[0].totalCents}|${ok[0].state}|${ok[0].payUrl}|${ok[0].address}`, `INV-2026-0001|2026-12-01|22000|due||`, 'its number, date, total including GST, due, no pay link, one place so no address');
+    // Never shown.
+    assertEqual(one({ ...unsent, status: 'draft' }).length, 0, 'a draft: never');
+    assertEqual(one({ ...unsent, status: 'sent' }).length, 0, 'saved as sent but never emailed: never');
+    assertEqual(one({ ...unsent, status: 'sent', xero_status: 'AUTHORISED' }).length, 0, 'only pushed to Xero: never');
+    // v234 review (SEC-2): the app's own "emailed" mark is no proof (the send
+    // sheet's To box can be changed); only the server's, to this client's address.
+    assertEqual(one({ client_emailed_to: null, client_emailed_at: null }).length, 0, 'marked emailed by the app, no server record: never');
+    assertEqual(one({ client_emailed_to: 'agent@realty.test' }).length, 0, 'emailed to an agent (the To box changed): never');
+    assertEqual(one({ client_emailed_at: null }).length, 0, 'no time on the server record: never');
+    assertEqual(one({ client_email: '', client_emailed_to: '' }).length, 0, 'no address on the invoice (a name alone): never');
+    assertEqual(one({ client_email: '', client_name: '', client_emailed_to: '' }).length, 0, 'no name and no address on it: never');
+    assertEqual(one({ client_email: 'agent@realty.test', client_name: 'Pat Bill', client_emailed_to: 'agent@realty.test' }).length, 0, 'the client\'s name but an agent\'s address: never');
+    assertEqual(R.clientView({ link, business: {}, jobs: jobs.map((j) => (j.id === 'j1' ? { ...j, client_email: 'new@bill.test' } : j)), access: [], reports: [], quotes: [], agreements: [], invoices: [inv('0001')], nowMs: now }).invoices.length, 0, 'the client\'s address changed since: never');
+    assertEqual(one({ client_emailed_to: ' PAT@Bill.test ', client_email: 'Pat@bill.TEST' }).length, 1, 'the same address, any case: listed');
+    assertEqual(one({ email_status: 'bounced' }).length, 0, 'the email bounced: never');
+    assertEqual(one({ email_status: 'failed' }).length, 0, 'the email failed: never');
+    assertEqual(one({ xero_status: 'VOIDED' }).length, 0, 'cancelled in Xero: never');
+    assertEqual(one({ xero_status: 'DELETED' }).length, 0, 'deleted in Xero: never');
+    assertEqual(one({ number: '' }).length, 0, 'no number: never');
+    assertEqual(one({ sent_changes: [{ id: 'c1', at: now - DAY, reason: 'SECRET REASON', oldTotalCents: 1, newTotalCents: 2 }] }).length, 0, 'changed after it was emailed: waits for the new copy');
+    assertEqual(one({ sent_changes: [{ id: 'c1', at: now - 3 * DAY, reason: 'SECRET REASON' }] }).length, 1, 'changed, then emailed again: listed');
+    assertEqual(one({ org_id: 'org-B' }).length, 0, 'another business\'s row: never');
+    assertEqual(one({ org_id: '' }).length, 0, 'no business on the row: never');
+    assertEqual(one({ job_id: 'j2', client_name: 'Someone Else', client_email: 'else@bill.test' }).length, 0, 'another client\'s job: never');
+    assertEqual(one({ job_id: 'j3' }).length, 0, 'this client\'s job at another business: never');
+    assertEqual(one({ job_id: 'nope' }).length, 0, 'a job that is not theirs: never');
+    assertEqual(one({ client_name: 'Agent Realty', client_email: 'agent@realty.test' }).length, 0, 'billed to someone else on their job (an agent): never');
+    assertEqual(one({ email_status: 'complained' }).length, 1, 'marked as spam still reached them: listed');
+    // Paid, due, overdue.
+    assertEqual(one({ paid_at: now - DAY })[0].state, 'paid', 'paid by hand');
+    assertEqual(one({ xero_status: 'PAID' })[0].state, 'paid', 'paid in Xero');
+    assertEqual(one({ square_status: 'PAID' })[0].state, 'paid', 'paid in Square');
+    assertEqual(one({ due_date: P.sydneyDay(now - DAY) })[0].state, 'overdue', 'past its due date: overdue');
+    assertEqual(one({ due_date: P.sydneyDay(now) })[0].state, 'due', 'due today: still due');
+    assertEqual(one({ due_date: null })[0].state, 'due', 'no due date: due');
+    assertEqual(one({ line_items: [] })[0].state, 'nothing', 'nothing to pay');
+    // The pay link: only when the email carried it, still owing, Square's own page.
+    const sq = { square_status: 'UNPAID', square_public_url: 'https://squareup.com/pay-invoice/inv-v234' };
+    assertEqual(one({ ...sq, pay_link_sent_at: now - 2 * DAY })[0].payUrl, 'https://squareup.com/pay-invoice/inv-v234', 'emailed with the button: the link');
+    assertEqual(one({ ...sq })[0].payUrl, '', 'never emailed with the button: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, paid_at: now })[0].payUrl, '', 'paid: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, square_status: 'CANCELED' })[0].payUrl, '', 'Square copy cancelled: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, square_public_url: 'https://evil.example/pay' })[0].payUrl, '', 'not Square: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, square_public_url: 'http://squareup.com/pay' })[0].payUrl, '', 'not https: no link');
+    // Totals: exactly the app's (invoicing.js computeTotals).
+    const mixed = [{ description: 'A', quantity: 2, unitAmountCents: 4545 }, { description: 'Free', quantity: 1, unitAmountCents: 1999, taxExempt: true }, { description: 'Discount', quantity: 1, unitAmountCents: -4545 }];
+    for (const gst of [true, false]) {
+      const appTotal = win.Invoicing.computeTotals({ lineItems: mixed, gstRegistered: gst }).totalCents;
+      const got = one({ line_items: mixed, gst_registered: gst })[0];
+      assertEqual(got.totalCents, appTotal, `the total the app shows (GST ${gst ? 'registered' : 'not registered'})`);
+      assertEqual(got.gstRegistered, gst, 'and whether it includes GST');
+    }
+    // Newest first; an address only when they are for more than one place.
+    const many = list([
+      inv('0001', { issue_date: '2026-10-01' }),
+      inv('0003', { issue_date: '2026-12-03', property_address: '9 Second Place' }),
+      inv('0002', { issue_date: '2026-11-15' }),
+    ]);
+    assertEqual(many.map((x) => x.number).join(','), 'INV-2026-0003,INV-2026-0002,INV-2026-0001', 'newest first');
+    assertEqual(many.map((x) => x.address).join('|'), '9 Second Place|1 Bill St|1 Bill St', 'two places: each says where');
+    assertEqual(list([inv('0001', { issue_date: null, client_emailed_at: now - 3 * DAY })])[0].date, P.sydneyDay(now - 3 * DAY), 'no issue date: the day the server emailed it to them');
+    assertEqual(list(Array.from({ length: 40 }, (_, i) => inv(String(1000 + i)))).length, R.MAX_INVOICES, 'at most 30');
+    // Nothing private leaves.
+    const out = JSON.stringify(list([inv('0001', { ...sq, pay_link_sent_at: now, sent_changes: [{ id: 'c', at: now - 9 * DAY, reason: 'SECRET REASON' }] })]));
+    for (const secret of ['SECRET', 'pat@bill.test', 'Pat Bill', 'org-A', 'cli-1', '"j1"', 'emailed', 'delivered', 'line_items']) assert(!out.includes(secret), `never sent: ${secret}`);
+    assertEqual(R.clientView({ link, business: {}, jobs, access: [], reports: [], quotes: [], nowMs: now }).invoices.length, 0, 'no invoice rows (an older function): none, nothing breaks');
+  });
+
+  test('(v234 client page) the function reads agreements and emailed invoices keyed on the link\'s own business, one number of the follow-up and of the agreement; every column exists; migration 079 adds one column and one grant; the pay link is stamped only after the client\'s email went', async () => {
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    const start = fn.indexOf('async function handleClientGet');
+    const body = fn.slice(start, fn.indexOf('Deno.serve(', start));
+    const constant = (name) => { const m = new RegExp(`const ${name} = '([^']+)'`).exec(fn); assert(m, `${name} is in the function`); return m[1]; };
+    // Keyed on the link's own business.
+    assert(/from\('client_acceptances'\)\s*\.select\(CLIENT_AGREEMENT_COLUMNS\)\s*\.eq\('org_id', org\)\s*\.eq\('kind', 'agreement'\)\s*\.is\('superseded_at', null\)\s*\.in\('job_id', part\)/.test(body), 'agreements: this business, live, of these jobs');
+    const invoiceReads = [...body.matchAll(/from\('invoices'\)\.select\((CLIENT_INVOICE_COLUMNS)\)\s*\.eq\('org_id', org\)\s*\.in\('job_id', part\)\s*\.not\('client_emailed_at', 'is', null\)/g)];
+    assertEqual(invoiceReads.length, 1, 'invoices: this business, these jobs, emailed to the client by the server only (v234 review, SEC-2)');
+    assert(!/CLIENT_INVOICE_COLUMNS_BEFORE_079|\.not\('emailed_at'/.test(fn), 'never the app\'s own emailed mark');
+    assert(/const view = clientView\(\{ link, business: biz, jobs: jobs \|\| \[\], access, reports, quotes, agreements, invoices, nowMs: now \}\);/.test(body), 'and handed to the rules');
+    // One number out of the follow-up record and out of what was presented: never the whole of either.
+    const jobCols = constant('CLIENT_JOB_COLUMNS').split(',').map((c) => c.trim());
+    assert(jobCols.includes('client_told_for_at:follow_up->clientToldForAt') && !jobCols.includes('follow_up'), 'the office\'s mark, not the follow-up record');
+    for (const c of ['confirmation_sent_for_at', 'day_before_sent_for_at']) assert(jobCols.includes(c), `jobs.${c}`);
+    const agreeCols = constant('CLIENT_AGREEMENT_COLUMNS').split(',').map((c) => c.trim());
+    assert(agreeCols.includes('agreed_for:presented->scheduledAt') && !agreeCols.includes('presented'), 'the agreed time, not the agreement');
+    for (const never of ['signature', 'accepted_name', 'ip', 'user_agent']) assert(!agreeCols.includes(never), `never ${never}`);
+    const invCols = constant('CLIENT_INVOICE_COLUMNS').split(',').map((c) => c.trim());
+    for (const c of ['client_emailed_to', 'client_emailed_at', 'pay_link_sent_at', 'client_email']) assert(invCols.includes(c), `invoices.${c} read`);
+    assert(!invCols.includes('emailed_at') && !invCols.includes('client_name'), 'not the app\'s emailed mark, not the name');
+    // Every column read is made by the schema or a migration (the v232 lesson).
+    const cols = await v232cSchemaColumns();
+    const strip = (c) => c.replace(/^\w+:/, '').replace(/->.*$/, '').toLowerCase();
+    for (const c of jobCols) assert(cols.get('jobs').has(strip(c)), `jobs.${strip(c)} exists`);
+    for (const c of agreeCols) assert(cols.get('client_acceptances').has(strip(c)), `client_acceptances.${strip(c)} exists`);
+    for (const c of invCols) assert(cols.get('invoices').has(strip(c)), `invoices.${strip(c)} exists`);
+    // Still read-only but for its counter.
+    assert(!/\.insert\(|\.delete\(|\.upsert\(|\.rpc\(/.test(body) && [...body.matchAll(/\.update\(/g)].length === 1, 'writes nothing but its counter');
+
+    // Migration 079.
+    const sql = await (await fetch('../supabase-migration-079-client-page-invoices.sql', { cache: 'reload' })).text();
+    assert(/^[\x09\x0a\x0d\x20-\x7e]*$/.test(sql), 'plain ASCII');
+    const code = sql.replace(/--[^\n]*/g, '');
+    assert(/alter table public\.invoices add column if not exists pay_link_sent_at bigint;/.test(code), 'the pay-link column, if not there');
+    assert(/alter table public\.invoices add column if not exists client_emailed_to text;/.test(code) && /alter table public\.invoices add column if not exists client_emailed_at bigint;/.test(code), 'and the server\'s record of the email to the client (SEC-2)');
+    assert(!/\btruncate\b|\bdelete from\b|\binsert into\b|\bupdate public\.|\bdrop (table|column|policy|function)\b/i.test(code), 'nothing removed or changed');
+    assertEqual([...code.matchAll(/\bdrop\b[^;]*;/gi)].map((m) => m[0]).join(' | '), 'drop trigger if exists invoices_keep_client_stamps on public.invoices; | drop trigger if exists invoices_keep_client_stamps_new on public.invoices;', 'only its own triggers are put again');
+    assertEqual([...code.matchAll(/\brevoke\b[^;]*;/gi)].map((m) => m[0]).join(' | '), 'revoke all on function public.invoices_keep_client_stamps() from public, anon, authenticated;', 'the invoices table\'s grants are left as they are (only the trigger\'s function is taken from the logins)');
+    const grants = [...code.matchAll(/grant ([^;]+?) on public\.(\w+) to ([^;]+);/g)];
+    assertEqual(grants.map((g) => `${g[1]}|${g[2]}|${g[3]}`).join(';'), 'update (pay_link_sent_at, client_emailed_to, client_emailed_at)|invoices|service_role', 'one grant: the function may stamp those columns');
+    // The stamps stay the server's: the app's logins cannot set them (SEC-2, and the builder's open item 6).
+    assert(/create or replace function public\.invoices_keep_client_stamps\(\)[\s\S]*?if current_user not in \('authenticated', 'anon'\) and caller not in \('authenticated', 'anon'\) then\s*return new;\s*end if;\s*if tg_op = 'INSERT' then\s*new\.pay_link_sent_at := null;\s*new\.client_emailed_to := null;\s*new\.client_emailed_at := null;\s*else\s*new\.pay_link_sent_at := old\.pay_link_sent_at;\s*new\.client_emailed_to := old\.client_emailed_to;\s*new\.client_emailed_at := old\.client_emailed_at;/.test(code), 'a write from the app keeps the server\'s stamps');
+    assert(/create trigger invoices_keep_client_stamps\s+before update of pay_link_sent_at, client_emailed_to, client_emailed_at on public\.invoices\s+for each row execute function public\.invoices_keep_client_stamps\(\);/.test(code)
+      && /create trigger invoices_keep_client_stamps_new\s+before insert on public\.invoices\s+for each row execute function public\.invoices_keep_client_stamps\(\);/.test(code), 'on every change and every new row');
+    assert(!/alter table public\.(jobs|client_acceptances|client_links)\b/i.test(code), 'no other table changes');
+    const last = code.trim();
+    assert(last.lastIndexOf('select') > last.lastIndexOf('grant ') && /as stamped_now;$/.test(last), 'a read-only check at the end');
+
+    // send-report-email: stamped after the client's email went, on that invoice only.
+    const sre = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    const failAt = sre.indexOf('if (sent.clientError) return json({ error: sent.clientError, results }, 500);');
+    const stampAt = sre.indexOf('client_emailed_to: to, client_emailed_at: at');
+    assert(failAt > 0 && stampAt > failAt, 'only after the client\'s email went');
+    // v234 review (SEC-2): only when the address it went to is the one on the invoice, read as the caller.
+    assert(/const \{ data: inv \} = await supabaseClient\.from\('invoices'\)\.select\('id, org_id, client_email'\)\.eq\('id', invoiceId\)\.maybeSingle\(\);/.test(sre), 'the invoice read as the caller (one they may see)');
+    assert(/if \(inv && inv\.org_id && onInvoice && onInvoice === to\)/.test(sre), 'stamped only when it went to the address on the invoice');
+    assert(/if \(payHtml && payCarried\.id === String\(inv\.id\) && payCarried\.orgId === String\(inv\.org_id\)\) stamp\.pay_link_sent_at = at;/.test(sre), 'the pay link only when this email carried the button for this invoice');
+    assert(/await admin\.from\('invoices'\)\.update\(stamp\)\s*\.eq\('id', String\(inv\.id\)\)\.eq\('org_id', String\(inv\.org_id\)\)/.test(sre), 'on that invoice of that business');
+    assert(!/update\(\{ pay_link_sent_at/.test(sre), 'no pay-link stamp on its own any more');
+    const app = await (await fetch('../email.js', { cache: 'reload' })).text();
+    assert(/if \(documentKind === 'invoice' && invoiceId\) body\.invoiceId = String\(invoiceId\);/.test(app), 'the app says which invoice');
+    const ui = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
+    assert(/documentKind: 'invoice',\s*invoiceId: inv\.id,/.test(ui), 'the invoice screen passes it');
+    assert(/if \(html && carried\) \{ carried\.id = String\(row\.id\); carried\.orgId = String\(row\.org_id \|\| ''\); \}/.test(sre), 'the invoice is the one the button was made for');
+    assertEqual(sre.split('${payHtml}').length - 1, 1, 'the button still goes in one place');
+  });
+
+  test('(v234 client page) the client\'s page: an Invoices card (number, total, paid / due / overdue, Pay online only to Square) in the business\'s colour; invoices alone are not "nothing shared"; an older server with no invoices; the demo\'s two; 375 px, a PC and 320 px at 125% text', async () => {
+    const now = Date.now();
+    const page = {
+      business: { name: 'Arcadian Test Pest', phone: '0400 111 222', email: 'office@arcadian.test', logo: '', colour: '#7a1fa2' },
+      jobs: [], quotes: [], visits: [],
+      invoices: [
+        { number: 'INV-2026-0020', date: '2026-12-10', totalCents: 22000, gstRegistered: true, state: 'due', dueDate: '2026-12-24', payUrl: 'https://squareup.com/pay-invoice/inv-v234', address: '' },
+        { number: 'INV-2026-0011 <img src=x onerror="parent.__v234cXss=1">', date: '2026-11-02', totalCents: 18700, gstRegistered: true, state: 'paid', dueDate: '2026-11-16', payUrl: 'https://squareup.com/pay-invoice/paid', address: '' },
+        { number: 'INV-2026-0009', date: '2026-10-01', totalCents: 9900, gstRegistered: false, state: 'overdue', dueDate: '2026-10-15', payUrl: 'https://evil.example/pay', address: '' },
+      ],
+      expiresAt: now + 365 * v232cDay,
+    };
+    window.__v234cXss = 0;
+    let f = await v232cPortal(async () => ({ body: page }));
+    let pd = f.contentDocument;
+    try {
+      await waitFor(() => pd.getElementById('client-invoices'), 'the invoices card');
+      const card = pd.getElementById('client-invoices');
+      assertEqual(card.querySelector('h2').textContent, 'Invoices', 'under its own heading');
+      assert(!pd.getElementById('client-nothing'), 'invoices alone: not "Nothing shared yet"');
+      const rows = Array.from(card.querySelectorAll('li.cinvoice'));
+      assertEqual(rows.length, 3, 'one line each, in the order sent');
+      assert(/Invoice INV-2026-0020 · \$220\.00/.test(rows[0].textContent) && /Total including GST/.test(rows[0].textContent) && /Due 24 December 2026/.test(rows[0].textContent), `due: ${rows[0].textContent}`);
+      assert(/10 December 2026/.test(rows[0].textContent), 'its date');
+      const pay = rows[0].querySelector('a.cpay');
+      assert(pay && pay.textContent === 'Pay online' && pay.getAttribute('href') === 'https://squareup.com/pay-invoice/inv-v234', 'the pay link that was sent');
+      assertEqual(pay.getAttribute('target'), '_blank', 'opens on its own');
+      assert(/noopener/.test(pay.getAttribute('rel')) && /noreferrer/.test(pay.getAttribute('rel')), 'handing nothing back');
+      assert(/Paid/.test(rows[1].textContent) && !rows[1].querySelector('a'), 'paid: says so, no pay link');
+      assert(!rows[1].querySelector('img') && /<img src=x/.test(rows[1].textContent), 'shown as text');
+      await wait(50);
+      assertEqual(window.__v234cXss, 0, 'and never run');
+      assert(/Overdue: was due 15 October 2026/.test(rows[2].textContent), `overdue: ${rows[2].textContent}`);
+      assert(!rows[2].querySelector('a'), 'a pay link that is not Square\'s: never drawn');
+      assert(/\bTotal\b/.test(rows[2].textContent) && !/including GST/.test(rows[2].textContent), 'not registered for GST: "Total"');
+      const fw = f.contentWindow;
+      const accentHex = pd.documentElement.style.getPropertyValue('--accent').trim();
+      const accentRgb = `rgb(${[1, 3, 5].map((i) => parseInt(accentHex.slice(i, i + 2), 16)).join(', ')})`;
+      assertEqual(fw.getComputedStyle(pay).backgroundColor, accentRgb, 'Pay online in the business\'s colour');
+      assert(pay.getBoundingClientRect().height >= 44, 'a 44 px tap');
+      assert(v234cOnTop(pd, pay), 'on top where it is drawn');
+      assertEqual(fw.getComputedStyle(rows[2].querySelector('.cstate')).color, 'rgb(164, 38, 44)', 'overdue drawn in red');
+      assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, 'nothing runs off the side at 375 px');
+      // 320 px at 125% text.
+      f.style.width = '320px';
+      pd.documentElement.style.fontSize = '125%';
+      await waitFor(() => fw.innerWidth === 320, 'the page is 320 px');
+      assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, `nothing runs off the side: ${pd.documentElement.scrollWidth} in ${pd.documentElement.clientWidth}`);
+      for (const r of rows) assert(r.scrollWidth <= r.clientWidth + 1, `"${r.textContent.trim().slice(0, 24)}" fits`);
+      assert(pay.scrollWidth <= pay.clientWidth + 1 && pay.getBoundingClientRect().right <= card.getBoundingClientRect().right, 'Pay online fits');
+      assert(v234cOnTop(pd, pay) && pay.getBoundingClientRect().height >= 44, 'still a 44 px tap on top');
+      // A PC.
+      f.style.width = '1200px';
+      pd.documentElement.style.fontSize = '';
+      await waitFor(() => fw.innerWidth === 1200, 'a PC width');
+      assert(card.getBoundingClientRect().width <= 562, 'the page keeps its column');
+      assert(v234cOnTop(pd, pay), 'PC: Pay online on top');
+      assert(Math.abs(pay.getBoundingClientRect().top - rows[0].querySelector('.cmain').getBoundingClientRect().top) < 40, 'PC: beside its invoice');
+      f.remove();
+
+      // An older server (before v234) sends no invoices: the page still draws.
+      const older = { ...page, jobs: [{ token: v232cTok('d'), service: 'Termite inspection', address: '', date: now, reportReady: true }] };
+      delete older.invoices;
+      f = await v232cPortal(async () => ({ body: older }));
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('client-jobs'), 'the page draws');
+      assert(!pd.getElementById('client-invoices'), 'no invoices card');
+      f.remove();
+
+      // Nothing at all: says so, naming invoices too.
+      f = await v232cPortal(async () => ({ body: { ...page, invoices: [] } }));
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('client-nothing'), 'nothing shared yet');
+      assert(/a report, a quote or an invoice/.test(pd.getElementById('client-nothing').textContent), 'the words');
+      f.remove();
+
+      // The demo: two invoices, one paid and one due, no pay link.
+      f = await v232cPortal(async () => ({ body: page }), '?demo=1&kind=client&n=Demo+Pest+Co');
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('portal-demo-note') && pd.getElementById('client-invoices'), 'the demo\'s invoices');
+      const demoRows = Array.from(pd.querySelectorAll('#client-invoices li.cinvoice'));
+      assertEqual(demoRows.length, 2, 'two sample invoices');
+      assert(demoRows.some((r) => /Paid/.test(r.textContent)) && demoRows.some((r) => /Due \d/.test(r.textContent)), 'one paid, one due');
+      assert(!pd.querySelector('#client-invoices a'), 'no pay link in the sample: it would open a real payment page');
+      assert(/invoices/.test(pd.getElementById('portal-demo-note').textContent), 'the note says the invoices are made up');
+      for (const r of demoRows) assert(r.getBoundingClientRect().height >= 44, 'each line a comfortable height');
+    } finally {
+      if (f && f.parentNode) f.remove();
+      delete window.__v232cStub;
+      delete window.__v234cXss;
+    }
+  });
+
+  test('(v234 client page) "Client has been told" by real taps at 375 px and on a PC: asks first ("Not yet" notes nothing), records the time told on the job and in its history, the reminder goes, a double tap records once; a moved booking needs telling again; fits 320 px at 125% text', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const R = await v232cRules();
+    const BN = win.BookingNotice;
+    const root = doc.documentElement;
+    const DAY = v232cDay;
+    const base = new Date(Date.now() + 4 * DAY);
+    base.setHours(9, 30, 0, 0);
+    const at = base.getTime();
+    let job = null;
+    const toldButton = () => doc.querySelector('#booking-notice-row .booking-notice-told');
+    const toldEntries = async () => ((await win.DB.getJob(job.id)).followUp?.ownMessages || []).filter((e) => e.kind === 'booking_told');
+    try {
+      job = await win.DB.addJob({ name: 'V234 Phone Booking', address: '5 Phone St, Camden NSW 2570', clientPhone: '0412 000 234', clientEmail: '', scheduledAt: at, scheduledDurationMins: 60 });
+      await frameViewport(win, 375);
+      await win.showJobViewById(job.id);
+      await waitFor(() => v234cShown(win, toldButton()), 'the reminder offers "Client has been told"');
+      let b = toldButton();
+      assertEqual(b.textContent, 'Client has been told', 'its words');
+      assert(b.getBoundingClientRect().height >= 44, 'a 44 px tap');
+      assert(v234cOnTop(doc, b), 'on top where it is drawn');
+      // "Not yet": nothing noted.
+      let answer = expectQuestion(win, doc, 'Not yet', false);
+      b.click();
+      await answer();
+      await wait(150);
+      assert(BN.toldFor(await win.DB.getJob(job.id)) === null && (await toldEntries()).length === 0, 'Not yet notes nothing');
+      assert(doc.getElementById('booking-notice-row'), 'and the reminder stays');
+      // Yes: noted for this time; a second tap of a double tap does nothing more.
+      answer = expectQuestion(win, doc, 'Yes, they know', true);
+      const said = await catchToasts(win, async (list) => {
+        b = toldButton();
+        b.click();
+        b.click();
+        await answer();
+        await waitFor(() => !doc.getElementById('booking-notice-row'), 'the reminder goes');
+        await waitFor(() => list.some((t) => /client has been told/.test(t)), 'it says so');
+      });
+      assert(said.some((t) => /Noted/.test(t)), `the words: ${said.join(' | ')}`);
+      let fresh = await win.DB.getJob(job.id);
+      assertEqual(fresh.followUp.clientToldForAt, at, 'the time they were told about, on the job (it syncs: jobs.follow_up)');
+      const entries = await toldEntries();
+      assertEqual(entries.length, 1, 'one record for a double tap');
+      assertEqual(`${entries[0].via}|${entries[0].forAt}`, `phone|${at}`, 'by phone, for that time');
+      assert(Number.isFinite(entries[0].at), 'when');
+      assert(!BN.needsSending(fresh), 'no longer "not told"');
+      assert(win.QuickTexts.historyEntries(fresh).some((h) => /Marked as told of the booking/.test(h.title)), 'in the job\'s Messages and calls');
+      // What the client page reads from the job row: follow_up->clientToldForAt.
+      const row = { id: job.id, org_id: 'o', client_id: 'c', status: 'new', scheduled_at: fresh.scheduledAt, client_told_for_at: fresh.followUp.clientToldForAt };
+      assert(R.toldOfVisit(row, new Map()), 'the client page shows the visit');
+      // The booking moves: told again before it shows.
+      await win.DB.updateJob(job.id, { scheduledAt: at + DAY });
+      fresh = await win.DB.getJob(job.id);
+      assert(BN.needsSending(fresh), 'moved: the reminder is back');
+      assert(!R.toldOfVisit({ ...row, scheduled_at: fresh.scheduledAt }, new Map()), 'and the client page waits for the new time');
+      // A time changed while the question was open is not marked.
+      assertEqual(await BN.markTold(job.id, at), null, 'marking the old time does nothing');
+      // A PC.
+      await deskOn(win, doc);
+      await win.showJobViewById(job.id);
+      await waitFor(() => v234cShown(win, toldButton()), 'on a PC');
+      b = toldButton();
+      assert(v234cOnTop(doc, b) && b.scrollWidth <= b.clientWidth + 1, 'PC: on top and fits');
+      await deskOff(win, doc);
+      // 320 px at 125% text.
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      await win.showJobViewById(job.id);
+      await waitFor(() => v234cShown(win, toldButton()), 'at 320 px');
+      const rowEl = doc.getElementById('booking-notice-row');
+      assert(rowEl.scrollWidth <= rowEl.clientWidth + 1, `the reminder fits: ${rowEl.scrollWidth} in ${rowEl.clientWidth}`);
+      for (const btn of rowEl.querySelectorAll('button')) {
+        assert(btn.scrollWidth <= btn.clientWidth + 1, `"${btn.textContent}" fits on its button`);
+        assert(btn.getBoundingClientRect().height >= 44, `"${btn.textContent}" is 44 px`);
+        assert(v234cOnTop(doc, btn), `"${btn.textContent}" is on top`);
+      }
+      // Someone who may not change the job: the button is there but off.
+      const anchor = doc.createElement('div');
+      doc.body.appendChild(anchor);
+      try {
+        const r2 = BN.renderReminder(fresh, { anchor, canEdit: false });
+        assert(r2.querySelector('.booking-notice-told').disabled, 'off for someone who cannot change the job');
+      } finally { anchor.remove(); }
+    } finally {
+      root.style.fontSize = '';
+      if (win.DESK_IN_TEST) await deskOff(win, doc).catch(() => {});
+      frame.style.width = '';
+      win.hideAllAppViews();
+      if (job) await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('(v234 client page) the client card says what the client sees, invoices included; the words sent with the link name them', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await v232cClient(win);
+    const fake = v232cFake();
+    try {
+      win.supabaseClient = fake;
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => v234cShown(win, doc.getElementById('client-page-link-make')), 'the card\'s Client page');
+      const hint = doc.getElementById('client-page-link-hint').textContent;
+      assert(/visits they have been told about/.test(hint) && /quotes and invoices you have emailed them/.test(hint) && /whose own link they have already opened/.test(hint), `it says what the client sees: ${hint}`);
+      assert(/invoices and booked visits/.test(win.ClientPageLink.words(client, 'https://x.test/portal.html?c=1')), 'the words sent with the link name invoices');
+      const src = await (await fetch('../client-page-link.js', { cache: 'reload' })).text();
+      // v234 review (R3-4): the same, accurate words once made (a report shows only once its own link was opened).
+      assert(/It shows the visits they have been told about, the quotes and invoices you have emailed them, and each report whose own link they have already opened\./.test(src), 'and once made, the card says it again, the same way');
+      assert(!/the reports, quotes and invoices you have sent them/.test(src), 'never that every report sent shows');
+    } finally {
+      delete win.supabaseClient;
+      win.showJobListView();
+      await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // v234 review (16 Dec 2026): the reviewers' findings on v234, each with its
+  // test. SEC-1/2/3 security, R2-1/2/3 the kept copies, R3-1..7 what people
+  // see. (R3-4 and R3-7 are in the client card test and "(v234 frozen 6)".)
+  // ---------------------------------------------------------------------------
+  test('(v234 review SEC-1) a kept copy\'s history line can never be replaced by one written with the same time (the server\'s merge in 078 and the app\'s both keep both); the records pack lists the server\'s own record of the files, who uploaded each and when, and names a file no history line names', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const io = K._io;
+    const pio = win.RecordsPack._io;
+    const real = { online: io.online, signedIn: io.signedIn, list: io.list, keptCloud: pio.keptCloud };
+    const maker = v234Maker(win);
+    let made = null;
+    // 078: 050's guard again, the one change being the key of a kept line.
+    const sql = await (await fetch('../supabase-migration-078-signed-copies.sql', { cache: 'reload' })).text();
+    const sql050 = await (await fetch('../supabase-migration-050-records-kept.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    assert(/case when e->>'event' in \('copy-kept', 'emailed-copy'\) then e::text\s+else coalesce\(e->>'at',''\)\|\|'\|'\|\|coalesce\(e->>'event',''\)/.test(code), 'a kept line (and an email\'s) is told apart by everything in it');
+    const fnOf = (t) => {
+      const at = t.indexOf('create or replace function public.reports_guard_update()');
+      return t.slice(at, t.indexOf('$$;', at)).replace(/--[^\n]*/g, '');
+    };
+    const norm = (t) => fnOf(t).replace(/case when e->>'event' in \('copy-kept', 'emailed-copy'\) then e::text\s+else /, '').replace(/\s+end as k,/, ' as k,').replace(/\s+/g, ' ').replace(/select e, /, 'select e, ');
+    assertEqual(norm(sql), norm(sql050), 'otherwise exactly 050\'s function: the merge and the unsigning rule');
+    assert(/revoke execute on function public\.reports_guard_update\(\) from public, anon, authenticated;/.test(code), 'still nobody\'s to call');
+    assert(/create or replace function public\.signed_copies_of\(p_job_id text\)[\s\S]*?security definer[\s\S]*?where o\.bucket_id = 'signed-copies'\s+and split_part\(o\.name, '\/', 1\) = p_job_id\s+and public\.is_admin\(\)\s+and public\.media_in_my_org\(p_job_id \|\| '\/', true\)/.test(code), 'the server\'s list: this bucket, this job, the owner of the business that has it');
+    assert(/left join auth\.users u on u\.id::text = o\.owner_id/.test(code), 'who uploaded each, from Storage\'s own record');
+    assert(/revoke execute on function public\.signed_copies_of\(text\) from public, anon;\s*grant execute on function public\.signed_copies_of\(text\) to authenticated, service_role;/.test(code), 'taken away before it is granted');
+    assert(/\nselect\s+position\('copy-kept' in pg_get_functiondef[\s\S]*as kept_lines_guarded[\s\S]*copies_now;\s*$/.test(code), 'and the check says so');
+    // The app's merge (sync.js) keeps both lines too, and one copy of a line
+    // seen twice. Read from sync.js itself (the suite runs without Sync).
+    const syncSrc = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    const mStart = syncSrc.indexOf('  function mergeAuditLogs(remote, local) {');
+    const mEnd = syncSrc.indexOf('\n  }\n', mStart);
+    assert(mStart > 0 && mEnd > mStart, 'sync.js has its merge');
+    // eslint-disable-next-line no-new-func
+    const mergeAuditLogs = new Function(`${syncSrc.slice(mStart, mEnd + 4)}; return mergeAuditLogs;`)();
+    const at = Date.now() - 5000;
+    const realLine = { at, event: 'copy-kept', version: 1, kind: 'signed', sha256: 'a'.repeat(64), path: `j/v01-${'a'.repeat(64)}.pdf`, userEmail: 'tech@v234.test' };
+    const forged = { ...realLine, sha256: 'f'.repeat(64), path: `j/v01-${'f'.repeat(64)}.pdf`, userEmail: 'someone@v234.test' };
+    const merged = mergeAuditLogs([realLine], [forged, { ...realLine }]);
+    assertEqual(merged.filter((e) => e.event === 'copy-kept').map((e) => e.sha256[0]).sort().join(','), 'a,f', 'both kept, the stored one never replaced');
+    assertEqual(mergeAuditLogs([realLine], [{ ...realLine }]).length, 1, 'the same line twice: once');
+    const change = { at, event: 'field-changed', sectionId: 's', fieldId: 'f', to: 'x', afterFinalize: true };
+    assertEqual(mergeAuditLogs([change], [{ ...change, reason: 'other' }]).length, 1, 'other lines merge as before');
+
+    await v234On(win);
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      const r = await win.DB.getReport(jobId);
+      r.auditLog.pop();
+      await win.DB.saveReport(r);
+      K.keepSoon(jobId, 'signing');
+      const rec = (await v234Kept(win, jobId, 1, 'Signed copy 1'))[0];
+      // R3-3: made with no cloud: the history says where it is, and only what is true.
+      pio.keptCloud = () => false;
+      let files = await v232ReadZip((await win.RecordsPack.build(jobId, {})).blob);
+      let hist = v232Csv(v232Text(files.find((f) => f.name === '02-History.csv')));
+      let line = hist.find((row) => row[2] === 'Signed copy 1 kept');
+      assert(line && /Kept on the device it was made on, waiting to upload \(its name in Scope's cloud: /.test(line[7]), `waiting on this device: ${line && line[7]}`);
+      assert(!files.filter((f) => /\.(html|csv)$/.test(f.name)).some((f) => /never be changed or deleted/.test(v232Text(f))), 'never "it can never be changed or deleted"');
+      assert(!/never be changed or deleted/.test(v232Text(files.find((f) => f.name === '02-History.html'))), 'not in the history page either');
+      // With the server's list: who uploaded it and when, by the server; and a file no line names.
+      pio.keptCloud = () => true;
+      io.online = () => true;
+      io.signedIn = () => true;
+      const upAt = Date.now() - 60000;
+      const stray = `${jobId}/v01-${'e'.repeat(64)}.pdf`;
+      io.list = async (id) => (id === jobId ? [
+        { name: rec.path, size: rec.size, uploadedAt: upAt, uploadedBy: 'owner@server.test' },
+        { name: stray, size: 1234, uploadedAt: upAt + 1000, uploadedBy: 'tech@server.test' },
+      ] : []);
+      files = await v232ReadZip((await win.RecordsPack.build(jobId, {})).blob);
+      const contents = new win.DOMParser().parseFromString(v232Text(files[0]), 'text/html');
+      const body = contents.body.textContent;
+      const want = `01-${K.fileName(K.entriesOf(await win.DB.getReport(jobId))[0])}`;
+      const row = Array.from(contents.querySelectorAll('tr')).find((tr) => tr.querySelector('span.file') && tr.querySelector('span.file').textContent === want);
+      assert(row && /uploaded to Scope's cloud .+ by owner@server\.test \(the server's own record\)/.test(row.textContent), `who and when from the server: ${row && row.textContent}`);
+      assert(/A file is in Scope's store of kept copies for this job that no line of the report's history names\./.test(body), 'a file no line names is flagged');
+      const strayLi = Array.from(contents.querySelectorAll('li')).find((li) => li.textContent.startsWith(stray));
+      assert(strayLi && /uploaded .+ by tech@server\.test \(the server's own record\)/.test(strayLi.textContent), `named, with who uploaded it: ${strayLi && strayLi.textContent}`);
+      assert(!files.some((f) => f.name.includes('e'.repeat(64))), 'and never put in the pack as if kept');
+      hist = v232Csv(v232Text(files.find((f) => f.name === '02-History.csv')));
+      line = hist.find((row2) => row2[2] === 'Signed copy 1 kept');
+      assert(line && /In Scope's cloud as .+: nobody using Scope can change or delete it there\./.test(line[7]), `in the cloud: ${line && line[7]}`);
+    } finally {
+      io.online = real.online;
+      io.signedIn = real.signedIn;
+      io.list = real.list;
+      pio.keptCloud = real.keptCloud;
+      maker.restore();
+      await v234Off(win);
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v234 review SEC-2) the client page lists an invoice only when the server emailed it to the client\'s own address: one whose To box was changed to an agent is never shown, nor its pay link, though the app marked it emailed', async () => {
+    const R = await v232cRules();
+    const now = Date.now();
+    const link = { id: 'l', org_id: 'o', client_id: 'c', token: v232cTok('a'), expires_at: now + 30 * v232cDay, revoked_at: null, view_count: 0 };
+    const jobs = [{ id: 'j1', org_id: 'o', client_id: 'c', client_email: 'owner@x.au', name: 'Ann Lee', status: 'completed' }];
+    const inv = (over) => ({ org_id: 'o', job_id: 'j1', number: 'INV-1', emailed_at: now - 1e6, client_email: 'owner@x.au', client_name: 'Ann Lee', line_items: [{ quantity: 1, unitAmountCents: 10000 }],
+      issue_date: '2026-12-01', pay_link_sent_at: now, square_status: 'UNPAID', square_public_url: 'https://squareup.com/pay/x', ...over });
+    const view = (i) => R.clientView({ link, business: {}, jobs, access: [], reports: [], quotes: [], agreements: [], invoices: [i], nowMs: now }).invoices;
+    // The reviewer's case: the app marked it emailed, but the email went to agent@y.au.
+    assertEqual(view(inv({})).length, 0, 'the app\'s own mark (and a pay stamp) with no server record of the client\'s email: never');
+    assertEqual(view(inv({ client_emailed_to: 'agent@y.au', client_emailed_at: now - 1e6 })).length, 0, 'the server emailed an agent: never');
+    const ok = view(inv({ client_emailed_to: 'owner@x.au', client_emailed_at: now - 1e6 }));
+    assertEqual(ok.length, 1, 'the server emailed the client\'s own address: listed');
+    assertEqual(ok[0].payUrl, 'https://squareup.com/pay/x', 'with the pay link that email carried');
+    // The send: stamped only for the address on the invoice, and the app says which invoice.
+    const sre = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
+    assert(/const to = String\(recipientEmail \|\| ''\)\.trim\(\)\.toLowerCase\(\);/.test(sre) && /onInvoice === to/.test(sre), 'the server compares the address it sent to with the one on the invoice');
+  });
+
+  test('(v234 review SEC-3) a name already taken in the cloud is not the upload done: the file there is read back and compared; only this very copy counts; a different file, or one this login may not read, leaves the copy on the device, marked, never counted or tried again, and the history says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const io = K._io;
+    const real = { online: io.online, signedIn: io.signedIn, upload: io.upload, download: io.download };
+    const maker = v234Maker(win);
+    const made = [];
+    await v234On(win);
+    try {
+      io.online = () => false;
+      io.signedIn = () => true;
+      const recs = [];
+      for (let i = 0; i < 4; i += 1) {
+        const a = await v234Signed(win);
+        made.push(a.job);
+        K.keepSoon(a.job.id, 'signing');
+        recs.push((await v234Kept(win, a.job.id, 1, `copy ${i + 1} kept`))[0]);
+      }
+      io.online = () => true;
+      io.upload = async () => ({ ok: false, exists: true });
+      const own = new win.Blob([new Uint8Array(await recs[0].blob.arrayBuffer())], { type: 'application/pdf' });
+      io.download = async (path) => {
+        if (path === recs[0].path) return own; // its own earlier try, whose answer was lost
+        if (path === recs[1].path) return new win.Blob(['%PDF-1.4 somebody else\'s file'], { type: 'application/pdf' });
+        if (path === recs[2].path) { const e = new Error('Object not found'); e.statusCode = '400'; throw e; } // may not read it
+        throw new TypeError('Failed to fetch'); // no answer
+      };
+      const out = await K.uploadPending(true);
+      const now = async (rec) => (await K.localFor(rec.jobId))[0];
+      const r0 = await now(recs[0]);
+      assert(r0.uploadedAt && !r0.blob && !r0.conflict, 'the same bytes there: done');
+      for (const i of [1, 2]) {
+        const r = await now(recs[i]);
+        assert(r.blob && !r.uploadedAt && r.conflict, `${i === 1 ? 'a different file' : 'a file this login may not read'}: kept here, marked`);
+      }
+      const r3 = await now(recs[3]);
+      assert(r3.blob && !r3.uploadedAt && !r3.conflict && r3.fails === 1, 'no answer: tried again later');
+      assertEqual(out.conflicts, 2, 'two names taken');
+      assertEqual(await K.pendingCount(), 1, 'the sync bar counts only the one still to try');
+      const tried = [];
+      io.upload = async (p) => { tried.push(p); return { ok: true }; };
+      await K.uploadPending(true);
+      assert(!tried.includes(recs[1].path) && !tried.includes(recs[2].path), 'a taken name is never tried again (it would be "done" next time)');
+      await waitFor(() => K.isConflict(recs[1].sha256), 'known');
+      const got = await K.fetchCopy(recs[1].jobId, K.entriesOf(await win.DB.getReport(recs[1].jobId))[0]);
+      assert(got.blob && got.from === 'device' && got.conflict, 'the true copy is still here, and opens');
+      await frameViewport(win, 375);
+      const body = await v234History(win, doc, recs[1].jobId);
+      await waitFor(() => body.querySelector('.kept-conflict'), 'the history says so');
+      assert(/a different file already has its name in Scope's cloud, so it was not uploaded/.test(body.querySelector('.kept-conflict').textContent), body.querySelector('.kept-conflict').textContent);
+      const card = doc.getElementById('audit-trail-card');
+      assert(card.scrollWidth <= card.clientWidth + 1, 'it fits');
+    } finally {
+      Object.assign(io, real);
+      maker.restore();
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await v234Off(win);
+      for (const j of made) await win.DB.deleteJobLocalOnly(j.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('(v234 review R2-1) an email after the photos have uploaded still names the kept copy (matched on the report less where its photos are stored); a real change still matches none; the email waits for a copy being drawn', async () => {
+    const win = frame.contentWindow;
+    const K = win.KeptCopies;
+    const maker = v234Maker(win);
+    let job = null;
+    await v234On(win);
+    try {
+      const a = await v234Signed(win);
+      job = a.job;
+      // Signed with no signal: the photo is on the phone, not stored yet.
+      const r = await win.DB.getReport(job.id);
+      r.sections.property = { propertyPhotos: [{ id: 'v234r-p', blob: await fakePhoto(win, 60, 40, '#335577') }] };
+      await win.DB.putReportRaw(r);
+      K.keepSoon(job.id, 'signing');
+      const rec = (await v234Kept(win, job.id, 1, 'Signed copy 1'))[0];
+      // Signal back: sync uploads the photo and writes where it is into the report.
+      const r2 = await win.DB.getReport(job.id);
+      r2.sections.property.propertyPhotos[0].path = `${job.id}/report/property-propertyPhotos-v234r-p.jpg`;
+      await win.DB.putReportRaw(r2);
+      const later = await win.DB.getReport(job.id);
+      const n = await K.emailNote(later, new win.Blob(['%PDF-1.4 emailed later'], { type: 'application/pdf' }));
+      assertEqual(`${n.version}:${n.kind}:${n.keptSha256}`, `1:signed:${rec.sha256}`, 'drawn from Signed copy 1: nothing the PDF shows changed');
+      assertEqual(K.copySig(later), K.copySig(r), 'the photo\'s stored place is not part of the match');
+      assert(await K.blobFor(job.id, later), 'and the client\'s link copy is that same kept file');
+      // A real change still matches none.
+      const changed = JSON.parse(JSON.stringify(later, (k, v) => (k === 'blob' ? undefined : v)));
+      changed.sections.clientDetails.clientName = 'Changed Since';
+      assertEqual((await K.emailNote(changed, new win.Blob(['%PDF-1.4 x'], { type: 'application/pdf' }))).version, null, 'a changed answer: no kept copy matches');
+      // The email waits for a copy still being drawn before it notes which it was.
+      const src = await (await fetch('../report.js', { cache: 'reload' })).text();
+      const noteAt = src.indexOf('emailedNote = await window.KeptCopies.emailNote(report, pdfBlob)');
+      const idleAt = src.lastIndexOf('await window.KeptCopies.idle(jobId);', noteAt);
+      assert(noteAt > 0 && idleAt > 0 && noteAt - idleAt < 700 && idleAt > src.lastIndexOf('async function emailReportNow', noteAt), 'emailReportNow waits for the copy first');
+    } finally {
+      maker.restore();
+      await v234Off(win);
+      if (job) await win.DB.deleteJobLocalOnly(job.id).catch(() => {});
+    }
+  });
+
+  test('(v234 review R2-2) a subcontractor\'s report gets its copy on the business\'s device when it is marked reviewed (a real tap): "Reviewed copy 1"; why a report has no copy is said only when it is true, never "signed before v234" for one signed since', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const K = win.KeptCopies;
+    const RP = win.RecordsPack;
+    const maker = v234Maker(win);
+    const unhost = c218HostOrg(win);
+    let job = null;
+    await v234On(win);
+    try {
+      job = await win.DB.addJob({ name: 'V234 Sub Review', jobType: 'termite', address: '14 Review St, Camden NSW 2570' });
+      await win.DB.updateJob(job.id, { assignedTo: 'sub@example.com' });
+      // Signed since v234 (the suite's own clock is set earlier than that).
+      const at = K.SINCE + 3600000;
+      await win.DB.saveReport({
+        jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: at, sections: {},
+        auditLog: [{ event: 'finalized', at, userEmail: 'sub@example.com', afterFinalize: false }],
+      });
+      let rep = await win.DB.getReport(job.id);
+      let j = await win.DB.getJob(job.id);
+      assertEqual(K.noneReason(rep, j), 'sub', 'a subcontractor\'s report not reviewed yet');
+      const st = RP.keptStatement({ report: rep, kept: [], job: j });
+      assert(/subcontractor's report/.test(st) && !/signed from December 2026/.test(st), `the pack says the true reason: ${st}`);
+      await frameViewport(win, 375);
+      let body = await v234History(win, doc, job.id);
+      await waitFor(() => doc.getElementById('kept-none'), 'the note');
+      assert(/A subcontractor's report is kept when you mark it reviewed or send it to the client\./.test(doc.getElementById('kept-none').textContent), doc.getElementById('kept-none').textContent);
+      assert(!/signed from December 2026/.test(doc.getElementById('kept-none').textContent), 'never "signed before v234"');
+      // Mark as reviewed, by a real tap.
+      await waitFor(() => doc.getElementById('review-ok-btn'), 'waiting for review');
+      const ok = doc.getElementById('review-ok-btn');
+      assert(v234Hit(doc, ok), `on top: ${v234Hit.last}`);
+      ok.click();
+      const recs = await v234Kept(win, job.id, 1, 'kept as reviewed');
+      assertEqual(`${recs[0].kind}:${recs[0].version}:${K.label(recs[0])}`, 'reviewed:1:Reviewed copy 1', 'its own name');
+      assert(/^Reviewed copy 1 - as reviewed \d{1,2} [A-Z][a-z]{2} \d{4}\.pdf$/.test(K.fileName(recs[0])), K.fileName(recs[0]));
+      body = await v234History(win, doc, job.id);
+      await waitFor(() => body.querySelector('.audit-kept'), 'its line');
+      assert(/^Reviewed copy 1 kept — reviewed .+ (AEDT|AEST)/.test(body.querySelector('.audit-kept').textContent), body.querySelector('.audit-kept').textContent);
+      rep = await win.DB.getReport(job.id);
+      j = await win.DB.getJob(job.id);
+      const kept = [{ entry: K.entriesOf(rep)[0], file: 'f.pdf' }];
+      assert(/its first copy was kept when the business reviewed it or sent it to the client/.test(RP.keptStatement({ report: rep, kept, job: j })), 'the pack says how it was kept');
+      // The other reasons, each only when true.
+      const plain = { assignedTo: '' };
+      assertEqual(K.noneReason({ finalizedAt: K.SINCE - 1000 }, plain), 'before', 'signed before v234');
+      assertEqual(K.noneReason({ finalizedAt: K.SINCE + 1000 }, plain), 'unknown', 'signed since, no copy here');
+      const st2 = RP.keptStatement({ report: { finalizedAt: K.SINCE + 1000 }, kept: [], job: plain });
+      assert(/none has reached this device/.test(st2) && !/signed from December 2026/.test(st2), st2);
+      const st3 = RP.keptStatement({ report: { finalizedAt: K.SINCE + 1000 }, kept: [{ entry: { kind: 'changed', version: 1, of: K.SINCE + 1000, changedAt: K.SINCE + 5000, sha256: 'a'.repeat(64) }, file: 'f.pdf' }], job: plain });
+      assert(/the first copy kept was drawn after a change was saved/.test(st3) && !/signed before Scope began/.test(st3), st3);
+      // Sending a subcontractor's report with no copy keeps one first.
+      const src = await (await fetch('../report.js', { cache: 'reload' })).text();
+      assert(/if \(jobIsSubcontractors\(job\)\) await window\.KeptCopies\.keepNow\(jobId, 'reviewed'\);/.test(src), 'sent to the client: kept as reviewed first');
+      assert(/window\.KeptCopies\.keepSoon\(reviewedJobId, 'reviewed'\)/.test(src), 'marked reviewed: kept');
+    } finally {
+      unhost();
+      maker.restore();
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await v234Off(win);
+      if (job) await win.DB.deleteJobLocalOnly(job.id).catch(() => {});
+      await win.showJobListView();
+    }
+  });
+
+  test('(v234 review R2-3) changes from two devices that met in a sync get one more copy, numbered after both: Version 3 holds both changes; the two Version 2s are told apart by when', async () => {
+    const win = frame.contentWindow;
+    const K = win.KeptCopies;
+    const maker = v234Maker(win);
+    let job = null;
+    await v234On(win);
+    try {
+      const a = await v234Signed(win);
+      job = a.job;
+      K.keepSoon(job.id, 'signing');
+      await v234Kept(win, job.id, 1, 'Signed copy 1');
+      await v234Change(win, job.id, 'Kelly Here');
+      await v234Kept(win, job.id, 2, 'this device\'s Version 2');
+      // The other device's change and its own Version 2 arrive with a sync
+      // (a sync's write: no "saved here" event).
+      const r = await win.DB.getReport(job.id);
+      const t = Date.now() + 5;
+      r.auditLog.push({ at: t, userEmail: 'office@v234.test', event: 'field-changed', sectionId: 'inspector', fieldId: 'inspectorName', from: 'Sam Tech', to: 'Sam Tech-Other', reason: 'Spelling', afterFinalize: true });
+      r.auditLog.push({ at: t + 1, userEmail: 'office@v234.test', event: 'copy-kept', version: 2, kind: 'changed', of: r.finalizedAt, changedAt: t + 3 * 60000, amendments: 1, sha256: 'b'.repeat(64), size: 10, path: `${job.id}/v02-${'b'.repeat(64)}.pdf`, bucket: 'signed-copies', sig: 'x', afterFinalize: false });
+      await win.DB.putReportRaw(r);
+      assertEqual(await K.checkMerged(), 1, 'after the sync: one report to keep again');
+      const recs = await v234Kept(win, job.id, 3, 'Version 3');
+      assertEqual(`${recs[2].version}:${recs[2].kind}:${recs[2].amendments}`, '3:changed:2', 'Version 3, with both changes');
+      const twos = K.entriesOf(await win.DB.getReport(job.id)).filter((e) => Number(e.version) === 2);
+      assertEqual(twos.length, 2, 'both Version 2 lines stay');
+      assert(K.title(twos[0]) !== K.title(twos[1]), `told apart: ${twos.map((e) => K.title(e)).join(' | ')}`);
+      assertEqual(await K.checkMerged(), 0, 'nothing more to keep');
+    } finally {
+      maker.restore();
+      await v234Off(win);
+      if (job) await win.DB.deleteJobLocalOnly(job.id).catch(() => {});
+    }
+  });
+
+  test('(v234 review R3-1, R3-5) the client page: a coming visit alone is not "Nothing shared yet"; the heading names visits and invoices; an owing invoice with no pay link says where to find how to pay; 375 px and 320 px at 125% text', async () => {
+    const now = Date.now();
+    const page = {
+      business: { name: 'Arcadian Test Pest', phone: '0400 111 222', email: 'office@arcadian.test', logo: '', colour: '#7a1fa2' },
+      jobs: [], quotes: [], invoices: [],
+      visits: [{ startAt: now + 2 * v232cDay, endAt: now + 2 * v232cDay + 3600000, service: 'General Pest Spray', address: '' }],
+      expiresAt: now + 365 * v232cDay,
+    };
+    let f = await v232cPortal(async () => ({ body: page }));
+    let pd = f.contentDocument;
+    try {
+      await waitFor(() => pd.getElementById('client-visits'), 'the visit');
+      assert(!pd.getElementById('client-nothing'), 'a visit alone: not "Nothing shared yet" under it');
+      assertEqual(pd.querySelector('h1').textContent, 'Your visits, reports, quotes and invoices', 'the heading');
+      assertEqual(pd.title, 'Your visits, reports, quotes and invoices', 'and the tab');
+      f.remove();
+      f = await v232cPortal(async () => ({ body: { ...page, visits: [] } }));
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('client-nothing'), 'nothing at all: still said');
+      f.remove();
+      const invoices = [
+        { number: 'INV-1', date: '2026-12-10', totalCents: 22000, gstRegistered: true, state: 'due', dueDate: '2026-12-24', payUrl: '', address: '' },
+        { number: 'INV-2', date: '2026-12-01', totalCents: 11000, gstRegistered: true, state: 'overdue', dueDate: '2026-12-08', payUrl: '', address: '' },
+        { number: 'INV-3', date: '2026-11-20', totalCents: 9900, gstRegistered: true, state: 'due', dueDate: '2026-12-30', payUrl: 'https://squareup.com/pay-invoice/x', address: '' },
+        { number: 'INV-4', date: '2026-11-01', totalCents: 5500, gstRegistered: true, state: 'paid', dueDate: '', payUrl: '', address: '' },
+      ];
+      f = await v232cPortal(async () => ({ body: { ...page, invoices } }));
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('client-invoices'), 'the invoices');
+      const rows = Array.from(pd.querySelectorAll('#client-invoices li.cinvoice'));
+      const how = (r) => (r.querySelector('.chow') ? r.querySelector('.chow').textContent : '');
+      assertEqual(how(rows[0]), 'How to pay is on the invoice we emailed you.', 'due, no pay link: says where');
+      assertEqual(how(rows[1]), 'How to pay is on the invoice we emailed you.', 'overdue, no pay link: says where');
+      assertEqual(how(rows[2]), '', 'with Pay online: not needed');
+      assertEqual(how(rows[3]), '', 'paid: nothing to say');
+      assert(v234cShown(f.contentWindow, rows[0].querySelector('.chow')), 'drawn');
+      f.style.width = '320px';
+      pd.documentElement.style.fontSize = '125%';
+      await waitFor(() => f.contentWindow.innerWidth === 320, '320 px');
+      assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, `nothing runs off the side: ${pd.documentElement.scrollWidth}`);
+      for (const r of rows) assert(r.scrollWidth <= r.clientWidth + 1, `"${r.textContent.trim().slice(0, 20)}" fits`);
+      assert(pd.querySelector('h1').scrollWidth <= pd.querySelector('h1').clientWidth + 1, 'the heading fits');
+    } finally {
+      if (f && f.parentNode) f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v234 review R3-2) a client with automated messages off can still be marked as told (real taps at 375 px and 320 px at 125% text): nothing to send, only "Client has been told"; then the client page shows the visit', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const R = await v232cRules();
+    const BN = win.BookingNotice;
+    const root = doc.documentElement;
+    const base = new Date(Date.now() + 5 * v232cDay);
+    base.setHours(10, 0, 0, 0);
+    const at = base.getTime();
+    let job = null;
+    const toldButton = () => doc.querySelector('#booking-notice-row .booking-notice-told');
+    try {
+      job = await win.DB.addJob({ name: 'V234 Quiet Client', address: '6 Quiet St, Camden NSW 2570', clientPhone: '0412 000 235', clientEmail: 'quiet@home.test', scheduledAt: at, scheduledDurationMins: 60 });
+      await win.DB.updateJob(job.id, { commsOptOut: true });
+      const j = await win.DB.getJob(job.id);
+      assert(!BN.needsSending(j) && BN.needsTelling(j), 'never chased, but can be marked as told');
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      await win.showJobViewById(job.id);
+      await waitFor(() => v234cShown(win, toldButton()), '"Client has been told" is offered');
+      const row = doc.getElementById('booking-notice-row');
+      assert(!row.querySelector('.booking-notice-send'), 'nothing to send');
+      assert(/Automated messages are off for this client\. Nothing is sent to them\./.test(row.textContent), row.textContent);
+      assert(row.scrollWidth <= row.clientWidth + 1, 'it fits at 320 px, 125% text');
+      const b = toldButton();
+      assert(b.getBoundingClientRect().height >= 44 && b.scrollWidth <= b.clientWidth + 1 && v234cOnTop(doc, b), '44 px, fits, on top');
+      root.style.fontSize = '';
+      await frameViewport(win, 375);
+      const answer = expectQuestion(win, doc, 'Yes, they know', true);
+      toldButton().click();
+      await answer();
+      await waitFor(() => !doc.getElementById('booking-notice-row'), 'the row goes');
+      const fresh = await win.DB.getJob(job.id);
+      assertEqual(fresh.followUp.clientToldForAt, at, 'told for that time');
+      assert(R.toldOfVisit({ id: job.id, scheduled_at: at, client_told_for_at: at }, new Map()), 'the client page shows the visit');
+    } finally {
+      root.style.fontSize = '';
+      frame.style.width = '';
+      win.hideAllAppViews();
+      if (job) await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('(v234 review R3-6) booked by phone: the booking question offers "They already know (told by phone)", which notes it for that time, sends nothing and says so (no "will keep reminding you")', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const BN = win.BookingNotice;
+    const at = Date.now() + 3 * v232cDay;
+    const made = [];
+    try {
+      for (const email of ['', 'phoned@home.test']) {
+        const job = await win.DB.addJob({ name: 'V234 Phone Booked', address: '7 Phone St', clientPhone: '0412 000 236', clientEmail: email, scheduledAt: at });
+        made.push(job);
+        const sent = [];
+        const asking = BN.offer(await win.DB.getJob(job.id), { send: async () => { sent.push(job.id); } });
+        await waitFor(() => doc.querySelector('.booking-notice [data-choice="told"]'), 'asked');
+        await wait(400);
+        const b = doc.querySelector('.booking-notice [data-choice="told"]');
+        assertEqual(b.textContent, 'They already know (told by phone)', 'its words');
+        assert(b.getBoundingClientRect().height >= 44 && v234cOnTop(doc, b), '44 px, on top');
+        assert(!/btn-primary/.test(b.className), 'not the main button');
+        const said = await catchToasts(win, async () => {
+          b.click();
+          assertEqual(await asking, 'told', 'answered');
+        });
+        assert(said.some((t) => /^Noted: the client has been told about this booking\. Nothing was sent\.$/.test(t)), said.join(' | '));
+        assert(!said.some((t) => /keep reminding/.test(t)), 'never "the job will keep reminding you"');
+        const fresh = await win.DB.getJob(job.id);
+        assertEqual(fresh.followUp.clientToldForAt, at, `${email ? 'with' : 'with no'} email: told for that time`);
+        assertEqual(sent.length, 0, 'nothing sent');
+        assert(!BN.needsSending(fresh), 'and the job stops reminding');
+      }
+    } finally {
+      const left = doc.querySelector('.booking-notice');
+      if (left) left.remove();
+      for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
     }
   });
 

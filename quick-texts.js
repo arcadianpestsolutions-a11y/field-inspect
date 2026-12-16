@@ -153,6 +153,14 @@
           detail: job.address || '',
           status: '',
         });
+      } else if (e.kind === 'booking_told') {
+        // v234: "Client has been told" on a booking (booking-notice.js).
+        out.push({
+          at: e.at, kind: 'text',
+          title: 'Marked as told of the booking (by phone or in person)',
+          detail: [num(e.forAt) ? `For ${new Date(e.forAt).toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })} ${timeLabel(e.forAt)}` : '', job.address].filter(Boolean).join(' · '),
+          status: '',
+        });
       } else if (e.kind === 'review' && e.via !== 'skipped') {
         out.push({
           at: e.at, kind: 'text',

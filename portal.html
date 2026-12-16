@@ -142,6 +142,14 @@
   .cvisit strong { display: block; }
   .cvisit span { color: var(--dim); font-size: .88rem; }
   .cvisit .cplace { display: block; }
+  /* v234: the invoices already emailed to the client. */
+  .cinvoice { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 0; min-height: 48px; }
+  .cinvoice .cmain { flex: 1 1 12em; }
+  .cstate.over { color: #a4262c; }
+  .clist a.cpay {
+    display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 16px;
+    border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; text-decoration: none; flex: none;
+  }
   textarea.chat-in {
     width: 100%; padding: 12px; font-size: 1rem; font-family: inherit; line-height: 1.4;
     border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink);
@@ -269,7 +277,7 @@
   const visitTime = (ms) => inSydney(ms, { hour: 'numeric', minute: '2-digit', hour12: true }).replace(/\s?([ap])\.?m\.?$/i, (m, a) => ` ${a.toLowerCase()}m`);
 
   async function loadClient(token) {
-    document.title = 'Your reports and quotes';
+    document.title = 'Your visits, reports, quotes and invoices';
     if (!HEX64.test(token)) return fail('This link is not complete.');
     const base = window.PORTAL_ENDPOINT;
     if (!base) return fail('This page is not set up yet.');
@@ -284,11 +292,18 @@
       if (!data || !data.business || !Array.isArray(data.jobs) || !Array.isArray(data.quotes) || !Array.isArray(data.visits)) {
         return fail('This link is no longer available.');
       }
+      // v234: invoices. A server older than v234 sends none.
+      if (!Array.isArray(data.invoices)) data.invoices = [];
     } catch (e) {
       return fail('Could not load your page. Check your connection and try again.');
     }
     return renderClient(data, token);
   }
+
+  // v234: how each invoice's line is drawn (its class).
+  const INVOICE_STATE = { paid: '', nothing: '', due: 'wait', overdue: 'over' };
+  // A pay-online link is only ever Square's own payment page.
+  const PAY_URL = /^https:\/\/([a-z0-9-]+\.)*squareup(sandbox)?\.com(\/[^\s"'<>]*)?$/i;
 
   const QUOTE_STATE = {
     open: ['Waiting for your answer', 'wait'], accepted: ['Accepted', ''], declined: ['Declined', ''],
@@ -299,12 +314,13 @@
   // row's own token; the demo uses its samples.
   function renderClient(d, token, link) {
     const href = link || ((kind, t) => `?${kind}=${encodeURIComponent(t)}`);
-    document.title = 'Your reports and quotes';
+    document.title = 'Your visits, reports, quotes and invoices';
     const parts = [];
     const logo = applyBrand(d.business);
     if (logo) parts.push(`<img class="logo" src="${logo}" alt="">`);
     parts.push(`<p class="biz">${esc(d.business.name)}</p>`);
-    parts.push('<h1>Your reports and quotes</h1>');
+    // v234 review (R3-5): the page has visits and invoices too now.
+    parts.push('<h1>Your visits, reports, quotes and invoices</h1>');
     parts.push('<p class="addr">Everything we have sent you, in one place.</p>');
 
     const visits = (d.visits || []).filter((v) => v && Number.isFinite(Number(v.startAt)));
@@ -346,9 +362,35 @@
       parts.push(`<div class="card" id="client-quotes"><h2>Quotes</h2><ul class="clist">${rows}</ul></div>`);
     }
 
-    if (!jobs.length && !quotes.length) {
+    // v234: the invoices we have emailed them, newest first. The pay-online
+    // link only when the email carried one and it is still owing; only ever
+    // a Square payment page, opened on its own.
+    const invoices = (d.invoices || []).filter((i) => i && typeof i.number === 'string' && i.number.trim());
+    if (invoices.length) {
+      const rows = invoices.map((i) => {
+        const st = Object.prototype.hasOwnProperty.call(INVOICE_STATE, i.state) ? i.state : 'due';
+        const words = st === 'paid' ? 'Paid'
+          : st === 'nothing' ? 'Nothing to pay'
+          : st === 'overdue' ? (i.dueDate ? `Overdue: was due ${fmtDate(i.dueDate)}` : 'Overdue')
+          : (i.dueDate ? `Due ${fmtDate(i.dueDate)}` : 'Due');
+        const sub = [i.address, fmtDate(i.date)].filter(Boolean).join(' · ');
+        const pay = st !== 'paid' && st !== 'nothing' && PAY_URL.test(String(i.payUrl || ''))
+          ? `<a class="cpay" href="${esc(i.payUrl)}" target="_blank" rel="noopener noreferrer">Pay online</a>` : '';
+        // v234 review (R3-5): owing with no pay link here: where to find how.
+        const how = !pay && (st === 'due' || st === 'overdue') ? '<span class="csub chow">How to pay is on the invoice we emailed you.</span>' : '';
+        return `<li class="cinvoice">
+          <span class="cmain"><span class="ctitle">Invoice ${esc(i.number.trim())} · ${esc(money(i.totalCents))}</span>
+          <span class="csub">${i.gstRegistered === false ? 'Total' : 'Total including GST'}${sub ? ` · ${esc(sub)}` : ''}</span>
+          <span class="cstate ${INVOICE_STATE[st]}">${esc(words)}</span>${how}</span>${pay}</li>`;
+      }).join('');
+      parts.push(`<div class="card" id="client-invoices"><h2>Invoices</h2><ul class="clist">${rows}</ul></div>`);
+    }
+
+    // v234 review (R3-1): a coming visit is something shared too; "Nothing
+    // shared yet" under it would contradict it.
+    if (!visits.length && !jobs.length && !quotes.length && !invoices.length) {
       parts.push(`<div class="card" id="client-nothing"><h2>Nothing shared yet</h2>
-        <p class="note" style="margin-top:0">When we send you a report or a quote, it will show here.</p></div>`);
+        <p class="note" style="margin-top:0">When we send you a report, a quote or an invoice, it will show here.</p></div>`);
     }
 
     const bits = [];
@@ -361,7 +403,7 @@
       const note = document.createElement('div');
       note.className = 'msg demo-note';
       note.id = 'portal-demo-note';
-      note.textContent = 'Demo: this is a sample of the one page a client opens from their client link. The client, jobs and prices are made up, and nothing here is sent or saved.';
+      note.textContent = 'Demo: this is a sample of the one page a client opens from their client link. The client, jobs, invoices and prices are made up, and nothing here is sent or saved.';
       wrap.insertBefore(note, wrap.firstChild);
     }
   }
@@ -372,7 +414,7 @@
     const name = String(params.get('n') || '').trim().slice(0, 80) || 'Sample Pest Co';
     // The sample of a turned-off link: exactly what a real one now says.
     if (params.get('off') === '1') {
-      document.title = 'Your reports and quotes';
+      document.title = 'Your visits, reports, quotes and invoices';
       fail('This link is no longer available. Ask us for a new one.', { name, phone: '02 0000 0000' });
       const note = document.createElement('div');
       note.className = 'msg demo-note';
@@ -383,6 +425,7 @@
     }
     const colour = String(params.get('c') || '');
     const at = (days, h) => { const d = new Date(now + days * day); d.setHours(h, 0, 0, 0); return d.getTime(); };
+    const ymd = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
     // The samples open the other two sample pages, in the same name and colour.
     const sample = (kind) => {
       const q = new URLSearchParams({ demo: '1', n: name });
@@ -402,6 +445,12 @@
       visits: [
         { startAt: at(6, 8), endAt: at(6, 10), service: 'General pest treatment', address: '14 Banksia Road, Camden NSW 2570' },
         { startAt: at(8, 9), endAt: at(8, 11), service: 'Termite inspection', address: '9 Kendall Place, Glen Alpine NSW 2560' },
+      ],
+      // v234: one paid, one still due. No pay link in the sample: it would
+      // open a real payment page.
+      invoices: [
+        { number: 'INV-2026-0014', date: ymd(now - 18 * day), totalCents: 22000, gstRegistered: true, state: 'due', dueDate: ymd(now + 10 * day), payUrl: '', address: '9 Kendall Place, Glen Alpine NSW 2560' },
+        { number: 'INV-2026-0006', date: ymd(now - 88 * day), totalCents: 18700, gstRegistered: true, state: 'paid', dueDate: ymd(now - 74 * day), payUrl: '', address: '14 Banksia Road, Camden NSW 2570' },
       ],
       expiresAt: now + 365 * day,
     }, 'demo', (kind) => sample(kind));

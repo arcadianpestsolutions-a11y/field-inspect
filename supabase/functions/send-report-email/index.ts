@@ -77,7 +77,10 @@ const SQUARE_ORG_ID = (Deno.env.get('SQUARE_ORG_ID') || '').trim();
 // (so only an invoice they may see), and from Square. Anything that goes
 // wrong costs the button, never the email.
 // deno-lint-ignore no-explicit-any
-async function payOnlineHtml(userClient: any, admin: any, extras: unknown, colour: string): Promise<string> {
+// v234: `carried`, when given, is told which invoice the button was for, so
+// the send can stamp pay_link_sent_at once the email has gone (the client
+// page shows a pay link only to a client who was sent one).
+async function payOnlineHtml(userClient: any, admin: any, extras: unknown, colour: string, carried?: { id: string; orgId: string }): Promise<string> {
   const id = extras && typeof extras === 'object' ? String((extras as Record<string, unknown>).invoiceId || '') : '';
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return '';
   try {
@@ -105,10 +108,21 @@ async function payOnlineHtml(userClient: any, admin: any, extras: unknown, colou
       });
       if (fresh.status === 200) url = fresh.body.payable ? safePayUrl(fresh.body.url) : '';
     }
-    return url ? payButtonHtml(url, brandFrom(colour)) : '';
+    const html = url ? payButtonHtml(url, brandFrom(colour)) : '';
+    if (html && carried) { carried.id = String(row.id); carried.orgId = String(row.org_id || ''); }
+    return html;
   } catch (_e) {
     return '';
   }
+}
+
+// v234 review (SEC-2): which invoice an invoice email is, from the app
+// (body.invoiceId; an app before this sent it only inside extras, for the
+// Square button). Only its id: everything else is read from its row.
+function invoiceIdOf(body: Record<string, unknown>): string {
+  const extras = body && typeof body.extras === 'object' && body.extras ? body.extras as Record<string, unknown> : {};
+  const id = String((body && body.invoiceId) || extras.invoiceId || '');
+  return /^[A-Za-z0-9_-]{1,80}$/.test(id) ? id : '';
 }
 
 // A non-null assertion checks nothing at runtime — it only quiets the
@@ -269,7 +283,8 @@ Deno.serve(async (req) => {
     }
     const isPestTreatment = jobType === 'pest_treatment';
     // Invoices only: a report email never carries a payment button.
-    const payHtml = isInvoice ? await payOnlineHtml(supabaseClient, admin, body.extras, biz.colour) : '';
+    const payCarried = { id: '', orgId: '' };
+    const payHtml = isInvoice ? await payOnlineHtml(supabaseClient, admin, body.extras, biz.colour, payCarried) : '';
 
     // The title printed on the PDF when the app sends it (v157): a
     // pre-purchase report is a Timber Pest Inspection Report, and the email
@@ -403,6 +418,35 @@ Deno.serve(async (req) => {
     // The client's failed: the same answer as before v212 (an error), with
     // what happened to each address beside it.
     if (sent.clientError) return json({ error: sent.clientError, results }, 500);
+    // v234 (migration 079): the client page lists an invoice only once the
+    // server knows it was emailed TO THE CLIENT. v234 review (SEC-2): the
+    // app's own "emailed" mark is set whatever address the send sheet's To
+    // box held (an agent's, a property manager's), so it proves nothing.
+    // Stamped only now, after the email to `recipientEmail` (the client's
+    // line of the send) went, and only when that address is the one on the
+    // invoice as the server holds it, read as the caller (so only an invoice
+    // they may see). The pay-online stamp goes with it, only when this email
+    // carried the button for this same invoice. Best effort: before 079 (no
+    // columns), an invoice not synced yet, or any failure, and the email
+    // still counts as sent; the client page simply does not list it.
+    if (isInvoice && admin) {
+      try {
+        const invoiceId = invoiceIdOf(body);
+        const to = String(recipientEmail || '').trim().toLowerCase();
+        if (invoiceId && to) {
+          const { data: inv } = await supabaseClient.from('invoices').select('id, org_id, client_email').eq('id', invoiceId).maybeSingle();
+          const onInvoice = inv ? String(inv.client_email || '').trim().toLowerCase() : '';
+          if (inv && inv.org_id && onInvoice && onInvoice === to) {
+            const at = Date.now();
+            const stamp: Record<string, unknown> = { client_emailed_to: to, client_emailed_at: at };
+            if (payHtml && payCarried.id === String(inv.id) && payCarried.orgId === String(inv.org_id)) stamp.pay_link_sent_at = at;
+            const { error: stampError } = await admin.from('invoices').update(stamp)
+              .eq('id', String(inv.id)).eq('org_id', String(inv.org_id));
+            if (stampError) console.warn('[send-report-email] invoice not stamped as emailed to the client:', stampError.message);
+          }
+        }
+      } catch (_e) { /* the email went; only the stamp is missing */ }
+    }
     // Every address is answered for, sent or not: a partial failure is never
     // reported as all sent. `results` is how the app knows this server is
     // v212 or later.
