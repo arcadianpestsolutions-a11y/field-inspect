@@ -184,8 +184,12 @@
     // Reports written before document types existed carry no stamp, and must
     // keep resolving to the schema they were answered against.
     const docType = documentTypeOf(report, { jobType });
-    const schema = docType && docType.schema();
-    return schema || window.REPORT_SCHEMA;
+    const schema = (docType && docType.schema()) || window.REPORT_SCHEMA;
+    // v233: the business's own questions (report-templates.js), from the copy
+    // frozen into the report when it was started. A report with no copy, or
+    // a subcontractor's phone, gets the very same schema as before.
+    const T = window.ReportTemplates;
+    return T && docType ? T.applyStamp(schema, report, docType.id) : schema;
   }
   // Convenience for the many call sites that only run once a report is open
   // (currentJob is set in openReview before any of them can be reached).
@@ -1108,6 +1112,11 @@
     // chosen (inspectionStandard), so it is not stored while nothing is
     // chosen; stored, it said AS 3660.2 on a pre-purchase report.
     if (report.sections.agreement && report.documentType === 'timber_pest_inspection') delete report.sections.agreement.inspectionType;
+    // v233: the business's template for this kind of report, copied in now
+    // so a later change to it never changes this report (report-templates.js).
+    // None (no template, a subcontractor): Scope's form, as before.
+    const template = window.ReportTemplates && !isSubUser() ? window.ReportTemplates.stampFor(documentType) : null;
+    if (template) report.sections[window.ReportTemplates.STAMP_KEY] = template;
     appendAudit(report, { event: 'created' });
     if (systemFilled) appendAudit(report, systemFilled);
     applyServicePpe(job, report);
@@ -2106,6 +2115,8 @@
     // v232 (R3-3): the report's own form, so the records pack names photos
     // from the right questions.
     schemaFor: (jobType, report) => schemaFor(jobType, report),
+    // v233: the kinds of report, in order, for Settings > Report templates.
+    documentTypes: () => Object.values(DOCUMENT_TYPES).map((d) => ({ id: d.id, title: d.title })),
     // v218 review (R2): the question asked before a subcontractor's unchecked
     // report is sent, read by the suite without tapping the real Send.
     okToSendUnchecked: (job, report) => okToSendUnchecked(job, report),
@@ -2546,7 +2557,8 @@
       const targets = [];
       for (const section of schema) {
         for (const field of section.fields || []) {
-          if (field.type !== 'photos' || EXCLUDED_FIELD_IDS.has(field.id)) continue;
+          // v233: the business's own questions never go to the AI.
+          if (field.type !== 'photos' || EXCLUDED_FIELD_IDS.has(field.id) || field.own) continue;
           targets.push({ sectionId: section.id, fieldId: field.id, label: field.label });
         }
       }

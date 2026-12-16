@@ -148,6 +148,12 @@
   // A panel's own way out, as a person would tap it: Close or Cancel (the last
   // one, which is the panel's own rather than a row's), never a guess.
   function closePanel(panel) {
+    // v233 review (R2-2): a panel with a layer of its own inside (Report
+    // templates: a question half typed) says what Back puts away first.
+    if (typeof panel.__back === 'function') {
+      try { const r = panel.__back(); if (r && typeof r.catch === 'function') r.catch(() => {}); } catch (e) { if (window.ErrorLog) window.ErrorLog.note(e, 'going back in a panel'); }
+      return 'closed ' + (panel.id || 'a panel');
+    }
     const buttons = Array.from(panel.querySelectorAll('button')).filter(shown);
     const own = buttons.filter((b) => /-(close|cancel)$/.test(b.id || ''));
     const byText = buttons.filter((b) => /^(close|cancel|not now)$/i.test((b.textContent || '').trim()));

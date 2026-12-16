@@ -1451,6 +1451,8 @@
       // v231 review (R2-9): and Follow-ups > Drafts: today's "Done today"
       // and its tone and sign-off, kept on this device.
       if (window.FollowUpDrafts && window.FollowUpDrafts.clearDevice) window.FollowUpDrafts.clearDevice();
+      // v233 review (R2-4): and the report templates go back to the sample.
+      if (window.ReportTemplates && window.ReportTemplates.clearDemo) window.ReportTemplates.clearDemo();
       location.reload();
     });
     bar.appendChild(reset);

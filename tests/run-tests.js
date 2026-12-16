@@ -56403,6 +56403,1102 @@
     assert(frame.contentWindow.ClientPageLink && frame.contentWindow.ClientPageLink.LIFETIME_DAYS === 365, 'in the app, 12 months');
   });
 
+  // ---------- v233: the business's own report templates (report-templates.js) ----------
+  // Tal, 15 Dec 2026, step 4: "templates" (to-do 1.1). The owner adds their
+  // own questions to a kind of report, and hides or renames Scope's optional
+  // ones; whatever Scope needs is locked. A report keeps the template it was
+  // started with. In the suite nothing leaves the page: templates live in
+  // memory, and a stand-in server (t233Fake) is used for the sync shape.
+  const t233Hit = (doc, el) => {
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    const at = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!at && (at === el || el.contains(at));
+  };
+  // A real tap: it must land on the button where it is drawn. The editor
+  // lets go of a second tap within 300 ms (a double tap), so taps are spaced.
+  async function t233Tap(doc, el, what) {
+    assert(el, `${what}: on screen`);
+    await wait(320);
+    assert(t233Hit(doc, el), `${what}: on top where it is drawn`);
+    el.click();
+  }
+  // waitFor that hands back what it waited for.
+  async function t233Got(fn, what, ms) {
+    let v = null;
+    await waitFor(() => (v = fn()), what, ms);
+    return v;
+  }
+  // A report is made by its first answer (opening it saves nothing).
+  async function t233Begin(win, job) {
+    await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'clientPhone', '0400 000 233');
+    return win.DB.getReport(job.id);
+  }
+  const t233Panel = (doc) => doc.getElementById('rt-panel');
+  const t233Part = (doc, id) => doc.querySelector(`#rt-parts .rt-part[data-section="${id}"]`);
+  async function t233OpenPart(doc, id) {
+    const head = t233Part(doc, id).querySelector('.rt-part-head');
+    if (head.getAttribute('aria-expanded') !== 'true') await t233Tap(doc, head, `the ${id} part`);
+    await waitFor(() => t233Part(doc, id).querySelector('.rt-part-body'), `${id} opens`);
+    return t233Part(doc, id);
+  }
+  function t233Close(doc) {
+    for (const id of ['rt-preview-panel', 'rt-panel', 'business-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
+  }
+  async function t233Settings(win, doc) {
+    await win.openBusinessDetails();
+    const open = await t233Got(() => doc.getElementById('business-templates-open'), 'Report templates in Settings');
+    await t233Tap(doc, open, 'Change report templates');
+    await waitFor(() => t233Panel(doc), 'the templates screen opens');
+  }
+  function t233Pick(win, doc, typeId) {
+    const pick = doc.getElementById('rt-type');
+    pick.value = typeId;
+    pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+  // The pest report's sample: one question printed, one office only.
+  const T233_PETS = { id: 'own_t233pets', kind: 'yesno', label: 'Pets kept inside during treatment?', print: true };
+  const T233_GATE = { id: 'own_t233gate', kind: 'short', label: 'Gate code', print: false };
+  const t233Body = (part, add, extra) => ({ v: 1, sections: { [part]: { add, ...(extra || {}) } } });
+  function t233Start(win) {
+    win.ReportTemplates._useClient(null);
+    win.ReportTemplates._reset();
+  }
+  const t233Ids = (schema, sectionId) => ((schema.find((s) => s.id === sectionId) || {}).fields || []).map((f) => f.id);
+  // A stand-in for the server's report_templates table: records each call.
+  function t233Fake(opts) {
+    const o = opts || {};
+    const calls = [];
+    const table = o.rows || [];
+    const fake = {
+      calls,
+      from(name) {
+        const call = { table: name, op: null, payload: null, eq: null, cols: null, filters: {} };
+        calls.push(call);
+        const answer = () => {
+          if (o.throwAll) throw new TypeError('Failed to fetch');
+          if (o.missing) return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.report_templates' in the schema cache" } };
+          if (call.op === 'select') return { data: table.map((r) => ({ ...r })), error: null };
+          if (call.op === 'update') {
+            // As migration 077 under its rules: by kind and, when named, only
+            // while the row is still that version.
+            const row = table.find((r) => r.document_type === call.filters.document_type
+              && (call.filters.version === undefined || r.version === call.filters.version));
+            if (!row) return { data: [], error: null };
+            row.body = call.payload.body; row.version += 1; row.updated_at = Date.now();
+            return { data: [{ ...row }], error: null };
+          }
+          if (call.op === 'insert') {
+            if (table.some((r) => r.document_type === call.payload.document_type)) {
+              return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "report_templates_org_type"' } };
+            }
+            const row = { document_type: call.payload.document_type, body: call.payload.body, version: 1, updated_at: Date.now() };
+            table.push(row);
+            return { data: [{ ...row }], error: null };
+          }
+          return { data: null, error: { message: 'unexpected' } };
+        };
+        const b = {
+          select(cols) { call.cols = cols; if (!call.op) call.op = 'select'; return b; },
+          update(p) { call.op = 'update'; call.payload = p; return b; },
+          insert(p) { call.op = 'insert'; call.payload = p; return b; },
+          eq(col, v) { call.filters[col] = v; if (col === 'document_type') { call.eqCol = col; call.eq = v; } return b; },
+          then(res, rej) { try { return Promise.resolve(answer()).then(res, rej); } catch (e) { return Promise.reject(e).then(res, rej); } },
+        };
+        return b;
+      },
+    };
+    return fake;
+  }
+
+  test('(v233 templates 1) what is locked: every Standard item, anything needed to sign, the signatures, agreement and chemicals, what the AI fills in and what the code reads; a body can never hide, rename or move them', async () => {
+    const win = frame.contentWindow;
+    const T = win.ReportTemplates;
+    const schemas = { timber_pest_inspection: win.REPORT_SCHEMA, termite_action_plan: win.TERMITE_ACTION_PLAN_SCHEMA,
+      termite_certificate: win.TERMITE_CERTIFICATE_SCHEMA, termite_monitoring: win.TERMITE_MONITORING_SCHEMA, general_pest: win.PEST_TREATMENT_SCHEMA };
+    assertEqual(T.documentTypes().map((d) => d.id).join(), Object.keys(schemas).join(), 'the five kinds of report, in the app\'s order');
+    // Every key the Standard check counts is "Needed for the Standard".
+    const SC = win.StandardCheck;
+    const stdKeys = new Set();
+    for (const d of Object.values(SC.DOCS)) for (const it of SC.itemsFor(d)) for (const k of it.fields.flat()) stdKeys.add(k);
+    const free = [];
+    for (const [type, schema] of Object.entries(schemas)) {
+      const locks = T.locksFor(type);
+      for (const s of schema) {
+        for (const f of s.fields) {
+          const key = `${s.id}.${f.id}`;
+          if (stdKeys.has(key)) assertEqual(locks[key], 'standard', `${type} ${key}: Needed for the Standard`);
+          const mustLock = f.required || f.requiredWhenTicked || f.requiredUnless || f.photoRequired || f.aiFillable || f.triggersAiFill
+            || ['signature', 'productList', 'sketch', 'static', 'priceOptions', 'stationList', 'fillPointList', 'baitStationCounts'].includes(f.type)
+            || ['agreement', 'inspector', 'acknowledgement', 'chemicals', 'terms', 'summary'].includes(s.id) || f.default !== undefined;
+          if (mustLock) assert(locks[key], `${type} ${key} is locked`);
+          if (!locks[key]) free.push({ type, key, id: f.id });
+        }
+      }
+    }
+    assertEqual(free.filter((x) => x.type === 'timber_pest_inspection').length, 0, 'nothing on the termite inspection can be hidden or renamed: its client copy prints fixed wording from them');
+    assert(free.length > 0 && free.length < 20, `a few optional questions are free (${free.map((x) => x.key).join(', ')})`);
+    // None of the free ones is read by name anywhere in Scope's code.
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const skip = new Set(['report-schema.js', 'pest-treatment-schema.js', 'termite-management-schemas.js', 'swms-schema.js', 'demo.js', 'comment-templates.js', 'report-templates.js']);
+    const files = Array.from(html.matchAll(/<script src="([^"]+\.js)"/g)).map((m) => m[1]).filter((f) => !/^vendor\//.test(f) && !skip.has(f));
+    files.push('supabase/functions/_shared/acceptance.js', 'supabase/functions/_shared/agreement.js', 'supabase/functions/_shared/reminder-sms.js',
+      'supabase/functions/client-portal/index.ts', 'supabase/functions/send-client-message/index.ts', 'supabase/functions/portal-chat/index.ts');
+    assert(files.length > 60, `the app's own scripts (${files.length})`);
+    const sources = await Promise.all(files.map(async (f) => [f, await (await fetch(`../${f}`, { cache: 'reload' })).text()]));
+    for (const x of free) {
+      const re = new RegExp(`(['"\`.])${x.id}\\b(?!\\s*\\()`);
+      const hit = sources.find(([, t]) => re.test(t));
+      assert(!hit, `${x.type} ${x.key} is free but ${hit && hit[0]} reads it: lock it (READ_BY_CODE)`);
+    }
+    // Saving: a body that hides, renames or adds to what is locked keeps none of it.
+    const forged = { v: 1, sections: {
+      chemicals: { hide: ['products'], add: [{ id: 'own_t233chem', kind: 'yesno', label: 'Sneaky', print: true }] },
+      clientDetails: { hide: ['propertyAddress', 'inspectionDate'], rename: { clientName: 'Who' } },
+      inspector: { hide: ['inspectorSignature'], rename: { inspectorLicence: 'Card' } },
+      safety: { hide: ['signagePlaced', 'windSpeed'], rename: { occupantsNotified: 'Neighbours told?', windDirection: 'Wind' } },
+    } };
+    const kept = T.clean('general_pest', forged);
+    assertEqual(JSON.stringify(kept), JSON.stringify({ v: 1, sections: { safety: { hide: ['signagePlaced'], rename: { occupantsNotified: 'Neighbours told?' } } } }),
+      'only the free question is hidden and only the free one renamed; nothing goes into the chemicals');
+    // Applying: even a report holding a forged copy keeps what Scope needs.
+    const applied = T.apply(win.PEST_TREATMENT_SCHEMA, forged, 'general_pest');
+    assert(t233Ids(applied, 'clientDetails').includes('propertyAddress') && t233Ids(applied, 'inspector').includes('inspectorSignature') && t233Ids(applied, 'chemicals').join() === 'products', 'locked questions stay');
+    assertEqual(applied.find((s) => s.id === 'clientDetails').fields.find((f) => f.id === 'clientName').label, 'Client Name', 'and keep their words');
+    // Scope's questions keep Scope's order; the business's come after them.
+    const withOwn = T.apply(win.PEST_TREATMENT_SCHEMA, t233Body('treatmentDetails', [T233_PETS, T233_GATE]), 'general_pest');
+    const base = t233Ids(win.PEST_TREATMENT_SCHEMA, 'treatmentDetails');
+    assertEqual(t233Ids(withOwn, 'treatmentDetails').join(), base.concat(['own_t233pets', 'own_t233gate']).join(), 'own questions after Scope\'s, in their order');
+    assert(withOwn.find((s) => s.id === 'treatmentDetails').fields.slice(-2).every((f) => f.own === true), 'marked as the business\'s');
+    assertEqual(withOwn.find((s) => s.id === 'treatmentDetails').fields.find((f) => f.id === 'own_t233gate').internal, true, 'office only is an internal question');
+    // No body: the very same schema object.
+    assert(T.apply(win.PEST_TREATMENT_SCHEMA, {}, 'general_pest') === win.PEST_TREATMENT_SCHEMA, 'an empty body changes nothing');
+  });
+
+  test('(v233 templates 2) the owner\'s screen by real taps at 375 px: a kind of report, its parts and questions, a lock on what Scope needs, own questions added, moved, changed and removed, free ones hidden and renamed, then saved', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    t233Start(win);
+    try {
+      await frameViewport(win, 375);
+      await t233Settings(win, doc);
+      assert(/standard form/.test(doc.getElementById('business-templates-state').textContent), 'Settings says every report uses Scope\'s standard form');
+      assertEqual(doc.getElementById('rt-type').options.length, 5, 'the five kinds of report');
+      assert(/needs signal/i.test(doc.getElementById('rt-signal').textContent), 'it says saving needs signal');
+      t233Pick(win, doc, 'general_pest');
+      assertEqual(doc.getElementById('rt-state').textContent, 'Scope\'s standard form.');
+      // A part of Scope's: locked, and no questions of the business's.
+      let part = await t233OpenPart(doc, 'chemicals');
+      const prod = part.querySelector('.rt-q[data-field="products"]');
+      assertEqual(prod.querySelector('.rt-lock').textContent, '🔒 Needed for the Standard', 'the products: Needed for the Standard');
+      assert(!prod.querySelector('button'), 'no Hide or Rename on it');
+      assert(part.querySelector('.rt-closed') && !part.querySelector('.rt-add'), 'no Add a question in the chemicals');
+      part = await t233OpenPart(doc, 'treatmentDetails');
+      assert(Array.from(part.querySelectorAll('.rt-q.rt-std')).every((li) => li.querySelector('.rt-lock') && !li.querySelector('button')), 'every Scope question here is locked');
+      assert(/Needed by Scope/.test(part.querySelector('.rt-q[data-field="treatmentMethods"] .rt-lock').textContent), 'a required one: Needed by Scope');
+      // Add two questions.
+      await t233Tap(doc, part.querySelector('.rt-add'), 'Add a question');
+      await waitFor(() => doc.getElementById('rt-qform'), 'the question form');
+      setTextInput(win, doc.getElementById('rt-q-label'), 'Pets kept inside during treatment?');
+      assertEqual(doc.getElementById('rt-q-kind').value, 'yesno', 'Yes / No to start');
+      assert(!doc.getElementById('rt-q-required').checked && doc.getElementById('rt-q-print').checked, 'not required, printed, to start');
+      await t233Tap(doc, doc.getElementById('rt-q-ok'), 'Add question');
+      await waitFor(() => !doc.getElementById('rt-qform'), 'added');
+      part = t233Part(doc, 'treatmentDetails');
+      await t233Tap(doc, part.querySelector('.rt-add'), 'Add a question');
+      await waitFor(() => doc.getElementById('rt-qform'), 'the form again');
+      setTextInput(win, doc.getElementById('rt-q-label'), 'Treated areas');
+      const kind = doc.getElementById('rt-q-kind');
+      kind.value = 'pickMany';
+      kind.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert(!doc.getElementById('rt-q-options').closest('label').classList.contains('hidden'), 'choices are asked for Pick several');
+      setTextInput(win, doc.getElementById('rt-q-options'), 'Kitchen');
+      await t233Tap(doc, doc.getElementById('rt-q-ok'), 'Add question with one choice');
+      await waitFor(() => !doc.getElementById('rt-q-error').classList.contains('hidden'), 'one choice is not enough');
+      assert(/two choices/.test(doc.getElementById('rt-q-error').textContent), 'it says so');
+      setTextInput(win, doc.getElementById('rt-q-options'), 'Kitchen\nGarage\n\nkitchen\nRoof void');
+      const req = doc.getElementById('rt-q-required');
+      await t233Tap(doc, req, 'Must be answered');
+      const pr = doc.getElementById('rt-q-print');
+      await t233Tap(doc, pr, 'Print on the client\'s report');
+      assert(!doc.getElementById('rt-q-office').classList.contains('hidden'), 'office only is explained');
+      await t233Tap(doc, doc.getElementById('rt-q-ok'), 'Add question');
+      await waitFor(() => !doc.getElementById('rt-qform'), 'added');
+      part = t233Part(doc, 'treatmentDetails');
+      let own = () => Array.from(t233Part(doc, 'treatmentDetails').querySelectorAll('.rt-q.rt-own .rt-q-label')).map((n) => n.textContent);
+      assertEqual(own().join('|'), 'Pets kept inside during treatment?|Treated areas', 'both, in the order added');
+      assert(/must be answered/.test(part.querySelectorAll('.rt-q.rt-own')[1].textContent) && /office only/.test(part.querySelectorAll('.rt-q.rt-own')[1].textContent), 'the second says it must be answered and is office only');
+      // Move the second up.
+      await t233Tap(doc, part.querySelectorAll('.rt-q.rt-own')[1].querySelector('.rt-up'), 'Move up');
+      await waitFor(() => own()[0] === 'Treated areas', 'moved up');
+      assert(t233Part(doc, 'treatmentDetails').querySelectorAll('.rt-q.rt-own')[0].querySelector('.rt-up').disabled, 'the first cannot go higher');
+      // Change it.
+      await t233Tap(doc, t233Part(doc, 'treatmentDetails').querySelectorAll('.rt-q.rt-own')[0].querySelector('.rt-change'), 'Change');
+      await waitFor(() => doc.getElementById('rt-qform'), 'the form, filled in');
+      assertEqual(doc.getElementById('rt-q-options').value, 'Kitchen\nGarage\nRoof void', 'its choices, without the blank and the repeat');
+      setTextInput(win, doc.getElementById('rt-q-label'), 'Rooms treated');
+      await t233Tap(doc, doc.getElementById('rt-q-ok'), 'Save question');
+      await waitFor(() => own()[0] === 'Rooms treated', 'changed');
+      // Remove the pets question, asked first.
+      const removeBtn = t233Part(doc, 'treatmentDetails').querySelectorAll('.rt-q.rt-own')[1].querySelector('.rt-remove');
+      await wait(320);
+      const answered = expectQuestion(win, doc, 'Remove', true);
+      removeBtn.click();
+      await answered();
+      await waitFor(() => own().join('|') === 'Rooms treated', 'removed');
+      // A free question: hidden, then another renamed.
+      part = await t233OpenPart(doc, 'safety');
+      await t233Tap(doc, part.querySelector('.rt-q[data-field="signagePlaced"] .rt-hide'), 'Hide');
+      await waitFor(() => t233Part(doc, 'safety').querySelector('.rt-q[data-field="signagePlaced"].rt-hidden'), 'hidden');
+      assert(t233Part(doc, 'safety').querySelector('.rt-q[data-field="signagePlaced"] .rt-show'), 'with Show again');
+      await t233Tap(doc, t233Part(doc, 'safety').querySelector('.rt-q[data-field="occupantsNotified"] .rt-rename'), 'Rename');
+      const box = await t233Got(() => doc.getElementById('rt-rename-input'), 'the words, to change');
+      setTextInput(win, box, 'Neighbours and occupants told?');
+      await t233Tap(doc, doc.getElementById('rt-rename-ok'), 'Use these words');
+      await waitFor(() => /Neighbours and occupants told\?/.test(t233Part(doc, 'safety').querySelector('.rt-q[data-field="occupantsNotified"]').textContent), 'renamed');
+      assert(/Scope's words: Occupants notified before treatment\?/.test(t233Part(doc, 'safety').querySelector('.rt-q[data-field="occupantsNotified"]').textContent), 'Scope\'s words are shown under it');
+      assert(t233Part(doc, 'safety').querySelector('.rt-q[data-field="windSpeed"] .rt-lock') && !t233Part(doc, 'safety').querySelector('.rt-q[data-field="windSpeed"] button'), 'the wind is locked');
+      assertEqual(doc.getElementById('rt-state').textContent, 'Your changes: 1 question of your own, 1 hidden, 1 renamed.');
+      // Save.
+      await t233Tap(doc, doc.getElementById('rt-save'), 'Save');
+      await waitFor(() => !t233Panel(doc), 'saved and closed');
+      const row = T.current('general_pest');
+      assertEqual(row.version, 1, 'version 1');
+      const td = row.body.sections.treatmentDetails.add;
+      assertEqual(td.length, 1, 'one question of the business\'s');
+      assertEqual(JSON.stringify({ ...td[0], id: 'x' }), JSON.stringify({ id: 'x', kind: 'pickMany', label: 'Rooms treated', options: ['Kitchen', 'Garage', 'Roof void'], required: true, print: false }), 'as written');
+      assertEqual(JSON.stringify(row.body.sections.safety), JSON.stringify({ hide: ['signagePlaced'], rename: { occupantsNotified: 'Neighbours and occupants told?' } }));
+      await waitFor(() => /1 kind of report has your own changes/.test(doc.getElementById('business-templates-state').textContent), 'Settings says so');
+      assert(!T.current('timber_pest_inspection'), 'the other kinds are untouched');
+    } finally {
+      t233Close(doc);
+      t233Start(win);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v233 templates 3) a report keeps the template it was started with: the questions show, save and print (the client\'s copy only where "Print on the client\'s report"), and a later change only reaches reports started after it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    t233Start(win);
+    const made = [];
+    try {
+      await T.save('general_pest', t233Body('treatmentDetails', [T233_PETS, T233_GATE]));
+      const a = await win.DB.addJob({ name: 'Template Freeze A', address: '3 Frozen St, Camden NSW 2570', jobType: 'pest_treatment' });
+      made.push(a);
+      let ra = await t233Begin(win, a);
+      await win.ReportUI.openReview(a.id);
+      const stamp = ra.sections.reportTemplate;
+      assert(stamp && stamp.documentType === 'general_pest' && stamp.version === 1, 'the report holds the template, version 1');
+      // On screen: the part opens with Scope's questions, then the business's.
+      openReportSection(doc, 'Treatment Details');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('#report-section-fields [data-field-row="own_t233pets"]'), 'the business\'s question is on screen');
+      const rows = Array.from(doc.querySelectorAll('#report-section-fields .field-row')).map((r) => r.dataset.fieldRow);
+      assertEqual(rows.slice(-2).join(), 'own_t233pets,own_t233gate', 'after Scope\'s questions');
+      const petsRow = doc.querySelector('[data-field-row="own_t233pets"]');
+      const yes = Array.from(petsRow.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Yes');
+      await t233Tap(doc, yes, 'Yes');
+      setTextInput(win, doc.querySelector('[data-field-row="own_t233gate"] input'), '4471');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => ((await win.DB.getReport(a.id)).sections.treatmentDetails || {}).own_t233gate === '4471', 'the answers are saved in the report');
+      ra = await win.DB.getReport(a.id);
+      assertEqual(ra.sections.treatmentDetails.own_t233pets, 'Yes');
+      assert(ra.auditLog.some((e) => e.event === 'field-changed' && e.fieldId === 'own_t233pets' && e.to === 'Yes' && /Pets kept inside/.test(e.label || '')), 'and in the history, like any answer');
+      // Printed under its part, in the same style; office only is left off.
+      const job = await win.DB.getJob(a.id);
+      let html = win.ReportPrint.buildBodyHtml(job, ra, []);
+      const at = html.indexOf('Pets kept inside during treatment?');
+      assert(at > html.indexOf('. Treatment Details</h2>') && at < html.indexOf('. Chemicals / Products Used</h2>') && html.indexOf('. Treatment Details</h2>') > 0, 'printed in Treatment Details');
+      assert(/<div class="field"><div class="field-label">Pets kept inside during treatment\?<\/div><div class="field-value">Yes<\/div><\/div>/.test(html), 'as a field like any other');
+      assert(!/Gate code/.test(html) && !/4471/.test(html), 'office only: not on the client\'s copy');
+      // The pushed row carries it in sections (the report syncs as before).
+      assert(JSON.stringify(ra.sections).includes('"reportTemplate"'), 'the copy travels with the report\'s answers');
+      // The owner changes the template: the report started before keeps its own.
+      await T.save('general_pest', t233Body('treatmentDetails', [{ id: 'own_t233dogs', kind: 'short', label: 'Dog\'s name', print: true }]));
+      assertEqual(T.current('general_pest').version, 2, 'version 2');
+      win.hideAllAppViews();
+      await win.ReportUI.openReview(a.id);
+      ra = await win.DB.getReport(a.id);
+      assertEqual(ra.sections.reportTemplate.version, 1, 'still version 1');
+      const fieldsA = t233Ids(win.ReportUI.schemaFor('pest_treatment', ra), 'treatmentDetails');
+      assert(fieldsA.includes('own_t233pets') && !fieldsA.includes('own_t233dogs'), 'its questions are the ones it started with');
+      // Signed, then printed again: still the same.
+      ra.finalizedAt = Date.now();
+      await win.DB.saveReport(ra);
+      html = win.ReportPrint.buildBodyHtml(job, await win.DB.getReport(a.id), []);
+      assert(/Pets kept inside/.test(html) && !/Dog's name|Dog&#39;s name/.test(html), 'printed again later: unchanged');
+      // A report started now uses version 2.
+      const b = await win.DB.addJob({ name: 'Template Freeze B', address: '5 Thawed St, Camden NSW 2570', jobType: 'pest_treatment' });
+      made.push(b);
+      win.hideAllAppViews();
+      const rb = await t233Begin(win, b);
+      await win.ReportUI.openReview(b.id);
+      assertEqual(rb.sections.reportTemplate.version, 2, 'the new report: version 2');
+      const fieldsB = t233Ids(win.ReportUI.schemaFor('pest_treatment', rb), 'treatmentDetails');
+      assert(fieldsB.includes('own_t233dogs') && !fieldsB.includes('own_t233pets'), 'with the new question');
+      // Back to standard: reports from now on have no copy at all.
+      await T.save('general_pest', {});
+      assertEqual(T.stampFor('general_pest'), null, 'nothing to copy');
+      const c = await win.DB.addJob({ name: 'Template Freeze C', address: '7 Plain St, Camden NSW 2570', jobType: 'pest_treatment' });
+      made.push(c);
+      win.hideAllAppViews();
+      assert(!(await t233Begin(win, c)).sections.reportTemplate, 'a report started now has no copy');
+      // The amendments page leaves out an office-only answer's change.
+      const signed = await win.DB.getReport(a.id);
+      signed.auditLog.push({ at: Date.now(), event: 'field-changed', afterFinalize: true, sectionId: 'treatmentDetails', fieldId: 'own_t233gate', label: 'Gate code', from: '4471', to: '9999', reason: 'new code' });
+      signed.auditLog.push({ at: Date.now(), event: 'field-changed', afterFinalize: true, sectionId: 'treatmentDetails', fieldId: 'own_t233pets', label: 'Pets kept inside during treatment?', from: 'Yes', to: 'No', reason: 'misheard' });
+      const appendix = win.ReportPrint.buildAmendmentsAppendixHtml(signed, job);
+      assert(/Pets kept inside/.test(appendix) && !/Gate code|9999/.test(appendix), 'a printed question\'s amendment is listed; the office-only one is not');
+    } finally {
+      win.hideAllAppViews();
+      for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 4) the client\'s copy of a termite inspection: the business\'s printed questions in one block, office-only left off; with no copy, not a byte changes', async () => {
+    const win = frame.contentWindow;
+    const T = win.ReportTemplates;
+    t233Start(win);
+    const strip = (h) => String(h).replace(/blob:[^"')\s]+/g, 'blob:x');
+    try {
+      const d = await k231Demo(win, 'hartley', { signed: true });
+      assert(win.ReportClient.supports(d.job, d.report), 'printed with the client layout');
+      const before = strip(win.ReportClient.buildHtml(d.job, d.report, {}));
+      const body = t233Body('property', [{ id: 'own_t233dog', kind: 'yesno', label: 'Dog on the property?', print: true },
+        { id: 'own_t233key', kind: 'short', label: 'Where the key is kept', print: false },
+        { id: 'own_t233len', kind: 'number', label: 'Distance to the nearest tree', unit: 'm', print: true }]);
+      await T.save('timber_pest_inspection', body);
+      // A report with no copy prints exactly as before, whatever the business has now.
+      assertEqual(strip(win.ReportClient.buildHtml(d.job, d.report, {})), before, 'no copy: unchanged');
+      const stamped = { ...d.report, sections: { ...d.report.sections, reportTemplate: T.stampFor('timber_pest_inspection'),
+        property: { ...d.report.sections.property, own_t233dog: 'Yes', own_t233key: 'Under the mat', own_t233len: '6' } } };
+      const html = win.ReportClient.buildHtml(d.job, stamped, {});
+      assert(/<h2>More from this inspection<\/h2><table class="facts"><tr><th>Dog on the property\?<\/th><td>Yes<\/td><\/tr><tr><th>Distance to the nearest tree \(m\)<\/th><td>6<\/td><\/tr><\/table>/.test(html), 'printed in one block, with the unit');
+      assert(!/Where the key is kept|Under the mat/.test(html), 'office only is left off');
+      assert(html.indexOf('More from this inspection') < html.indexOf('Our agreement'), 'before the agreement');
+      // The printout through report-print as well (the office's PDF path).
+      const pr = win.ReportPrint.buildBodyHtml(d.job, stamped, []);
+      assert(/Dog on the property\?/.test(pr) && !/Under the mat/.test(pr), 'the section-by-section print too');
+      // A copy with nothing answered adds nothing.
+      const blank = { ...d.report, sections: { ...d.report.sections, reportTemplate: T.stampFor('timber_pest_inspection') } };
+      assertEqual(strip(win.ReportClient.buildHtml(d.job, blank, {})), before, 'nothing answered: unchanged');
+    } finally {
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 5) every demo report with no copy prints byte for byte as in v232, with templates made for every kind; a copy for another kind or an empty one changes nothing', async () => {
+    const win = frame.contentWindow;
+    const T = win.ReportTemplates;
+    const strip = (h) => String(h).replace(/blob:[^"')\s]+/g, 'blob:x');
+    const { K } = await k231Kit(win);
+    t233Start(win);
+    try {
+      const specs = K.SEED_JOBS.filter((s) => s.report);
+      const print = (d, rep) => {
+        const client = win.ReportClient.supports && win.ReportClient.supports(d.job, rep);
+        return strip(client ? win.ReportClient.buildHtml(d.job, rep, {}) : win.ReportPrint.buildBodyHtml(d.job, rep, []));
+      };
+      const before = [];
+      for (const spec of specs) {
+        for (const signed of [true, false]) {
+          const d = await k231Demo(win, spec.key, { signed });
+          before.push({ spec, signed, d, html: print(d, d.report) });
+        }
+      }
+      // Templates for every kind, with a question in every part that takes one.
+      for (const t of T.documentTypes()) {
+        const schema = win.ReportUI.schemaFor(t.id === 'general_pest' ? 'pest_treatment' : 'termite', { documentType: t.id });
+        const sections = {};
+        for (const s of schema) if (T.takesOwn(s)) sections[s.id] = { add: [{ id: `own_t233${s.id.toLowerCase().slice(0, 8)}`, kind: 'long', label: `Our note on ${s.title}`, print: true }] };
+        const free = Object.keys(T.locksFor(t.id)).length;
+        await T.save(t.id, { v: 1, sections });
+        assert(T.stampFor(t.id) && free > 0, `${t.id}: a template`);
+      }
+      let n = 0;
+      for (const b of before) {
+        assertEqual(print(b.d, b.d.report), b.html, `${b.spec.key}${b.signed ? ' (signed)' : ''}: no copy, the same`);
+        const kind = b.d.job.jobType === 'pest_treatment' ? 'general_pest' : (b.d.report.documentType || 'timber_pest_inspection');
+        const other = T.stampFor(kind === 'general_pest' ? 'termite_certificate' : 'general_pest');
+        assertEqual(print(b.d, { ...b.d.report, sections: { ...b.d.report.sections, reportTemplate: other } }), b.html, `${b.spec.key}: another kind's copy, the same`);
+        const empty = { v: 1, documentType: b.d.report.documentType, version: 3, body: {}, at: 1 };
+        assertEqual(print(b.d, { ...b.d.report, sections: { ...b.d.report.sections, reportTemplate: empty } }), b.html, `${b.spec.key}: an empty copy, the same`);
+        // With its own kind's copy, unanswered: Scope's questions print as before
+        // (the section-by-section print shows the new question with no answer).
+        n++;
+      }
+      assert(n >= 20, `every demo report, signed and not: ${n}`);
+      // Scope's form for each kind is untouched by any of this.
+      for (const t of T.documentTypes()) {
+        const s = win.ReportUI.schemaFor(t.id === 'general_pest' ? 'pest_treatment' : 'termite', { documentType: t.id });
+        assert(!s.some((sec) => sec.fields.some((f) => f.own)), `${t.id}: Scope's form has none of the business's questions`);
+      }
+    } finally {
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 6) a question that must be answered stops signing with the usual message, and the Finish step asks it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    t233Start(win);
+    let job = null;
+    try {
+      await T.save('general_pest', t233Body('treatmentDetails', [{ ...T233_PETS, required: true }]));
+      job = await win.DB.addJob({ name: 'Template Required', address: '9 Must St, Camden NSW 2570', jobType: 'pest_treatment' });
+      const r = await t233Begin(win, job);
+      assert(r.sections.reportTemplate, 'the template is copied in');
+      const filled = fillRequired(win, win.PEST_TREATMENT_SCHEMA);
+      for (const [id, vals] of Object.entries(filled)) r.sections[id] = { ...(r.sections[id] || {}), ...vals };
+      await win.DB.saveReport(r);
+      win.hideAllAppViews();
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.getElementById('report-progress'), 'the report');
+      const left = win.ReportUI.finishQuestions().filter((q) => !q.soft).map((q) => q.key);
+      assert(left.includes('treatmentDetails.own_t233pets'), `the business's question must be answered: ${left.join(', ')}`);
+      assertEqual(win.FinishStep.questions(win.PEST_TREATMENT_SCHEMA, r).filter((q) => q.fieldId === 'own_t233pets').length, 0, 'Scope\'s form alone would not ask it');
+      assert(doc.getElementById('finalize-report-btn').disabled, 'Sign and finish is locked');
+      assert(!doc.getElementById('finalize-hint').classList.contains('hidden'), 'with the usual line under it');
+      // The Finish step: Next with no answer names it and marks the row.
+      const start = doc.getElementById('report-next-btn');
+      await t233Tap(doc, start, 'Answer');
+      const editor = doc.getElementById('view-report-section');
+      await waitFor(() => !editor.classList.contains('hidden') && editor.classList.contains('finish-mode'), 'the Finish step opens');
+      for (let i = 0; i < 12 && !doc.querySelector('#report-section-fields [data-field-row="own_t233pets"]:not(.hidden)'); i++) {
+        doc.getElementById('finish-skip-btn').click();
+        await wait(400);
+      }
+      assert(doc.querySelector('#report-section-fields [data-field-row="own_t233pets"]:not(.hidden)'), 'the business\'s question is asked');
+      await waitFor(() => {
+        const t = doc.getElementById('toast');
+        if (t) t.textContent = '';
+        doc.getElementById('finish-next-btn').click();
+        return /Or tap Skip\./.test((doc.getElementById('toast') || {}).textContent || '');
+      }, 'Next with no answer says what is needed');
+      assert(doc.querySelector('[data-field-row="own_t233pets"]').classList.contains('field-missing'), 'and marks the question');
+      const yes = Array.from(doc.querySelectorAll('[data-field-row="own_t233pets"] button')).find((b) => b.textContent.trim() === 'Yes');
+      await t233Tap(doc, yes, 'Yes');
+      await waitFor(async () => ((await win.DB.getReport(job.id)).sections.treatmentDetails || {}).own_t233pets === 'Yes', 'answered and saved');
+      assert(!win.ReportUI.finishQuestions().some((q) => q.fieldId === 'own_t233pets'), 'no longer asked');
+    } finally {
+      win.hideAllAppViews();
+      if (job) await win.DB.deleteJob(job.id).catch(() => {});
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 7) technicians and subcontractors never see the editor; a subcontractor fills in Scope\'s standard form; the business\'s questions never go to the AI', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    t233Start(win);
+    let job = null;
+    const realAI = win.AI;
+    try {
+      await T.save('timber_pest_inspection', t233Body('property', [{ id: 'own_t233pic', kind: 'photos', label: 'Photos of the shed', print: true }]));
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.openBusinessDetails();
+        await wait(50);
+        assert(!doc.getElementById('business-templates-open'), 'a technician has no Report templates in Settings');
+        assertEqual(T.canEdit(), false, 'and cannot change them');
+        await T.openEditor();
+        await wait(50);
+        assert(!t233Panel(doc), 'even by asking for the screen');
+        let err = null;
+        try { await T.save('general_pest', {}); } catch (e) { err = e; }
+        assert(err && /owner/.test(err.message), 'a save is refused');
+        t233Close(doc);
+      });
+      job = await win.DB.addJob({ name: 'Template Sub Job', address: '4 Sub St, Camden NSW 2570', jobType: 'termite' });
+      const rep = await t233Begin(win, job);
+      assert(rep.sections.reportTemplate, 'the business\'s report holds the copy');
+      win.hideAllAppViews();
+      await asSubcontractor(win, {}, async () => {
+        await win.openBusinessDetails();
+        await wait(50);
+        assert(!doc.getElementById('business-templates-open'), 'a subcontractor has no Report templates');
+        assertEqual(T.canEdit(), false, 'and cannot change them');
+        assertEqual(T.stampFor('timber_pest_inspection'), null, 'nothing is copied into a report a subcontractor starts');
+        const s = win.ReportUI.schemaFor('termite', rep);
+        assert(!t233Ids(s, 'property').includes('own_t233pic'), 'a subcontractor sees Scope\'s standard form');
+        t233Close(doc);
+      });
+      // The AI's photo sorting is offered Scope's photo questions only.
+      let targets = null;
+      win.AI = { ...(realAI || {}), sortGeneralPhotos: async (blobs, t) => { targets = t; return { assignments: [] }; } };
+      const photo = await fakePhoto(win, 40, 30);
+      rep.sections.clientDetails = { ...rep.sections.clientDetails, generalPhotos: [{ id: 'gp1', blob: photo }] };
+      await win.DB.saveReport(rep);
+      await win.ReportUI.sortGeneralPhotos(job.id);
+      assert(Array.isArray(targets) && targets.length > 3, 'the AI was offered the report\'s photo questions');
+      assert(!targets.some((t) => /^own_/.test(t.fieldId) || /shed/i.test(t.label)), 'never the business\'s own');
+      assert(!win.AIFields.fillable(null, 'termite').some((f) => /^own_/.test(f.fieldId)), 'nor in what the AI fills in');
+      const src = await (await fetch('../ai.js', { cache: 'reload' })).text();
+      assert(!/ReportTemplates|schemaFor/.test(src), 'ai.js builds its list from Scope\'s form alone');
+    } finally {
+      win.AI = realAI;
+      win.hideAllAppViews();
+      t233Close(doc);
+      if (job) await win.DB.deleteJob(job.id).catch(() => {});
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 8) sync shape: read from report_templates, saved by update then insert (never the business id), one copy per business on the phone for no signal; no signal or no table says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    const realGet = win.Org.get;
+    let org = 'org-t233-a';
+    win.Org.get = () => ({ ...realGet(), id: org });
+    try {
+      T._forgetDevice();
+      const fake = t233Fake({ rows: [{ document_type: 'general_pest', version: 4, updated_at: 5, body: { v: 1, sections: {
+        treatmentDetails: { add: [T233_PETS] }, inspector: { hide: ['inspectorSignature'] } } } }, { document_type: 'not_a_kind', version: 1, updated_at: 1, body: {} }] });
+      T._useClient(fake);
+      await T.refresh();
+      const sel = fake.calls.find((c) => c.op === 'select');
+      assertEqual(sel.table, 'report_templates');
+      assertEqual(sel.cols, 'document_type, body, version, updated_at', 'only these columns');
+      assertEqual(T.current('general_pest').version, 4, 'the server\'s version');
+      const got = T.current('general_pest').body;
+      assertEqual(Object.keys(got.sections).join(), 'treatmentDetails', 'a locked change from the server (hiding the signature) is dropped');
+      const q = got.sections.treatmentDetails.add[0];
+      assertEqual(`${q.id}|${q.kind}|${q.label}|${q.print}|${q.required}`, 'own_t233pets|yesno|Pets kept inside during treatment?|true|false', 'the question kept');
+      assert(T.supported(), 'the table is there');
+      // Saved: an update first; with no row yet, an insert.
+      await T.save('termite_certificate', t233Body('construction', [T233_GATE]));
+      const up = fake.calls.filter((c) => c.op === 'update').pop();
+      const ins = fake.calls.filter((c) => c.op === 'insert').pop();
+      assertEqual(up.eqCol + '=' + up.eq, 'document_type=termite_certificate', 'the update is by kind (the rules keep it to the business)');
+      assertEqual(Object.keys(up.payload).join(), 'body', 'only the body is sent');
+      assertEqual(Object.keys(ins.payload).sort().join(), 'body,document_type', 'the insert sends the kind and the body: never the business id or a version');
+      assertEqual(T.current('termite_certificate').version, 1);
+      await T.save('termite_certificate', t233Body('construction', [T233_GATE, T233_PETS]));
+      assertEqual(T.current('termite_certificate').version, 2, 'saved again: the server counts the version');
+      // No signal: started from the copy on the phone.
+      T._forgetMemory();
+      T._useClient(t233Fake({ throwAll: true }));
+      assertEqual(T.stampFor('general_pest').version, 4, 'with no signal, the last copy is used');
+      let err = null;
+      try { await T.save('general_pest', {}); } catch (e) { err = e; }
+      assert(err && /Saving needs signal/.test(err.message), `saving says it needs signal: ${err && err.message}`);
+      // Another business on the same phone never gets it.
+      org = 'org-t233-b';
+      T._forgetMemory();
+      assertEqual(T.stampFor('general_pest'), null, 'another business: nothing');
+      org = 'org-t233-a';
+      T._forgetMemory();
+      assert(T.stampFor('general_pest'), 'the business it belongs to: there');
+      // A server without migration 077.
+      T._useClient(t233Fake({ missing: true }));
+      await T.refresh();
+      assertEqual(T.supported(), false, 'no table: not supported');
+      err = null;
+      try { await T.save('general_pest', {}); } catch (e) { err = e; }
+      assert(err && /next update/.test(err.message) && !/077/.test(err.message), 'saving says it needs the server\'s next update');
+      await win.openBusinessDetails();
+      await t233Tap(doc, await t233Got(() => doc.getElementById('business-templates-open'), 'the button'), 'Change report templates');
+      await waitFor(() => t233Panel(doc), 'the screen opens');
+      assert(doc.getElementById('rt-locked') && !doc.getElementById('rt-save') && !doc.getElementById('rt-reset'), 'it can be read, not saved');
+      assertEqual(doc.getElementById('rt-cancel').textContent, 'Close');
+      t233Close(doc);
+      // No signal while the screen is open: the changes stay, it says so.
+      T._useClient(t233Fake({ rows: [] }));
+      await T.refresh();
+      await win.openBusinessDetails();
+      await t233Tap(doc, await t233Got(() => doc.getElementById('business-templates-open'), 'the button'), 'Change report templates');
+      await waitFor(() => t233Panel(doc), 'the screen opens');
+      T._useClient(t233Fake({ throwAll: true }));
+      t233Pick(win, doc, 'termite_monitoring');
+      const part = await t233OpenPart(doc, 'systemServiced');
+      await t233Tap(doc, part.querySelector('.rt-q[data-field="serviceNumber"] .rt-hide'), 'Hide');
+      const toast = doc.getElementById('toast');
+      if (toast) toast.textContent = '';
+      await t233Tap(doc, doc.getElementById('rt-save'), 'Save');
+      await waitFor(() => /Saving needs signal/.test((doc.getElementById('toast') || {}).textContent || ''), 'it says saving needs signal');
+      assert(t233Panel(doc) && /1 hidden/.test(doc.getElementById('rt-state').textContent), 'the screen stays, with the change');
+    } finally {
+      t233Close(doc);
+      win.Org.get = realGet;
+      T._forgetDevice();
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 9) preview and back to standard; double taps: one screen, one form, one question, one move, one save', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    t233Start(win);
+    try {
+      await T.save('general_pest', t233Body('treatmentDetails', [T233_PETS, T233_GATE]));
+      await frameViewport(win, 375);
+      await win.openBusinessDetails();
+      const open = await t233Got(() => doc.getElementById('business-templates-open'), 'the button');
+      await wait(320);
+      open.click(); open.click();
+      await waitFor(() => t233Panel(doc), 'the screen');
+      await wait(100);
+      assertEqual(doc.querySelectorAll('#rt-panel').length, 1, 'a double tap opens one screen');
+      t233Pick(win, doc, 'general_pest');
+      assert(/2 questions of your own/.test(doc.getElementById('rt-state').textContent), 'the saved template');
+      // Preview: the report screen as a technician sees it.
+      const pv = doc.getElementById('rt-preview-btn');
+      await wait(320);
+      pv.click(); pv.click();
+      await waitFor(() => doc.getElementById('rt-preview-panel'), 'the preview');
+      assertEqual(doc.querySelectorAll('#rt-preview-panel').length, 1, 'one preview');
+      const td = doc.querySelector('#rt-preview-panel .rt-preview-part[data-section="treatmentDetails"]');
+      assert(td && td.querySelector('[data-field-row="own_t233pets"].rt-preview-own .yesno-btn'), 'the business\'s Yes / No, drawn as the report draws it');
+      assert(td.querySelector('[data-field-row="own_t233gate"] input'), 'and its short answer');
+      assert(doc.querySelector('#rt-preview-panel .rt-preview-part[data-section="chemicals"] .rt-preview-later'), 'the product table is a line, not a form');
+      const r = doc.querySelector('#rt-preview-panel .rt-preview-card').getBoundingClientRect();
+      assert(doc.elementFromPoint(r.left + r.width / 2, r.top + 20).closest('#rt-preview-panel'), 'drawn on top of the editor');
+      await t233Tap(doc, doc.getElementById('rt-preview-close'), 'Close the preview');
+      await waitFor(() => !doc.getElementById('rt-preview-panel'), 'closed');
+      // Double taps inside the editor.
+      const part = await t233OpenPart(doc, 'treatmentDetails');
+      await wait(320);
+      const add = part.querySelector('.rt-add');
+      add.click(); add.click();
+      await waitFor(() => doc.getElementById('rt-qform'), 'the form');
+      assertEqual(doc.querySelectorAll('#rt-qform').length, 1, 'one form');
+      setTextInput(win, doc.getElementById('rt-q-label'), 'Bins checked?');
+      await wait(320);
+      const ok = doc.getElementById('rt-q-ok');
+      ok.click(); ok.click();
+      await waitFor(() => !doc.getElementById('rt-qform'), 'added');
+      const own = () => Array.from(t233Part(doc, 'treatmentDetails').querySelectorAll('.rt-q.rt-own .rt-q-label')).map((n) => n.textContent);
+      assertEqual(own().join('|'), 'Pets kept inside during treatment?|Gate code|Bins checked?', 'one question added');
+      await wait(320);
+      const up = t233Part(doc, 'treatmentDetails').querySelectorAll('.rt-q.rt-own')[2].querySelector('.rt-up');
+      up.click();
+      // The second tap lands on what is drawn there now.
+      const again = t233Part(doc, 'treatmentDetails').querySelectorAll('.rt-q.rt-own')[2].querySelector('.rt-up');
+      again.click();
+      assertEqual(own().join('|'), 'Pets kept inside during treatment?|Bins checked?|Gate code', 'a double tap moves it one place');
+      // Back to standard asks first.
+      await wait(320);
+      const ask = expectQuestion(win, doc, 'Back to standard', true);
+      doc.getElementById('rt-reset').click();
+      await ask();
+      await waitFor(() => doc.getElementById('rt-state').textContent === 'Scope\'s standard form.', 'every change is taken off');
+      assert(doc.getElementById('rt-reset').disabled, 'nothing more to take off');
+      // One save for a double tap: the version goes up once.
+      await wait(320);
+      const save = doc.getElementById('rt-save');
+      save.click(); save.click();
+      await waitFor(() => !t233Panel(doc), 'saved');
+      await wait(200);
+      assertEqual(T.current().general_pest.version, 2, 'saved once');
+      assertEqual(JSON.stringify(T.current().general_pest.body), '{}', 'an empty template is saved (nothing is deleted)');
+      assertEqual(T.current('general_pest'), null, 'back to standard: nothing left to copy into a report');
+      assertEqual(T.stampFor('general_pest'), null);
+    } finally {
+      t233Close(doc);
+      frame.style.width = '';
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 10) fits 320 px at 125% text and a PC: every button 44 px and on top, nothing wider than the screen', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    const root = doc.documentElement;
+    t233Start(win);
+    try {
+      await T.save('general_pest', t233Body('treatmentDetails', [{ ...T233_PETS, label: 'Pets kept inside during the whole of the treatment and for four hours afterwards, as the label asks?', help: 'Ask the client before you start.' }, T233_GATE],
+        {}));
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      await t233Settings(win, doc);
+      t233Pick(win, doc, 'general_pest');
+      await t233OpenPart(doc, 'treatmentDetails');
+      await t233OpenPart(doc, 'safety');
+      await t233Tap(doc, t233Part(doc, 'safety').querySelector('.rt-q[data-field="occupantsNotified"] .rt-rename'), 'Rename');
+      await waitFor(() => doc.getElementById('rt-rename-input'), 'renaming');
+      await t233Tap(doc, t233Part(doc, 'treatmentDetails').querySelector('.rt-add'), 'Add a question');
+      await waitFor(() => doc.getElementById('rt-qform'), 'the form');
+      const card = doc.querySelector('#rt-panel .rt-card');
+      assert(card.scrollWidth <= card.clientWidth + 1, `the screen fits: ${card.scrollWidth} in ${card.clientWidth}`);
+      const buttons = Array.from(card.querySelectorAll('button')).filter((b) => b.getBoundingClientRect().height > 0);
+      assert(buttons.length > 20, `buttons drawn (${buttons.length})`);
+      for (const b of buttons) {
+        const what = (b.textContent || b.getAttribute('aria-label') || '').trim().slice(0, 40);
+        assert(b.getBoundingClientRect().height >= 44, `"${what}" is ${Math.round(b.getBoundingClientRect().height)} px tall`);
+        assert(b.scrollWidth <= b.clientWidth + 1, `"${what}" fits on its button`);
+        assert(b.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `"${what}" is inside the screen`);
+        if (!b.disabled) assert(t233Hit(doc, b), `"${what}" is on top`);
+      }
+      for (const box of Array.from(card.querySelectorAll('#rt-qform input:not([type="checkbox"]), #rt-qform select, #rt-rename-input')).filter((x) => x.getBoundingClientRect().height > 0)) {
+        assert(box.getBoundingClientRect().height >= 44 && box.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `${box.id} is 44 px and fits`);
+      }
+      t233Close(doc);
+      root.style.fontSize = '';
+      await deskOn(win, doc);
+      await t233Settings(win, doc);
+      t233Pick(win, doc, 'general_pest');
+      await t233OpenPart(doc, 'treatmentDetails');
+      const pc = doc.querySelector('#rt-panel .rt-card');
+      assert(pc.getBoundingClientRect().width >= 600, `a wider card on a PC: ${Math.round(pc.getBoundingClientRect().width)}`);
+      for (const b of pc.querySelectorAll('.rt-q.rt-own button, #rt-save, #rt-cancel, #rt-preview-btn')) {
+        if (!b.disabled) assert(t233Hit(doc, b), `PC: "${b.textContent}" is on top`);
+        assert(b.getBoundingClientRect().height >= 44, `PC: "${b.textContent}" is 44 px`);
+      }
+    } finally {
+      root.style.fontSize = '';
+      t233Close(doc);
+      await deskOff(win, doc).catch(() => {});
+      frame.style.width = '';
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 11) the demo: a sample on the General pest treatment (one question printed, one office only), kept on the device', async () => {
+    const win = frame.contentWindow;
+    const T = win.ReportTemplates;
+    const wasDemo = win.IS_DEMO;
+    const fake = t233Fake({ throwAll: true });
+    t233Start(win);
+    try {
+      win.IS_DEMO = true;
+      win.supabaseClient = fake;
+      T._seedDemo();
+      const row = T.current('general_pest');
+      assert(row, 'the demo has a sample template');
+      const add = row.body.sections.treatmentDetails.add;
+      assertEqual(add.map((q) => `${q.label}:${q.kind}:${q.print ? 'printed' : 'office'}`).join('|'), 'Pets kept inside during treatment?:yesno:printed|Gate code:short:office');
+      assert(T.canEdit() && T.supported(), 'it can be tried');
+      await T.save('general_pest', row.body);
+      assertEqual(fake.calls.length, 0, 'nothing leaves the device');
+      for (const t of ['timber_pest_inspection', 'termite_action_plan', 'termite_certificate', 'termite_monitoring']) assertEqual(T.current(t), null, `${t}: Scope's form`);
+    } finally {
+      win.IS_DEMO = wasDemo;
+      delete win.supabaseClient;
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 12) registered: loaded after the Standard check and before the report code, cached for no signal; migration 077 takes everything away before granting, has no delete, and ends with a check', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    const at = scripts.indexOf('report-templates.js');
+    assert(at > scripts.indexOf('standard-check.js') && at < scripts.indexOf('report.js') && at < scripts.indexOf('report-client.js'), 'loaded in order');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./report-templates.js',"), 'cached for no signal');
+    const sql = (await (await fetch('../supabase-migration-077-report-templates.sql', { cache: 'reload' })).text()).replace(/--[^\n]*/g, '');
+    assert(/create table if not exists public\.report_templates/.test(sql), 'the table, made only if missing');
+    assert(/org_id\s+uuid not null default public\.my_org_id\(\)/.test(sql), 'the business is the database\'s, from the login');
+    assert(/octet_length\(body::text\) <= 65536/.test(sql), 'a size cap on the body');
+    assert(/create unique index if not exists report_templates_org_type_unique/.test(sql), 'one row per business and kind');
+    const revoke = sql.indexOf('revoke all on public.report_templates from public, anon, authenticated, service_role;');
+    const grant = sql.indexOf('grant select, insert, update on public.report_templates to authenticated;');
+    assert(revoke > 0 && grant > revoke, 'everything taken away first, then granted');
+    assert(!/grant[^;]*delete[^;]*report_templates/i.test(sql) && !/for delete/i.test(sql), 'no delete, for anyone');
+    assert(/for select to authenticated\s+using \(org_id = public\.my_org_id\(\)\)/.test(sql), 'everyone in the business reads');
+    assert((sql.match(/public\.is_admin\(\)/g) || []).length >= 3, 'only the owner adds and changes');
+    assert(/new\.version := old\.version \+ 1/.test(sql) && /new\.updated_by := auth\.uid\(\)/.test(sql), 'the trigger counts the version and stamps who');
+    assert(/stays with its business/.test(sql), 'a row never moves business');
+    for (const name of (sql.match(/create policy "[^"]+"/g) || [])) assert(sql.includes(`drop policy if exists ${name.slice(14)}`), `${name}: dropped before made, so it runs twice`);
+    assert(/\bselect\s+exists \(select 1 from information_schema\.tables[\s\S]*rows_now;\s*$/.test(sql), 'ends with a check that changes nothing');
+  });
+
+  // ---------- v233 review: the fixes (R1-1 to R3-1) ----------
+  test('(v233 templates 13) review: an office-only question can never be renamed, two questions in a part never share words, the technician is told what is office only, and an own number takes only a number', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    const U = win.ReportSchemaUtils;
+    t233Start(win);
+    try {
+      // R1-1 / R2-1: "Internal notes (not shown to the client)" is locked: its
+      // words are the only sign that it never prints.
+      assertEqual(T.locksFor('general_pest')['recommendations.additionalNotes'], 'scope', 'the office-only question is Needed by Scope');
+      for (const [type, schemaName] of [['general_pest', 'PEST_TREATMENT_SCHEMA'], ['termite_certificate', 'TERMITE_CERTIFICATE_SCHEMA'], ['termite_monitoring', 'TERMITE_MONITORING_SCHEMA'], ['termite_action_plan', 'TERMITE_ACTION_PLAN_SCHEMA'], ['timber_pest_inspection', 'REPORT_SCHEMA']]) {
+        const locks = T.locksFor(type);
+        for (const s of win[schemaName]) for (const f of s.fields) if (f.internal) assert(locks[`${s.id}.${f.id}`], `${type} ${s.id}.${f.id} is office only, so locked`);
+      }
+      const kept = T.clean('general_pest', { v: 1, sections: { recommendations: { rename: { additionalNotes: 'Notes for the client', treatmentLimitations: 'Anything else the client should know' }, hide: ['additionalNotes'] } } });
+      assertEqual(JSON.stringify(kept), '{}', 'neither renamed nor hidden; and never the words of the question beside it');
+      assertEqual(JSON.stringify(T.clean('general_pest', { v: 1, sections: { recommendations: { rename: { treatmentLimitations: 'Warranty conditions' } } } })),
+        JSON.stringify({ v: 1, sections: { recommendations: { rename: { treatmentLimitations: 'Warranty conditions' } } } }), 'other new words are kept');
+      // By real taps: a lock on it, and Rename refuses the words beside it.
+      await frameViewport(win, 375);
+      await t233Settings(win, doc);
+      t233Pick(win, doc, 'general_pest');
+      const recs = await t233OpenPart(doc, 'recommendations');
+      const notes = recs.querySelector('.rt-q[data-field="additionalNotes"]');
+      assert(notes.querySelector('.rt-lock') && /Needed by Scope/.test(notes.textContent) && !notes.querySelector('.rt-rename') && !notes.querySelector('.rt-hide'), 'locked on screen: no Rename, no Hide');
+      await t233Tap(doc, recs.querySelector('.rt-q[data-field="treatmentLimitations"] .rt-rename'), 'Rename');
+      const box = await t233Got(() => doc.getElementById('rt-rename-input'), 'the rename box');
+      setTextInput(win, box, 'anything else the client should KNOW');
+      await t233Tap(doc, doc.getElementById('rt-rename-ok'), 'Use these words');
+      const err = await t233Got(() => { const e = doc.getElementById('rt-rename-error'); return e && !e.classList.contains('hidden') && e; }, 'it says why');
+      assert(/Another question in this part already has those words/.test(err.textContent), `the reason: ${err.textContent}`);
+      assert(t233Hit(doc, err), 'the reason is drawn where it can be read');
+      assert(doc.getElementById('rt-rename-input'), 'the box stays open to change the words');
+      assertEqual(doc.getElementById('rt-state').textContent, 'Scope\'s standard form.', 'nothing was renamed');
+      await t233Tap(doc, doc.getElementById('rt-rename-cancel'), 'Cancel');
+      t233Close(doc);
+      // R1-2: on the technician's screen an office-only question says so; a
+      // printed one does not.
+      await T.save('general_pest', t233Body('treatmentDetails', [
+        { id: 'own_t233offc', kind: 'long', label: 'Notes', print: false },
+        { id: 'own_t233file', kind: 'long', label: 'Notes for the file', help: 'Anything you noticed.', print: true },
+        { id: 'own_t233litr', kind: 'number', label: 'Litres used', unit: 'L', required: true, print: true },
+        { id: 'own_t233many', kind: 'number', label: 'Rooms treated', print: true },
+      ]));
+      const a = await win.DB.addJob({ name: 'Template Review 13', address: '13 Review St, Camden NSW 2570', jobType: 'pest_treatment' });
+      try {
+        const ra = await t233Begin(win, a);
+        await win.ReportUI.openReview(a.id);
+        openReportSection(doc, 'Treatment Details');
+        await waitFor(() => sectionEditorUp(doc) && doc.querySelector('#report-section-fields [data-field-row="own_t233offc"]'), 'the questions are on screen');
+        const office = doc.querySelector('[data-field-row="own_t233offc"]');
+        const printed = doc.querySelector('[data-field-row="own_t233file"]');
+        const officeHelp = office.querySelector('.field-help');
+        assert(officeHelp && /^Office only: not printed on the client's report\.$/.test(officeHelp.textContent), `the office-only one says so: ${officeHelp && officeHelp.textContent}`);
+        office.scrollIntoView({ block: 'center' });
+        assert(officeHelp.getBoundingClientRect().height > 0 && win.getComputedStyle(officeHelp).visibility !== 'hidden', 'drawn, not just in the page');
+        assert(!/Office only/.test(printed.innerText) && /Anything you noticed\./.test(printed.innerText), 'the printed one has only its own help');
+        win.hideAllAppViews();
+        // R1-3: an own number takes a number (its unit may follow), as Scope's do.
+        const schema = win.ReportUI.schemaFor('pest_treatment', ra);
+        const section = schema.find((s) => s.id === 'treatmentDetails');
+        const numErrs = (values) => U.sectionValidationErrors(section, values).filter((e) => /^own_t233(litr|many)$/.test(e.fieldId));
+        const bad = numErrs({ own_t233litr: 'about a bucket', own_t233many: 'three' });
+        assertEqual(bad.map((e) => `${e.fieldId}:${e.kind}`).join(), 'own_t233litr:notNumber,own_t233many:notNumber', 'words are not a number');
+        assert(/Litres used \(L\) should be just a number of L/.test(bad[0].message), `the usual message: ${bad[0].message}`);
+        assertEqual(numErrs({ own_t233litr: '12.5 L', own_t233many: '3' }).length, 0, 'a number, with or without its unit, passes');
+        assertEqual(numErrs({ own_t233litr: '12.5' }).map((e) => e.kind).join(), '', 'an optional number left empty is fine');
+        assertEqual(numErrs({}).map((e) => `${e.fieldId}:${e.kind}`).join(), 'own_t233litr:missing', 'a required one left empty: the usual required message');
+      } finally {
+        win.hideAllAppViews();
+        await win.DB.deleteJob(a.id).catch(() => {});
+      }
+    } finally {
+      t233Close(doc);
+      frame.style.width = '';
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 14) review: Back puts away a half-typed question first and asks, Cancel and Save never drop typed words, Save stays in view, the toasts say what happened, Yes / No is 44 px', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    const root = doc.documentElement;
+    t233Start(win);
+    const toastText = () => ((doc.getElementById('toast') || {}).textContent || '');
+    const clearToast = () => { const t = doc.getElementById('toast'); if (t) t.textContent = ''; };
+    try {
+      await frameViewport(win, 375);
+      await t233Settings(win, doc);
+      t233Pick(win, doc, 'general_pest');
+      const pest = await t233OpenPart(doc, 'pestIdentification');
+      await t233Tap(doc, pest.querySelector('.rt-add'), 'Add a question');
+      await waitFor(() => doc.getElementById('rt-qform'), 'the form');
+      setTextInput(win, doc.getElementById('rt-q-label'), 'Were droppings found in the pantry?');
+      setTextInput(win, doc.getElementById('rt-q-help'), 'Look behind the fridge too');
+      // A redraw (another part opened) keeps what was typed.
+      await t233OpenPart(doc, 'safety');
+      await waitFor(() => doc.getElementById('rt-q-label'), 'the form is still there');
+      assertEqual(doc.getElementById('rt-q-label').value, 'Were droppings found in the pantry?', 'the words survive a redraw');
+      assertEqual(doc.getElementById('rt-q-help').value, 'Look behind the fridge too');
+      // Save with the question not added: says what to tap, saves nothing.
+      clearToast();
+      await t233Tap(doc, doc.getElementById('rt-save'), 'Save');
+      await waitFor(() => /Finish your question first/.test(toastText()), 'Save says to finish the question');
+      assert(t233Panel(doc) && doc.getElementById('rt-qform'), 'nothing closed');
+      assertEqual(T.current('general_pest'), null, 'nothing saved');
+      // The phone's Back: asks about the question, and Keep typing keeps it.
+      let ask = expectQuestion(win, doc, 'Keep typing', false);
+      win.NavHistory.handleBack();
+      await ask();
+      await wait(100);
+      assert(t233Panel(doc) && doc.getElementById('rt-q-label') && doc.getElementById('rt-q-label').value === 'Were droppings found in the pantry?', 'Keep typing: the form and its words stay');
+      // Back again, Leave it: only the form goes; the screen stays.
+      ask = expectQuestion(win, doc, 'Leave it', true);
+      win.NavHistory.handleBack();
+      await ask();
+      await waitFor(() => !doc.getElementById('rt-qform'), 'the form is put away');
+      assert(t233Panel(doc), 'the templates screen is still open');
+      assertEqual(doc.getElementById('rt-state').textContent, 'Scope\'s standard form.', 'nothing was added');
+      // A form only looked at: Back closes it without a question.
+      await t233Tap(doc, t233Part(doc, 'safety').querySelector('.rt-add'), 'Add a question');
+      await waitFor(() => doc.getElementById('rt-qform'), 'the form');
+      win.NavHistory.handleBack();
+      await waitFor(() => !doc.getElementById('rt-qform'), 'closed without asking');
+      assert(t233Panel(doc) && !doc.querySelector('.app-dialog'), 'no question asked');
+      // A rename half done: Back asks too.
+      await t233Tap(doc, t233Part(doc, 'safety').querySelector('.rt-q[data-field="occupantsNotified"] .rt-rename'), 'Rename');
+      setTextInput(win, await t233Got(() => doc.getElementById('rt-rename-input'), 'the box'), 'Neighbours told?');
+      ask = expectQuestion(win, doc, 'Leave it', true);
+      win.NavHistory.handleBack();
+      await ask();
+      await waitFor(() => !doc.getElementById('rt-rename-input'), 'the box is put away');
+      assert(t233Panel(doc), 'the screen stays');
+      // The bottom Cancel with words typed in the form: Leave without saving?
+      await t233Tap(doc, t233Part(doc, 'safety').querySelector('.rt-add'), 'Add a question');
+      setTextInput(win, await t233Got(() => doc.getElementById('rt-q-label'), 'the form'), 'PPE worn by everyone on site?');
+      ask = expectQuestion(win, doc, 'Keep editing', false);
+      await t233Tap(doc, doc.getElementById('rt-cancel'), 'Cancel');
+      await ask();
+      await wait(100);
+      assert(t233Panel(doc) && doc.getElementById('rt-q-label').value === 'PPE worn by everyone on site?', 'Keep editing: nothing lost');
+      await t233Tap(doc, doc.getElementById('rt-q-ok'), 'Add question');
+      await waitFor(() => !doc.getElementById('rt-qform'), 'added');
+      // Save stays in view at the bottom with parts open (R2-3).
+      await t233OpenPart(doc, 'treatmentDetails');
+      const card = doc.querySelector('#rt-panel .rt-card');
+      card.scrollTop = 0;
+      await wait(50);
+      assert(card.scrollHeight > card.clientHeight + 100, `the card scrolls (${card.scrollHeight} in ${card.clientHeight})`);
+      const saveBtn = doc.getElementById('rt-save');
+      const sr = saveBtn.getBoundingClientRect();
+      assert(sr.bottom <= win.innerHeight + 1 && sr.top >= 0, `Save is in view without scrolling: ${Math.round(sr.top)}-${Math.round(sr.bottom)} of ${win.innerHeight}`);
+      assert(doc.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2) === saveBtn, 'and on top where it is drawn');
+      // Back to standard: the toast points to Save, Save says what it did.
+      clearToast();
+      ask = expectQuestion(win, doc, 'Back to standard', true);
+      await t233Tap(doc, doc.getElementById('rt-reset'), 'Back to standard');
+      await ask();
+      await waitFor(() => /Tap Save at the bottom to keep it\./.test(toastText()), 'the toast says where Save is');
+      // A template saved first, so going back to standard is a change.
+      t233Close(doc);
+      await T.save('general_pest', t233Body('treatmentDetails', [T233_PETS]));
+      await t233Settings(win, doc);
+      t233Pick(win, doc, 'general_pest');
+      ask = expectQuestion(win, doc, 'Back to standard', true);
+      await t233Tap(doc, doc.getElementById('rt-reset'), 'Back to standard');
+      await ask();
+      await waitFor(() => doc.getElementById('rt-state').textContent === 'Scope\'s standard form.', 'taken off');
+      clearToast();
+      await t233Tap(doc, doc.getElementById('rt-save'), 'Save');
+      await waitFor(() => !t233Panel(doc), 'saved and closed');
+      await waitFor(() => toastText() === 'Saved. New reports use Scope\'s standard form.', `the toast says the standard form is back: "${toastText()}"`);
+      // R2-5: Yes / No is 44 px tall at 375 px and 125% text.
+      await T.save('general_pest', t233Body('treatmentDetails', [T233_PETS]));
+      root.style.fontSize = '125%';
+      const a = await win.DB.addJob({ name: 'Template Review 14', address: '14 Review St, Camden NSW 2570', jobType: 'pest_treatment' });
+      try {
+        await t233Begin(win, a);
+        await win.ReportUI.openReview(a.id);
+        openReportSection(doc, 'Treatment Details');
+        await waitFor(() => sectionEditorUp(doc) && doc.querySelector('#report-section-fields [data-field-row="own_t233pets"] .yesno-btn'), 'the Yes / No');
+        const yn = Array.from(doc.querySelectorAll('#report-section-fields .yesno-btn'));
+        assert(yn.length >= 2, 'drawn');
+        for (const b of yn) assert(b.getBoundingClientRect().height >= 44, `"${b.textContent}" is ${Math.round(b.getBoundingClientRect().height)} px tall`);
+      } finally {
+        win.hideAllAppViews();
+        await win.DB.deleteJob(a.id).catch(() => {});
+      }
+    } finally {
+      root.style.fontSize = '';
+      t233Close(doc);
+      frame.style.width = '';
+      t233Start(win);
+    }
+  });
+
+  test('(v233 templates 15) review: two owners saving the same template at once never wipe out each other\'s work; the demo keeps a saved template through a reload until Reset demo', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTemplates;
+    const realGet = win.Org.get;
+    win.Org.get = () => ({ ...realGet(), id: 'org-t233-review' });
+    const wasTest = win.IS_TEST;
+    const wasDemo = win.IS_DEMO;
+    try {
+      T._forgetDevice();
+      // One server, as migration 077 behaves: the version goes up on every save.
+      const table = [{ document_type: 'general_pest', version: 3, updated_at: 1, body: t233Body('treatmentDetails', [T233_PETS]) }];
+      const fake = t233Fake({ rows: table });
+      T._useClient(fake);
+      await T.refresh();
+      assertEqual(T.current('general_pest').version, 3);
+      // Owner A opens the screen at version 3.
+      await frameViewport(win, 375);
+      await t233Settings(win, doc);
+      t233Pick(win, doc, 'general_pest');
+      const part = await t233OpenPart(doc, 'safety');
+      await t233Tap(doc, part.querySelector('.rt-q[data-field="signagePlaced"] .rt-hide'), 'Hide');
+      // Meanwhile owner B saves from another phone: version 4.
+      table[0].body = t233Body('treatmentDetails', [T233_GATE]);
+      table[0].version = 4;
+      const toast = doc.getElementById('toast');
+      if (toast) toast.textContent = '';
+      await t233Tap(doc, doc.getElementById('rt-save'), 'Save');
+      await waitFor(() => /Someone else changed this report's template while you had it open/.test((doc.getElementById('toast') || {}).textContent || ''), 'A is told, in plain words');
+      const ups = fake.calls.filter((c) => c.op === 'update');
+      assertEqual(ups[ups.length - 1].filters.version, 3, 'the save names the version it started from');
+      assertEqual(table[0].version, 4, 'B\'s save stands');
+      assertEqual(table[0].body.sections.treatmentDetails.add[0].label, 'Gate code', 'B\'s question is not wiped out');
+      assert(t233Panel(doc) && /1 hidden/.test(doc.getElementById('rt-state').textContent), 'A\'s screen stays, with A\'s change');
+      await waitFor(() => (T.current('general_pest') || {}).version === 4, 'the phone fetches B\'s copy, so reports started now use it');
+      t233Close(doc);
+      // Reopened: A sees B's change and saves on top of it.
+      await t233Settings(win, doc);
+      t233Pick(win, doc, 'general_pest');
+      assert(/1 question of your own/.test(doc.getElementById('rt-state').textContent), 'B\'s template');
+      await t233Tap(doc, (await t233OpenPart(doc, 'safety')).querySelector('.rt-q[data-field="signagePlaced"] .rt-hide'), 'Hide');
+      await t233Tap(doc, doc.getElementById('rt-save'), 'Save');
+      await waitFor(() => !t233Panel(doc), 'saved');
+      assertEqual(table[0].version, 5, 'version 5');
+      assert(table[0].body.sections.treatmentDetails && table[0].body.sections.safety, 'both changes kept');
+      // Two first saves at once: the second is told, not written over.
+      let err = null;
+      try { await T.save('termite_certificate', t233Body('construction', [T233_PETS]), 0); } catch (e) { err = e; }
+      assert(!err, `the first save of a kind: ${err && err.message}`);
+      err = null;
+      try { await T.save('termite_certificate', t233Body('construction', [T233_GATE]), 0); } catch (e) { err = e; }
+      assert(err && /Someone else changed/.test(err.message), `the second, started with none: told (${err && err.message})`);
+      assertEqual(table.find((r) => r.document_type === 'termite_certificate').body.sections.construction.add[0].label, 'Pets kept inside during treatment?', 'the first stands');
+      // Saved from an old copy (the screen opened before the phone caught up).
+      err = null;
+      try { await T.save('general_pest', {}, 4); } catch (e) { err = e; }
+      assert(err && /Someone else changed/.test(err.message), 'an old version is refused');
+      assertEqual(table[0].version, 5, 'unchanged');
+      // R2-4: the demo keeps a saved template through a reload.
+      T._useClient(null);
+      T._reset();
+      win.IS_DEMO = true;
+      win.IS_TEST = false;
+      try {
+        T._reopenDemo();
+        assertEqual(T.current('general_pest').body.sections.treatmentDetails.add.length, 2, 'the sample first');
+        await T.save('general_pest', t233Body('safety', [{ id: 'own_t233ppe1', kind: 'photos', label: 'PPE photo', required: true, print: true }], { hide: ['signagePlaced'] }));
+        T._reopenDemo();
+        const back = T.current('general_pest');
+        assert(back && back.body.sections.safety && !back.body.sections.treatmentDetails, 'after a reload: the template the owner saved, not the sample');
+        assertEqual(back.body.sections.safety.add[0].label, 'PPE photo');
+        T.clearDemo();
+        T._reopenDemo();
+        assertEqual(T.current('general_pest').body.sections.treatmentDetails.add.length, 2, 'Reset demo: the sample again');
+      } finally {
+        win.IS_TEST = wasTest;
+        win.IS_DEMO = wasDemo;
+        T.clearDemo();
+      }
+      const demoJs = await (await fetch('../demo.js', { cache: 'reload' })).text();
+      assert(/window\.ReportTemplates\.clearDemo\(\);\s*\n\s*location\.reload\(\);/.test(demoJs), 'Reset demo clears it');
+    } finally {
+      t233Close(doc);
+      win.IS_TEST = wasTest;
+      win.IS_DEMO = wasDemo;
+      win.Org.get = realGet;
+      frame.style.width = '';
+      T._forgetDevice();
+      t233Start(win);
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

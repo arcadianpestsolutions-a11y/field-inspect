@@ -5589,6 +5589,69 @@ body.desk .fdraft-card { max-width: 900px; }
 .client-page-link-error { margin: 0; }
 body.desk .client-page-link-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
 
+/* ---------- v233: Settings > Report templates (report-templates.js) ----------
+   One part of the report per row, opened with a tap; inside, Scope's
+   questions (a lock on the ones Scope needs) then the business's own, each
+   with 44 px buttons that wrap under the words on a narrow phone. */
+.rt-card { box-sizing: border-box; }
+.rt-state { margin: 0 0 8px; font-weight: 600; font-size: 0.9rem; overflow-wrap: anywhere; }
+.rt-tools { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.rt-tools .btn { flex: 1 1 160px; min-height: 44px; margin-top: 0; white-space: normal; }
+.rt-parts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; min-width: 0; }
+.rt-part { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); min-width: 0; }
+.rt-part-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 10px;
+  width: 100%; min-height: 44px; padding: 8px 12px; text-align: left; border: 0; border-radius: 10px;
+  background: transparent; color: var(--text); font: inherit; cursor: pointer;
+}
+.rt-part-head::after { content: '▸'; flex: none; color: var(--text-dim); }
+.rt-part-head[aria-expanded="true"]::after { content: '▾'; }
+.rt-part-title { flex: 1 1 10em; min-width: 0; font-weight: 700; overflow-wrap: anywhere; }
+.rt-part-meta { flex: 0 1 auto; font-size: 0.8rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.rt-part-body { padding: 0 10px 10px; min-width: 0; }
+.rt-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rt-q { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); min-width: 0; }
+.rt-q.rt-own { border-left: 4px solid var(--accent); }
+.rt-q.rt-hidden .rt-q-label { text-decoration: line-through; color: var(--text-dim); }
+.rt-q-text { flex: 1 1 12em; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rt-q-label { overflow-wrap: anywhere; }
+.rt-q-sub { font-size: 0.8rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.rt-lock { flex: 0 1 auto; margin: 0; font-size: 0.8rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.rt-q-actions { display: flex; flex-wrap: wrap; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.rt-q-actions .btn { min-height: 44px; margin-top: 0; padding: 6px 12px; white-space: normal; flex: 1 1 auto; }
+.rt-rename-input { flex: 1 1 100%; min-height: 44px; box-sizing: border-box; width: 100%; font: inherit; }
+.rt-add { min-height: 44px; margin-top: 0; white-space: normal; }
+.rt-closed { margin: 0; }
+.rt-qform { flex: 1 1 100%; min-width: 0; padding: 10px; border: 1px dashed var(--accent-dim, var(--border)); border-radius: 8px; background: var(--bg-elev); }
+.rt-qform-title { margin: 0 0 8px; font-weight: 700; overflow-wrap: anywhere; }
+.rt-qform input[type="text"], .rt-qform select, .rt-qform textarea { width: 100%; max-width: none; box-sizing: border-box; min-height: 44px; font: inherit; }
+.rt-qform textarea { min-height: 96px; resize: vertical; }
+.rt-tick { display: flex; align-items: center; gap: 8px; min-height: 44px; overflow-wrap: anywhere; }
+.rt-tick input { width: 22px; height: 22px; flex: none; }
+.rt-office { margin: 0 0 8px; }
+.rt-qform-actions { flex-wrap: wrap; margin-top: 6px; }
+.rt-qform-actions .btn { min-height: 44px; flex: 1 1 120px; margin-top: 0; }
+/* v233 review (R2-3): Cancel and Save stay in view at the bottom of the
+   card, however many parts are open ("Tap Save at the bottom"). */
+.rt-actions {
+  flex-wrap: wrap; position: sticky; bottom: 0; z-index: 2;
+  margin: 0 -22px -22px; padding: 10px 22px 12px;
+  background: var(--bg-elev); border-top: 1px solid var(--border);
+}
+.rt-actions .btn { min-height: 44px; flex: 1 1 120px; margin-top: 0; }
+.rt-rename-error { flex: 1 1 100%; margin: 0; }
+/* v233 review (R2-5): Yes / No in a report part was 39 px tall at 125%
+   text; every tap target is at least 44 px (the Finish step's are 64). */
+.yesno-btn { min-height: 44px; }
+.modal.rt-preview-panel { background: rgba(0, 0, 0, 0.6); }
+.rt-preview-card { box-sizing: border-box; }
+.rt-preview-close { min-height: 44px; margin: 0 0 12px; }
+.rt-preview-part { margin: 0 0 16px; min-width: 0; }
+.rt-preview-head { margin: 0 0 8px; font-size: 1rem; overflow-wrap: anywhere; }
+.rt-preview-own { border-left: 4px solid var(--accent); padding-left: 8px; }
+.rt-preview-later { margin: 0; }
+body.desk .rt-card, body.desk .rt-preview-card { width: min(820px, 92vw); }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

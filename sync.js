@@ -4412,6 +4412,13 @@
       // the jobs, so the owner's are checked against the jobs as they are
       // now. Sends what waited for signal, reads them back and tells a
       // requester the answer. Never fails or holds up the rest.
+      // v233: the business's report templates (report-templates.js), kept
+      // on the phone so reports started with no signal use them. Never
+      // fails or holds up the rest; a subcontractor reads none.
+      if (!asSub && window.ReportTemplates && typeof window.ReportTemplates.refresh === 'function') {
+        try { await window.ReportTemplates.refresh(); } catch (e) { console.warn('[sync] report templates did not sync:', e.message || e); }
+      }
+
       if (!asSub && window.JobRequests && typeof window.JobRequests.sync === 'function') {
         try { await window.JobRequests.sync(); } catch (e) { console.warn('[sync] job requests did not sync:', e.message || e); }
       }

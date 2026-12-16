@@ -5121,6 +5121,13 @@
       card.append(head, about, open);
     }
 
+    // v233: Settings > Report templates (report-templates.js): the business's
+    // own questions on its reports. The owner's alone, like the terms; a
+    // technician or a subcontractor sees nothing here.
+    if (window.ReportTemplates && isAdminUser() && !isSubUser()) {
+      card.appendChild(window.ReportTemplates.settingsSection().node);
+    }
+
     // The referral reward (v198, migration 053). It was a fixed $50 in the
     // code, right for one business and wrong for the next.
     let referralInput = null;

@@ -662,6 +662,19 @@
       ['Comments', prop.propertyComments],
     ]);
 
+    // v233: the business's own questions that print (report-templates.js),
+    // from the form frozen into the report when it was started. A report
+    // started without one has none, and prints exactly as before.
+    const RT = window.ReportTemplates;
+    const RU = window.ReportUI;
+    const own = RT && RT.ownAnswersForPrint && RT.stampOf && RT.stampOf(report) && RU && RU.schemaFor
+      ? RT.ownAnswersForPrint(RU.schemaFor(job && job.jobType, report), report) : [];
+    if (own.length) {
+      const ownFacts = facts(own.filter((r) => !r.photos).map((r) => [r.label, r.value]));
+      const ownPhotos = own.filter((r) => r.photos).map((r) => figures(r.photos, r.label)).join('');
+      if (ownFacts || ownPhotos) html += `<h2>More from this inspection</h2>${ownFacts}${ownPhotos}`;
+    }
+
     html += `<h2>Our agreement</h2>` + facts([
       ['Inspection provider', org.providerName],
       ['ABN', org.providerAbn],
