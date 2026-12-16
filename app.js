@@ -919,6 +919,9 @@
     // v230: "Quote extra work", and the quote this job was booked from
     // (quotes-ui.js). Never for a subcontractor.
     if (window.QuotesUI && window.QuotesUI.renderJobRow) window.QuotesUI.renderJobRow(job, { sub: asSub });
+    // v232: "Records pack" once the report is signed, for the owner only
+    // (records-pack.js): one .zip of the job's records, made on the device.
+    if (window.RecordsPackUI) window.RecordsPackUI.renderJobRow(job, { sub: asSub });
     // Cards in the order a technician needs them (next step first, settings last).
     if (window.JobLayout) window.JobLayout.arrange();
     activeZoneFilter = null;

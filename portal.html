@@ -122,6 +122,26 @@
   .qbtns { display: grid; gap: 10px; margin-top: 14px; }
   .btn-line { background: #fff; color: var(--ink); border: 1px solid var(--line); }
   .declined { border-left: 3px solid var(--dim); padding-left: 12px; margin: 2px 0 0; }
+  /* v232: one link per client (?c=): their shared jobs and quotes, and visits. */
+  .clist { list-style: none; margin: 0; padding: 0; }
+  .clist li { border-bottom: 1px solid var(--line); }
+  .clist li:last-child { border-bottom: 0; }
+  .clist a {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    min-height: 48px; padding: 10px 0; color: var(--ink); text-decoration: none;
+  }
+  .clist a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .clist .cmain { min-width: 0; overflow-wrap: anywhere; }
+  .clist .ctitle { display: block; font-weight: 600; }
+  .clist .csub { display: block; color: var(--dim); font-size: .86rem; }
+  .clist .cgo { color: var(--accent); font-size: 1.4rem; line-height: 1; flex: none; }
+  .cstate { display: inline-block; font-size: .8rem; font-weight: 600; color: var(--accent); }
+  .cstate.wait { color: var(--warn); }
+  .cvisit { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .cvisit:last-child { border-bottom: 0; }
+  .cvisit strong { display: block; }
+  .cvisit span { color: var(--dim); font-size: .88rem; }
+  .cvisit .cplace { display: block; }
   textarea.chat-in {
     width: 100%; padding: 12px; font-size: 1rem; font-family: inherit; line-height: 1.4;
     border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink);
@@ -194,7 +214,12 @@
     const params = new URLSearchParams(location.search);
     // v198: a sample of this page, opened from the app's demo (Client link).
     // Made-up data in the business's own name and colour; nothing is fetched.
-    if (params.get('demo') === '1') return params.get('kind') === 'quote' ? renderQuoteDemo(params) : renderDemo(params);
+    if (params.get('demo') === '1') {
+      if (params.get('kind') === 'client') return renderClientDemo(params);
+      return params.get('kind') === 'quote' ? renderQuoteDemo(params) : renderDemo(params);
+    }
+    // v232: one link per client (portal.html?c=<token>), its own branch.
+    if (params.has('c') && !params.has('t') && !params.has('q')) return loadClient(params.get('c') || '');
     // v230: a stand-alone quote (portal.html?q=<token>), its own branch.
     if (params.has('q') && !params.has('t')) return loadQuote(params.get('q') || '');
     const token = params.get('t') || '';
@@ -221,6 +246,165 @@
     }
 
     render(data, token);
+  }
+
+  // -------------------------------------------------------------------------
+  // v232: one link per client (portal.html?c=<token>).
+  //
+  // Read-only. The client-portal function (its ?c= branch) sends only what was
+  // already shared with this client: their jobs that have a live link of
+  // their own that they have already opened, their quotes sent with a live
+  // link, their booked visits (day, time, service; the address only when the
+  // visits are at more than one) and the business's details. Each job and quote opens its
+  // own page (?t= / ?q=), which is exactly the page that link always opened.
+  // -------------------------------------------------------------------------
+  const HEX64 = /^[a-f0-9]{64}$/;
+  const TZ = 'Australia/Sydney';
+  function inSydney(ms, opts) {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    try { return d.toLocaleString('en-AU', { ...opts, timeZone: TZ }); } catch (e) { return d.toLocaleString('en-AU', opts); }
+  }
+  const visitDay = (ms) => inSydney(ms, { weekday: 'long', day: 'numeric', month: 'long' });
+  const visitTime = (ms) => inSydney(ms, { hour: 'numeric', minute: '2-digit', hour12: true }).replace(/\s?([ap])\.?m\.?$/i, (m, a) => ` ${a.toLowerCase()}m`);
+
+  async function loadClient(token) {
+    document.title = 'Your reports and quotes';
+    if (!HEX64.test(token)) return fail('This link is not complete.');
+    const base = window.PORTAL_ENDPOINT;
+    if (!base) return fail('This page is not set up yet.');
+    let data;
+    try {
+      const res = await fetch(`${base}?c=${encodeURIComponent(token)}`, { headers: { accept: 'application/json' } });
+      data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const ours = data && (data.error === 'not-available' || data.error === 'unavailable');
+        return fail(ours ? data.message : 'This link is no longer available.', ours ? data.business : null);
+      }
+      if (!data || !data.business || !Array.isArray(data.jobs) || !Array.isArray(data.quotes) || !Array.isArray(data.visits)) {
+        return fail('This link is no longer available.');
+      }
+    } catch (e) {
+      return fail('Could not load your page. Check your connection and try again.');
+    }
+    return renderClient(data, token);
+  }
+
+  const QUOTE_STATE = {
+    open: ['Waiting for your answer', 'wait'], accepted: ['Accepted', ''], declined: ['Declined', ''],
+    booked: ['Booked in', ''], ended: ['Ended', 'wait'],
+  };
+
+  // `link(kind, token)` gives each row's address: the real page uses the
+  // row's own token; the demo uses its samples.
+  function renderClient(d, token, link) {
+    const href = link || ((kind, t) => `?${kind}=${encodeURIComponent(t)}`);
+    document.title = 'Your reports and quotes';
+    const parts = [];
+    const logo = applyBrand(d.business);
+    if (logo) parts.push(`<img class="logo" src="${logo}" alt="">`);
+    parts.push(`<p class="biz">${esc(d.business.name)}</p>`);
+    parts.push('<h1>Your reports and quotes</h1>');
+    parts.push('<p class="addr">Everything we have sent you, in one place.</p>');
+
+    const visits = (d.visits || []).filter((v) => v && Number.isFinite(Number(v.startAt)));
+    if (visits.length) {
+      const rows = visits.map((v) => {
+        const time = visitTime(v.startAt) + (Number.isFinite(Number(v.endAt)) && v.endAt ? ` to ${visitTime(v.endAt)}` : '');
+        // The address comes only when the visits are at more than one place
+        // (an agent or strata telling them apart); otherwise it is blank.
+        const place = typeof v.address === 'string' && v.address.trim() ? `<span class="cplace">${esc(v.address.trim())}</span>` : '';
+        return `<li class="cvisit"><strong>${esc(visitDay(v.startAt))}</strong><span>${esc(time)} · ${esc(v.service || 'Your service')}</span>${place}</li>`;
+      }).join('');
+      parts.push(`<div class="card" id="client-visits"><h2>Coming up</h2><ul class="clist">${rows}</ul></div>`);
+    }
+
+    const jobs = (d.jobs || []).filter((j) => j && HEX64.test(String(j.token || '')));
+    if (jobs.length) {
+      const rows = jobs.map((j) => {
+        const sub = [j.address, fmtDate(j.date)].filter(Boolean).join(' · ');
+        return `<li><a href="${esc(href('t', j.token))}" class="client-job">
+          <span class="cmain"><span class="ctitle">${esc(j.service || 'Your service')}</span>
+          ${sub ? `<span class="csub">${esc(sub)}</span>` : ''}
+          <span class="cstate${j.reportReady ? '' : ' wait'}">${j.reportReady ? 'Report ready' : 'Report not finished yet'}</span></span>
+          <span class="cgo" aria-hidden="true">›</span></a></li>`;
+      }).join('');
+      parts.push(`<div class="card" id="client-jobs"><h2>Reports</h2><ul class="clist">${rows}</ul></div>`);
+    }
+
+    const quotes = (d.quotes || []).filter((q) => q && HEX64.test(String(q.token || '')));
+    if (quotes.length) {
+      const rows = quotes.map((q) => {
+        const st = QUOTE_STATE[q.state] || QUOTE_STATE.open;
+        const sub = [q.address, q.sentAt ? `Sent ${fmtDate(q.sentAt)}` : ''].filter(Boolean).join(' · ');
+        return `<li><a href="${esc(href('q', q.token))}" class="client-quote">
+          <span class="cmain"><span class="ctitle">Quote ${esc(q.number || '')} · ${esc(money(q.totalCents))}</span>
+          ${sub ? `<span class="csub">${esc(sub)}</span>` : ''}
+          <span class="cstate${st[1] ? ' ' + st[1] : ''}">${esc(st[0])}</span></span>
+          <span class="cgo" aria-hidden="true">›</span></a></li>`;
+      }).join('');
+      parts.push(`<div class="card" id="client-quotes"><h2>Quotes</h2><ul class="clist">${rows}</ul></div>`);
+    }
+
+    if (!jobs.length && !quotes.length) {
+      parts.push(`<div class="card" id="client-nothing"><h2>Nothing shared yet</h2>
+        <p class="note" style="margin-top:0">When we send you a report or a quote, it will show here.</p></div>`);
+    }
+
+    const bits = [];
+    if (d.business.phone) bits.push(`<a href="tel:${esc(String(d.business.phone).replace(/[^0-9+]/g, ''))}">${esc(d.business.phone)}</a>`);
+    if (d.business.email) bits.push(`<a href="mailto:${esc(d.business.email)}">${esc(d.business.email)}</a>`);
+    parts.push(`<p class="contact">Any questions: ${bits.join(' · ') || 'get in touch'}.</p>`);
+    if (d.expiresAt) parts.push(`<p class="contact" id="client-until">This page works until ${esc(fmtDate(Number(d.expiresAt)))}.</p>`);
+    wrap.innerHTML = parts.join('');
+    if (token === 'demo') {
+      const note = document.createElement('div');
+      note.className = 'msg demo-note';
+      note.id = 'portal-demo-note';
+      note.textContent = 'Demo: this is a sample of the one page a client opens from their client link. The client, jobs and prices are made up, and nothing here is sent or saved.';
+      wrap.insertBefore(note, wrap.firstChild);
+    }
+  }
+
+  function renderClientDemo(params) {
+    const day = 86400000;
+    const now = Date.now();
+    const name = String(params.get('n') || '').trim().slice(0, 80) || 'Sample Pest Co';
+    // The sample of a turned-off link: exactly what a real one now says.
+    if (params.get('off') === '1') {
+      document.title = 'Your reports and quotes';
+      fail('This link is no longer available. Ask us for a new one.', { name, phone: '02 0000 0000' });
+      const note = document.createElement('div');
+      note.className = 'msg demo-note';
+      note.id = 'portal-demo-note';
+      note.textContent = 'Demo: this is what your client sees once their client page is turned off.';
+      wrap.insertBefore(note, wrap.firstChild);
+      return;
+    }
+    const colour = String(params.get('c') || '');
+    const at = (days, h) => { const d = new Date(now + days * day); d.setHours(h, 0, 0, 0); return d.getTime(); };
+    // The samples open the other two sample pages, in the same name and colour.
+    const sample = (kind) => {
+      const q = new URLSearchParams({ demo: '1', n: name });
+      if (colour) q.set('c', colour);
+      if (kind === 'q') q.set('kind', 'quote');
+      return `?${q.toString()}`;
+    };
+    renderClient({
+      business: { name, phone: '02 0000 0000', email: 'office@samplepest.example', colour },
+      jobs: [
+        { token: 'a'.repeat(64), service: 'Termite inspection', address: '9 Kendall Place, Glen Alpine NSW 2560', date: now - 20 * day, reportReady: true },
+        { token: 'b'.repeat(64), service: 'General pest treatment', address: '14 Banksia Road, Camden NSW 2570', date: now - 90 * day, reportReady: true },
+      ],
+      quotes: [
+        { token: 'c'.repeat(64), number: 'Q-0002', sentAt: now - 2 * day, address: '9 Kendall Place, Glen Alpine NSW 2560', totalCents: 41800, gstRegistered: true, state: 'open' },
+      ],
+      visits: [
+        { startAt: at(6, 8), endAt: at(6, 10), service: 'General pest treatment', address: '14 Banksia Road, Camden NSW 2570' },
+        { startAt: at(8, 9), endAt: at(8, 11), service: 'Termite inspection', address: '9 Kendall Place, Glen Alpine NSW 2560' },
+      ],
+      expiresAt: now + 365 * day,
+    }, 'demo', (kind) => sample(kind));
   }
 
   // -------------------------------------------------------------------------

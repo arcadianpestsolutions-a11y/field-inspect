@@ -680,6 +680,8 @@
     // Notes) are drawn where the row was tapped; the second tap of a
     // double tap must not land in them (dialog.js, v211).
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+    // v232: the last client's link never shows under this one's name.
+    if (window.ClientPageLink && window.ClientPageLink.clear) window.ClientPageLink.clear();
     current = await DB.getClient(id);
     if (!current) { toast('That client is no longer here.'); return openList(); }
     openedWith = { phone: current.phone || '', email: current.email || '', name: current.name || '' };
@@ -812,6 +814,12 @@
     // v230: their quotes, and "+ New quote" (quotes-ui.js).
     if (window.QuotesUI && window.QuotesUI.renderClientSection) {
       window.QuotesUI.renderClientSection(client, section('client-quotes-section', 'Quotes')).catch(() => null);
+    }
+
+    // v232: one link for this client to everything already shared with
+    // them (client-page-link.js). The owner's only; hidden for anyone else.
+    if (window.ClientPageLink && window.ClientPageLink.renderClientSection) {
+      window.ClientPageLink.renderClientSection(client, section(window.ClientPageLink.SECTION_ID, 'Client page')).catch(() => null);
     }
 
     // Messages and calls: what this device knows now, the server's records

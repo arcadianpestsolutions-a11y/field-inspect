@@ -1121,7 +1121,9 @@
   // something to show. One job (Okafor — the live-termite find) carries a
   // post-finalization amendment, because that is the case the audit trail
   // exists for and the one worth demonstrating.
-  function seedAuditLog(spec, finalizedAt) {
+  // v232 (R2-7): `weather` is what the report ends up saying, so the history
+  // (and a records pack made from it) never disagrees with the report.
+  function seedAuditLog(spec, finalizedAt, weather) {
     // v218 (B40): the person who did the job, as Team names them.
     const tech = personFor(spec).email;
     const start = atLocal(spec.dayOffset || 0, spec.hour || 8);
@@ -1134,7 +1136,7 @@
     } else if (!REPORT_DOCUMENT[spec.report]) {
       log.push({ ...base, at: start + 22 * 60000, event: 'field-changed', sectionId: 'clientDetails',
         sectionTitle: 'Client Details', fieldId: 'weather', label: 'Weather Conditions at time of inspection',
-        from: '(blank)', to: 'Partly cloudy, 19°C, wind 11 km/h NE', reason: '' });
+        from: '(blank)', to: weather || 'Partly cloudy, 19°C, wind 11 km/h NE', reason: '' });
     }
     if (!finalizedAt) return log;
 
@@ -1296,7 +1298,7 @@
         };
         if (REPORT_DOCUMENT[spec.report]) report.documentType = REPORT_DOCUMENT[spec.report];
         if (finalizedAt) report.finalizedAt = finalizedAt;
-        report.auditLog = seedAuditLog(spec, report.finalizedAt);
+        report.auditLog = seedAuditLog(spec, report.finalizedAt, sections.clientDetails && sections.clientDetails.weather);
         await DB.saveReport(report);
         seeded[spec.key] = { spec, jobId: job.id, sections };
       }

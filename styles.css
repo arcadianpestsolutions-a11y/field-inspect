@@ -5559,6 +5559,36 @@ body.desk .fdraft-card { max-width: 900px; }
 .cs-std-note { margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
 .business-std-card .business-list-meta { overflow-wrap: anywhere; }
 
+/* ---------- v232: the records pack (records-pack.js) ---------- */
+.records-pack-row { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.records-pack-row .btn, .records-pack-btn { min-height: 44px; margin-top: 0; white-space: normal; }
+#report-records-pack-btn { margin-top: 10px; }
+.records-pack-last { margin: 0; font-size: 0.82rem; line-height: 1.4; color: var(--text-dim); overflow-wrap: anywhere; }
+.modal.records-pack-panel { background: rgba(0, 0, 0, 0.6); }
+.records-pack-card { box-sizing: border-box; }
+.records-pack-hint { margin-bottom: 12px; }
+.records-pack-status { margin: 0 0 8px; font-weight: 600; overflow-wrap: anywhere; }
+.records-pack-bar { margin-bottom: 12px; }
+.records-pack-ready { margin: 0 0 6px; }
+.records-pack-name { margin: 0 0 6px; font-size: 0.86rem; overflow-wrap: anywhere; color: var(--text-dim); }
+.records-pack-list { margin: 0 0 8px; padding-left: 20px; font-size: 0.9rem; line-height: 1.5; }
+.records-pack-missing { margin: 0 0 8px; color: var(--warning); font-size: 0.9rem; font-weight: 600; }
+.records-pack-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.records-pack-actions .btn { min-height: 44px; margin-top: 0; white-space: normal; }
+
+/* ---------- v232: one link per client (client-page-link.js) ---------- */
+.client-page-link { display: flex; flex-direction: column; gap: 8px; }
+.client-page-link-hint, .client-page-link-shared, .client-page-link-warn { margin: 0; overflow-wrap: anywhere; }
+.client-page-link-url {
+  box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px;
+  font: inherit; font-size: 0.86rem; color: var(--text); background: var(--bg-elev);
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.client-page-link-actions { display: flex; flex-direction: column; gap: 8px; }
+.client-page-link .btn { min-height: 44px; margin-top: 0; white-space: normal; }
+.client-page-link-error { margin: 0; }
+body.desk .client-page-link-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

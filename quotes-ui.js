@@ -1548,6 +1548,8 @@
     open, reopen, openQuote, newQuote, newFromLead, newForClient, newForJob, book,
     renderClientSection, renderLeadRow, renderJobRow, followUpItems, followUpCard, offerOnNewJob,
     refreshCounts, counts, quoteHtml, sendQuote, back, renderList,
+    // v232: the quote page's style, for the records pack's copy (records-pack.js).
+    STYLE,
     current: () => (current ? JSON.parse(JSON.stringify(current)) : null),
     isNew: () => isNew,
     isReadOnly: () => readOnly,

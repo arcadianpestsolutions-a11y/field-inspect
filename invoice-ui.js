@@ -1855,6 +1855,10 @@
   // ---------- public entry ----------
   window.InvoiceUI = {
     printableHtml: () => (current ? buildInvoiceHtml() : ''),
+    // v232: any invoice as printed, and its page style, for the records
+    // pack's copy of each invoice (records-pack.js). Reads only.
+    htmlFor: (inv) => buildInvoiceHtmlFor(inv),
+    STYLE: INVOICE_STYLE,
     // Opens the newest invoice for a job, or builds a fresh draft.
     // opts.from 'business' (v211): Back returns to Money, on opts.list.
     async open(jobId, opts) {

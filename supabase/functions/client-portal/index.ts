@@ -62,6 +62,11 @@ import {
 import {
   answerFrom, checkAnswer, NOT_YET, quoteView, refusalWords, str as qstr,
 } from '../_shared/quote-portal.js';
+// v232: one link per client (migration 076), opened as portal.html?c=<token>.
+// Read-only, its own handler below; the ?t= and ?q= paths are not changed.
+import {
+  clientView, linkUsable, TOKEN_RE as CLIENT_TOKEN_RE,
+} from '../_shared/client-links.js';
 
 // The invoice's total exactly as the app works it out (invoicing.js): GST per
 // line, none on a GST-free line, half a cent away from zero. Before v157 this
@@ -634,8 +639,143 @@ async function handleQuotePost(req: Request) {
   return json({ error: problem, message: refusalWords(problem, g.biz), quote: quoteView(row, now) }, problem === 'need-name' || problem === 'bad-request' ? 400 : 409);
 }
 
+// ---------------------------------------------------------------------------
+// v232: ONE LINK PER CLIENT (migration 076), portal.html?c=<token>.
+//
+// GET only: it shows, and writes nothing but its own counter. The token is
+// the link's own (client_links.token, 64 hex characters, made on the owner's
+// device). Every read below is keyed on THAT ROW's org_id AND client_id,
+// never on anything in the request, and clientView()
+// (_shared/client-links.js) filters every row again by both before a field
+// leaves. What goes out: the jobs whose live per-job link has already been
+// opened (their ?t= tokens, so each opens its own page as before), the quotes
+// already sent with a live link (their ?q= tokens), the booked visits still
+// to come (day, time, service name; the address only when they are at more
+// than one) and the business's five. Nothing else:
+// no technician, notes, prices of jobs, photos, invoices, other clients.
+//
+// Revoked, expired or made up: the standard refusal (with who to call when
+// the link was real), exactly as ?t= does. Until 076 is applied there is no
+// table, and every token gets the bare refusal.
+// ---------------------------------------------------------------------------
+const CLIENT_LINK_COLUMNS = 'id, org_id, client_id, token, expires_at, revoked_at, view_count';
+// Named columns only; never *. org_id and client_id are read to be checked
+// again in clientView() and are never returned.
+const CLIENT_JOB_COLUMNS = 'id, org_id, client_id, address, job_type, service_name, inspection_date, inspection_ended_at, scheduled_at, scheduled_duration_mins, status';
+// A client with more jobs than this (a large strata) shows the newest.
+const CLIENT_MAX_JOBS_READ = 300;
+const CLIENT_IN_CHUNK = 100;
+
+const chunks = <T>(list: T[], size: number) => {
+  const out: T[][] = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+};
+
+async function handleClientGet(req: Request) {
+  const token = (new URL(req.url).searchParams.get('c') || '').trim();
+  if (!CLIENT_TOKEN_RE.test(token)) return json(REFUSAL, 404);
+  const unavailable = () => json({ error: 'unavailable', message: 'Something went wrong. Try again shortly.' }, 500);
+
+  const { data: link, error } = await admin.from('client_links').select(CLIENT_LINK_COLUMNS).eq('token', token).maybeSingle();
+  if (error) {
+    if (missingTable(error as Row)) return json(REFUSAL, 404);
+    console.error('[client-portal] client link read failed', error.message);
+    return unavailable();
+  }
+  if (!link) return json(REFUSAL, 404);
+  const now = Date.now();
+  if (!linkUsable(link, now)) {
+    let who: { name: string; phone: string } | null = null;
+    try {
+      const b = await loadBusiness(admin, link.org_id, BUSINESS_ENV);
+      if (b && b.fromRecord) who = { name: b.name, phone: b.phone || '' };
+    } catch (_e) { who = null; }
+    return json(who ? { ...REFUSAL, business: who } : REFUSAL, 404);
+  }
+  const org = String(link.org_id);
+  const clientId = String(link.client_id);
+  const biz = await loadBusiness(admin, org, BUSINESS_ENV);
+
+  const { data: jobs, error: jobsError } = await admin.from('jobs')
+    .select(CLIENT_JOB_COLUMNS)
+    .eq('org_id', org)
+    .eq('client_id', clientId)
+    .order('updated_at', { ascending: false })
+    .limit(CLIENT_MAX_JOBS_READ);
+  if (jobsError) {
+    console.error('[client-portal] client jobs read failed', jobsError.message);
+    return unavailable();
+  }
+  const jobIds = (jobs || []).map((j: Row) => String(j.id));
+
+  // The per-job links that are live now, of this business, for these jobs.
+  // clientView() lists only those already opened (view_count, last_seen_at):
+  // a row on its own is no proof the link ever reached the client.
+  const access: Row[] = [];
+  for (const part of chunks(jobIds, CLIENT_IN_CHUNK)) {
+    const { data, error: accessError } = await admin.from('client_access')
+      .select('token, job_id, org_id, expires_at, revoked_at, created_at, view_count, last_seen_at')
+      .eq('org_id', org)
+      .in('job_id', part)
+      .is('revoked_at', null)
+      .gt('expires_at', now);
+    if (accessError) {
+      console.error('[client-portal] client job links read failed', accessError.message);
+      return unavailable();
+    }
+    access.push(...((data || []) as Row[]));
+  }
+
+  // Whether each shared job's report is signed: one yes/no each.
+  const reports: Row[] = [];
+  const sharedIds = [...new Set(access.map((a) => String(a.job_id)))];
+  for (const part of chunks(sharedIds, CLIENT_IN_CHUNK)) {
+    const { data, error: reportError } = await admin.from('reports').select('job_id, finalized_at').in('job_id', part);
+    if (reportError) { console.error('[client-portal] client reports read failed', reportError.message); break; }
+    reports.push(...((data || []) as Row[]));
+  }
+
+  // Quotes sent with a link, of this business and client. Before 075 there
+  // are none.
+  let quotes: Row[] = [];
+  {
+    const { data, error: quoteError } = await admin.from('quotes')
+      .select(`${QUOTE_COLUMNS}, client_id`)
+      .eq('org_id', org)
+      .eq('client_id', clientId)
+      .not('link_token', 'is', null)
+      .is('removed_at', null)
+      .order('updated_at', { ascending: false })
+      .limit(100);
+    if (quoteError) {
+      if (!missingTable(quoteError as Row)) console.error('[client-portal] client quotes read failed', quoteError.message);
+    } else quotes = (data || []) as Row[];
+  }
+
+  const view = clientView({ link, business: biz, jobs: jobs || [], access, reports, quotes, nowMs: now });
+  if (!view) return json(REFUSAL, 404);
+
+  // Best effort, as ?t= does: a counter that fails never stops the page.
+  admin.from('client_links')
+    .update({ last_seen_at: now, view_count: (Number(link.view_count) || 0) + 1 })
+    .eq('id', link.id)
+    .then(() => {}, (e: unknown) => console.warn('[client-portal] could not stamp client link view', e));
+
+  return json(view);
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
+  // v232: ?c= alone is one client's link: read-only, GET only. A request
+  // carrying ?t= or ?q= goes on exactly as before.
+  {
+    const p = new URL(req.url).searchParams;
+    if (p.has('c') && !p.has('t') && !p.has('q')) {
+      if (req.method === 'GET') return handleClientGet(req);
+      return json({ error: 'bad-request', message: 'Not supported.' }, 405);
+    }
+  }
   // v230: ?q= is a stand-alone quote. Anything with ?t= goes on as before.
   if (new URL(req.url).searchParams.has('q')) {
     if (req.method === 'POST') return handleQuotePost(req);

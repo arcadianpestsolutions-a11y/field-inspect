@@ -37378,8 +37378,10 @@
       assert(/See you then/.test(items()[5].textContent), 'the text the client sent');
       assert(!/Elsewhere/.test(doc.getElementById('client-messages').textContent), 'nothing from another client\'s job');
       assert(!missing(), 'nothing missing to say');
-      assertEqual(calls.map((c) => c.table).sort().join(','), 'client_messages,sms_inbound', 'two tables read, nothing else');
-      for (const c of calls) {
+      // v232: the owner's card also reads its own Client link (client_links,
+      // client-page-link.js); Messages and calls still reads only these two.
+      assertEqual(calls.map((c) => c.table).filter((t) => t !== 'client_links').sort().join(','), 'client_messages,sms_inbound', 'two tables read, nothing else');
+      for (const c of calls.filter((x) => x.table !== 'client_links')) {
         assert(c.ops.every(([op]) => ['select', 'in', 'order', 'limit'].includes(op)), `${c.table}: a plain select (${c.ops.map((o) => o[0]).join(',')})`);
         const ids = c.ops.find(([op]) => op === 'in')[2];
         assertEqual(ids.slice().sort().join(','), [jobA.id, jobB.id].sort().join(','), `${c.table}: only this client's jobs`);
@@ -54673,6 +54675,1732 @@
       for (const id of made) await win.DB.deleteJob(id).catch(() => {});
       await win.showJobListView();
     }
+  });
+
+  // =====================================================================
+  // v232: the records pack (records-pack.js, zip-writer.js). Tal, 15 Dec
+  // 2026, step 4 of his to-do list: "the dispute pack". One job's records
+  // in one .zip, made on the device, for the owner only.
+  // =====================================================================
+  // A reader of the suite's own, not zip-writer.js's, so a zip is checked by
+  // code that did not write it: the end record, every central directory
+  // record, every local header, and the bytes between.
+  async function v232ReadZip(blob) {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i -= 1) {
+      if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    assert(eocd >= 0, 'the zip has an end-of-directory record');
+    assertEqual(eocd + 22, buf.length, 'nothing after the end record (no comment)');
+    const count = v.getUint16(eocd + 10, true);
+    assertEqual(v.getUint16(eocd + 8, true), count, 'the end record counts the same files twice');
+    const dirSize = v.getUint32(eocd + 12, true);
+    const dirStart = v.getUint32(eocd + 16, true);
+    assertEqual(dirStart + dirSize, eocd, 'the directory ends where the end record starts');
+    const dec = new TextDecoder('utf-8', { fatal: true });
+    const files = [];
+    let p = dirStart;
+    for (let k = 0; k < count; k += 1) {
+      assertEqual(v.getUint32(p, true), 0x02014b50, `directory record ${k}`);
+      const flags = v.getUint16(p + 8, true);
+      const method = v.getUint16(p + 10, true);
+      const time = v.getUint16(p + 12, true);
+      const date = v.getUint16(p + 14, true);
+      const crc = v.getUint32(p + 16, true);
+      const csize = v.getUint32(p + 20, true);
+      const usize = v.getUint32(p + 24, true);
+      const nlen = v.getUint16(p + 28, true);
+      const xlen = v.getUint16(p + 30, true);
+      const clen = v.getUint16(p + 32, true);
+      const off = v.getUint32(p + 42, true);
+      const name = dec.decode(buf.subarray(p + 46, p + 46 + nlen));
+      assertEqual(v.getUint32(off, true), 0x04034b50, `${name}: a local header`);
+      assertEqual(v.getUint16(off + 6, true), flags, `${name}: the same flags in both places`);
+      assertEqual(v.getUint32(off + 14, true), crc, `${name}: the same CRC in both places`);
+      assertEqual(v.getUint32(off + 18, true), csize, `${name}: the same size in both places`);
+      const lnlen = v.getUint16(off + 26, true);
+      const lxlen = v.getUint16(off + 28, true);
+      assertEqual(dec.decode(buf.subarray(off + 30, off + 30 + lnlen)), name, `${name}: the same name in both places`);
+      const start = off + 30 + lnlen + lxlen;
+      const data = buf.slice(start, start + csize);
+      files.push({ name, flags, method, crc, csize, usize, time, date, data, off, end: start + csize });
+      p += 46 + nlen + xlen + clen;
+    }
+    // Every byte before the directory belongs to exactly one file, end to end.
+    const byPlace = files.slice().sort((a, b) => a.off - b.off);
+    let at = 0;
+    for (const f of byPlace) {
+      assertEqual(f.off, at, `${f.name}: starts where the file before it ends`);
+      at = f.end;
+    }
+    assertEqual(at, dirStart, 'the files end where the directory starts');
+    return files;
+  }
+  // CRC-32 the slow way (bit by bit, no table), to check zip-writer.js's.
+  function v232Crc(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i += 1) {
+      c ^= bytes[i];
+      for (let k = 0; k < 8; k += 1) c = (c & 1) ? ((c >>> 1) ^ 0xEDB88320) : (c >>> 1);
+    }
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+  async function v232Bytes(blob) { return new Uint8Array(await blob.arrayBuffer()); }
+  function v232Same(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  // A CSV reader of the suite's own: quoted cells, doubled quotes, CRLF.
+  function v232Csv(text) {
+    const s = String(text).replace(/^\uFEFF/, '');
+    const rows = [];
+    let row = [];
+    let cell = '';
+    let quoted = false;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (quoted) {
+        if (ch === '"' && s[i + 1] === '"') { cell += '"'; i += 1; } else if (ch === '"') quoted = false; else cell += ch;
+      } else if (ch === '"') quoted = true;
+      else if (ch === ',') { row.push(cell); cell = ''; } else if (ch === '\r') { /* CRLF */ } else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; } else cell += ch;
+    }
+    if (cell || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+  }
+  const v232Text = (file) => new TextDecoder().decode(file.data);
+  const v232Tall = (n) => n.getBoundingClientRect().height;
+  // A signed report with photos (two in the report, one of them the same
+  // picture as a job photo, and one more job photo), an agreement signed by
+  // link, a change after signing, an invoice paid and the quote it was
+  // booked from. `missing` adds a report photo this device does not hold.
+  async function v232Seed(win, opts) {
+    const o = opts || {};
+    const DAY = 86400000;
+    const job = await win.DB.addJob({ name: 'Paula Pack', address: '12 Smith St, Camden NSW 2570', jobType: 'termite', clientEmail: 'paula@v232.test', clientPhone: '0412 555 232' });
+    const p1 = await fakePhoto(win, 400, 300, '#336699');
+    const p2 = await fakePhoto(win, 300, 400, '#996633');
+    const p3 = await fakePhoto(win, 200, 200, '#663399');
+    const cap = await win.DB.addCapture({ jobId: job.id, zone: 'Subfloor', type: 'photo', photoBlob: p2 });
+    const extra = await win.DB.addCapture({ jobId: job.id, zone: 'Garage / shed', type: 'photo', photoBlob: p3 });
+    const c = win.document.createElement('canvas');
+    c.width = 320; c.height = 130;
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, 320, 130); g.strokeStyle = '#000'; g.beginPath(); g.moveTo(20, 100); g.lineTo(300, 30); g.stroke();
+    const sig = c.toDataURL('image/png');
+    const signedAt = Date.now() - 2 * DAY;
+    const auditLog = [
+      { at: signedAt - 7200000, userEmail: 'tech@v232.test', event: 'created', afterFinalize: false },
+      { at: signedAt - 5400000, userEmail: 'office@v232.test', event: 'client-agreement-applied', sectionId: 'agreement', fieldId: 'agreementSignature', from: '(blank)', to: 'signed by Paula Pack on 2026-12-10', reason: 'Signed by the client through their own link before the visit, then filed here.', afterFinalize: false },
+      { at: signedAt - 3600000, userEmail: 'tech@v232.test', event: 'field-changed', sectionId: 'clientDetails', sectionTitle: 'Client details', fieldId: 'weather', label: 'Weather', from: '(blank)', to: 'Fine, 24C', afterFinalize: false },
+      { at: signedAt, userEmail: 'tech@v232.test', event: 'finalized', afterFinalize: false },
+      { at: signedAt + DAY, userEmail: 'owner@v232.test', event: 'field-changed', sectionId: 'clientDetails', sectionTitle: 'Client details', fieldId: 'clientPhone', label: 'Phone', from: '0412 000 000', to: '=0412 555 232', reason: 'Client gave a new number, "mobile", on the phone', afterFinalize: true },
+    ];
+    const photos = [{ id: 'v232-p1', blob: p1 }, { id: 'v232-p2', blob: p2, captureId: cap.id }];
+    if (o.missing) photos.push({ id: 'v232-m', path: `${job.id}/report/property-propertyPhotos-v232-m.jpg` });
+    await win.DB.saveReport({
+      jobId: job.id, documentType: 'timber_pest_inspection', finalizedAt: signedAt, auditLog,
+      sections: {
+        clientDetails: { clientName: job.name, propertyAddress: job.address, inspectionDate: '2026-12-14', inspectionTime: '09:00', weather: 'Fine, 24C' },
+        property: { propertyPhotos: photos },
+        agreement: { agreementStatus: 'Signed by the client', agreementAcceptedBy: 'Paula Pack', agreementAcceptedAt: '2026-12-10', agreementSignature: sig, agreementSignedAt: signedAt - 5 * DAY },
+        inspector: { inspectorName: 'Sam Tech', inspectorLicence: 'PMT 001232' },
+      },
+    });
+    const made = { job, cap, extra, p1, p2, p3, signedAt, invoices: [], quotes: [] };
+    if (o.money) {
+      const inv = await win.DB.saveInvoice({
+        id: win.DB.uid(), jobId: job.id, number: 'INV-2026-0232', status: 'sent', emailedAt: signedAt + 3600000,
+        clientName: job.name, clientEmail: 'paula@v232.test', propertyAddress: job.address,
+        issueDate: '2026-12-14', dueDate: '2026-12-28', gstRegistered: true, paidAt: signedAt + DAY, paidMethod: 'card',
+        lineItems: [{ description: 'Termite inspection', quantity: 1, unitAmountCents: 33000 }], createdAt: signedAt,
+      });
+      made.invoices.push(inv.id);
+      // A second invoice with the same number (a credit re-issued): its own file.
+      const inv2 = await win.DB.saveInvoice({ ...inv, id: win.DB.uid(), paidAt: null, paidMethod: '', emailedAt: null, createdAt: signedAt + 2 * DAY });
+      made.invoices.push(inv2.id);
+      const q = v230QSent(win, { clientName: job.name, clientEmail: 'paula@v232.test', propertyAddress: job.address,
+        lineItems: [{ description: 'Termite inspection', quantity: 1, unitAmountCents: 33000 }] }, { number: 'Q-0232', at: signedAt - 9 * DAY });
+      const saved = await win.Quotes.save({ ...q, bookedJobId: job.id, bookedAt: signedAt - 6 * DAY,
+        clientResponse: { kind: 'accepted', name: 'Paula Pack', reason: '', at: signedAt - 7 * DAY, revision: 1, source: 'client' } });
+      made.quotes.push(saved.id);
+    }
+    return made;
+  }
+  async function v232Clean(win, doc, made) {
+    const panel = doc.getElementById('records-pack-panel');
+    if (panel) panel.remove();
+    win.hideAllAppViews();
+    if (made && made.job) await win.DB.deleteJobLocalOnly(made.job.id).catch(() => {});
+    for (const id of (made && made.invoices) || []) await win.DB.deleteInvoiceLocalOnly(id).catch(() => {});
+    for (const id of (made && made.quotes) || []) {
+      const q = await win.DB.getQuote(id).catch(() => null);
+      if (q) await win.DB.putQuoteRaw({ ...q, removedAt: Date.now() });
+    }
+    await win.showJobListView();
+    await wait(50);
+  }
+  // A small stand-in for the report PDF where a test is not about it: the
+  // real one takes seconds to draw. Says what it was asked for.
+  function v232FakePdf(win) {
+    const real = win.ReportPrint.generatePdfBlob;
+    const calls = [];
+    win.ReportPrint.generatePdfBlob = async (job, report, opts) => {
+      calls.push({ job, report, opts });
+      return new win.Blob([`%PDF-1.3\n% v232 stand-in for ${job.id}\n%%EOF\n`], { type: 'application/pdf' });
+    };
+    return { calls, restore() { win.ReportPrint.generatePdfBlob = real; } };
+  }
+  // Catches the finished file instead of a real download.
+  function v232Deliver(win) {
+    const io = win.RecordsPack._io;
+    const real = io.deliver;
+    const got = [];
+    io.deliver = async (file) => { got.push(file); return 'downloaded'; };
+    return { got, restore() { io.deliver = real; } };
+  }
+  async function v232Ready(doc, msg) {
+    await waitFor(() => {
+      const d = doc.getElementById('records-pack-download');
+      return d && !d.classList.contains('hidden');
+    }, msg || 'the pack is ready', 30000);
+  }
+
+  test('(v232 pack) the zip writer: what it writes reads back byte for byte with the suite\'s own reader; UTF-8 names; CRC-32; dates; bad and repeated names refused', async () => {
+    const win = frame.contentWindow;
+    const Z = win.ZipWriter;
+    assert(Z && Z.create, 'zip-writer.js is loaded');
+    assertEqual(Z.crc32(new TextEncoder().encode('123456789')), 0xCBF43926, 'the standard CRC-32 check value');
+    const random = new Uint8Array(300000);
+    for (let i = 0; i < random.length; i += 1) random[i] = (i * 2654435761 >>> 13) & 0xFF;
+    const photo = await fakePhoto(win, 640, 480);
+    const when = new Date(2026, 11, 14, 10, 32, 46).getTime();
+    const inputs = [
+      ['Caf\u00e9 \u00f1 \u2013 notes.txt', 'Plain words, and some more: \u00e9\u00e8 \u2014 done.\n'],
+      ['empty.txt', ''],
+      ['folder/deeper/random.bin', random],
+      ['photos/report/01 Property - photo - 01.jpg', photo],
+    ];
+    const z = Z.create();
+    const infos = [];
+    for (const [name, data] of inputs) infos.push(await z.add(name, data, { date: when, sha256: true }));
+    let refused = 0;
+    for (const bad of ['../escape.txt', 'a/./b.txt', '', 'empty.txt', 'EMPTY.TXT']) {
+      try { await z.add(bad, 'x'); } catch (e) { refused += 1; }
+    }
+    assertEqual(refused, 5, 'a name that climbs out, a blank one and a repeated one (any case) are refused');
+    const blob = z.finish();
+    assertEqual(blob.type, 'application/zip', 'it is a zip');
+    let twice = false;
+    try { z.finish(); } catch (e) { twice = true; }
+    assert(twice, 'finished once only');
+    const files = await v232ReadZip(blob);
+    assertEqual(files.map((f) => f.name).join('|'), inputs.map((i) => i[0]).join('|'), 'every name, in order, read back as UTF-8');
+    const dos = Z.dosDateTime(when);
+    for (let i = 0; i < inputs.length; i += 1) {
+      const f = files[i];
+      const want = inputs[i][1] instanceof Uint8Array ? inputs[i][1] : typeof inputs[i][1] === 'string' ? new TextEncoder().encode(inputs[i][1]) : await v232Bytes(inputs[i][1]);
+      assert(v232Same(f.data, want), `${f.name}: the same bytes back`);
+      assertEqual(f.method, 0, `${f.name}: stored`);
+      assert(f.flags & 0x0800, `${f.name}: flagged as a UTF-8 name`);
+      assertEqual(f.csize, f.usize, `${f.name}: stored at its own size`);
+      assertEqual(f.crc, v232Crc(want), `${f.name}: the CRC-32 is right`);
+      assertEqual(infos[i].size, want.length, `${f.name}: the size it reported`);
+      assert(/^[0-9a-f]{64}$/.test(infos[i].sha256), `${f.name}: a SHA-256 was worked out`);
+      assertEqual(f.time, dos.time, `${f.name}: its time`);
+      assertEqual(f.date, dos.date, `${f.name}: its date`);
+    }
+    // 10:32:46 on 14 Dec 2026, as a zip keeps it (to two seconds).
+    assertEqual(dos.date, ((2026 - 1980) << 9) | (12 << 5) | 14, 'the DOS date');
+    assertEqual(dos.time, (10 << 11) | (32 << 5) | 23, 'the DOS time');
+    const sha = new Uint8Array(await win.crypto.subtle.digest('SHA-256', random));
+    assertEqual(infos[2].sha256, Array.from(sha, (b) => b.toString(16).padStart(2, '0')).join(''), 'the SHA-256 is the real one');
+  });
+
+  test('(v232 pack) file names: safe characters only, no folders, drives or devices, accents taken off, never blank; the pack named for the address and the day', async () => {
+    const P = frame.contentWindow.RecordsPack;
+    const cases = [
+      ['../../etc/passwd', 'etc passwd'],
+      ['a/b\\c:d*e?f"g<h>i|j', 'a b c d e f g h i j'],
+      ['CON', '_CON'],
+      ['lpt1.txt', '_lpt1.txt'],
+      ['  ...hidden', 'hidden'],
+      ['Caf\u00e9 Cr\u00e8me', 'Cafe Creme'],
+      ['\uD83D\uDC1C termites!', 'termites'],
+      ['name.', 'name'],
+      ['', 'file'],
+      ['\u0000\u0007', 'file'],
+    ];
+    for (const [input, want] of cases) assertEqual(P.safeName(input), want, `safeName(${JSON.stringify(input)})`);
+    const long = P.safeName('x'.repeat(300), 40);
+    assertEqual(long.length, 40, 'cut to the length asked');
+    for (const s of ['a/b', 'a\\b', 'a:b', '<>', 'C:\\Windows', '%2e%2e/x', '\u202Egnp.exe']) {
+      assert(/^[A-Za-z0-9 ._()&'-]+$/.test(P.safeName(s)), `only safe characters: ${JSON.stringify(P.safeName(s))}`);
+    }
+    const now = new Date(2026, 11, 14, 15, 0).getTime();
+    assertEqual(P.packName({ address: '12 Smith St, Camden' }, null, now), 'Records pack - 12 Smith St Camden - 2026-12-14.zip', 'the example name');
+    assertEqual(P.packName({ address: 'Unit 4/22 O\u2019Brien\u2019s Rd, Narellan NSW 2567' }, null, now), 'Records pack - Unit 4 22 O Brien s Rd Narellan NSW 2567 - 2026-12-14.zip', 'a slash and curly quotes');
+    assertEqual(P.packName({ address: '' , name: '' }, null, now), 'Records pack - Job - 2026-12-14.zip', 'no address: still a name');
+    assertEqual(P.packName({ address: 'Old' }, { sections: { clientDetails: { propertyAddress: '9 New Rd, Oran Park' } } }, now), 'Records pack - 9 New Rd Oran Park - 2026-12-14.zip', 'the report\'s address first');
+    assertEqual(P.csvCell('=SUM(A1)'), '\'=SUM(A1)', 'a formula is kept as text');
+    assertEqual(P.csvCell('a "b", c'), '"a ""b"", c"', 'quotes and commas');
+    assertEqual(P.fmtSize(512), '512 bytes', 'bytes');
+    assertEqual(P.fmtSize(23.44 * 1024 * 1024), '23.4 MB', 'megabytes');
+  });
+
+  test('(v232 pack) a signed report\'s pack: the contents list matches the files, the signed PDF is the generator\'s output for that report, every photo present byte for byte, the history CSV matches the audit trail, recorded on the job and not on the report', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let made = null;
+    const deliver = v232Deliver(win);
+    const realGen = win.ReportPrint.generatePdfBlob;
+    const drawn = [];
+    win.ReportPrint.generatePdfBlob = async (job, report, opts) => {
+      const blob = await realGen(job, report, opts);
+      drawn.push({ job, report, opts, blob });
+      return blob;
+    };
+    try {
+      made = await v232Seed(win, { money: true });
+      const jobId = made.job.id;
+      const before = await win.DB.getReport(jobId);
+      const result = await win.RecordsPackUI.open(jobId);
+      assert(result && result.blob, 'a pack was made');
+      const files = await v232ReadZip(result.blob);
+      const names = files.map((f) => f.name);
+      assertEqual(names[0], '00-Contents.html', 'the contents page comes first');
+
+      // The contents page lists exactly the files in the zip.
+      const contents = new win.DOMParser().parseFromString(v232Text(files[0]), 'text/html');
+      const listed = Array.from(contents.querySelectorAll('span.file')).map((s) => s.textContent);
+      assertEqual(listed.slice().sort().join('|'), names.slice().sort().join('|'), 'the contents list matches the files');
+      const body = contents.body.textContent;
+      assert(body.includes('Copies made by Scope from the records kept for this job.'), 'the plain statement');
+      // v232 review (R2-2, R3-1): never "the copy as signed"; says what file 01 really is.
+      assert(!/copy as signed/.test(body), 'never claims the PDF is the copy as signed');
+      assert(/The report PDF \(file 01\) is drawn again on .+ from the report as kept now\. It includes the change made after signing \(listed on its last page and in the history\), so it is not the copy as first signed\./.test(body), `says what file 01 is: ${contents.querySelector('.statement').textContent}`);
+      assert(!/same report maker/.test(body), 'no "same report maker"');
+      assert(/Times in this pack/.test(body) && /Sydney time/.test(body), 'says which time zone');
+      assert(body.includes(`Scope ${win.APP_VERSION}`), 'the build it was made with');
+      assert(/Made by/.test(body) && /12 Smith St, Camden NSW 2570/.test(body) && /Paula Pack/.test(body), 'who made it, the property and the client');
+      assert(/What Scope does not keep/.test(body) && /separate copy of the report as it was first signed/.test(body), 'says what Scope does not keep');
+      for (const f of files.slice(1)) {
+        const row = Array.from(contents.querySelectorAll('tr')).find((tr) => tr.querySelector('span.file') && tr.querySelector('span.file').textContent === f.name);
+        const sha = new Uint8Array(await win.crypto.subtle.digest('SHA-256', f.data));
+        assertEqual(row.querySelector('code').textContent, Array.from(sha, (b) => b.toString(16).padStart(2, '0')).join(''), `${f.name}: its SHA-256 on the contents page`);
+      }
+
+      // The signed PDF: what the report maker drew from the stored report.
+      assertEqual(drawn.length, 1, 'the report maker was asked once');
+      assert(drawn[0].opts && drawn[0].opts.quiet, 'drawn quietly, under the pack\'s own panel');
+      const strip = (r) => JSON.stringify(r, (k, v) => (k === 'blob' ? undefined : v));
+      assertEqual(strip(drawn[0].report), strip(before), 'drawn from the report exactly as kept');
+      assertEqual(drawn[0].report.sections.property.propertyPhotos.filter((p) => p.blob).length, 2, 'with its photos');
+      const pdf = files.find((f) => /^01-Report as kept now - .* - signed \d{4}-\d{2}-\d{2}\.pdf$/.test(f.name));
+      assert(pdf, `the report as kept now is in the pack: ${names.join(', ')}`);
+      const pdfRow = Array.from(contents.querySelectorAll('tr')).find((tr) => tr.querySelector('span.file') && tr.querySelector('span.file').textContent === pdf.name);
+      assert(/not the copy as first signed/.test(pdfRow.textContent), 'and against the file itself');
+      assert(v232Same(pdf.data, await v232Bytes(drawn[0].blob)), 'the PDF in the pack is the generator\'s output, byte for byte');
+      assertEqual(new TextDecoder().decode(pdf.data.slice(0, 5)), '%PDF-', 'a PDF');
+      // And the generator drawn again for the same report gives the same
+      // document (only its creation time differs).
+      const again = await v232Bytes(await realGen(made.job, await win.DB.getReport(jobId), { quiet: true }));
+      const norm = (bytes) => new TextDecoder('latin1').decode(bytes).replace(/\/CreationDate \([^)]*\)/g, '').replace(/\/ModDate \([^)]*\)/g, '').replace(/\/ID \[[^\]]*\]/g, '');
+      const a = norm(pdf.data);
+      const b = norm(again);
+      assert(Math.abs(a.length - b.length) <= 64, `the same document drawn again: ${a.length} and ${b.length} bytes`);
+      assertEqual((a.match(/\/Type \/Page\b/g) || []).length, (b.match(/\/Type \/Page\b/g) || []).length, 'the same number of pages');
+
+      // Every photo, byte for byte: two in the report (one of them the same
+      // picture as a job photo, so in the pack once) and the other job photo.
+      const photos = files.filter((f) => f.name.startsWith('photos/'));
+      assertEqual(photos.length, 3, `three photos: ${photos.map((f) => f.name).join(', ')}`);
+      const reportPhotos = photos.filter((f) => f.name.startsWith('photos/report/'));
+      assertEqual(reportPhotos.length, 2, 'two from the report');
+      assert(v232Same(reportPhotos[0].data, await v232Bytes(made.p1)), 'the first report photo, at full size');
+      assert(v232Same(reportPhotos[1].data, await v232Bytes(made.p2)), 'the second report photo, at full size');
+      assert(/\d{4}-\d{2}-\d{2} \d{4}\.jpg$/.test(reportPhotos[1].name), `a report photo taken as a job photo has its time: ${reportPhotos[1].name}`);
+      assert(/^photos\/report\/\d\d .+ - .+ - 01\.jpg$/.test(reportPhotos[0].name), `named by section: ${reportPhotos[0].name}`);
+      const jobPhoto = photos.find((f) => f.name.startsWith('photos/job/'));
+      assert(/^photos\/job\/\d{4}-\d{2}-\d{2} \d{4} - Garage shed - 01\.jpg$/.test(jobPhoto.name), `a job photo named by time and area: ${jobPhoto.name}`);
+      assert(v232Same(jobPhoto.data, await v232Bytes(made.p3)), 'the job photo, at full size');
+      assert(/same picture filed into the report/.test(body), 'the contents says why a job photo is in once');
+
+      // The history CSV: one row per entry of the audit trail, oldest first.
+      const rows = v232Csv(v232Text(files.find((f) => f.name === '02-History.csv')));
+      const log = before.auditLog.slice().sort((x, y) => x.at - y.at);
+      assertEqual(rows[0].join('|'), 'When|When (UTC)|What happened|Who|Section|Question|From|To|Reason|After signing|How', 'the columns');
+      assertEqual(rows.length - 1, log.length, 'a row for every entry in the audit trail');
+      for (let i = 0; i < log.length; i += 1) {
+        const r = rows[i + 1];
+        assertEqual(r[1], new Date(log[i].at).toISOString(), `row ${i + 1}: when`);
+        assertEqual(r[3], log[i].userEmail, `row ${i + 1}: who`);
+        assertEqual(r[9], log[i].afterFinalize ? 'Yes' : 'No', `row ${i + 1}: after signing`);
+      }
+      const amend = rows[rows.length - 1];
+      assertEqual(amend[2], 'Answer changed after signing', 'the amendment says so');
+      assertEqual(amend[7], '\'=0412 555 232', 'a value that looks like a formula is kept as text');
+      assertEqual(amend[8], 'Client gave a new number, "mobile", on the phone', 'the reason, with its quotes and commas');
+      const hist = v232Text(files.find((f) => f.name === '02-History.html'));
+      assert(/1 answer changed after signing/.test(hist) && /Reason: Client gave a new number/.test(hist), 'the readable history says so, with the reason');
+      // v232 review (R2-6): the page and the spreadsheet say the same thing the same way.
+      const histDoc = new win.DOMParser().parseFromString(hist, 'text/html');
+      const histRows = Array.from(histDoc.querySelectorAll('tbody tr')).map((tr) => Array.from(tr.children).map((td) => td.textContent));
+      assertEqual(histRows.length, rows.length - 1, 'a row on the page for each row of the spreadsheet');
+      for (let i = 0; i < histRows.length; i += 1) {
+        assertEqual(histRows[i][0], rows[i + 1][0], `row ${i + 1}: the same time on the page and in the spreadsheet`);
+        assertEqual(histRows[i][1], rows[i + 1][2], `row ${i + 1}: the same words`);
+      }
+      assert(!/finali[sz]ed/i.test(histDoc.body.textContent) && /Report signed/.test(histDoc.body.textContent), 'says "signed", never "finalized"');
+      assert(/(AEDT|AEST)$/.test(rows[1][0]), `each time carries its zone: ${rows[1][0]}`);
+
+      // The agreement, the weather, the invoice and the quote.
+      const agree = v232Text(files.find((f) => f.name === '03-Agreement and acceptance.html'));
+      assert(/Paula Pack/.test(agree) && /By the client&#39;s own link|By the client's own link/.test(agree) && /<img class="sig" src="data:image\/png;base64,/.test(agree), 'the agreement: who, how (by link) and the signature');
+      const weather = v232Text(files.find((f) => f.name === '04-Weather, times and chemicals.html'));
+      assert(/Fine, 24C/.test(weather) && /Sam Tech/.test(weather) && /PMT 001232/.test(weather), 'the weather and who did the work');
+      assert(names.includes('05-Invoice INV-2026-0232.pdf') && names.includes('05-Invoices and payments.html'), `the invoice and its payment: ${names.join(', ')}`);
+      assert(names.includes('05-Invoice INV-2026-0232 (2).pdf'), 'a second invoice with the same number has its own file');
+      const pay = v232Text(files.find((f) => f.name === '05-Invoices and payments.html'));
+      assert(/Paid .* by card/.test(pay) && /Not paid/.test(pay) && pay.includes('05-Invoice INV-2026-0232 (2).pdf'), 'the payment record of each, naming its file');
+      assert(names.some((n) => /^06-Quote Q-0232 \(revision 1, as sent\)\.pdf$/.test(n)), 'the quote it was booked from, as sent');
+      assert(/Accepted by Paula Pack/.test(v232Text(files.find((f) => f.name === '06-Quotes.html'))), 'and the answer');
+      const msgs = v232Csv(v232Text(files.find((f) => f.name === '07-Messages.csv')));
+      assert(msgs.some((r) => /Invoice INV-2026-0232 emailed/.test(r[2])) && msgs.some((r) => /Quote Q-0232 sent/.test(r[2])), 'messages: the invoice and the quote sent');
+
+      // Recorded on the job, never on the report.
+      const job = await win.DB.getJob(jobId);
+      const packs = job.followUp && job.followUp.recordsPacks;
+      assert(Array.isArray(packs) && packs.length === 1, 'one entry on the job');
+      assertEqual(packs[0].files, files.length, 'with the number of files');
+      assert(/^Records pack made by .+, \d+ \w{3} \d{4}, \d+:\d\d (am|pm) (AEDT|AEST)$/.test(win.RecordsPack.packLine(packs[0])), `"Records pack made by X": ${win.RecordsPack.packLine(packs[0])}`);
+      const after = await win.DB.getReport(jobId);
+      assertEqual(after.updatedAt, before.updatedAt, 'the signed report was not saved again');
+      assertEqual(after.auditLog.length, before.auditLog.length, 'nothing added to the report\'s own history');
+      assertEqual(strip(after), strip(before), 'the signed report is exactly as it was');
+      // A second pack lists the first in its history.
+      const second = await win.RecordsPack.build(jobId, {});
+      const h2 = v232Text((await v232ReadZip(second.blob)).find((f) => f.name === '02-History.html'));
+      assert(/Records pack made by /.test(h2), 'the next pack lists the packs made before');
+    } finally {
+      win.ReportPrint.generatePdfBlob = realGen;
+      deliver.restore();
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack) signed in and online: the server\'s own record of the report, the client\'s acceptance by link (with the words they agreed to, their internet address and device) and the copy on their link go in; signed out, the contents says they are not', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let made = null;
+    const pdf = v232FakePdf(win);
+    const io = win.RecordsPack._io;
+    const realServer = io.server;
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      // Signed out (the suite): read nothing, and say so.
+      const off = await win.RecordsPack.build(jobId, {});
+      const offContents = v232Text((await v232ReadZip(off.blob))[0]);
+      assert(/made without the server(&#39;|')s own records/.test(offContents), 'the contents says the server was not read');
+      const clientCopy = new win.Blob(['%PDF-1.3\n% the copy on the link\n%%EOF\n'], { type: 'application/pdf' });
+      io.server = async (id) => ({
+        asked: true,
+        acceptances: [{ kind: 'agreement', accepted_name: 'Paula Pack', accepted_at: made.signedAt - 5 * 86400000, ip: '203.0.113.7', user_agent: 'Mozilla/5.0 (iPhone) <script>x</script>',
+          applied_to_report_at: made.signedAt - 4 * 86400000, superseded_at: null,
+          presented: { version: 3, terms: [{ heading: '1. What we inspect.', text: 'The accessible areas <b>only</b>.' }], accessLimitations: 'Roof void not entered' } }],
+        events: [{ at: new Date(made.signedAt).toISOString(), op: 'signed', finalized_at: made.signedAt, prev_finalized_at: null, emailed_at: null, sections_md5: 'abc123', audit_entries: 4, actor: 'u-1' },
+          { at: new Date(made.signedAt + 86400000).toISOString(), op: 'changed after signing', finalized_at: made.signedAt, prev_finalized_at: made.signedAt, emailed_at: null, sections_md5: 'def456', audit_entries: 5, actor: 'u-2' }],
+        messages: { ok: true, rows: [{ job_id: id, kind: 'booking_confirmation', channel: 'email', recipient: 'paula@v232.test', sent_at: made.signedAt - 9 * 86400000, status: 'delivered' }],
+          sms: [{ job_id: id, body: 'Thanks, see you Monday', kind: 'reply', received_at: made.signedAt - 8 * 86400000 }] },
+        clientCopy,
+      });
+      const on = await win.RecordsPack.build(jobId, {});
+      const files = await v232ReadZip(on.blob);
+      const names = files.map((f) => f.name);
+      const copy = files.find((f) => f.name === '01-Report - copy stored for the client link.pdf');
+      assert(copy && v232Same(copy.data, await v232Bytes(clientCopy)), 'the copy the client\'s link served, as it is');
+      const ev = v232Csv(v232Text(files.find((f) => f.name === '02-Server record of the report.csv')));
+      assertEqual(ev.length, 3, 'a heading and a row per server record');
+      assertEqual(ev[2][1], 'changed after signing', 'what happened, in the server\'s words');
+      const agree = v232Text(files.find((f) => f.name === '03-Agreement and acceptance.html'));
+      assert(agree.includes('203.0.113.7') && agree.includes('Mozilla/5.0 (iPhone)'), 'the internet address and device the server kept');
+      assert(!/<script>/.test(agree) && !/<b>only/.test(agree), 'what the server kept is shown as text, never run');
+      assert(/agreed to on their link \(agreement version 3\)/.test(agree) && /The accessible areas &lt;b&gt;only&lt;\/b&gt;\./.test(agree) && /Roof void not entered/.test(agree), 'the words they agreed to, frozen when they accepted');
+      const msgs = v232Csv(v232Text(files.find((f) => f.name === '07-Messages.csv')));
+      assert(msgs.some((r) => /Booking confirmation sent by email/.test(r[2]) && /paula@v232\.test/.test(r[5]) && /Delivered/.test(r[6])), 'the booking notice the server sent');
+      assert(msgs.some((r) => /Text from the client/.test(r[2]) && /see you Monday/.test(r[5])), 'and the client\'s reply');
+      assert(!/made without the server/.test(v232Text(files[0])), 'the contents no longer says the server was not read');
+      assert(names.indexOf('01-Report - copy stored for the client link.pdf') > 0, 'listed');
+      assert(!/could not be read when the pack was made/.test(v232Text(files[0])), 'every server record answered: nothing said missing');
+    } finally {
+      io.server = realServer;
+      pdf.restore();
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack) photos not on this device: downloaded first and kept; one that will not come down is asked about: Wait (the default) makes nothing, "Build without it" lists it in the contents', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let made = null;
+    const pdf = v232FakePdf(win);
+    const realMedia = win.Media;
+    const asked = [];
+    let answer = () => null;
+    win.Media = { ...(realMedia || {}), downloadBlob: async (path) => { asked.push(path); return answer(path); } };
+    const realConfirm = win.confirm;
+    try {
+      made = await v232Seed(win, { missing: true });
+      const jobId = made.job.id;
+      // Will not come down: asked, and Wait makes nothing.
+      let said = '';
+      win.confirm = (m) => { said = String(m); return false; };
+      let waited;
+      const heard = await catchToasts(win, async () => { waited = await win.RecordsPackUI.open(jobId); });
+      assertEqual(waited, null, 'Wait: no pack');
+      assert(/^1 photo could not be downloaded/.test(said) && /Wait, or build the pack without it\?/.test(said), `the question: ${said.slice(0, 120)}`);
+      assertEqual(asked.length, 1, 'it tried to download the photo first');
+      assertEqual(pdf.calls.length, 0, 'nothing was drawn');
+      assert(!doc.getElementById('records-pack-panel'), 'the panel is closed');
+      assert(heard.some((m) => /^Nothing made/.test(m)), `it says nothing was made: ${heard.join(' | ')}`);
+      let job = await win.DB.getJob(jobId);
+      assert(!(job.followUp && job.followUp.recordsPacks), 'nothing recorded on the job');
+
+      // The real question starts on Wait, so Enter makes nothing.
+      const double = win.Dialog;
+      win.Dialog = win.__realDialog;
+      try {
+        const pending = win.RecordsPackUI.open(jobId);
+        await waitFor(() => dialogButton(doc, 'Wait'), 'the real question is on screen', 8000);
+        assertEqual(doc.activeElement && doc.activeElement.textContent.trim(), 'Wait', 'it starts on Wait');
+        assert(dialogButton(doc, 'Build without it'), 'the other answer: Build without it');
+        dialogButton(doc, 'Wait').click();
+        assertEqual(await pending, null, 'Wait: no pack');
+      } finally { win.Dialog = double; }
+
+      // Build without it: the pack, with the photo listed as missing.
+      win.confirm = (m) => { said = String(m); return true; };
+      const without = await win.RecordsPackUI.open(jobId);
+      assert(without && without.missing.length === 1, 'built without the one photo');
+      const files = await v232ReadZip(without.blob);
+      assertEqual(files.filter((f) => f.name.startsWith('photos/report/')).length, 2, 'the two it has');
+      const contents = v232Text(files[0]);
+      assert(/1 file was not on this device and could not be downloaded/.test(contents), 'the contents says one is missing');
+      assert(contents.includes(without.missing[0].name) && /Could not be downloaded/.test(contents), `and names it: ${without.missing[0].name}`);
+      assert(doc.getElementById('records-pack-missing') && /1 file is missing/.test(doc.getElementById('records-pack-missing').textContent), 'the panel says one is missing');
+      job = await win.DB.getJob(jobId);
+      assertEqual(job.followUp.recordsPacks[0].missing, 1, 'recorded with one missing');
+      doc.getElementById('records-pack-close').click();
+
+      // Comes down: no question, in the pack, and kept on this device.
+      const photo = await fakePhoto(win, 240, 180, '#aa5500');
+      answer = () => photo;
+      said = '';
+      const got = await win.RecordsPackUI.open(jobId);
+      assertEqual(said, '', 'nothing asked');
+      assertEqual(got.missing.length, 0, 'nothing missing');
+      const files2 = await v232ReadZip(got.blob);
+      const third = files2.filter((f) => f.name.startsWith('photos/report/'))[2];
+      assert(third && v232Same(third.data, await v232Bytes(photo)), 'the downloaded photo is in the pack, byte for byte');
+      const stored = await win.DB.getReport(jobId);
+      assert(stored.sections.property.propertyPhotos[2].blob, 'kept on this device');
+      assertEqual(stored.sections.property.propertyPhotos[2].path, `${jobId}/report/property-propertyPhotos-v232-m.jpg`, 'still pointing at the same stored picture');
+      assert(pdf.calls[pdf.calls.length - 1].report.sections.property.propertyPhotos.every((p) => p.blob), 'the PDF was drawn with all three');
+    } finally {
+      win.confirm = realConfirm;
+      if (realMedia) win.Media = realMedia; else delete win.Media;
+      pdf.restore();
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack) only the owner: a technician and a subcontractor never see Records pack on the job or the signed report, and it refuses them; an unsigned report has none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let made = null;
+    let draft = null;
+    const realSync = win.Sync;
+    const S = win.Subcontractor;
+    const realIsSub = S && S.isSub;
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      // The owner (the suite has no sign-in: the whole app, as the owner).
+      await win.showJobViewById(jobId);
+      await waitFor(() => doc.getElementById('records-pack-btn'), 'the owner sees it on the job');
+      assert(doc.getElementById('records-pack-btn').closest('.inspection-card'), 'in the job\'s status card');
+      await win.ReportUI.openReview(jobId);
+      await waitFor(() => doc.getElementById('report-records-pack-btn'), 'and on the signed report');
+      assert(doc.getElementById('report-records-pack-btn').closest('#report-progress'), 'on the signed report\'s top card');
+
+      // A technician.
+      win.Sync = {
+        isAdmin: () => false, role: () => 'technician', currentUser: () => ({ id: 't1', email: 'tech@v232.test' }), permissions: () => ({}),
+        getStatus: () => ({ state: 'idle' }), onStatusChange: () => {}, onAuthChange: () => {},
+        pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushClient: () => {},
+      };
+      assert(!win.RecordsPack.mayMake(), 'a technician may not');
+      await win.showJobViewById(jobId);
+      await wait(200);
+      assert(!doc.getElementById('records-pack-btn'), 'a technician: not on the job');
+      await win.ReportUI.openReview(jobId);
+      await wait(200);
+      assert(!doc.getElementById('report-records-pack-btn'), 'a technician: not on the signed report');
+      let refused;
+      const told = await catchToasts(win, async () => { refused = await win.RecordsPackUI.open(jobId); });
+      assertEqual(refused, null, 'a technician: refused');
+      assert(told.some((m) => /^Only the owner can make a records pack/.test(m)), `and told why: ${told.join(' | ')}`);
+      let threw = false;
+      try { await win.RecordsPack.build(jobId, {}); } catch (e) { threw = /Only the owner/.test(e.message); }
+      assert(threw, 'building is refused too');
+      win.Sync = realSync;
+
+      // A subcontractor (the job is theirs, so they can open it).
+      win.hideAllAppViews();
+      await win.DB.updateJob(jobId, { assignedTo: 'sub@example.com' });
+      await asSubcontractor(win, {}, async () => {
+        assert(win.Subcontractor.isSub(), 'signed in as a subcontractor');
+        assert(!win.RecordsPack.mayMake(), 'a subcontractor may not');
+        await win.showJobViewById(jobId);
+        await wait(200);
+        assert(!doc.getElementById('records-pack-btn'), 'a subcontractor: not on the job');
+        await win.ReportUI.openReview(jobId);
+        await wait(200);
+        assert(!doc.getElementById('report-records-pack-btn'), 'a subcontractor: not on the signed report');
+        assertEqual(await win.RecordsPackUI.open(jobId), null, 'a subcontractor: refused');
+      });
+      // In the demo's subcontractor view too (the demo is otherwise the owner).
+      S.isSub = () => true;
+      assert(!win.RecordsPack.mayMake(), 'any subcontractor view: no');
+      S.isSub = realIsSub;
+      win.hideAllAppViews();
+
+      // An unsigned report: nothing to pack yet.
+      draft = await win.DB.addJob({ name: 'Drafty Draft', address: '1 Unsigned Way, Camden', jobType: 'termite' });
+      await win.DB.saveReport({ jobId: draft.id, documentType: 'timber_pest_inspection', sections: { clientDetails: { clientName: 'Drafty Draft' } } });
+      await win.showJobViewById(draft.id);
+      await wait(200);
+      assert(!doc.getElementById('records-pack-btn'), 'an unsigned report: not on the job');
+      let unsigned = '';
+      try { await win.RecordsPack.build(draft.id, {}); } catch (e) { unsigned = e.message; }
+      assert(/once the report is signed/.test(unsigned), `building says why: ${unsigned}`);
+    } finally {
+      win.Sync = realSync;
+      if (S) S.isSub = realIsSub;
+      if (draft) await win.DB.deleteJobLocalOnly(draft.id).catch(() => {});
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack) by real taps at 375 px and on a PC: the button, its progress, the size before Download, Download saves one zip named for the address; a double tap makes one pack', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let made = null;
+    const pdf = v232FakePdf(win);
+    const deliver = v232Deliver(win);
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      await frameViewport(win, 375);
+      await win.showJobViewById(jobId);
+      await waitFor(() => doc.getElementById('records-pack-btn'), 'the button on the job');
+      const btn = doc.getElementById('records-pack-btn');
+      btn.scrollIntoView({ block: 'center' });
+      await wait(50);
+      assert(v232Tall(btn) >= 44, `the button is ${Math.round(v232Tall(btn))} px tall`);
+      const r = btn.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2), btn, 'nothing covers it');
+      assert(r.right <= win.innerWidth + 1, 'it fits across the phone');
+      // Tapped twice.
+      const second = await catchToasts(win, async () => { btn.click(); btn.click(); });
+      assert(second.some((m) => /^Already making the records pack/.test(m)), `the second tap says one is being made: ${second.join(' | ')}`);
+      await waitFor(() => doc.getElementById('records-pack-panel'), 'the panel opens');
+      assert(doc.getElementById('records-pack-status').getAttribute('role') === 'status', 'progress is read out as it goes');
+      await v232Ready(doc);
+      assertEqual(pdf.calls.length, 1, 'one pack made');
+      let job = await win.DB.getJob(jobId);
+      assertEqual(job.followUp.recordsPacks.length, 1, 'one entry on the job');
+      const dl = doc.getElementById('records-pack-download');
+      const card = doc.querySelector('#records-pack-panel .records-pack-card');
+      assert(card.scrollWidth <= card.clientWidth + 1, `the panel fits: ${card.scrollWidth} in ${card.clientWidth}`);
+      const size = /^Download \((.+)\)$/.exec(dl.textContent);
+      assert(size, `the size is said before download: ${dl.textContent}`);
+      assert(new RegExp(`^Ready: \\d+ files, ${size[1].replace('.', '\\.')}$`).test(doc.getElementById('records-pack-status').textContent), `and in the status: ${doc.getElementById('records-pack-status').textContent}`);
+      for (const b of doc.querySelectorAll('#records-pack-panel button')) assert(v232Tall(b) >= 44, `"${b.textContent}" is ${Math.round(v232Tall(b))} px tall`);
+      dl.scrollIntoView({ block: 'center' });
+      const d = dl.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(d.left + d.width / 2, d.top + d.height / 2), dl, 'Download is on top');
+      dl.click();
+      dl.click();
+      await waitFor(() => deliver.got.length >= 1, 'Download saves the file');
+      await wait(100);
+      assertEqual(deliver.got.length, 1, 'a double tap saves one');
+      const file = deliver.got[0];
+      assert(/^Records pack - 12 Smith St Camden NSW 2570 - \d{4}-\d{2}-\d{2}\.zip$/.test(file.name), `named for the address and the day: ${file.name}`);
+      assertEqual(file.type, 'application/zip', 'a zip');
+      assertEqual(win.RecordsPack.fmtSize(file.size), size[1], 'the size said is the file\'s size');
+      assert((await v232ReadZip(file)).length >= 10, 'a whole pack');
+      doc.getElementById('records-pack-close').click();
+      await waitFor(() => !doc.getElementById('records-pack-panel'), 'Close closes it');
+      await waitFor(() => /^Records pack made by /.test((doc.getElementById('records-pack-last') || {}).textContent || ''), 'the job says who made it and when');
+
+      // On a PC, from the signed report.
+      await deskOn(win, doc);
+      await win.ReportUI.openReview(jobId);
+      await waitFor(() => doc.getElementById('report-records-pack-btn'), 'the button on the signed report');
+      const rb = doc.getElementById('report-records-pack-btn');
+      rb.scrollIntoView({ block: 'center' });
+      await wait(50);
+      const rr = rb.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(rr.left + rr.width / 2, rr.top + rr.height / 2), rb, 'nothing covers it on a PC');
+      assert(v232Tall(rb) >= 44, 'and it is 44 px');
+      rb.click();
+      await v232Ready(doc, 'ready on a PC');
+      const pcCard = doc.querySelector('#records-pack-panel .records-pack-card');
+      assert(pcCard.getBoundingClientRect().width <= 560, 'a card in the middle, not the whole screen');
+      // Back (Esc on a keyboard) closes it.
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await waitFor(() => !doc.getElementById('records-pack-panel'), 'Esc closes the panel');
+      job = await win.DB.getJob(jobId);
+      assertEqual(job.followUp.recordsPacks.length, 2, 'two packs made, two entries');
+    } finally {
+      pdf.restore();
+      deliver.restore();
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      frame.style.width = '';
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack) fits 320 px at 125% text: the job\'s button, the panel while it works and when ready; Cancel part way makes nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let made = null;
+    const pdf = v232FakePdf(win);
+    const root = doc.documentElement;
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      await win.showJobViewById(jobId);
+      await waitFor(() => doc.getElementById('records-pack-btn'), 'the button');
+      const row = doc.getElementById('records-pack-row');
+      assert(row.scrollWidth <= row.clientWidth + 1, `the job's row fits: ${row.scrollWidth} in ${row.clientWidth}`);
+      const btn = doc.getElementById('records-pack-btn');
+      assert(btn.scrollWidth <= btn.clientWidth + 1 && v232Tall(btn) >= 44, 'the button fits and is 44 px');
+
+      // Cancel part way: held at the PDF, then Cancel.
+      let release = null;
+      const held = new Promise((resolve) => { release = resolve; });
+      const fake = win.ReportPrint.generatePdfBlob;
+      win.ReportPrint.generatePdfBlob = async (...a) => { await held; return fake(...a); };
+      btn.click();
+      await waitFor(() => /Making the report PDF/.test((doc.getElementById('records-pack-status') || {}).textContent || ''), 'it says what it is doing');
+      const card = doc.querySelector('#records-pack-panel .records-pack-card');
+      assert(card.scrollWidth <= card.clientWidth + 1, `the panel fits while it works: ${card.scrollWidth} in ${card.clientWidth}`);
+      assertEqual(doc.getElementById('records-pack-close').textContent, 'Cancel', 'Cancel while it works');
+      doc.getElementById('records-pack-close').click();
+      release();
+      await waitFor(() => !win.RecordsPackUI.busy(), 'stopped');
+      assert(!doc.getElementById('records-pack-panel'), 'the panel is gone');
+      let job = await win.DB.getJob(jobId);
+      assert(!(job.followUp && job.followUp.recordsPacks), 'Cancel: nothing recorded');
+      win.ReportPrint.generatePdfBlob = fake;
+
+      doc.getElementById('records-pack-btn').click();
+      await v232Ready(doc, 'ready at 320 px');
+      const ready = doc.querySelector('#records-pack-panel .records-pack-card');
+      assert(ready.scrollWidth <= ready.clientWidth + 1, `the ready panel fits: ${ready.scrollWidth} in ${ready.clientWidth}`);
+      for (const b of doc.querySelectorAll('#records-pack-panel button:not(.hidden)')) {
+        assert(b.scrollWidth <= b.clientWidth + 1, `"${b.textContent}" fits on its button`);
+        assert(v232Tall(b) >= 44, `"${b.textContent}" is 44 px`);
+      }
+      const name = doc.getElementById('records-pack-name');
+      assert(name.scrollWidth <= name.clientWidth + 1, 'the long file name wraps');
+      job = await win.DB.getJob(jobId);
+      assertEqual(job.followUp.recordsPacks.length, 1, 'one pack');
+    } finally {
+      root.style.fontSize = '';
+      pdf.restore();
+      frame.style.width = '';
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  // ---------- v232 review fixes (records pack) ----------
+  test('(v232 pack review) photos: named from the report\'s own form and numbered by their place in it; one this device holds only as an id (its upload failed) is listed as missing and asked about, never dropped', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.RecordsPack;
+    const ph = await fakePhoto(win, 60, 40, '#224466');
+    // R3-2: { id } only, between two others: kept, numbered 2, missing.
+    const tpi = { documentType: 'timber_pest_inspection', sections: { property: { propertyPhotos: [{ id: 'a', blob: ph }, { id: 'b' }, { id: 'c', path: 'j/report/c.jpg' }] },
+      findings: { notAPhotoList: [{ id: 'x1', name: 'a station row' }] } } };
+    const rep = P.photoItems({ id: 'j1', jobType: 'termite' }, tpi, []).filter((it) => it.from === 'report');
+    assertEqual(rep.length, 3, `all three photos of the question: ${rep.map((it) => it.name).join(', ')}`);
+    assertEqual(rep.map((it) => /- (\d\d)\.jpg$/.exec(it.name)[1]).join(','), '01,02,03', 'numbered by their place in the report');
+    assert(/photo 3$/.test(rep[2].where), `photo 3 stays photo 3: ${rep[2].where}`);
+    assert(rep[1].blob === null && rep[1].path === '', 'the one held only as an id: no picture, no stored copy');
+    // R3-3: a monitoring record's photos and a pest treatment's cover.
+    const mon = { documentType: 'termite_monitoring', sections: { findings: { servicePhotos: [{ id: 's1', blob: ph }] } } };
+    const m = P.photoItems({ id: 'j2', jobType: 'termite' }, mon, [])[0];
+    const shownMon = win.ReportSchemaUtils.visibleSchema(win.TERMITE_MONITORING_SCHEMA, mon);
+    const monNo = String(shownMon.findIndex((x) => x.id === 'findings') + 1).padStart(2, '0');
+    assertEqual(m.name, `photos/report/${monNo} Activity Found - Photos from this visit - 01.jpg`, 'the monitoring record\'s own section and question');
+    assertEqual(m.where, 'Activity Found: Photos from this visit, photo 1', 'and in words');
+    const pest = { documentType: 'general_pest', sections: { clientDetails: { coverPhoto: [{ id: 'c1', blob: ph }] } } };
+    const c = P.photoItems({ id: 'j3', jobType: 'pest_treatment' }, pest, [])[0];
+    assert(/^photos\/report\/\d\d Client Details - Front of property - 01\.jpg$/.test(c.name), `the pest treatment's cover photo by its name: ${c.name}`);
+    assert(!/coverPhoto|servicePhotos/.test(m.name + c.name + m.where + c.where), 'never a raw question id');
+
+    // Through a whole pack: asked about, listed as not uploaded yet, and the
+    // report PDF is said to be missing it.
+    let made = null;
+    const pdf = v232FakePdf(win);
+    const realConfirm = win.confirm;
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      const r = await win.DB.getReport(jobId);
+      r.sections.property.propertyPhotos.splice(1, 0, { id: 'v232-notup' });
+      await win.DB.putReportRaw(r);
+      let said = '';
+      win.confirm = (q) => { said = String(q); return true; };
+      const out = await win.RecordsPack.build(jobId, {});
+      assert(/^1 photo could not be downloaded/.test(said) && /not been uploaded yet from the phone it was taken on/.test(said), `asked, saying why: ${said.slice(0, 160)}`);
+      assertEqual(out.missing.length, 1, 'one missing');
+      const files = await v232ReadZip(out.blob);
+      const contents = v232Text(files[0]);
+      assert(/Not uploaded yet from the phone it was taken on/.test(contents) && contents.includes(out.missing[0].name), 'the contents names it and why');
+      assert(!/Nothing: every photo/.test(contents), 'never "every photo is in the pack"');
+      assert(/It is missing 1 photo of the report/.test(contents), 'the report PDF is said to be missing it too');
+      const reportPhotos = files.filter((f) => f.name.startsWith('photos/report/')).map((f) => f.name);
+      assert(reportPhotos.some((n) => / - 01\.jpg$/.test(n)) && reportPhotos.some((n) => / - 03( - [^/]*)?\.jpg$/.test(n)) && !reportPhotos.some((n) => / - 02( - [^/]*)?\.jpg$/.test(n)), `the photos keep their numbers around the gap: ${reportPhotos.join(', ')}`);
+    } finally {
+      win.confirm = realConfirm;
+      pdf.restore();
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack review) times: Sydney time with its zone after each, whatever the device is set to; the contents says so', async () => {
+    const P = frame.contentWindow.RecordsPack;
+    assertEqual(P.when(Date.UTC(2026, 11, 14, 23, 30)), '15 Dec 2026, 10:30 am AEDT', 'summer: AEDT');
+    assertEqual(P.isoDay(Date.UTC(2026, 11, 14, 23, 30)), '2026-12-15', 'the Sydney day, for file names');
+    assertEqual(P.when(Date.UTC(2026, 6, 1, 2, 5)), '1 Jul 2026, 12:05 pm AEST', 'winter: AEST');
+    assertEqual(P.when(Date.UTC(2026, 11, 14, 13, 0)), '15 Dec 2026, 12:00 am AEDT', 'midnight');
+    assertEqual(P.TZ, 'Australia/Sydney', 'one stated zone');
+    assert(/Sydney time/.test(P.ZONE_NOTE) && /UTC/.test(P.ZONE_NOTE), 'the note the contents page carries');
+    const src = await (await fetch('../records-pack.js', { cache: 'reload' })).text();
+    assert(!/\.get(Hours|Minutes|Date|Month|FullYear)\(\)/.test(src), 'nothing read from the device\'s own clock zone');
+  });
+
+  test('(v232 pack review) what file 01 is: never "the copy as signed"; changes after signing, an email before the change and missing photos are each said', async () => {
+    const P = frame.contentWindow.RecordsPack;
+    const made = Date.UTC(2026, 11, 16, 0, 0);
+    const plain = P.reportStatement({ report: { finalizedAt: 1 }, made, amended: 0, firstChangeAt: null, photosMissing: 0 });
+    assertEqual(plain, `The report PDF (file 01) is drawn again on ${P.when(made)} from the report as kept now. Nothing in it was changed after it was signed.`, 'nothing changed, not emailed');
+    const emailed = Date.UTC(2026, 11, 12, 1, 0);
+    const change = Date.UTC(2026, 11, 14, 1, 0);
+    const before = P.reportStatement({ report: { finalizedAt: 1, emailedAt: emailed }, made, amended: 2, firstChangeAt: change, photosMissing: 0 });
+    assert(before.includes('It includes the 2 changes made after signing (listed on its last page and in the history), so it is not the copy as first signed.'), before);
+    assert(before.includes(`The client was emailed the report on ${P.when(emailed)}, before the change on ${P.when(change)}. Scope does not keep that emailed copy.`), before);
+    const after = P.reportStatement({ report: { finalizedAt: 1, emailedAt: change + 1000 }, made, amended: 1, firstChangeAt: change, photosMissing: 2 });
+    assert(after.includes('It includes the change made after signing') && after.includes('It may look different from the copy emailed to the client on') && !after.includes('before the change'), after);
+    assert(after.includes('It is missing 2 photos of the report that were not on this device'), after);
+    assertEqual(P.STATEMENT, 'Copies made by Scope from the records kept for this job.', 'the opening sentence, word for word');
+    for (const t of [plain, before, after]) assert(!/copy as signed|same report maker/.test(t), `never claims more than it is: ${t}`);
+  });
+
+  test('(v232 pack review) a server record that fails or does not answer is named as missing on the contents, the agreement page and the messages page', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.RecordsPack;
+    const io = P._io;
+    const realOnline = io.online;
+    const realWait = io.serverWaitMs;
+    const realSc = win.supabaseClient;
+    const realCH = win.ClientHistory;
+    const realMedia = win.Media;
+    const pdf = v232FakePdf(win);
+    let made = null;
+    const chain = (result) => { const px = new Proxy({}, { get: (t, k) => (k === 'then' ? (res, rej) => result.then(res, rej) : () => px) }); return px; };
+    try {
+      made = await v232Seed(win);
+      const jobId = made.job.id;
+      io.online = () => true;
+      io.serverWaitMs = 150;
+      win.supabaseClient = { from: (t) => chain(t === 'client_acceptances' ? Promise.resolve({ data: null, error: { message: 'permission denied' } }) : new Promise(() => {})) };
+      win.ClientHistory = { ...realCH, fetchServer: async () => ({ ok: false, reason: 'offline', rows: [], sms: [] }) };
+      win.Media = { ...(realMedia || {}), downloadBlob: () => new Promise(() => {}) };
+      const out = await P.serverRecords(jobId);
+      assert(out.asked, 'asked');
+      assertEqual(out.failed.slice().sort().join('|'), Object.values(P.FAILED).slice().sort().join('|'), `all four named: ${out.failed.join(' | ')}`);
+      const pack = await P.build(jobId, {});
+      const files = await v232ReadZip(pack.blob);
+      const contents = v232Text(files[0]);
+      assert(/These server records could not be read when the pack was made/.test(contents), 'the contents says server records are missing');
+      for (const f of Object.values(P.FAILED)) assert(contents.includes(f.replace(/'/g, '&#39;')) || contents.includes(f), `and names: ${f}`);
+      assert(!/Nothing: every photo/.test(contents) && /No photos are missing/.test(contents), 'never "nothing missing"');
+      assert(/could not be read from the server/.test(v232Text(files.find((f) => f.name === '03-Agreement and acceptance.html'))), 'the agreement page says the acceptance record is missing');
+      assert(/could not be read from the server/.test(v232Text(files.find((f) => f.name === '07-Messages.html'))), 'the messages page says its server list is missing');
+      assert(!files.some((f) => f.name === '02-Server record of the report.csv'), 'no server record file');
+    } finally {
+      io.online = realOnline;
+      io.serverWaitMs = realWait;
+      if (realSc) win.supabaseClient = realSc; else delete win.supabaseClient;
+      win.ClientHistory = realCH;
+      if (realMedia) win.Media = realMedia; else delete win.Media;
+      pdf.restore();
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack review) Download, tapped twice with the real save: one file; the button rests, then offers Save again', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let made = null;
+    const pdf = v232FakePdf(win);
+    const A = win.HTMLAnchorElement.prototype;
+    const realClick = A.click;
+    const saved = [];
+    // Only the browser's own download is caught: io.deliver runs as it is.
+    A.click = function click() { if (this.hasAttribute('download')) { saved.push(this.download); return undefined; } return realClick.call(this); };
+    let other = null;
+    const realGetReport = win.DB.getReport;
+    try {
+      other = await v232Seed(win);
+      made = await v232Seed(win);
+      await frameViewport(win, 375);
+      await win.showJobViewById(other.job.id);
+      await waitFor(() => (doc.getElementById('records-pack-row') || {}).dataset && doc.getElementById('records-pack-row').dataset.jobId === other.job.id, 'another job\'s button first');
+      // This job's report is slow to read: the other job's button must not
+      // stay on this job's screen meanwhile (a tap would pack the other job).
+      win.DB.getReport = async (id) => { if (id === made.job.id) await wait(600); return realGetReport.call(win.DB, id); };
+      await win.showJobViewById(made.job.id);
+      const stale = doc.getElementById('records-pack-row');
+      assert(!stale || stale.dataset.jobId === made.job.id, `no other job's Records pack on this job's screen: ${stale && stale.dataset.jobId}`);
+      win.DB.getReport = realGetReport;
+      await waitFor(() => (doc.getElementById('records-pack-row') || {}).dataset && doc.getElementById('records-pack-row').dataset.jobId === made.job.id, 'this job\'s button');
+      doc.getElementById('records-pack-btn').click();
+      try { await v232Ready(doc); } catch (e) {
+        throw new Error(`${e.message}: ${(doc.getElementById('records-pack-status') || {}).textContent || 'no panel'} | ${(doc.getElementById('records-pack-error') || {}).textContent || ''}`);
+      }
+      const dl = doc.getElementById('records-pack-download');
+      const size = /^Download \((.+)\)$/.exec(dl.textContent)[1];
+      dl.scrollIntoView({ block: 'center' });
+      const d = dl.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(d.left + d.width / 2, d.top + d.height / 2), dl, 'Download is on top');
+      dl.click();
+      await wait(90);
+      dl.click();
+      await wait(300);
+      assertEqual(saved.length, 1, `a double tap saves one file: ${saved.join(', ')}`);
+      assert(/^Records pack - .+\.zip$/.test(saved[0]), saved[0]);
+      assert(dl.disabled && /^Saved\. Look in Downloads\.$/.test(dl.textContent), `it says so and rests: ${dl.textContent}`);
+      assert(dl.scrollWidth <= dl.clientWidth + 1, 'the words fit');
+      await waitFor(() => !dl.disabled, 'ready again', 6000);
+      assertEqual(dl.textContent, `Save again (${size})`, 'then offers Save again');
+      dl.click();
+      await wait(100);
+      assertEqual(saved.length, 2, 'Save again saves it again');
+    } finally {
+      A.click = realClick;
+      win.DB.getReport = realGetReport;
+      pdf.restore();
+      frame.style.width = '';
+      if (other) await win.DB.deleteJobLocalOnly(other.job.id).catch(() => {});
+      await v232Clean(win, doc, made);
+    }
+  });
+
+  test('(v232 pack review) the demo\'s history says the same weather as its report', async () => {
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(/function seedAuditLog\(spec, finalizedAt, weather\)/.test(demo), 'the history is told the report\'s weather');
+    assert(/to: weather \|\| 'Partly cloudy/.test(demo), 'and records it');
+    assert(/seedAuditLog\(spec, report\.finalizedAt, sections\.clientDetails && sections\.clientDetails\.weather\)/.test(demo), 'from the report as seeded, after every overwrite');
+  });
+
+  // ---------- v232: one link per client (client-page-link.js, portal.html?c=) ----------
+  async function v232cRules() {
+    return import(new URL('../supabase/functions/_shared/client-links.js', location.href).href);
+  }
+  const v232cTok = (ch) => ch.repeat(64);
+  const v232cDay = 86400000;
+  // Enough of supabase-js for client_links: filters, order, limit, insert
+  // (with the one-live-link-per-client index), update. Any other table
+  // answers with no rows; any other method keeps the chain going.
+  function v232cFake(opts) {
+    const o = opts || {};
+    const rows = o.rows || [];
+    const calls = [];
+    const fake = {
+      rows, calls, o,
+      from(table) {
+        const st = { op: 'select', payload: null, filters: [], order: null, lim: null };
+        const run = () => {
+          calls.push({ table, op: st.op, payload: st.payload });
+          if (o.throwAll) throw new Error('nothing may leave the device');
+          if (o.offline) return { data: null, error: { message: 'TypeError: Failed to fetch' } };
+          if (table !== 'client_links') return { data: [], error: null };
+          if (o.missing) return { data: null, error: { code: '42P01', message: 'relation "public.client_links" does not exist' } };
+          const hit = () => rows.filter((r) => st.filters.every((f) => f(r)));
+          if (st.op === 'insert') {
+            const r = { ...st.payload };
+            if (rows.some((x) => x.client_id === r.client_id && x.revoked_at == null)) {
+              return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "client_links_one_live"' } };
+            }
+            rows.push({ id: `cl_${rows.length + 1}`, created_at: Date.now(), created_by_email: 'owner@v232c.test', revoked_at: null, last_seen_at: null, view_count: 0, shares: [], ...r });
+            return { data: null, error: null };
+          }
+          if (st.op === 'update') { hit().forEach((r) => Object.assign(r, JSON.parse(JSON.stringify(st.payload)))); return { data: null, error: null }; }
+          let out = hit();
+          if (st.order) out = out.slice().sort((a, b) => (st.order.asc ? 1 : -1) * ((a[st.order.col] || 0) - (b[st.order.col] || 0)));
+          if (st.lim != null) out = out.slice(0, st.lim);
+          return { data: out.map((r) => JSON.parse(JSON.stringify(r))), error: null };
+        };
+        const h = {
+          insert: (p) => { st.op = 'insert'; st.payload = p; return proxy; },
+          update: (p) => { st.op = 'update'; st.payload = p; return proxy; },
+          eq: (c, v) => { st.filters.push((r) => r[c] === v); return proxy; },
+          is: (c, v) => { st.filters.push((r) => (v === null ? r[c] == null : r[c] === v)); return proxy; },
+          lt: (c, v) => { st.filters.push((r) => r[c] < v); return proxy; },
+          gt: (c, v) => { st.filters.push((r) => r[c] > v); return proxy; },
+          order: (c, x) => { st.order = { col: c, asc: !!(x && x.ascending) }; return proxy; },
+          limit: (n) => { st.lim = n; return proxy; },
+          then: (res, rej) => new Promise((resolve) => resolve(run())).then(res, rej),
+        };
+        const proxy = new Proxy({}, { get: (t, k) => (k in h ? h[k] : (typeof k === 'string' ? () => proxy : undefined)) });
+        return proxy;
+      },
+      rpc: async () => { calls.push({ table: 'rpc' }); return { data: null, error: null }; },
+    };
+    return fake;
+  }
+  const v232cInserts = (fake) => fake.calls.filter((c) => c.table === 'client_links' && c.op === 'insert').length;
+  // A signed-in person who is not the owner, for the screens.
+  function v232cNotOwner(win) {
+    return {
+      isAdmin: () => false, role: () => 'technician', currentUser: () => ({ id: 't-v232c', email: 'tech@v232c.test' }), permissions: () => ({}),
+      getStatus: () => ({ state: 'idle' }), onStatusChange: () => {}, onAuthChange: () => {},
+      pushJob: () => {}, pushReport: () => {}, pushCapture: () => {}, pushClient: () => {}, pushInvoice: () => {},
+    };
+  }
+  async function v232cClient(win, over) {
+    return win.DB.addClient({ name: 'Pat Linkholder', phone: '0412 555 232', email: 'pat@v232c.test', address: '23 Link St, Camden NSW 2570', ...(over || {}) });
+  }
+  function v232cClose(doc) {
+    for (const id of ['quick-text-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
+  }
+  const v232cShown = (win, el) => !!el && win.getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+  function v232cHit(doc, el) {
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    const at = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!at && (at === el || el.contains(at));
+  }
+  // portal.html in a frame of its own, its endpoint stubbed, opened with
+  // `query` (portal.html?c=... by default).
+  async function v232cPortal(handler, query) {
+    const html = await (await fetch('../portal.html', { cache: 'reload' })).text();
+    const q = query || `?c=${v232cTok('c')}`;
+    const stub = `<script>
+      window.PORTAL_ENDPOINT = 'https://stub.invalid/client-portal';
+      window.PORTAL_CHAT_ENDPOINT = '';
+      window.fetch = (url, opts) => parent.__v232cStub(String(url), opts || {});
+      (() => { const U = URLSearchParams; window.URLSearchParams = class extends U { constructor(s) { super(s && String(s).length ? s : ${JSON.stringify(q)}); } }; })();
+    </script>`;
+    window.__v232cStub = async (url, opts) => {
+      const out = await handler(url, opts);
+      return new Response(JSON.stringify(out.body), { status: out.status || 200, headers: { 'content-type': 'application/json' } });
+    };
+    const f = document.createElement('iframe');
+    f.style.cssText = 'position:fixed;left:-2000px;width:375px;height:900px;border:0';
+    f.srcdoc = html.replace('<script src="portal-config.js"></script>', stub);
+    document.body.appendChild(f);
+    await waitFor(() => f.contentDocument && f.contentDocument.querySelector('h1, .msg strong'), 'the client page draws', 6000);
+    return f;
+  }
+
+  test('(v232 client link) the rules: only jobs already shared by a live link of their own, only this client, only this business; turned off, ended and made-up links refused; visits show only the day, time and service', async () => {
+    const R = await v232cRules();
+    const P = await v230QPortal();
+    const now = Date.now();
+    const DAY = v232cDay;
+    const link = { id: 'l1', org_id: 'org-A', client_id: 'cli-1', token: v232cTok('a'), expires_at: now + 30 * DAY, revoked_at: null, view_count: 0 };
+    assert(R.linkUsable(link, now), 'a live link');
+    assert(!R.linkUsable({ ...link, revoked_at: now - 1 }, now), 'turned off: refused');
+    assert(!R.linkUsable({ ...link, expires_at: now - 1 }, now), 'ended: refused');
+    assert(!R.linkUsable({ ...link, expires_at: null }, now), 'no end date: refused');
+    assert(!R.linkUsable({ ...link, token: 'short' }, now), 'not a token: refused');
+    assert(!R.linkUsable({ ...link, token: v232cTok('A') }, now), 'not as issued (capitals): refused');
+    assert(!R.linkUsable({ ...link, org_id: '' }, now), 'no business: refused');
+    assert(!R.linkUsable({ ...link, client_id: '' }, now), 'no client: refused');
+    assert(!R.linkUsable(null, now), 'nothing: refused');
+    assertEqual(R.clientView({ link: { ...link, revoked_at: now }, business: {}, jobs: [], access: [], reports: [], quotes: [], nowMs: now }), null, 'a refused link gets no view');
+    assertEqual(R.LIFETIME_DAYS, 365, '12 months by default');
+
+    const job = (id, over) => ({ id, org_id: 'org-A', client_id: 'cli-1', address: '9 Other St', job_type: 'termite', service_name: '', inspection_date: '2026-11-02', inspection_ended_at: null, scheduled_at: null, scheduled_duration_mins: null, status: 'completed', archived_at: null, notes: 'SECRET NOTE', assigned_to: 'tech.surname@x.test', ...over });
+    const jobs = [
+      job('job-shared', { service_name: 'Timber pest inspection', address: '12 Shared St' }),
+      job('job-notshared'),
+      job('job-revoked'),
+      job('job-expired'),
+      job('job-otherclient', { client_id: 'cli-2' }),
+      job('job-otherorg', { org_id: 'org-B' }),
+      job('job-wrongorg-access'),
+      job('job-future', { status: 'new', scheduled_at: now + 3 * DAY, scheduled_duration_mins: 120, service_name: 'General pest treatment' }),
+      job('job-future-nolength', { status: 'new', scheduled_at: now + 5 * DAY, job_type: 'pest_treatment' }),
+      job('job-future-other', { status: 'new', scheduled_at: now + 4 * DAY, client_id: 'cli-2' }),
+      job('job-future-otherorg', { status: 'new', scheduled_at: now + 4 * DAY, org_id: 'org-B' }),
+      job('job-past', { status: 'new', scheduled_at: now - 3 * DAY }),
+      job('job-started', { status: 'in_progress', scheduled_at: now + DAY }),
+      job('job-cancelled', { status: 'cancelled', scheduled_at: now + 2 * DAY }),
+    ];
+    const acc = (jobId, ch, over) => ({ token: v232cTok(ch), job_id: jobId, org_id: 'org-A', expires_at: now + 10 * DAY, revoked_at: null, created_at: now - DAY, view_count: 1, last_seen_at: now - DAY, ...over });
+    const access = [
+      acc('job-shared', 'b', { created_at: now - 5 * DAY }),
+      acc('job-shared', 'c', { created_at: now - DAY }),
+      acc('job-revoked', 'd', { revoked_at: now - 1 }),
+      acc('job-expired', 'e', { expires_at: now - 1 }),
+      acc('job-otherclient', 'f'),
+      acc('job-otherorg', '0', { org_id: 'org-B' }),
+      acc('job-wrongorg-access', '1', { org_id: 'org-B' }),
+      acc('job-nosuchjob', '2'),
+    ];
+    const reports = [{ job_id: 'job-shared', finalized_at: now - DAY, sections: { notes: 'SECRET' } }, { job_id: 'job-otherclient', finalized_at: now }];
+    const biz = { name: 'Arcadian Test', phone: '0400 000 111', email: 'office@a.test', logo: '', colour: '#0a6b37', abn: '12 345 678', address: 'Hidden Office Rd' };
+    const v = R.clientView({ link, business: biz, jobs, access, reports, quotes: [], nowMs: now });
+    assertEqual(v.jobs.length, 1, `only the one job already shared: ${JSON.stringify(v.jobs)}`);
+    assertEqual(v.jobs[0].token, v232cTok('c'), 'its newest live link');
+    assertEqual(v.jobs[0].service, 'Timber pest inspection', 'named as the business names the service');
+    assertEqual(v.jobs[0].address, '12 Shared St', 'its address');
+    assert(v.jobs[0].reportReady === true, 'the report is ready');
+    assertEqual(Object.keys(v.jobs[0]).sort().join(','), 'address,date,reportReady,service,token', 'five fields for a job');
+    assertEqual(Object.keys(v.business).sort().join(','), 'colour,email,logo,name,phone', 'the business: five fields');
+    assertEqual(Object.keys(v).sort().join(','), 'business,expiresAt,jobs,quotes,visits', 'and nothing else at the top');
+    assertEqual(v.visits.length, 2, `two visits to come, this client's: ${JSON.stringify(v.visits)}`);
+    for (const x of v.visits) assertEqual(Object.keys(x).sort().join(','), 'address,endAt,service,startAt', 'a visit: the start, the end, the service and (only at more than one place) the address');
+    assert(v.visits.every((x) => x.address === ''), 'both visits at one address: no address shown');
+    assertEqual(v.visits[0].endAt - v.visits[0].startAt, 120 * 60000, 'the time window from the booking length');
+    assertEqual(v.visits[0].service, 'General pest treatment', 'the service name');
+    assertEqual(v.visits[1].endAt, null, 'no length booked: the start only');
+    assertEqual(v.visits[1].service, 'Pest treatment', 'no service name: the kind of job');
+    const all = JSON.stringify(v);
+    for (const secret of ['SECRET', 'surname', 'org-A', 'org-B', 'cli-1', 'cli-2', 'Hidden Office', '12 345 678', 'job-', '9 Other St',
+      v232cTok('b'), v232cTok('d'), v232cTok('e'), v232cTok('f'), v232cTok('0'), v232cTok('1'), v232cTok('2'), v232cTok('a')]) {
+      assert(!all.includes(secret), `never sent: ${secret}`);
+    }
+    // A row from another business or client never counts, even if a query
+    // let it through.
+    const leak = R.clientView({ link, business: biz, jobs: jobs.map((j) => ({ ...j, org_id: 'org-B' })), access, reports, quotes: [], nowMs: now });
+    assertEqual(leak.jobs.length + leak.visits.length, 0, 'another business\'s jobs: nothing');
+
+    // v232 review (R1-2): a per-job link that has never reached the client (a
+    // booking email that failed after the link was made, or Create tapped on
+    // the job's Client link and never sent) is not listed: the page would
+    // hand out a token, and a signed report, nobody sent them.
+    const unsent = R.clientView({ link, business: biz, jobs, reports,
+      access: [acc('job-shared', 'b', { view_count: 0, last_seen_at: null })], quotes: [], nowMs: now });
+    assertEqual(unsent.jobs.length, 0, `a link never opened: not listed: ${JSON.stringify(unsent.jobs)}`);
+    assert(!JSON.stringify(unsent).includes(v232cTok('b')), 'its token is never sent');
+    const opened = R.clientView({ link, business: biz, jobs, reports,
+      access: [acc('job-shared', 'b', { view_count: 1, last_seen_at: null })], quotes: [], nowMs: now });
+    assertEqual(opened.jobs.length, 1, 'opened once by the client: listed');
+    const openedNoCount = R.clientView({ link, business: biz, jobs, reports,
+      access: [acc('job-shared', 'b', { view_count: 0, last_seen_at: now - DAY })], quotes: [], nowMs: now });
+    assertEqual(openedNoCount.jobs.length, 1, 'seen (the counter missed): listed');
+    // An unopened newer link does not hide an older one that was opened.
+    const mixed = R.clientView({ link, business: biz, jobs, reports, quotes: [], nowMs: now,
+      access: [acc('job-shared', 'b', { created_at: now - 5 * DAY }), acc('job-shared', 'c', { created_at: now - DAY, view_count: 0, last_seen_at: null })] });
+    assertEqual(mixed.jobs.map((j) => j.token).join(','), v232cTok('b'), 'the opened link, not the unopened newer one');
+
+    // v232 review (R2-3): an agent with visits at two places sees which is which.
+    const two = R.clientView({ link, business: biz, access: [], reports: [], quotes: [], nowMs: now, jobs: [
+      job('v-a', { status: 'new', scheduled_at: now + 3 * DAY, address: '14 Waminda Ave, Campbelltown' }),
+      job('v-b', { status: 'new', scheduled_at: now + 5 * DAY, address: '8 Kellicar Rd, Campbelltown' }),
+      job('v-c', { status: 'new', scheduled_at: now + 6 * DAY, address: '8  kellicar rd, campbelltown' }),
+    ] });
+    assertEqual(two.visits.map((x) => x.address).join('|'), '14 Waminda Ave, Campbelltown|8 Kellicar Rd, Campbelltown|8  kellicar rd, campbelltown', 'two places: each visit says where');
+    const oneAddr = R.clientView({ link, business: biz, access: [], reports: [], quotes: [], nowMs: now, jobs: [
+      job('v-a', { status: 'new', scheduled_at: now + 3 * DAY, address: '14 Waminda Ave' }),
+      job('v-b', { status: 'new', scheduled_at: now + 5 * DAY, address: '14  waminda ave' }),
+    ] });
+    assert(oneAddr.visits.every((x) => x.address === ''), 'the same place written two ways: still one place, no address');
+
+    // Quotes: only those sent with a live link, this client's, this business's.
+    const copy = { revision: 1, at: now - 2 * DAY, number: 'Q-0009', issueDate: '2026-12-01', validUntil: P.sydneyDay(now + 20 * DAY), clientName: 'Pat', propertyAddress: '12 Shared St', lineItems: [{ description: 'Spray', quantity: 1, unitAmountCents: 10000 }], gstRegistered: true, notes: 'n', terms: '', to: ['pat@x.test'], byEmail: 'office@a.test' };
+    const quote = (ch, over) => ({ id: `q-${ch}`, org_id: 'org-A', client_id: 'cli-1', number: 'Q-0009', sent_copies: [copy], client_response: null, office_response: null, booked_job_id: null, removed_at: null, link_token: v232cTok(ch), link_expires_at: now + DAY, updated_at: now, chase: { note: 'CHASE NOTE' }, ...over });
+    const quotes = [
+      quote('3'),
+      quote('4', { sent_copies: [] }),
+      quote('5', { removed_at: now }),
+      quote('6', { link_expires_at: now - 1 }),
+      quote('7', { client_id: 'cli-2' }),
+      quote('8', { org_id: 'org-B' }),
+      quote('9', { client_response: { kind: 'accepted', name: 'Pat', at: now - DAY, revision: 1 }, sent_copies: [{ ...copy, at: now - 3 * DAY }] }),
+      quote('x', { link_token: null }),
+    ];
+    const vq = R.clientView({ link, business: biz, jobs: [], access: [], reports: [], quotes, nowMs: now });
+    assertEqual(vq.quotes.map((q) => q.token).join(','), [v232cTok('3'), v232cTok('9')].join(','), 'only the two sent with a live link, newest first');
+    assertEqual(vq.quotes.map((q) => q.state).join(','), 'open,accepted', 'where each is up to');
+    assertEqual(vq.quotes[0].totalCents, 11000, 'the total as the quote page shows it');
+    assertEqual(Object.keys(vq.quotes[0]).sort().join(','), 'address,gstRegistered,number,sentAt,state,token,totalCents,validUntil', 'eight fields for a quote');
+    const qall = JSON.stringify(vq.quotes);
+    assert(!qall.includes('pat@x.test') && !qall.includes('office@a.test') && !qall.includes('CHASE') && !qall.includes('org-') && !qall.includes('cli-'), 'no email addresses, notes or ids in the quotes');
+    assertEqual(vq.jobs.length, 0, 'no jobs shared');
+    // Never more than the caps.
+    const many = Array.from({ length: 70 }, (_, i) => job(`many-${i}`, { inspection_ended_at: now - i * DAY }));
+    const manyAccess = many.map((j, i) => ({ ...acc(j.id, 'a'), token: (i.toString(16).padStart(2, '0')).repeat(32) }));
+    assertEqual(R.clientView({ link, business: biz, jobs: many, access: manyAccess, reports: [], quotes: [], nowMs: now }).jobs.length, R.MAX_JOBS, 'at most 50 jobs');
+  });
+
+  test('(v232 client link) migration 076: additive and safe to run twice; everything taken away before the grants; the owner reads, makes and turns off; technicians and subcontractors nothing; nobody deletes; the function reads and counts only; a check at the end', async () => {
+    const sql = await (await fetch('../supabase-migration-076-client-links.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    assert(/create table if not exists public\.client_links/.test(code), 'a new table, if not there');
+    assert(!/\bdrop table\b|\btruncate\b|\bdelete from\b/i.test(code), 'nothing is removed');
+    assert(!/alter table public\.(jobs|clients|client_access|quotes|reports|invoices|organisations|user_roles)\b/i.test(code), 'no existing table is changed');
+    const revokeAt = code.indexOf('revoke all on public.client_links from public, anon, authenticated, service_role;');
+    assert(revokeAt > 0, 'everything taken away first');
+    const grants = [...code.matchAll(/grant ([^;]+?) on public\.client_links to ([^;]+);/g)];
+    assert(grants.length >= 3, `the grants: ${grants.length}`);
+    assert(grants.every((g) => g.index > revokeAt), 'every grant after the revoke');
+    assert(!grants.some((g) => /delete|\ball\b|truncate/i.test(g[1])), 'nobody may delete');
+    assert(!grants.some((g) => /anon|public/.test(g[2])), 'nothing for anon or public');
+    assert(grants.some((g) => g[1] === 'select, insert, update' && g[2] === 'authenticated'), 'the app: read, make, change');
+    assert(grants.some((g) => g[1] === 'select' && g[2] === 'service_role'), 'the function reads');
+    assert(grants.some((g) => g[1] === 'update (last_seen_at, view_count)' && g[2] === 'service_role'), 'and counts, nothing else');
+    assert(/alter table public\.client_links enable row level security/.test(code), 'rules on');
+    const policies = [...code.matchAll(/create policy "([^"]+)" on public\.client_links\s+for (\w+) to authenticated\s+([^;]+);/g)];
+    assertEqual(policies.length, 3, 'three rules');
+    assertEqual(policies.map((p) => p[2]).sort().join(','), 'insert,select,update', 'read, make, change: no delete, no "for all"');
+    for (const p of policies) {
+      assert(/org_id = public\.my_org_id\(\) and public\.is_admin\(\)/.test(p[3]), `"${p[1]}": this business and its owner only`);
+      assert(code.indexOf(`drop policy if exists "${p[1]}" on public.client_links;`) >= 0 && code.indexOf(`drop policy if exists "${p[1]}"`) < p.index, `"${p[1]}" dropped before it is made`);
+    }
+    assert(!/for delete/.test(code), 'no delete rule');
+    assert(/org_id\s+uuid not null default public\.my_org_id\(\)/.test(code), 'the business is the server\'s');
+    assert(/client_id\s+text not null references public\.clients\(id\) on delete cascade/.test(code), 'a real client, gone with the client');
+    assert(/create unique index if not exists client_links_token_unique on public\.client_links\(token\)/.test(code), 'a token is unique');
+    assert(/check \(token ~ '\^\[a-f0-9\]\{64\}\$'\)/.test(code), '64 hex characters');
+    assert(/create unique index if not exists client_links_one_live on public\.client_links\(org_id, client_id\)\s+where revoked_at is null/.test(code), 'one live link per client');
+    assert(/drop trigger if exists client_links_keep on public\.client_links;\s*create trigger client_links_keep\s+before insert or update on public\.client_links/.test(code), 'the keep trigger');
+    assert(/new\.org_id is distinct from old\.org_id[\s\S]*new\.client_id is distinct from old\.client_id[\s\S]*new\.token is distinct from old\.token[\s\S]*raise exception/.test(code), 'business, client and token never change');
+    assert(/new\.created_by := auth\.uid\(\)/.test(code) && /new\.created_by_email := coalesce\(who, ''\)/.test(code), 'the maker is stamped');
+    assert(/new\.view_count := old\.view_count/.test(code) && /new\.last_seen_at := old\.last_seen_at/.test(code), 'the counter is the function\'s');
+    assert(/if old\.revoked_at is not null then\s+new\.revoked_at := old\.revoked_at/.test(code), 'off stays off');
+    assert(/from public\.clients c where c\.id = new\.client_id and c\.org_id = new\.org_id/.test(code), 'only the business\'s own client');
+    assert(/revoke all on function public\.client_links_keep\(\) from public, anon, authenticated;/.test(code), 'the trigger function cannot be called');
+    assert(/security definer\s+set search_path = public, pg_temp/.test(code), 'a fixed search path');
+    for (const m of code.matchAll(/add constraint (\w+)/g)) {
+      assert(code.indexOf(`conname = '${m[1]}'`) >= 0 && code.indexOf(`conname = '${m[1]}'`) < m.index, `${m[1]} only if not there`);
+    }
+    const last = code.trim();
+    assert(last.lastIndexOf('select') > last.lastIndexOf('grant ') && /as rows_now;$/.test(last), 'a read-only check at the end');
+    assert(!/insert into|update public\./i.test(last.slice(last.lastIndexOf('-- check') >= 0 ? last.lastIndexOf('-- check') : last.lastIndexOf('select'))), 'the check changes nothing');
+  });
+
+  test('(v232 client link) the client-portal function: ?c= alone is GET only and writes nothing but its counter; every read keyed on the link\'s own business and client; the standard refusal; ?t= and ?q= go on as before', async () => {
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/from '\.\.\/_shared\/client-links\.js'/.test(fn), 'the same rules as the suite tests');
+    const start = fn.indexOf('async function handleClientGet');
+    const end = fn.indexOf('Deno.serve(');
+    assert(start > 0 && end > start, 'the handler');
+    const body = fn.slice(start, end);
+    assert(!/\.insert\(|\.delete\(|\.upsert\(|\.rpc\(/.test(body), 'writes nothing but its counter');
+    const updates = [...body.matchAll(/\.update\(([^)]*)\)/g)];
+    assertEqual(updates.length, 1, 'one write');
+    assert(/^\{ last_seen_at: now, view_count: /.test(updates[0][1]), `the counter only: ${updates[0][1]}`);
+    assert(/from\('client_links'\)\s*\.update[\s\S]*?\.eq\('id', link\.id\)/.test(body), 'on its own row');
+    assert(/const org = String\(link\.org_id\);/.test(body) && /const clientId = String\(link\.client_id\);/.test(body), 'the business and client from the link\'s row');
+    assert(!/searchParams\.get\('(?!c')/.test(body), 'nothing else from the request');
+    assert(/from\('jobs'\)[\s\S]*?\.eq\('org_id', org\)\s*\.eq\('client_id', clientId\)/.test(body), 'jobs: this business and client');
+    assert(/from\('client_access'\)[\s\S]*?\.eq\('org_id', org\)\s*\.in\('job_id', part\)\s*\.is\('revoked_at', null\)\s*\.gt\('expires_at', now\)/.test(body), 'job links: this business, those jobs, live');
+    assert(/from\('quotes'\)[\s\S]*?\.eq\('org_id', org\)\s*\.eq\('client_id', clientId\)/.test(body), 'quotes: this business and client');
+    assert(!/select\('\*'\)|\.select\(\)/.test(body), 'named columns only');
+    assert(/if \(!CLIENT_TOKEN_RE\.test\(token\)\) return json\(REFUSAL, 404\);/.test(body), 'a made-up token: the standard refusal');
+    assert(/if \(!linkUsable\(link, now\)\)/.test(body) && /\{ \.\.\.REFUSAL, business: who \}/.test(body), 'turned off or ended: the same refusal and who to call');
+    assert(/missingTable\(error as Row\)\) return json\(REFUSAL, 404\)/.test(body), 'before 076: the refusal');
+    assert(/const view = clientView\(/.test(body) && /return json\(view\);/.test(body), 'only what clientView gives');
+    assert(/CLIENT_IN_CHUNK = 100/.test(fn) && /\.limit\(CLIENT_MAX_JOBS_READ\)/.test(body), 'bounded reads');
+    const serve = fn.slice(end);
+    assert(/if \(p\.has\('c'\) && !p\.has\('t'\) && !p\.has\('q'\)\) \{\s*if \(req\.method === 'GET'\) return handleClientGet\(req\);\s*return json\(\{ error: 'bad-request', message: 'Not supported\.' \}, 405\);/.test(serve), '?c= alone: GET only');
+    assert(serve.indexOf("searchParams.has('q')") > serve.indexOf("p.has('c')"), 'the quote path after it, as before');
+    assert(/if \(req\.method === 'POST'\) \{[\s\S]*handleAgree[\s\S]*handleAccept\(req\);[\s\S]*if \(req\.method === 'GET'\) return handleGet\(req\);/.test(serve), 'the ?t= path as before');
+    // The shared rules file is a plain module the function and suite share.
+    const shared = await (await fetch('../supabase/functions/_shared/client-links.js', { cache: 'reload' })).text();
+    assert(!/Deno\.|fetch\(|console\./.test(shared), 'no platform calls in the shared rules');
+    assert(/import \{ quoteView \} from '\.\/quote-portal\.js';/.test(shared), 'the quote as its own page shows it');
+    // v232 review (R1-2): the per-job links come with whether they were opened.
+    assert(/from\('client_access'\)\s*\.select\('[^']*\bview_count\b[^']*\blast_seen_at\b[^']*'\)/.test(body), 'job links read with whether the client opened them');
+  });
+
+  // v232 review (R1-1): the ?c= handler asked for jobs.archived_at, a column
+  // no migration makes. A stub answers whatever it is asked, so the suite
+  // passed while every real client link would have failed. Every column each
+  // select in the handler names must be made by supabase-schema.sql or a
+  // migration.
+  const V232C_SQL_FILES = ['supabase-schema.sql'].concat([
+    '002-ai-features', '003-job-type', '004-media-backup', '005-recurring-jobs', '006-xero', '007-scheduling', '008-audit-trail', '009-table-grants',
+    '010-calendar-feed', '011-due-reminders', '012-reinspection-interval', '013-technician-assignment', '014-email-delivery-tracking', '015-report-document-type',
+    '016-roles-and-permissions', '017-recurring-plans', '018-deletions', '019-client-comms', '020-drop-footage', '021-preferred-document-type', '022-organisations',
+    '024-sms-reminders', '025-swms', '026-leads', '027-client-portal', '028-service-role-grants', '029-clients', '030-client-acceptance', '031-client-errors',
+    '032-sms-inbound', '033-privilege-audit', '034-inspection-agreement', '035-referrals', '036-sop-library', '037-portal-assistant', '038-sharepoint-files',
+    '039-comment-templates', '040-sharepoint-reads', '041-advisor-hardening', '042-org-walls', '043-create-business', '044-xero-per-business', '045-tester-feedback',
+    '046-follow-ups', '047-paid-method', '048-subcontractors', '049-parts-off', '050-records-kept', '051-brand-colour', '052-partnerships', '053-referral-reward',
+    '054-unavailability', '055-security-limits', '056-team-details', '057-technician-invoices', '058-square', '059-services', '060-send-copies', '061-office-records',
+    '062-team-permissions', '063-job-requests', '064-certificates-kept', '065-sent-invoice-changes', '066-sub-report-privacy', '067-finished-job-requests',
+    '068-technician-photo-delete', '069-reminder-emails', '070-business-walls-files', '071-ai-learning-opt-out', '072-client-sites', '073-working-hours',
+    '074-chemical-stock', '075-quotes', '076-client-links',
+  ].map((n) => `supabase-migration-${n}.sql`));
+  // table -> Set of columns, from every create table and add column.
+  async function v232cSchemaColumns() {
+    const cols = new Map();
+    const put = (t, c) => { if (!cols.has(t)) cols.set(t, new Set()); cols.get(t).add(c.toLowerCase()); };
+    for (const file of V232C_SQL_FILES) {
+      const res = await fetch(`../${file}`, { cache: 'reload' });
+      assert(res.ok, `${file} is there`);
+      const sql = (await res.text()).replace(/--[^\n]*/g, '');
+      for (const m of sql.matchAll(/create table (?:if not exists )?public\.(\w+)\s*\(/gi)) {
+        let depth = 1;
+        let i = m.index + m[0].length;
+        const start = i;
+        for (; i < sql.length && depth; i += 1) { if (sql[i] === '(') depth += 1; else if (sql[i] === ')') depth -= 1; }
+        const body = sql.slice(start, i - 1);
+        let d = 0;
+        let cur = '';
+        const parts = [];
+        for (const ch of body) { if (ch === '(') d += 1; if (ch === ')') d -= 1; if (ch === ',' && !d) { parts.push(cur); cur = ''; } else cur += ch; }
+        parts.push(cur);
+        for (const part of parts) {
+          const w = /^\s*"?(\w+)"?/.exec(part);
+          if (w && !/^(constraint|primary|unique|check|foreign|exclude|like)$/i.test(w[1])) put(m[1].toLowerCase(), w[1]);
+        }
+      }
+      for (const m of sql.matchAll(/alter table (?:if exists )?(?:only )?public\.(\w+)([^;]*);/gi)) {
+        for (const c of m[2].matchAll(/add column (?:if not exists )?"?(\w+)"?/gi)) put(m[1].toLowerCase(), c[1]);
+      }
+    }
+    // Migration 023 (scope data by business) is in the release folder only,
+    // not this one: it adds org_id to these tables, one alter each.
+    for (const t of ['jobs', 'reports', 'captures', 'invoices', 'deletions', 'client_messages', 'calendar_feed', 'xero_connections']) put(t, 'org_id');
+    return cols;
+  }
+
+  test('(v232 client link) every column the ?c= handler reads is made by the schema or a migration (jobs has no archived_at)', async () => {
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    const cols = await v232cSchemaColumns();
+    assert(cols.get('jobs') && cols.get('jobs').has('scheduled_duration_mins') && cols.get('jobs').has('service_name'), 'the reader finds columns made by later migrations');
+    assert(!cols.get('jobs').has('archived_at') && cols.get('clients').has('archived_at'), 'archived_at is the client\'s, not the job\'s');
+    const constant = (name) => {
+      const m = new RegExp(`const ${name} = '([^']+)'`).exec(fn);
+      assert(m, `${name} is in the function`);
+      return m[1];
+    };
+    const start = fn.indexOf('async function handleClientGet');
+    const body = fn.slice(start, fn.indexOf('Deno.serve(', start));
+    // Each select in the handler: its table and its column list.
+    const reads = [];
+    for (const m of body.matchAll(/\.from\('(\w+)'\)\s*\.select\(([^)]+)\)/g)) {
+      let list = m[2].trim();
+      if (/^'[^']*'$/.test(list)) list = list.slice(1, -1);
+      else if (/^[A-Z_]+$/.test(list)) list = constant(list);
+      else if (/^`\$\{([A-Z_]+)\}([^`]*)`$/.test(list)) { const t = /^`\$\{([A-Z_]+)\}([^`]*)`$/.exec(list); list = constant(t[1]) + t[2]; }
+      else assert(false, `a select the test cannot read: ${list}`);
+      reads.push({ table: m[1], columns: list.split(',').map((c) => c.trim()).filter(Boolean) });
+    }
+    assertEqual(reads.map((r) => r.table).sort().join(','), 'client_access,client_links,jobs,quotes,reports', 'every table the handler reads');
+    for (const r of reads) {
+      const have = cols.get(r.table);
+      assert(have, `${r.table} is made somewhere`);
+      for (const c of r.columns) assert(have.has(c.toLowerCase()), `${r.table}.${c} is made by the schema or a migration`);
+    }
+    // The order and the writes name columns too.
+    assert(cols.get('jobs').has('updated_at'), 'jobs.updated_at (the order)');
+    for (const c of ['last_seen_at', 'view_count']) assert(cols.get('client_links').has(c), `client_links.${c} (the counter)`);
+  });
+
+  test('(v232 client link) the client\'s page (portal.html?c=): the visits, the reports and quotes already shared, each opening its own page; nothing shared yet; refused; a link not complete; the demo; fits 320 px at 125% text', async () => {
+    const now = Date.now();
+    const asked = [];
+    const page = {
+      business: { name: 'Arcadian Test Pest', phone: '0400 111 222', email: 'office@arcadian.test', logo: '', colour: '#7a1fa2' },
+      jobs: [
+        { token: v232cTok('d'), service: 'Termite inspection', address: '12 Shared St <img src=x onerror="parent.__v232cXss=1">', date: now - 3 * v232cDay, reportReady: true },
+        { token: v232cTok('e'), service: 'General pest treatment', address: '5 Second Ave, Camden NSW 2570', date: '2026-11-02', reportReady: false },
+        { token: 'not-a-token', service: 'Bad', address: 'Never shown', date: null, reportReady: true },
+      ],
+      quotes: [{ token: v232cTok('f'), number: 'Q-0011', sentAt: now - v232cDay, address: '12 Shared St', totalCents: 41800, gstRegistered: true, validUntil: null, state: 'open' },
+        { token: v232cTok('0'), number: 'Q-0004', sentAt: now - 40 * v232cDay, address: '', totalCents: 9900, gstRegistered: true, validUntil: null, state: 'accepted' }],
+      visits: [{ startAt: new Date(2027, 0, 12, 8, 0).getTime(), endAt: new Date(2027, 0, 12, 10, 0).getTime(), service: 'General pest treatment', address: '14 Waminda Ave <b>Campbelltown</b>' },
+        { startAt: new Date(2027, 0, 14, 8, 0).getTime(), endAt: null, service: 'Termite inspection', address: '8 Kellicar Rd, Campbelltown' }],
+      expiresAt: now + 365 * v232cDay,
+    };
+    window.__v232cXss = 0;
+    let f = await v232cPortal(async (url, opts) => { asked.push({ url, method: (opts && opts.method) || 'GET' }); return { body: page }; });
+    let pd = f.contentDocument;
+    try {
+      await waitFor(() => pd.getElementById('client-jobs'), 'the reports list');
+      assertEqual(asked.length, 1, 'one request');
+      assertEqual(asked[0].url, `https://stub.invalid/client-portal?c=${v232cTok('c')}`, 'to the function, with the link\'s token');
+      assertEqual(asked[0].method, 'GET', 'read only');
+      assertEqual(pd.querySelector('h1').textContent, 'Your reports and quotes', 'the heading');
+      const jobLinks = Array.from(pd.querySelectorAll('#client-jobs a'));
+      assertEqual(jobLinks.map((a) => a.getAttribute('href')).join(' '), `?t=${v232cTok('d')} ?t=${v232cTok('e')}`, 'each job opens its own page; a bad token is left out');
+      assert(/Report ready/.test(jobLinks[0].textContent) && /Report not finished yet/.test(jobLinks[1].textContent), 'whether each report is ready');
+      assert(!pd.querySelector('#client-jobs img') && /<img src=x/.test(jobLinks[0].textContent), 'what came from the server is shown as text');
+      await wait(50);
+      assertEqual(window.__v232cXss, 0, 'and never run');
+      const quoteLinks = Array.from(pd.querySelectorAll('#client-quotes a'));
+      assertEqual(quoteLinks.map((a) => a.getAttribute('href')).join(' '), `?q=${v232cTok('f')} ?q=${v232cTok('0')}`, 'each quote opens its own page');
+      assert(/Quote Q-0011 · \$418\.00/.test(quoteLinks[0].textContent) && /Waiting for your answer/.test(quoteLinks[0].textContent), `the quote and where it is up to: ${quoteLinks[0].textContent}`);
+      assert(/Accepted/.test(quoteLinks[1].textContent), 'an accepted one says so');
+      const visits = pd.getElementById('client-visits');
+      assert(visits && /Coming up/.test(visits.textContent), 'the visits to come');
+      assert(/12 January/.test(visits.textContent) && / to /.test(visits.textContent) && /General pest treatment/.test(visits.textContent), `the day, the times and the service: ${visits.textContent}`);
+      // v232 review (R2-3): visits at more than one place say where, as text.
+      const places = Array.from(visits.querySelectorAll('.cplace'));
+      assertEqual(places.map((x) => x.textContent).join('|'), '14 Waminda Ave <b>Campbelltown</b>|8 Kellicar Rd, Campbelltown', 'each visit says where');
+      assert(!visits.querySelector('b'), 'shown as text');
+      assertEqual(f.contentWindow.getComputedStyle(places[0]).display, 'block', 'on a line of its own');
+      assert(!pd.getElementById('client-nothing'), 'not "nothing shared"');
+      assert(/0400 111 222/.test(pd.querySelector('.contact').textContent), 'who to call');
+      assert(/This page works until/.test(pd.getElementById('client-until').textContent), 'until when');
+      assert(pd.documentElement.style.getPropertyValue('--accent'), 'in the business\'s colour');
+      const accentHex = pd.documentElement.style.getPropertyValue('--accent').trim();
+      const accentRgb = `rgb(${[1, 3, 5].map((i) => parseInt(accentHex.slice(i, i + 2), 16)).join(', ')})`;
+      assertEqual(f.contentWindow.getComputedStyle(pd.querySelector('.cgo')).color, accentRgb, 'the arrows are drawn in the business\'s colour');
+      for (const a of pd.querySelectorAll('.clist a')) assert(a.getBoundingClientRect().height >= 44, `"${a.textContent.trim().slice(0, 30)}" is a 44 px tap`);
+      // 320 px at 125% text.
+      f.style.width = '320px';
+      pd.documentElement.style.fontSize = '125%';
+      await waitFor(() => f.contentWindow.innerWidth === 320, 'the page is 320 px');
+      assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, `nothing runs off the side: ${pd.documentElement.scrollWidth} in ${pd.documentElement.clientWidth}`);
+      for (const a of pd.querySelectorAll('.clist a')) assert(a.scrollWidth <= a.clientWidth + 1, 'each row fits');
+      f.remove();
+
+      // Nothing shared yet: says so, still shows the visits and the business.
+      f = await v232cPortal(async () => ({ body: { ...page, jobs: [], quotes: [], visits: [] } }));
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('client-nothing'), 'nothing shared yet');
+      assert(/Nothing shared yet/.test(pd.getElementById('client-nothing').textContent), 'the words');
+      assert(!pd.getElementById('client-jobs') && !pd.getElementById('client-quotes') && !pd.getElementById('client-visits'), 'and no empty lists');
+      f.remove();
+
+      // Turned off or ended: the standard refusal, with who to call.
+      f = await v232cPortal(async () => ({ status: 404, body: { error: 'not-available', message: 'This link is no longer available. Ask us for a new one.', business: { name: 'Arcadian Test Pest', phone: '0400 111 222' } } }));
+      pd = f.contentDocument;
+      await waitFor(() => pd.querySelector('.msg strong'), 'refused');
+      assert(/no longer available/.test(pd.querySelector('.msg').textContent) && /Arcadian Test Pest/.test(pd.querySelector('.msg').textContent), 'the refusal and who to call');
+      f.remove();
+
+      // A link cut short: no request at all.
+      let fetched = 0;
+      f = await v232cPortal(async () => { fetched++; return { body: page }; }, '?c=abc123');
+      pd = f.contentDocument;
+      assert(/not complete/.test(pd.querySelector('.msg').textContent), 'a link that is not complete');
+      assertEqual(fetched, 0, 'nothing asked');
+      f.remove();
+
+      // The demo sample: made up, in the business's name and colour, asks nothing.
+      fetched = 0;
+      f = await v232cPortal(async () => { fetched++; return { body: page }; }, '?demo=1&kind=client&n=Demo+Pest+Co&c=%23aa3300');
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('portal-demo-note'), 'the demo note');
+      assertEqual(fetched, 0, 'the demo asks nothing');
+      assert(/Demo Pest Co/.test(pd.querySelector('.biz').textContent), 'in the business\'s name');
+      const demoHrefs = Array.from(pd.querySelectorAll('.clist a')).map((a) => a.getAttribute('href'));
+      assert(demoHrefs.length === 3 && demoHrefs.every((h) => /^\?demo=1&/.test(h)), `the samples open the other samples: ${demoHrefs.join(' ')}`);
+      assert(demoHrefs.some((h) => /kind=quote/.test(h)), 'one opens the sample quote');
+      f.remove();
+
+      // v232 review (R2-5): the sample of a turned-off link says what a real one says.
+      fetched = 0;
+      f = await v232cPortal(async () => { fetched++; return { body: page }; }, '?demo=1&kind=client&off=1&n=Demo+Pest+Co');
+      pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('portal-demo-note'), 'the turned-off sample');
+      assertEqual(fetched, 0, 'asks nothing');
+      assert(/This link is no longer available\. Ask us for a new one\./.test(pd.body.textContent) && /Demo Pest Co/.test(pd.body.textContent), `the refusal and who to call: ${pd.body.textContent.slice(0, 200)}`);
+      assert(!pd.querySelector('.clist'), 'no reports, quotes or visits');
+    } finally {
+      if (f && f.parentNode) f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v232 client link) by real taps at 375 px: the owner makes one link (a double tap makes one), sends it from their own Messages (recorded), sees when it was opened, turns it off after a question; no signal says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await v232cClient(win);
+    const fake = v232cFake();
+    const realConfirm = win.confirm;
+    const SR = win.ServiceReminders;
+    try {
+      win.supabaseClient = fake;
+      await frameViewport(win, 375);
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => v232cShown(win, doc.getElementById('client-page-link-make')), 'the owner sees "Make a client page link"');
+      const section = doc.getElementById('client-page-link-section');
+      // v232 review (R2-4): its own name, never the job screen's "Client link".
+      assertEqual(section.querySelector('h2').textContent.trim(), 'Client page', 'under its own heading');
+      assertEqual(doc.getElementById('client-page-link-make').textContent, 'Make a client page link', 'its own name on the button');
+      assert(/whose own link they have already opened/.test(doc.getElementById('client-page-link-hint').textContent), 'it says what the client will see');
+      const mk = doc.getElementById('client-page-link-make');
+      assert(v232cHit(doc, mk), 'the button is on top where it is drawn');
+      assert(mk.getBoundingClientRect().height >= 44, 'a 44 px tap');
+      const madeToasts = await catchToasts(win, async () => {
+        mk.click();
+        mk.click();
+        await waitFor(() => doc.getElementById('client-page-link-url'), 'the link is shown');
+      });
+      assert(madeToasts.includes('Client page link made'), `its own name in the toast: ${madeToasts.join(' | ')}`);
+      await wait(100);
+      assertEqual(v232cInserts(fake), 1, 'a double tap makes one link');
+      const row = fake.rows.find((r) => r.client_id === client.id);
+      assert(row && /^[a-f0-9]{64}$/.test(row.token), 'a 64-character token');
+      assert(Math.abs(row.expires_at - (Date.now() + 365 * v232cDay)) < 120000, 'works for 12 months');
+      assert(!('org_id' in fake.calls.find((c) => c.op === 'insert').payload), 'the business is left to the server');
+      const url = doc.getElementById('client-page-link-url').value;
+      assert(url.endsWith(`portal.html?c=${row.token}`), `the link: ${url}`);
+      assert(/Works until .* Not opened yet\./.test(doc.getElementById('client-page-link-hint').textContent), doc.getElementById('client-page-link-hint').textContent);
+
+      // Send: the person's own Messages opens with the words; recorded on the link.
+      const before = SR.opened.length;
+      const send = doc.getElementById('client-page-link-send');
+      assert(v232cHit(doc, send), 'Send is on top');
+      send.click();
+      send.click();
+      await waitFor(() => doc.getElementById('quick-text-panel'), 'the message panel');
+      assertEqual(doc.querySelectorAll('#quick-text-panel').length, 1, 'one panel from a double tap');
+      const words = doc.getElementById('quick-text-words').value;
+      assert(words.startsWith('Hi Pat,') && words.includes(url), `the words with the link: ${words}`);
+      assert(/Nothing is sent until you press send/.test(doc.getElementById('quick-text-panel').textContent), 'the person sends it');
+      doc.getElementById('quick-text-sms').click();
+      await waitFor(() => SR.opened.length === before + 1, 'Messages opened');
+      const href = SR.opened[SR.opened.length - 1];
+      assert(href.startsWith('sms:0412555232') && href.includes(encodeURIComponent(url)), `in Messages, to the client: ${href}`);
+      await waitFor(() => (row.shares || []).length === 1, 'recorded on the link');
+      assertEqual(row.shares[0].via, 'text', 'by text');
+      await waitFor(() => /Last opened to send by text on/.test((doc.getElementById('client-page-link-shared') || {}).textContent || ''), 'the card says it was sent');
+      assert(!doc.getElementById('quick-text-panel'), 'the panel is closed');
+
+      // When it was last opened.
+      row.view_count = 3;
+      row.last_seen_at = new Date(2027, 3, 4, 10).getTime();
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => /Opened 3 times, last on 4 Apr 2027\./.test((doc.getElementById('client-page-link-hint') || {}).textContent || ''), 'when it was last opened');
+
+      // Turn off: asked first; Keep it changes nothing.
+      let asked = '';
+      win.confirm = (m) => { asked = m; return false; };
+      doc.getElementById('client-page-link-off').click();
+      await waitFor(() => asked, 'asked first');
+      assert(/Turn off the client page\?/.test(asked) && /still work: turn those off on each job's Client link/.test(asked), `the question: ${asked}`);
+      assertEqual(doc.getElementById('client-page-link-off').textContent, 'Turn off client page', 'the button says which');
+      assert(!/Client link\b/.test(section.textContent.replace(/each job's Client link/g, '')), `nothing on the card calls it "Client link": ${section.textContent}`);
+      await wait(100);
+      assertEqual(row.revoked_at, null, 'kept');
+      win.confirm = (m) => { asked = m; return true; };
+      const offToasts = await catchToasts(win, async () => {
+        doc.getElementById('client-page-link-off').click();
+        await waitFor(() => doc.getElementById('client-page-link-make'), 'turned off: Make is back');
+      });
+      assert(offToasts.includes('Client page turned off'), `its own name in the toast: ${offToasts.join(' | ')}`);
+      assert(row.revoked_at > 0, 'turned off on the server');
+      assert(!doc.getElementById('client-page-link-url'), 'the link is gone from the card');
+
+      // No signal: said plainly; nothing made.
+      fake.o.offline = true;
+      const n = v232cInserts(fake);
+      doc.getElementById('client-page-link-make').click();
+      await waitFor(() => /needs signal/.test((doc.getElementById('client-page-link-error') || {}).textContent || ''), 'no signal: says so');
+      assert(v232cShown(win, doc.getElementById('client-page-link-error')), 'and it is shown');
+      assertEqual(v232cInserts(fake), n, 'nothing made');
+      fake.o.offline = false;
+
+      // Before 076 is applied: said plainly.
+      fake.o.missing = true;
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => /not switched on/.test((doc.getElementById('client-page-link-error') || {}).textContent || ''), 'before the server has it');
+      fake.o.missing = false;
+    } finally {
+      win.confirm = realConfirm;
+      v232cClose(doc);
+      delete win.supabaseClient;
+      frame.style.width = '';
+      win.showJobListView();
+      await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
+    }
+  });
+
+  test('(v232 client link) owner only: a technician and a subcontractor never see it and cannot make one; signed out it says to sign in; a link made elsewhere is used, not doubled', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await v232cClient(win, { name: 'Owner Only Client' });
+    const fake = v232cFake();
+    const realSync = win.Sync;
+    const S = win.Subcontractor;
+    const realIsSub = S && S.isSub;
+    try {
+      win.supabaseClient = fake;
+      win.Sync = v232cNotOwner(win);
+      assert(!win.ClientPageLink.mayUse(), 'a technician may not');
+      await win.ClientsUI.openClient(client.id);
+      await wait(250);
+      assert(!v232cShown(win, doc.getElementById('client-page-link-section')), 'a technician: no Client link on the card');
+      assert(!doc.getElementById('client-page-link-make'), 'and no button');
+      let threw = '';
+      try { await win.ClientPageLink.make(client); } catch (e) { threw = e.message; }
+      assert(/Only the owner/.test(threw), 'making is refused too');
+      assertEqual(v232cInserts(fake), 0, 'nothing asked of the server');
+      win.Sync = realSync;
+
+      if (S) S.isSub = () => true;
+      assert(!win.ClientPageLink.mayUse(), 'a subcontractor may not');
+      await win.ClientsUI.openClient(client.id);
+      await wait(250);
+      assert(!v232cShown(win, doc.getElementById('client-page-link-section')), 'a subcontractor: none');
+      if (S) S.isSub = realIsSub;
+
+      // Signed out (no server client): says so, makes nothing.
+      delete win.supabaseClient;
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => /Sign in to make a client page/.test((doc.getElementById('client-page-link-error') || {}).textContent || ''), 'signed out: sign in');
+
+      // A link made a moment ago on another device: shown, and Make uses it.
+      const other = v232cFake({ rows: [{ id: 'cl_other', client_id: client.id, token: v232cTok('7'), expires_at: Date.now() + 30 * v232cDay, revoked_at: null, created_at: Date.now() - 1000, view_count: 0, last_seen_at: null, shares: [] }] });
+      win.supabaseClient = other;
+      const made = await win.ClientPageLink.make(client);
+      assertEqual(made.token, v232cTok('7'), 'the one already there');
+      assertEqual(other.rows.filter((r) => r.client_id === client.id && r.revoked_at == null).length, 1, 'still one link');
+      // One that ended without being turned off is turned off first.
+      other.rows[0].expires_at = Date.now() - 1000;
+      const fresh = await win.ClientPageLink.make(client);
+      assert(fresh.token !== v232cTok('7') && other.rows[0].revoked_at > 0, 'the ended one is turned off and a new one made');
+    } finally {
+      win.Sync = realSync;
+      if (S) S.isSub = realIsSub;
+      delete win.supabaseClient;
+      win.showJobListView();
+      await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
+    }
+  });
+
+  test('(v232 client link) fits 320 px at 125% text and a PC: the card\'s link, its words and every button (44 px, on top)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await v232cClient(win, { name: 'Narrow Screen Client With A Long Business Name Pty Ltd' });
+    const fake = v232cFake({ rows: [{ id: 'cl_n', client_id: client.id, token: v232cTok('9'), expires_at: Date.now() + 200 * v232cDay, revoked_at: null, created_at: Date.now() - 1000, view_count: 12, last_seen_at: Date.now() - v232cDay, shares: [{ via: 'email', at: Date.now() - 2 * v232cDay, by: 'owner@x.test' }] }] });
+    const root = doc.documentElement;
+    try {
+      win.supabaseClient = fake;
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.getElementById('client-page-link-send'), 'the live link');
+      const box = doc.getElementById('client-page-link');
+      assert(box.scrollWidth <= box.clientWidth + 1, `the section fits: ${box.scrollWidth} in ${box.clientWidth}`);
+      const url = doc.getElementById('client-page-link-url');
+      assert(url.getBoundingClientRect().right <= box.getBoundingClientRect().right + 1, 'the link box fits');
+      assert(/Last opened to send by email/.test(doc.getElementById('client-page-link-shared').textContent), 'sent by email');
+      for (const b of box.querySelectorAll('button')) {
+        assert(b.scrollWidth <= b.clientWidth + 1, `"${b.textContent}" fits on its button`);
+        assert(b.getBoundingClientRect().height >= 44, `"${b.textContent}" is 44 px`);
+        assert(v232cHit(doc, b), `"${b.textContent}" is on top`);
+      }
+      root.style.fontSize = '';
+      await deskOn(win, doc);
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.getElementById('client-page-link-send'), 'on a PC');
+      const acts = doc.querySelector('.client-page-link-actions');
+      assertEqual(win.getComputedStyle(acts).display, 'grid', 'buttons side by side on a PC');
+      for (const b of acts.querySelectorAll('button')) {
+        assert(v232cHit(doc, b), `PC: "${b.textContent}" is on top`);
+        assert(b.scrollWidth <= b.clientWidth + 1, `PC: "${b.textContent}" fits`);
+      }
+    } finally {
+      root.style.fontSize = '';
+      delete win.supabaseClient;
+      await deskOff(win, doc).catch(() => {});
+      frame.style.width = '';
+      await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
+    }
+  });
+
+  test('(v232 client link) the demo: a sample link opens the sample page in the business\'s name, Send opens Messages, Turn off works, and nothing leaves the device', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await v232cClient(win, { name: 'Demo Linkholder' });
+    const fake = v232cFake({ throwAll: true });
+    const wasDemo = win.IS_DEMO;
+    const realConfirm = win.confirm;
+    try {
+      win.IS_DEMO = true;
+      win.supabaseClient = fake;
+      await frameViewport(win, 375);
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.getElementById('client-page-link-make'), 'Make in the demo');
+      doc.getElementById('client-page-link-make').click();
+      await waitFor(() => doc.getElementById('client-page-link-url'), `a sample link (${(doc.getElementById('client-page-link-error') || {}).textContent || ''} | ${(doc.getElementById('client-page-link-hint') || {}).textContent || ''})`);
+      const url = doc.getElementById('client-page-link-url').value;
+      assert(/portal\.html\?demo=1&kind=client/.test(url), `the sample page: ${url}`);
+      assert(/Demo: no real link is made/.test(doc.getElementById('client-page-link-hint').textContent), 'it says so');
+      doc.getElementById('client-page-link-sample').click();
+      assertEqual(win.__clientPageLinkOpened, url, 'See the sample page opens it');
+      doc.getElementById('client-page-link-send').click();
+      await waitFor(() => doc.getElementById('quick-text-panel'), 'the message panel');
+      doc.getElementById('quick-text-sms').click();
+      await waitFor(() => !doc.getElementById('quick-text-panel'), 'opened');
+      win.confirm = () => true;
+      const heard = await catchToasts(win, async () => {
+        doc.getElementById('client-page-link-off').click();
+        await waitFor(() => doc.getElementById('client-page-link-make'), 'turned off');
+      });
+      // v232 review (R2-5): the demo says what a real turned-off link does,
+      // and shows it, so nobody concludes turning off does nothing.
+      assert(heard.some((m) => /A real link would now say it is no longer available/.test(m)), `the toast says what turning off does: ${heard.join(' | ')}`);
+      const seeOff = doc.getElementById('client-page-link-sample-off');
+      assert(seeOff && v232cShown(win, seeOff) && v232cHit(doc, seeOff), 'See what your client sees now, on top');
+      assert(seeOff.getBoundingClientRect().height >= 44, 'a 44 px tap');
+      seeOff.click();
+      assert(/portal\.html\?demo=1&kind=client&off=1/.test(win.__clientPageLinkOpened), `opens the turned-off sample: ${win.__clientPageLinkOpened}`);
+      assertEqual(fake.calls.filter((c) => c.table === 'client_links').length, 0, 'nothing asked of a server');
+      // Made again: the turned-off sample goes.
+      doc.getElementById('client-page-link-make').click();
+      await waitFor(() => doc.getElementById('client-page-link-url'), 'a new sample link');
+      doc.getElementById('client-page-link-off').click();
+      await waitFor(() => doc.getElementById('client-page-link-make'), 'turned off again');
+      win.hideAllAppViews();
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.getElementById('client-page-link-make'), 'the card again');
+      assert(doc.getElementById('client-page-link-sample-off'), 'still offers the turned-off sample until a new link is made');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      win.confirm = realConfirm;
+      delete win.__clientPageLinkOpened;
+      delete win.supabaseClient;
+      v232cClose(doc);
+      frame.style.width = '';
+      win.showJobListView();
+      await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
+    }
+  });
+
+  test('(v232 client link) registered: loaded before the client card and cached for no signal; the card asks it to draw', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g)).map((m) => m[1]);
+    assert(scripts.includes('client-page-link.js'), 'loaded');
+    assert(scripts.indexOf('client-page-link.js') < scripts.indexOf('clients-ui.js'), 'before the client card');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./client-page-link.js'"), 'cached for no signal');
+    const ui = await (await fetch('../clients-ui.js', { cache: 'reload' })).text();
+    assert(/ClientPageLink\.renderClientSection\(client, section\(window\.ClientPageLink\.SECTION_ID, 'Client page'\)\)/.test(ui), 'the card draws it, as "Client page"');
+    assert(frame.contentWindow.ClientPageLink && frame.contentWindow.ClientPageLink.LIFETIME_DAYS === 365, 'in the app, 12 months');
   });
 
   async function runAll() {

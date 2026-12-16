@@ -2103,6 +2103,9 @@
   const photoCount = (n) => `${n} photo${n === 1 ? '' : 's'}`;
 
   window.ReportUI = {
+    // v232 (R3-3): the report's own form, so the records pack names photos
+    // from the right questions.
+    schemaFor: (jobType, report) => schemaFor(jobType, report),
     // v218 review (R2): the question asked before a subcontractor's unchecked
     // report is sent, read by the suite without tapping the real Send.
     okToSendUnchecked: (job, report) => okToSendUnchecked(job, report),
@@ -2892,6 +2895,9 @@
       walkStateQueue = walkStateQueue.then(run, run);
       return walkStateQueue;
     },
+    // v232: one history entry as the History card shows it (HTML, escaped),
+    // for the records pack's history page (records-pack.js).
+    auditEntryHtml: (entry) => auditEntryLine(entry || {}),
     // Generates a real PDF Blob for a job's report (for emailing — see
     // email.js) — jobId defaults to whichever report is currently open.
     async generatePdfBlob(jobId) {
@@ -4154,6 +4160,8 @@
     delete card.dataset.checkSign;
     next.className = 'btn btn-primary full hidden';
     if (note) note.classList.add('hidden');
+    // v232: "Records pack" on a signed report, for the owner (records-pack.js).
+    if (window.RecordsPackUI) window.RecordsPackUI.renderReportButton(card, finalized ? currentReport : null);
 
     // v179: a signed report reads as finished. It was complete against the
     // questions of the day it was signed, so it is not measured against today's.
