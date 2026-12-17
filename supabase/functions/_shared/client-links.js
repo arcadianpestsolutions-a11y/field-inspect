@@ -52,6 +52,8 @@
 //           Shown: its number, its date, its total including GST, Paid / Due
 //           / Overdue and, only when that email carried one (pay_link_sent_at,
 //           migration 079) and it is still owing, Square's pay-online link.
+//           v235: the per-job link (?t=) and its assistant use this same
+//           rule for the one invoice they show (jobInvoice below).
 // NOTHING IS SPREAD FROM A ROW. Every field that leaves is written out below.
 
 import { quoteView } from './quote-portal.js';
@@ -260,6 +262,57 @@ const PAYABLE = new Set(['UNPAID', 'SCHEDULED', 'PARTIALLY_PAID']);
 const upper = (v) => str(v).toUpperCase();
 const emailKey = (v) => str(v).toLowerCase();
 
+// v235: ONE invoice judged by THE RULE above (invoices), against the job it
+// belongs to: what the client may see of it, or null. The one rule for both
+// links: the client page (?c=, sentInvoices below) and the per-job link (?t=,
+// jobInvoice below, and that page's assistant, portal-chat). Before v235 the
+// per-job link listed an invoice once it was marked sent, which pushing it
+// to Xero also does (Tal, 17 Dec 2026: "yes to 16").
+export function emailedInvoiceView(i, job, nowMs) {
+  if (!i || typeof i !== 'object' || !job || typeof job !== 'object') return null;
+  // Of this job, of this job's business. Both, exactly.
+  if (str(i.org_id) === '' || str(i.org_id) !== str(job.org_id)) return null;
+  if (str(i.job_id) === '' || str(i.job_id) !== str(job.id)) return null;
+  // v234 review (SEC-2): emailed by the server to this client's address,
+  // which is the address on the invoice and on the job. Nothing else.
+  const to = emailKey(i.client_emailed_to);
+  if (!to || to !== emailKey(i.client_email) || to !== emailKey(job.client_email)) return null;
+  const emailedAt = num(i.client_emailed_at);
+  if (emailedAt === null) return null;
+  if (UNDELIVERED.has(str(i.email_status).toLowerCase())) return null;
+  const number = str(i.number).slice(0, 40);
+  if (!number) return null;
+  if (CANCELLED.has(upper(i.xero_status))) return null;
+  // Changed after it was emailed: the client has not been sent the
+  // figures as they now stand, so it waits for the new copy.
+  const changes = Array.isArray(i.sent_changes) ? i.sent_changes : [];
+  if (changes.some((c) => c && num(c.at) !== null && num(c.at) > emailedAt)) return null;
+  const gst = i.gst_registered !== false;
+  const totalCents = invoiceTotalCents(i.line_items, gst);
+  const paid = !!num(i.paid_at) || upper(i.xero_status) === 'PAID' || upper(i.square_status) === 'PAID';
+  const dueDate = isDay(i.due_date) ? str(i.due_date) : '';
+  let state = 'due';
+  if (paid) state = 'paid';
+  else if (totalCents <= 0) state = 'nothing';
+  else if (dueDate && dueDate < sydneyDay(nowMs)) state = 'overdue';
+  const payUrl = state !== 'paid' && state !== 'nothing' && num(i.pay_link_sent_at) !== null && PAYABLE.has(upper(i.square_status))
+    ? safePayUrl(i.square_public_url) : '';
+  return {
+    number,
+    date: isDay(i.issue_date) ? str(i.issue_date) : sydneyDay(emailedAt),
+    totalCents,
+    gstRegistered: gst,
+    state,
+    dueDate,
+    payUrl,
+    address: str(i.property_address || job.address).slice(0, 300),
+    sortAt: emailedAt,
+  };
+}
+
+// Newest first: by its date, then by when it was emailed.
+const newestFirst = (a, b) => (a.date === b.date ? b.sortAt - a.sortAt : (a.date < b.date ? 1 : -1));
+
 // v234: the invoices already emailed to this client (see THE RULE above),
 // newest first. Eight fields each; the address only when they are for more
 // than one place, as the visits.
@@ -268,50 +321,16 @@ export function sentInvoices({ link, jobs, invoices, nowMs }) {
   for (const j of Array.isArray(jobs) ? jobs : []) {
     if (ofThisClient(j, link) && str(j.id)) mine.set(str(j.id), j);
   }
-  const today = sydneyDay(nowMs);
   const out = [];
   for (const i of Array.isArray(invoices) ? invoices : []) {
     if (!i || typeof i !== 'object') continue;
     if (str(i.org_id) === '' || str(i.org_id) !== str(link.org_id)) continue;
     const job = mine.get(str(i.job_id));
     if (!job) continue;
-    // v234 review (SEC-2): emailed by the server to this client's address,
-    // which is the address on the invoice and on the job. Nothing else.
-    const to = emailKey(i.client_emailed_to);
-    if (!to || to !== emailKey(i.client_email) || to !== emailKey(job.client_email)) continue;
-    const emailedAt = num(i.client_emailed_at);
-    if (emailedAt === null) continue;
-    if (UNDELIVERED.has(str(i.email_status).toLowerCase())) continue;
-    const number = str(i.number).slice(0, 40);
-    if (!number) continue;
-    if (CANCELLED.has(upper(i.xero_status))) continue;
-    // Changed after it was emailed: the client has not been sent the
-    // figures as they now stand, so it waits for the new copy.
-    const changes = Array.isArray(i.sent_changes) ? i.sent_changes : [];
-    if (changes.some((c) => c && num(c.at) !== null && num(c.at) > emailedAt)) continue;
-    const gst = i.gst_registered !== false;
-    const totalCents = invoiceTotalCents(i.line_items, gst);
-    const paid = !!num(i.paid_at) || upper(i.xero_status) === 'PAID' || upper(i.square_status) === 'PAID';
-    const dueDate = isDay(i.due_date) ? str(i.due_date) : '';
-    let state = 'due';
-    if (paid) state = 'paid';
-    else if (totalCents <= 0) state = 'nothing';
-    else if (dueDate && dueDate < today) state = 'overdue';
-    const payUrl = state !== 'paid' && state !== 'nothing' && num(i.pay_link_sent_at) !== null && PAYABLE.has(upper(i.square_status))
-      ? safePayUrl(i.square_public_url) : '';
-    out.push({
-      number,
-      date: isDay(i.issue_date) ? str(i.issue_date) : sydneyDay(emailedAt),
-      totalCents,
-      gstRegistered: gst,
-      state,
-      dueDate,
-      payUrl,
-      address: str(i.property_address || job.address).slice(0, 300),
-      sortAt: emailedAt,
-    });
+    const v = emailedInvoiceView(i, job, nowMs);
+    if (v) out.push(v);
   }
-  out.sort((a, b) => (a.date === b.date ? b.sortAt - a.sortAt : (a.date < b.date ? 1 : -1)));
+  out.sort(newestFirst);
   const shown = out.slice(0, MAX_INVOICES);
   const places = new Set(shown.map((v) => v.address.toLowerCase().replace(/\s+/g, ' ')).filter(Boolean));
   for (const v of shown) {
@@ -319,6 +338,34 @@ export function sentInvoices({ link, jobs, invoices, nowMs }) {
     delete v.sortAt;
   }
   return shown;
+}
+
+// v235: the per-job link (portal.html?t=, and its assistant): the newest
+// invoice of THAT job the client has been emailed, by the same rule, or
+// null. Six fields: what the page and the assistant always had (number,
+// total, paid, due date), the state the client page shows (due, overdue,
+// nothing to pay or paid; v235 review R2-3, so both pages word it alike)
+// and, only when that email carried one and it can still be paid, Square's
+// pay-online link.
+export function jobInvoice({ job, invoices, nowMs }) {
+  const now = num(nowMs);
+  if (now === null || !job || typeof job !== 'object') return null;
+  const out = [];
+  for (const i of Array.isArray(invoices) ? invoices : []) {
+    const v = emailedInvoiceView(i, job, now);
+    if (v) out.push(v);
+  }
+  out.sort(newestFirst);
+  const v = out[0];
+  if (!v) return null;
+  return {
+    number: v.number,
+    totalCents: v.totalCents,
+    paid: v.state === 'paid',
+    state: v.state,
+    dueDate: v.dueDate || null,
+    payUrl: v.payUrl,
+  };
 }
 
 // The business, by name: five fields, as the other portal paths.

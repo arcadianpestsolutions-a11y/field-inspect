@@ -179,7 +179,7 @@
     renderAgreement(row);
 
     if (!live) {
-      hintEl.textContent = `Creates a page where this client can read their own report and see their invoice. `
+      hintEl.textContent = `Creates a page where this client can read their own report and see the invoice you email them. `
         + `It works for ${LIFETIME_DAYS} days and can be revoked at any time. It shows them this job and nothing else.`;
       return;
     }

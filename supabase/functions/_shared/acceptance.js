@@ -86,8 +86,11 @@ export function checkAcceptance({ name, signature }) {
 // homeowner's to see, and its total is somebody else's price. So an invoice
 // counts as the client's only when it says it is: the same email as the job's
 // client, or the same name (spacing, case and full stops aside). One with no
-// name and no email on it is the job's own, the way the app makes it. Used by
-// client-portal and portal-chat; the suite tests it here.
+// name and no email on it is the job's own, the way the app makes it.
+// v235: no longer what decides the client's pages. client-portal (?t= and
+// ?c=) and portal-chat now show only an invoice the server emailed to the
+// client's own address (_shared/client-links.js emailedInvoiceView), which is
+// stricter. Kept, and still tested, for anything that asks.
 const emailKey = (v) => str(v).toLowerCase();
 const nameKey = (v) => str(v).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 export function billedToClient(invoice, job) {

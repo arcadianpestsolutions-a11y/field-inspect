@@ -36,8 +36,23 @@
 // phone)" too (R3-6), and a client with automated messages off still gets
 // the "Client has been told" button on the job (R3-2). Nothing is sent.
 //
+// v235 (Tal, 17 Dec 2026: "yes to 17"): ONE rule for "the client knows this
+// time" (knowsTime below): a booking confirmation or a day-before reminder
+// the server sent for THIS start, or the office's "Client has been told" for
+// THIS start. The diary's "client not told yet" mark and the job's reminder
+// (needsSending) and the "Client has been told" button (needsTelling) both
+// ask it, so they never disagree. A booking moved after any of them needs
+// telling again. (The client page, _shared/client-links.js toldOfVisit,
+// counts the same three, plus the client's own acceptance of the inspection
+// agreement for that start, which the app does not hold.) Before v235 the
+// reminder did not count a day-before reminder. Route planning (routing.js
+// hasBeenTold) asks something else: was the client told ANY time (the
+// office's mark counts from v235), because moving them is a phone call even
+// when the time they were told is an old one (v235 review, R1-1). v235
+// review (R2-2): offer() does not ask about a time the client already knows.
+//
 // EXPOSES: window.BookingNotice = { needsSending, needsTelling, summaryLines,
-//          ask, offer, renderReminder, toldFor, markTold }
+//          ask, offer, renderReminder, toldFor, markTold, knowsTime }
 (() => {
   'use strict';
 
@@ -55,15 +70,24 @@
     return Number.isFinite(at) && at > 0 ? at : null;
   }
 
+  // v235: whether the client knows the booking AS IT NOW STANDS (see the top
+  // of this file). Every proof names the start it was about.
+  function knowsTime(job) {
+    const at = job ? Number(job.scheduledAt) : NaN;
+    if (!Number.isFinite(at) || at <= 0) return false;
+    const same = (v) => v != null && v !== '' && Number(v) === at;
+    return same(job.confirmationSentForAt) || same(job.dayBeforeSentForAt) || toldFor(job) === at;
+  }
+
   // Whether this job has an appointment ahead that the client has not been
   // sent. A client who turned automated messages off is never chased. v234:
-  // nor one the office marked as told about this time.
+  // nor one the office marked as told about this time. v235: nor one whose
+  // day-before reminder went for this time (knowsTime).
   function needsSending(job, now) {
     if (!job || !job.scheduledAt) return false;
     if (job.status === 'completed' || job.commsOptOut) return false;
     if (job.scheduledAt <= (typeof now === 'number' ? now : Date.now())) return false;
-    if (toldFor(job) === job.scheduledAt) return false;
-    return job.confirmationSentForAt !== job.scheduledAt;
+    return !knowsTime(job);
   }
 
   function myEmail() {
@@ -80,8 +104,7 @@
   function needsTelling(job, now) {
     if (!job || !job.scheduledAt || job.status === 'completed') return false;
     if (job.scheduledAt <= (typeof now === 'number' ? now : Date.now())) return false;
-    if (toldFor(job) === job.scheduledAt) return false;
-    return job.confirmationSentForAt !== job.scheduledAt && job.dayBeforeSentForAt !== job.scheduledAt;
+    return !knowsTime(job);
   }
 
   // v234: records that the client has been told about the booking as it now
@@ -209,6 +232,9 @@
     if (job.commsOptOut) return 'none';
     // Back-filling a day that has been: nobody needs telling.
     if (job.scheduledAt <= Date.now()) return 'none';
+    // v235 review (R2-2): moved back to a time the client already knows
+    // (sent, or told by phone): nothing to ask, and nothing to remind.
+    if (knowsTime(job)) return 'none';
     // The suite books hundreds of jobs; only a test that hands in its own
     // `send` is asking to see the question.
     if (window.IS_TEST && !o.send) return 'none';
@@ -297,5 +323,5 @@
     return row;
   }
 
-  window.BookingNotice = { needsSending, needsTelling, summaryLines, ask, offer, renderReminder, toldFor, markTold };
+  window.BookingNotice = { needsSending, needsTelling, summaryLines, ask, offer, renderReminder, toldFor, markTold, knowsTime };
 })();

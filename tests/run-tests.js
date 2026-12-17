@@ -1927,13 +1927,17 @@
   });
 
   test('Client page: the invoice it shows adds up like the invoice, and knows emailed and marked paid (v157)', async () => {
+    // v235: both functions hand the invoice to the client page's own rule
+    // (_shared/client-links.js jobInvoice), whose totals, paid and newest are
+    // run for real in the v234 and v235 tests. Only the source is read here.
+    const shared = await (await fetch('../supabase/functions/_shared/client-links.js', { cache: 'reload' })).text();
+    assert(/!line\.taxExempt/.test(shared) && /Math\.sign\(raw\) \* Math\.round\(Math\.abs\(raw\)\)/.test(shared),
+      'no GST on a GST-free line, and a credit rounds the way the invoice does');
+    assert(/const paid = !!num\(i\.paid_at\) \|\| upper\(i\.xero_status\) === 'PAID'/.test(shared), 'cash marked paid reads as paid');
     for (const fn of ['client-portal', 'portal-chat']) {
       const src = await (await fetch(`../supabase/functions/${fn}/index.ts`, { cache: 'reload' })).text();
-      assert(/!line\.taxExempt/.test(src) && /Math\.sign\(raw\) \* Math\.round\(Math\.abs\(raw\)\)/.test(src),
-        `${fn}: no GST on a GST-free line, and a credit rounds the way the invoice does`);
-      assert(/i\.status !== 'draft' \|\| !!i\.emailed_at/.test(src), `${fn}: an emailed invoice is shown`);
-      assert(/=== 'PAID' \|\| !!i\.paid_at/.test(src), `${fn}: cash marked paid reads as paid`);
-      assert(/\.order\('created_at', \{ ascending: false \}\)/.test(src), `${fn}: the newest invoice, not any one`);
+      assert(/jobInvoice\(\{ job, invoices: invoices \|\| \[\], nowMs: (now|Date\.now\(\)) \}\)/.test(src), `${fn}: the newest invoice the client was emailed (v235)`);
+      assert(!/function invoiceTotalCents|const invoiceSent|const invoicePaid/.test(src), `${fn}: no second copy of the rules`);
     }
     const fnSrc = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
     const page = await (await fetch('../portal.html', { cache: 'reload' })).text();
@@ -10347,6 +10351,8 @@
       'the count has to match, because it is what decides whether this needs a phone call');
     assert(RT().hasBeenTold({ confirmationSentForAt: 1 }), 'a confirmation counts');
     assert(RT().hasBeenTold({ dayBeforeSentForAt: 1 }), 'so does a reminder');
+    // v235 (17): and the office's "Client has been told".
+    assert(RT().hasBeenTold({ followUp: { clientToldForAt: 1 } }), 'so does the office\'s mark');
     assert(!RT().hasBeenTold({}), 'and an untouched job counts as nobody told');
   });
 
@@ -42907,13 +42913,15 @@
     assert(!A.billedToClient({ client_name: 'Harbour Pest Co', client_email: 'accounts@harbourpest.example' }, job), 'a trade invoice to a partner business is not');
     assert(!A.billedToClient({ client_name: 'Ray White Camden', client_email: 'pm@raywhite.example' }, job), 'nor one to the agent');
     assert(!A.billedToClient({ client_name: 'Harbour Pest Co', client_email: '' }, { name: 'Jane Smith', client_email: '' }), 'a different name with no email is not');
-    // Both Edge Functions use it, read what it needs, and return neither field.
+    // v235: both Edge Functions now go further: only an invoice the server
+    // emailed to the client's own address, which is the invoice's and the
+    // job's (_shared/client-links.js, run in the v235 tests). An agent's or a
+    // partner's invoice carries their address, so it is never shown.
     for (const fn of ['client-portal', 'portal-chat']) {
       const src = await (await fetch(`../supabase/functions/${fn}/index.ts`, { cache: 'reload' })).text();
-      assert(/import \{[^}]*\bbilledToClient\b[^}]*\} from '\.\.\/_shared\/acceptance\.js'/.test(src), `${fn} imports the rule`);
-      assert(/\.filter\(invoiceSent\)\s*\.filter\(\(i\) => billedToClient\(i, job\)\)/.test(src), `${fn} keeps only the client's own sent invoices`);
-      assert(/from\('invoices'\)\s*\.select\('[^']*\bclient_name, client_email'\)/.test(src), `${fn} reads the invoice's name and email to tell`);
-      assert(!/\bclient_email\s*:|\bclientEmail\b|\bclient_name\s*:/.test(src), `${fn} never returns either`);
+      assert(/import \{[^}]*\bjobInvoice\b[^}]*\} from '\.\.\/_shared\/client-links\.js'/.test(src), `${fn} imports the client page's rule`);
+      assert(!/billedToClient\(/.test(src), `${fn} no longer goes by the name`);
+      assert(!/\bclient_email\s*:|\bclientEmail\b|\bclient_name\s*:/.test(src), `${fn} never returns the address or name`);
     }
   });
 
@@ -59069,6 +59077,505 @@
       const left = doc.querySelector('.booking-notice');
       if (left) left.remove();
       for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
+    }
+  });
+
+  // ---------- v235: the per-job link's invoice (16) and route planning's "told" (17) ----------
+  // Tal, 17 Dec 2026: "yes to 16 and 17".
+  const v235Inv = (now, over) => ({ id: 'i1', org_id: 'org-A', job_id: 'j1', number: 'INV-2026-0235', issue_date: '2026-12-01', due_date: '2099-12-24',
+    property_address: '1 Bill St', line_items: [{ description: 'SECRET PRODUCT', quantity: 1, unitAmountCents: 20000 }], gst_registered: true,
+    status: 'sent', xero_status: null, email_status: 'delivered', paid_at: null, square_status: null, square_public_url: null, sent_changes: null,
+    client_email: 'pat@bill.test', client_emailed_to: 'pat@bill.test', client_emailed_at: now - 2 * v232cDay, pay_link_sent_at: null, ...over });
+
+  test('(v235 job link) the per-job link (?t=) lists an invoice by the client page\'s rule: emailed by the server to the client shows; only pushed to Xero, a draft, emailed to an agent, bounced, voided, changed since, another job or business: hidden; Pay online only when that email carried Square\'s link and it can still be paid', async () => {
+    const R = await v232cRules();
+    const now = Date.now();
+    const DAY = v232cDay;
+    const job = { id: 'j1', org_id: 'org-A', name: 'Pat Bill', address: '1 Bill St', client_email: 'pat@bill.test' };
+    assertEqual(typeof R.jobInvoice, 'function', 'one shared rule for the job link');
+    assertEqual(typeof R.emailedInvoiceView, 'function', 'the same per-invoice rule the client page uses');
+    const one = (over, j) => R.jobInvoice({ job: j || job, invoices: [v235Inv(now, over)], nowMs: now });
+    const ok = one({});
+    assert(ok, 'emailed to the client by the server: shown');
+    assertEqual(Object.keys(ok).sort().join(','), 'dueDate,number,payUrl,paid,state,totalCents'.split(',').sort().join(','), 'six fields, written out (v235 review R2-3: the state too)');
+    assertEqual(ok.state, 'due', 'owing, not yet due');
+    assertEqual(one({ due_date: '2020-01-01' }).state, 'overdue', 'past its due date: overdue (R2-3)');
+    assertEqual(one({ line_items: [] }).state, 'nothing', 'nothing on it: nothing to pay (R2-3)');
+    assertEqual(one({ paid_at: now - DAY }).state, 'paid', 'paid: paid');
+    assertEqual(`${ok.number}|${ok.totalCents}|${ok.paid}|${ok.dueDate}|${ok.payUrl}`, 'INV-2026-0235|22000|false|2099-12-24|', 'number, total with GST, not paid, due date, no pay link');
+    const unsent = { client_emailed_to: null, client_emailed_at: null };
+    // Hidden.
+    assertEqual(one({ ...unsent, status: 'sent', xero_status: 'AUTHORISED', emailed_at: null }), null, 'only pushed to Xero (marked sent): hidden (before v235 it showed)');
+    assertEqual(one({ ...unsent, status: 'draft' }), null, 'a draft: hidden');
+    assertEqual(one({ ...unsent, status: 'sent', emailed_at: now - DAY }), null, 'marked emailed by the app, no server record: hidden');
+    assertEqual(one({ client_emailed_to: 'agent@realty.test' }), null, 'emailed to an agent\'s address: hidden');
+    assertEqual(one({ client_email: 'agent@realty.test', client_emailed_to: 'agent@realty.test' }), null, 'billed to the agent, emailed to the agent: hidden');
+    assertEqual(one({}, { ...job, client_email: 'new@bill.test' }), null, 'the job\'s client address changed since: hidden');
+    assertEqual(one({}, { ...job, client_email: '' }), null, 'no address on the job: hidden (never by name alone)');
+    assertEqual(one({ email_status: 'bounced' }), null, 'bounced: hidden');
+    assertEqual(one({ email_status: 'failed' }), null, 'failed: hidden');
+    assertEqual(one({ xero_status: 'VOIDED' }), null, 'voided in Xero: hidden');
+    assertEqual(one({ xero_status: 'DELETED' }), null, 'deleted in Xero: hidden');
+    assertEqual(one({ sent_changes: [{ id: 'c1', at: now - DAY, reason: 'SECRET REASON' }] }), null, 'changed since it was emailed: hidden');
+    assert(one({ sent_changes: [{ id: 'c1', at: now - 3 * DAY }] }), 'changed, then emailed again: shown');
+    assertEqual(one({ org_id: 'org-B' }), null, 'another business\'s row on this job: hidden');
+    assertEqual(one({ org_id: '' }), null, 'no business on the row: hidden');
+    assertEqual(one({}, { ...job, org_id: 'org-B' }), null, 'a job of another business: hidden');
+    assertEqual(one({ job_id: 'j2' }), null, 'another job\'s invoice: hidden');
+    assertEqual(one({ number: '' }), null, 'no number: hidden');
+    assert(one({ client_emailed_to: ' PAT@Bill.test ', client_email: 'Pat@bill.TEST' }), 'the same address in any case: shown');
+    // Paid.
+    assertEqual(one({ paid_at: now - DAY }).paid, true, 'paid by hand');
+    assertEqual(one({ xero_status: 'PAID' }).paid, true, 'paid in Xero');
+    assertEqual(one({ square_status: 'PAID' }).paid, true, 'paid in Square');
+    // Pay online.
+    const sq = { square_status: 'UNPAID', square_public_url: 'https://squareup.com/pay-invoice/inv-v235' };
+    assertEqual(one({ ...sq, pay_link_sent_at: now - DAY }).payUrl, 'https://squareup.com/pay-invoice/inv-v235', 'emailed with the button, still owing: the link');
+    assertEqual(one({ ...sq }).payUrl, '', 'never emailed with the button: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, paid_at: now }).payUrl, '', 'paid: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, square_status: 'CANCELED' }).payUrl, '', 'Square\'s copy cancelled: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, square_public_url: 'https://evil.example/pay' }).payUrl, '', 'not Square\'s page: no link');
+    assertEqual(one({ ...sq, pay_link_sent_at: now, square_public_url: 'http://squareup.com/pay' }).payUrl, '', 'not https: no link');
+    // The newest the client was emailed; a newer one they were not is skipped.
+    const list = [
+      v235Inv(now, { id: 'a', number: 'INV-2026-0100', issue_date: '2026-10-01' }),
+      v235Inv(now, { id: 'b', number: 'INV-2026-0200', issue_date: '2026-11-15' }),
+      v235Inv(now, { id: 'c', number: 'INV-2026-0300', issue_date: '2026-12-10', client_emailed_to: null, client_emailed_at: null, xero_status: 'AUTHORISED' }),
+    ];
+    assertEqual(R.jobInvoice({ job, invoices: list, nowMs: now }).number, 'INV-2026-0200', 'the newest one emailed to them, not a newer one only pushed to Xero');
+    assertEqual(R.jobInvoice({ job, invoices: [], nowMs: now }), null, 'none: null');
+    assertEqual(R.jobInvoice({ job, invoices: null, nowMs: now }), null, 'no list: null');
+    // Nothing private leaves.
+    const out = JSON.stringify(one({ ...sq, pay_link_sent_at: now, sent_changes: [{ id: 'c', at: now - 9 * DAY, reason: 'SECRET REASON' }] }));
+    for (const secret of ['SECRET', 'pat@bill.test', 'Pat Bill', 'org-A', '"j1"', 'emailed', 'delivered', 'line_items', '1 Bill St']) assert(!out.includes(secret), `never sent: ${secret}`);
+    // The same rule as the client page (?c=), invoice by invoice.
+    const link = { id: 'l1', org_id: 'org-A', client_id: 'cli-1', token: v232cTok('a'), expires_at: now + 30 * DAY, revoked_at: null };
+    const cjob = { ...job, client_id: 'cli-1' };
+    const cases = [{}, { ...unsent, xero_status: 'AUTHORISED' }, { client_emailed_to: 'agent@realty.test' }, { email_status: 'bounced' }, { xero_status: 'VOIDED' },
+      { sent_changes: [{ at: now }] }, { org_id: 'org-B' }, { ...sq, pay_link_sent_at: now }, { paid_at: now }];
+    for (const c of cases) {
+      const viaPage = R.clientView({ link, business: {}, jobs: [cjob], access: [], reports: [], quotes: [], agreements: [], invoices: [v235Inv(now, c)], nowMs: now }).invoices;
+      const viaJob = R.jobInvoice({ job: cjob, invoices: [v235Inv(now, c)], nowMs: now });
+      assertEqual(!!viaJob, viaPage.length === 1, `the job link and the client page agree: ${JSON.stringify(c)}`);
+      if (viaJob) assertEqual(`${viaJob.number}|${viaJob.totalCents}|${viaJob.payUrl}|${viaJob.paid}|${viaJob.state}`, `${viaPage[0].number}|${viaPage[0].totalCents}|${viaPage[0].payUrl}|${viaPage[0].state === 'paid'}|${viaPage[0].state}`, 'and say the same');
+    }
+  });
+
+  test('(v235 job link) client-portal\'s ?t= path and its assistant read the client page\'s columns, keyed on the job and its business, emailed ones only; every column exists; ?c= and ?q= unchanged; nothing says the invoice is there before it is emailed', async () => {
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    const chat = await (await fetch('../supabase/functions/portal-chat/index.ts', { cache: 'reload' })).text();
+    const constant = (src, name) => { const m = new RegExp(`const ${name} = '([^']+)'`).exec(src); assert(m, `${name} is there`); return m[1]; };
+    const get = fn.slice(fn.indexOf('async function handleGet('), fn.indexOf('function agreementApplies('));
+    assert(/from\('invoices'\)\s*\.select\(CLIENT_INVOICE_COLUMNS\)\s*\.eq\('job_id', access\.job_id\)\s*\.eq\('org_id', job\.org_id\)\s*\.not\('client_emailed_at', 'is', null\);/.test(get), '?t=: this job, this job\'s business, emailed by the server only');
+    assert(/const invoice = invoiceError \? null : jobInvoice\(\{ job, invoices: invoices \|\| \[\], nowMs: now \}\);/.test(get), '?t=: the shared rule decides; a failed read shows none');
+    assert(/^\s+invoice,$/m.test(get) && !/invoice: \{/.test(get), 'what the rule returns is what goes out');
+    assert(!/invoiceSent|invoicePaid|billedToClient|emailed_at, paid_at, created_at/.test(fn), 'no second copy of the old rule');
+    const gate = fn.slice(fn.indexOf('async function gate('), fn.indexOf('async function handleGet('));
+    const jobCols = /\.select\('(id, name, address[^']*)'\)\s*\.eq\('id', access\.job_id\)/.exec(gate)[1].split(',').map((c) => c.trim());
+    for (const c of ['id', 'org_id', 'client_email', 'address']) assert(jobCols.includes(c), `the job's ${c} is read for the rule`);
+    // The assistant: the same rule, the same columns, the pay link not given to the model.
+    assert(/import \{ jobInvoice \} from '\.\.\/_shared\/client-links\.js';/.test(chat), 'the assistant imports the rule');
+    assertEqual(constant(chat, 'JOB_INVOICE_COLUMNS'), constant(fn, 'CLIENT_INVOICE_COLUMNS'), 'and reads the same columns');
+    assert(/from\('invoices'\)\s*\.select\(JOB_INVOICE_COLUMNS\)\s*\.eq\('job_id', job\.id\)\s*\.eq\('org_id', job\.org_id\)\s*\.not\('client_emailed_at', 'is', null\);/.test(chat), 'keyed on its job and business, emailed only');
+    assert(/const invoice = inv \? \{ number: inv\.number, totalCents: inv\.totalCents, paid: inv\.paid, dueDate: inv\.dueDate \} : null;/.test(chat), 'four fields to the model, as before (no pay link)');
+    assert(!/invoiceSent|invoicePaid|billedToClient/.test(chat), 'no second copy there either');
+    // Every column read exists (the v232 lesson): 079's columns are made by 079.
+    const cols = await v232cSchemaColumns();
+    const strip = (c) => c.replace(/^\w+:/, '').replace(/->.*$/, '').toLowerCase();
+    for (const c of constant(fn, 'CLIENT_INVOICE_COLUMNS').split(',').map((x) => x.trim())) assert(cols.get('invoices').has(strip(c)), `invoices.${strip(c)} exists`);
+    for (const c of jobCols) assert(cols.get('jobs').has(strip(c)), `jobs.${strip(c)} exists`);
+    // ?c= is handed the same rows as before; ?q= untouched.
+    assert(/const view = clientView\(\{ link, business: biz, jobs: jobs \|\| \[\], access, reports, quotes, agreements, invoices, nowMs: now \}\);/.test(fn), '?c= as before');
+    assert(/searchParams\.(has|get)\('q'\)/.test(fn), '?q= still goes its own way');
+    // The page draws the pay link only to Square, the same check as ?c=.
+    const page = await (await fetch('../portal.html', { cache: 'reload' })).text();
+    assert(/const payUrl = \(st === 'due' \|\| st === 'overdue'\) && PAY_URL\.test\(String\(inv\.payUrl \|\| ''\)\) \? inv\.payUrl : '';/.test(page), 'the job page checks the link itself too');
+    // Words: the job link's panel no longer promises "their invoice" before it is emailed.
+    const cl = await (await fetch('../client-link.js', { cache: 'reload' })).text();
+    assert(/read their own report and see the invoice you email them\./.test(cl) && !/see their invoice\./.test(cl), 'the panel says it shows the invoice you email them');
+  });
+
+  test('(v235 job link) the job\'s page (portal.html?t=) draws the invoice it is sent, Pay online (44 px, on top, Square only, opens on its own) and none when paid; with no invoice it draws without the card; 375 px, 320 px at 125% text and a PC', async () => {
+    const now = Date.now();
+    const tok = v232cTok('e');
+    const base = {
+      business: { name: 'Arcadian Test Pest', phone: '0400 111 222', email: 'office@arcadian.test', logo: '', colour: '#7a1fa2' },
+      client: { name: 'Pat Bill', address: '1 Bill St, Camden NSW 2570' },
+      visit: { jobType: 'termite', prePurchase: false, date: '2026-11-20', completedAt: null, nextDueAt: null, scheduledAt: null },
+      report: null, acceptance: null, agreement: null, expiresAt: now + 90 * v232cDay,
+      invoice: { number: 'INV-2026-0235', totalCents: 22000, paid: false, dueDate: '2026-12-24', payUrl: 'https://squareup.com/pay-invoice/inv-v235' },
+    };
+    const asked = [];
+    let f = await v232cPortal(async (url) => { asked.push(url); return { body: base }; }, `?t=${tok}`);
+    let pd = f.contentDocument;
+    try {
+      await waitFor(() => pd.getElementById('portal-invoice'), 'the invoice card');
+      assert(asked.length && asked.every((u) => u.includes(`?t=${tok}`)), 'the job link\'s own request');
+      const card = pd.getElementById('portal-invoice');
+      assert(/INV-2026-0235/.test(card.textContent) && /\$220\.00/.test(card.textContent) && /Unpaid/.test(card.textContent) && /24 December 2026/.test(card.textContent), `number, total, unpaid, due: ${card.textContent.replace(/\s+/g, ' ')}`);
+      const pay = pd.getElementById('portal-pay');
+      assert(pay && pay.textContent === 'Pay online' && pay.getAttribute('href') === 'https://squareup.com/pay-invoice/inv-v235', 'Pay online, to the link the email carried');
+      assertEqual(pay.getAttribute('target'), '_blank', 'opens on its own');
+      assert(/noopener/.test(pay.getAttribute('rel')) && /noreferrer/.test(pay.getAttribute('rel')), 'handing nothing back');
+      const fw = f.contentWindow;
+      assert(pay.getBoundingClientRect().height >= 44, 'a 44 px tap');
+      assert(v234cOnTop(pd, pay), 'on top where it is drawn');
+      assert(pay.getBoundingClientRect().top >= card.querySelector('dl').getBoundingClientRect().bottom, 'under the invoice');
+      const accentHex = pd.documentElement.style.getPropertyValue('--accent').trim();
+      const accentRgb = `rgb(${[1, 3, 5].map((i) => parseInt(accentHex.slice(i, i + 2), 16)).join(', ')})`;
+      assertEqual(fw.getComputedStyle(pay).backgroundColor, accentRgb, 'in the business\'s colour');
+      assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, 'nothing runs off the side at 375 px');
+      // 320 px at 125% text.
+      f.style.width = '320px';
+      pd.documentElement.style.fontSize = '125%';
+      await waitFor(() => fw.innerWidth === 320, 'the page is 320 px');
+      assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, `nothing runs off the side: ${pd.documentElement.scrollWidth} in ${pd.documentElement.clientWidth}`);
+      assert(pay.scrollWidth <= pay.clientWidth + 1 && pay.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, 'Pay online fits');
+      assert(v234cOnTop(pd, pay) && pay.getBoundingClientRect().height >= 44, 'still a 44 px tap on top');
+      // A PC.
+      f.style.width = '1200px';
+      pd.documentElement.style.fontSize = '';
+      await waitFor(() => fw.innerWidth === 1200, 'a PC width');
+      assert(card.getBoundingClientRect().width <= 562, 'the page keeps its column');
+      assert(v234cOnTop(pd, pay) && pay.getBoundingClientRect().height >= 44, 'PC: Pay online on top');
+      f.remove();
+
+      // Paid: says so, no pay link. A link that is not Square's: never drawn.
+      for (const [over, words] of [[{ paid: true }, 'paid'], [{ payUrl: 'https://evil.example/pay' }, 'not Square'], [{ payUrl: '' }, 'no link sent']]) {
+        f = await v232cPortal(async () => ({ body: { ...base, invoice: { ...base.invoice, ...over } } }), `?t=${tok}`);
+        pd = f.contentDocument;
+        await waitFor(() => pd.getElementById('portal-invoice'), `the invoice card (${words})`);
+        assert(!pd.getElementById('portal-pay') && !pd.querySelector('#portal-invoice a'), `${words}: no Pay online`);
+        if (over.paid) assert(/Paid/.test(pd.getElementById('portal-invoice').textContent), 'paid: says so');
+        f.remove();
+      }
+
+      // No invoice (none emailed yet): the page draws without the card.
+      for (const width of [375, 1200]) {
+        f = await v232cPortal(async () => ({ body: { ...base, invoice: null } }), `?t=${tok}`);
+        f.style.width = `${width}px`;
+        pd = f.contentDocument;
+        await waitFor(() => pd.querySelector('h1') && /Your report/.test(pd.body.textContent), `the page draws (${width} px)`);
+        assert(!pd.getElementById('portal-invoice') && !/\bInvoice\b/.test(pd.getElementById('wrap').innerText), `no invoice card (${width} px)`);
+        assert(/Any questions about this report/.test(pd.body.textContent), 'the rest of the page as before');
+        assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, `nothing runs off the side (${width} px)`);
+        f.remove();
+      }
+    } finally {
+      if (f && f.parentNode) f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v235 route planning) "told" is one rule for the diary mark, the booking reminder, the "Client has been told" button and the client page: confirmation, day-before reminder or the office\'s mark, each only for the time booked now; route planning rings anyone told any time, the office\'s mark included (v235 review R1-1)', async () => {
+    const win = frame.contentWindow;
+    const R = await v232cRules();
+    const at = new Date(2027, 1, 23, 9).getTime();
+    const old = at - v232cDay;
+    // routing.js asks booking-notice.js, here and in the app.
+    assert(window.BookingNotice && typeof window.BookingNotice.knowsTime === 'function' && typeof win.BookingNotice.knowsTime === 'function', 'the one rule is exposed');
+    const states = {
+      'nobody told': {},
+      'confirmation for this time': { confirmationSentForAt: at },
+      'confirmation for the old time (moved)': { confirmationSentForAt: old },
+      'day-before reminder for this time': { dayBeforeSentForAt: at },
+      'day-before reminder for the old time (moved)': { dayBeforeSentForAt: old },
+      '"Client has been told" for this time': { followUp: { clientToldForAt: at } },
+      '"Client has been told" for the old time (moved)': { followUp: { clientToldForAt: old } },
+      'everything for the old time (moved)': { confirmationSentForAt: old, dayBeforeSentForAt: old, followUp: { clientToldForAt: old } },
+      'the stamp as text': { confirmationSentForAt: String(at) },
+    };
+    const knows = new Set(['confirmation for this time', 'day-before reminder for this time', '"Client has been told" for this time', 'the stamp as text']);
+    for (const [name, over] of Object.entries(states)) {
+      const job = { id: 'v235', name, scheduledAt: at, status: 'scheduled', commsOptOut: false, ...over };
+      const told = knows.has(name);
+      for (const BN of [window.BookingNotice, win.BookingNotice]) {
+        assertEqual(BN.knowsTime(job), told, `${name}: knows the time`);
+        assertEqual(BN.needsSending(job, at - 5 * v232cDay), !told, `${name}: the diary mark and the reminder`);
+        assertEqual(BN.needsTelling(job, at - 5 * v232cDay), !told, `${name}: the "Client has been told" button`);
+      }
+      // R1-1: a client told an old time still expects it: moving them is a phone call too.
+      const rings = name !== 'nobody told';
+      assertEqual(window.Routing.hasBeenTold(job), rings, `${name}: route planning rings them`);
+      assertEqual(win.Routing.hasBeenTold(job), rings, `${name}: route planning in the app`);
+      const row = { id: 'v235', scheduled_at: at, confirmation_sent_for_at: over.confirmationSentForAt ?? null, day_before_sent_for_at: over.dayBeforeSentForAt ?? null, client_told_for_at: over.followUp ? over.followUp.clientToldForAt : null };
+      assertEqual(R.toldOfVisit(row, new Map()), told, `${name}: the client page`);
+    }
+    assert(!window.Routing.hasBeenTold(null) && !window.Routing.hasBeenTold({}), 'no job, or no time: nobody told');
+    // Route planning does not need booking-notice.js at all.
+    const real = window.BookingNotice;
+    try {
+      delete window.BookingNotice;
+      assert(window.Routing.hasBeenTold({ scheduledAt: at, confirmationSentForAt: old }), 'any stamp at all counts as told');
+      assert(window.Routing.hasBeenTold({ scheduledAt: at, followUp: { clientToldForAt: old } }), 'the office\'s mark too');
+      assert(!window.Routing.hasBeenTold({ scheduledAt: at }), 'nothing at all: not told');
+    } finally { window.BookingNotice = real; }
+    // Route planning flags exactly those: told this time, or told a time since moved from.
+    const jobs = [
+      rtJob('campbelltown', 8, CAMPBELLTOWN),
+      rtJob('camden', 9, CAMDEN_RT, { followUp: { clientToldForAt: avAt(2027, 3, 15, 9) } }),
+      rtJob('minto', 10, MINTO, { confirmationSentForAt: avAt(2027, 3, 15, 8) }),
+      rtJob('narellan', 11, NARELLAN, { dayBeforeSentForAt: avAt(2027, 3, 15, 11) }),
+    ];
+    const r = window.Routing.optimiseDay({ jobs });
+    assert(r.ok && r.moves.length, 'this day is reordered');
+    for (const m of r.moves) assertEqual(m.toldClient, m.jobId !== 'campbelltown', `${m.jobId}: told flag`);
+    assertEqual(r.alreadyToldCount, r.moves.filter((m) => m.jobId !== 'campbelltown').length, 'and the count');
+  });
+
+  test('(v235 route planning) by real taps at 375 px: the better-order question rings clients who were told a time (the office\'s mark counts, and so does a time the booking has since moved from: v235 review R1-1), never one never told; the diary marks who does not know the time now; marking one told on its job drops its mark', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const at = (h) => new Date(2027, 1, 23, h).getTime();
+    const made = [];
+    const realDialog = win.Dialog;
+    try {
+      await frameViewport(win, 375);
+      const mk = async (name, hour, lat, lng, over) => {
+        const j = await win.DB.addJob({ name, address: `${name} St`, addressLat: lat, addressLng: lng, scheduledAt: at(hour), scheduledDurationMins: 60, clientEmail: '' });
+        made.push(j);
+        if (over) await win.DB.updateJob(j.id, over);
+        return j;
+      };
+      await mk('V235 Campbelltown', 8, -34.0650, 150.8140);
+      const camden = await mk('V235 Camden', 9, -34.0547, 150.6967, { followUp: { clientToldForAt: at(9) } });
+      const minto = await mk('V235 Minto', 10, -34.0340, 150.8470, { confirmationSentForAt: at(10) - v232cDay });
+      await mk('V235 Narellan', 11, -34.0420, 150.7370);
+
+      const diaryMarks = () => {
+        const out = {};
+        for (const j of made) {
+          const b = doc.querySelector(`#view-scheduler .slot-job[data-job="${j.id}"]`);
+          out[j.name] = b ? /client not told yet/.test(b.textContent) : null;
+        }
+        return out;
+      };
+      // The question, as drawn, then "Cancel": nothing moves.
+      const ask = async () => {
+        win.Dialog = win.__realDialog || realDialog;
+        try {
+          const btn = doc.getElementById('scheduler-tidy');
+          await waitFor(() => v234cShown(win, btn), 'the better-order button');
+          assert(btn.getBoundingClientRect().height >= 44 && v234cOnTop(doc, btn), 'a 44 px tap on top');
+          btn.click();
+          await waitFor(() => dialogCard(doc) && /→/.test(dialogCard(doc).textContent), 'the question is drawn');
+          const text = dialogCard(doc).textContent;
+          const labels = Array.from(doc.querySelectorAll('.app-dialog .app-dialog-actions button')).map((b) => b.textContent.trim());
+          dialogButton(doc, 'Cancel').click();
+          await waitFor(() => !dialogCard(doc), 'the question goes');
+          return { text, labels };
+        } finally { win.Dialog = realDialog; }
+      };
+      const timesOf = async () => (await Promise.all(made.map((j) => win.DB.getJob(j.id)))).map((j) => j.scheduledAt).join(',');
+      const before = await timesOf();
+
+      await v213OpenDay(win, doc, 2027, 1, 23);
+      await waitFor(() => Object.values(diaryMarks()).every((v) => v !== null), 'the four jobs are in the diary');
+      let marks = diaryMarks();
+      assertEqual(marks['V235 Camden'], false, 'told by the office for this time: no mark');
+      assertEqual(marks['V235 Minto'], true, 'a confirmation for its old time: "client not told yet"');
+      assertEqual(marks['V235 Narellan'], true, 'never told: marked');
+      let q = await ask();
+      assert(/📞 V235 Camden:/.test(q.text), `the office's mark counts: ${q.text}`);
+      // R1-1: told 10am the day before, moved since: they still expect that time, so ring them.
+      assert(/📞 V235 Minto:/.test(q.text), `told a time since moved from: still a phone call: ${q.text}`);
+      assert(!/📞 V235 Narellan/.test(q.text), 'never told: none');
+      assert(/2 of these clients have already been told their time/.test(q.text), 'two phone calls');
+      assert(q.labels.includes('Move them anyway'), `the consequential button: ${q.labels.join('|')}`);
+      assertEqual(await timesOf(), before, 'Cancel moves nothing');
+
+      // The office rings Minto about its time now and taps "Client has been told" on the job.
+      await win.showJobViewById(minto.id);
+      const toldBtn = () => doc.querySelector('#booking-notice-row .booking-notice-told');
+      await waitFor(() => v234cShown(win, toldBtn()), 'the job offers "Client has been told"');
+      const answer = expectQuestion(win, doc, 'Yes, they know', true);
+      toldBtn().click();
+      await answer();
+      await waitFor(async () => win.BookingNotice.toldFor(await win.DB.getJob(minto.id)) === at(10), 'noted for this time');
+
+      await v213OpenDay(win, doc, 2027, 1, 23);
+      await waitFor(() => diaryMarks()['V235 Minto'] === false, 'the diary drops Minto\'s mark');
+      marks = diaryMarks();
+      assertEqual(marks['V235 Camden'], false, 'Camden still told');
+      q = await ask();
+      assert(/📞 V235 Camden:/.test(q.text) && /📞 V235 Minto:/.test(q.text), `both still ring: ${q.text}`);
+      assert(!/📞 V235 Narellan/.test(q.text), 'Narellan still never told');
+      assert(/2 of these clients have already been told their time/.test(q.text), 'two phone calls');
+      assertEqual(await timesOf(), before, 'still nothing moved');
+      assert(win.BookingNotice.knowsTime(await win.DB.getJob(camden.id)), 'the rule agrees');
+    } finally {
+      win.Dialog = realDialog;
+      if (dialogCard(doc)) { const b = dialogButton(doc, 'Cancel'); if (b) b.click(); }
+      for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
+      try { win.Scheduler.setView('month'); } catch (e) { /* a build without views */ }
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  // ---------- v235 review fixes (R1-1, R2-1, R2-2, R2-3) ----------
+  test('(v235 review R2-1) the diary calls two jobs a clash only when their times overlap: a job starting 2:20pm after one ending 2:10pm is drawn as an ordinary job, with its "client not told yet" mark; a real clash keeps "⚠ Clash" and gains the mark', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const at = (h, m) => new Date(2027, 1, 24, h, m || 0).getTime();
+    const made = [];
+    try {
+      await frameViewport(win, 768);
+      const mk = async (name, h, m, mins) => {
+        // One technician's day, whether or not earlier tests left a team on.
+        const j = await win.DB.addJob({ name, address: `${name} St`, scheduledAt: at(h, m), scheduledDurationMins: mins, clientEmail: 'r21@client.test' });
+        made.push(j);
+        await win.DB.updateJob(j.id, { assignedTo: 'r21tech@arcadian.test' });
+        return j;
+      };
+      const rachel = await mk('R21 Rachel', 12, 40, 90);
+      const margaret = await mk('R21 Margaret', 14, 20, 60);
+      const block = (j) => doc.querySelector(`#view-scheduler .slot-job[data-job="${j.id}"]`);
+      await v213OpenDay(win, doc, 2027, 1, 24);
+      await waitFor(() => block(rachel) && block(margaret), 'both jobs are drawn');
+      let b = block(margaret);
+      assert(!b.classList.contains('slot-job-clash') && !/Clash/.test(b.textContent), `2:20pm after a job ending 2:10pm is not a clash: ${b.textContent}`);
+      assert(/client not told yet/.test(b.textContent), `the mark is there: ${b.textContent}`);
+      assert(b.getBoundingClientRect().height >= 44 && v234cOnTop(doc, b), 'a 44 px tap on top');
+      // A real clash: 2:30pm, while Margaret is still there.
+      const clash = await mk('R21 Overlap', 14, 30, 60);
+      await v213OpenDay(win, doc, 2027, 1, 24);
+      await waitFor(() => block(clash), 'the clashing job is drawn');
+      b = block(clash);
+      assert(b.classList.contains('slot-job-clash') && /⚠ Clash · 2:30/.test(b.textContent), `a real overlap is still a clash: ${b.textContent}`);
+      assert(/client not told yet/.test(b.textContent), `and has the mark too: ${b.textContent}`);
+      // Margaret really overlaps it now (2:20pm to 3:20pm), so she is a clash too; Rachel (ending 2:10pm) is not.
+      assert(block(margaret).classList.contains('slot-job-clash'), 'Margaret overlaps the 2:30pm job: a clash now');
+      assert(!block(rachel).classList.contains('slot-job-clash') && !/Clash/.test(block(rachel).textContent), 'Rachel overlaps neither: no clash');
+      // Told: the mark goes on the clash block as on any other.
+      await win.DB.updateJob(clash.id, { confirmationSentForAt: at(14, 30) });
+      await v213OpenDay(win, doc, 2027, 1, 24);
+      await waitFor(() => block(clash) && !/client not told yet/.test(block(clash).textContent), 'told for this time: no mark on the clash block');
+      assert(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth + 1, 'nothing runs off the side at 768 px');
+    } finally {
+      for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
+      try { win.Scheduler.setView('month'); } catch (e) { /* a build without views */ }
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  test('(v235 review R2-2) a booking moved back to a time the client already knows is not asked about, and nothing says "will keep reminding you": by real taps on the job; moved to a new time it is still asked', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const BN = win.BookingNotice;
+    const at = (h) => new Date(2027, 2, 17, h).getTime();
+    const wasTest = win.IS_TEST;
+    const realSend = win.confirmBookingByEmail;
+    let job = null;
+    try {
+      // The rule itself: each proof for this time stops the question.
+      for (const over of [{ confirmationSentForAt: at(10) }, { dayBeforeSentForAt: at(10) }, { followUp: { clientToldForAt: at(10) } }]) {
+        const sent = [];
+        const r = await BN.offer({ id: 'r22', name: 'R22', clientEmail: 'r22@client.test', scheduledAt: at(10), ...over }, { send: async () => { sent.push(1); } });
+        assertEqual(r, 'none', `knows this time: not asked (${JSON.stringify(over)})`);
+        assert(!doc.querySelector('.booking-notice') && !sent.length, 'nothing drawn, nothing sent');
+      }
+      await frameViewport(win, 768);
+      job = await win.DB.addJob({ name: 'R22 Grace', address: '22 Grace St', clientEmail: 'r22@client.test', scheduledAt: at(10), scheduledDurationMins: 60 });
+      await win.DB.updateJob(job.id, { followUp: { clientToldForAt: at(10) } });
+      // The real question, as the app asks it (the suite normally skips it).
+      win.IS_TEST = false;
+      win.confirmBookingByEmail = async () => { throw new Error('must not send'); };
+      const move = async (h) => {
+        await win.showJobViewById(job.id);
+        await waitFor(() => doc.getElementById('job-booking-change'), 'Change time');
+        doc.getElementById('job-booking-change').click();
+        await waitFor(() => doc.getElementById('booking-edit-time'), 'the change sheet');
+        doc.getElementById('booking-edit-time').value = String(h * 60);
+        doc.querySelector('.booking-edit [data-action="booking-edit-save"]').click();
+        await waitFor(async () => (await win.DB.getJob(job.id)).scheduledAt === at(h), `saved for ${h}`);
+      };
+      let said = await catchToasts(win, async () => {
+        await move(11);
+        await waitFor(() => doc.querySelector('.booking-notice [data-choice="later"]'), 'a new time: asked');
+        doc.querySelector('.booking-notice [data-choice="later"]').click();
+        await waitFor(() => !doc.querySelector('.booking-notice'), 'answered');
+      });
+      assert(said.some((t) => /keep reminding you/.test(t)), `Not yet at a new time: reminded (${said.join(' | ')})`);
+      assert(BN.needsSending(await win.DB.getJob(job.id)), 'and the job does remind');
+      said = await catchToasts(win, async () => {
+        await move(10);
+        await waitFor(() => said.some((t) => /^Booked /.test(t)), 'the booking toast');
+        await wait(600);
+      });
+      assert(!doc.querySelector('.booking-notice'), 'back to the time they were told: not asked');
+      assert(!said.some((t) => /keep reminding you/.test(t)), `no promise of a reminder there is not (${said.join(' | ')})`);
+      const fresh = await win.DB.getJob(job.id);
+      assert(BN.knowsTime(fresh) && !BN.needsSending(fresh), 'the client knows this time');
+      await win.showJobViewById(job.id);
+      await wait(300);
+      assert(!doc.getElementById('booking-notice-row'), 'and the job shows no reminder');
+    } finally {
+      win.IS_TEST = wasTest;
+      win.confirmBookingByEmail = realSend;
+      const left = doc.querySelector('.booking-notice');
+      if (left) left.remove();
+      if (job) await win.DB.deleteJob(job.id).catch(() => {});
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.showJobListView();
+    }
+  });
+
+  test('(v235 review R2-3) the job\'s page (?t=) words its invoice as the client page does: "Overdue: was due …", "Nothing to pay", and "How to pay is on the invoice we emailed you." when owing with no pay link; a server with no state draws as before; 375 px and 320 px at 125% text', async () => {
+    const now = Date.now();
+    const tok = v232cTok('f');
+    const base = {
+      business: { name: 'Arcadian Test Pest', phone: '0400 111 222', email: 'office@arcadian.test', logo: '', colour: '' },
+      client: { name: 'Pat Bill', address: '1 Bill St, Camden NSW 2570' },
+      visit: { jobType: 'termite', prePurchase: false, date: '2026-11-20', completedAt: null, nextDueAt: null, scheduledAt: null },
+      report: null, acceptance: null, agreement: null, expiresAt: now + 90 * v232cDay,
+      invoice: { number: 'INV-2026-0014', totalCents: 22000, paid: false, state: 'due', dueDate: '2026-12-24', payUrl: '' },
+    };
+    const sq = 'https://squareup.com/pay-invoice/inv-r23';
+    const cases = [
+      [{ state: 'overdue', dueDate: '2026-12-01' }, /Overdue: was due 1 December 2026/, true, false],
+      [{ state: 'overdue', dueDate: '2026-12-01', payUrl: sq }, /Overdue: was due 1 December 2026/, false, true],
+      [{ state: 'due' }, /Unpaid[\s\S]*Due[\s\S]*24 December 2026/, true, false],
+      [{ state: 'due', payUrl: sq }, /Unpaid/, false, true],
+      [{ state: 'nothing', totalCents: 0, payUrl: sq }, /Nothing to pay/, false, false],
+      [{ state: 'paid', paid: true, payUrl: sq }, /Paid — thank you/, false, false],
+      [{ state: undefined }, /Unpaid[\s\S]*24 December 2026/, true, false],
+    ];
+    let f = null;
+    try {
+      for (const [over, words, how, pay] of cases) {
+        f = await v232cPortal(async () => ({ body: { ...base, invoice: { ...base.invoice, ...over } } }), `?t=${tok}`);
+        const pd = f.contentDocument;
+        await waitFor(() => pd.getElementById('portal-invoice'), `the invoice card (${JSON.stringify(over)})`);
+        const card = pd.getElementById('portal-invoice');
+        const text = card.innerText.replace(/\s+/g, ' ');
+        assert(words.test(card.innerText), `${JSON.stringify(over)}: ${text}`);
+        assertEqual(/How to pay is on the invoice we emailed you\./.test(card.innerText), how, `${JSON.stringify(over)}: how to pay (${text})`);
+        assertEqual(!!pd.getElementById('portal-pay'), pay, `${JSON.stringify(over)}: Pay online`);
+        if (over.state === 'overdue') assert(!/\bUnpaid\b/.test(card.innerText), 'overdue is not just "Unpaid"');
+        if (over.state === 'nothing') assert(!/Unpaid|Due/.test(card.innerText), 'nothing to pay: no "Unpaid", no due date');
+        for (const [w, fs] of [[375, ''], [320, '125%']]) {
+          f.style.width = `${w}px`;
+          pd.documentElement.style.fontSize = fs;
+          await waitFor(() => f.contentWindow.innerWidth === w, `${w} px`);
+          assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, `nothing runs off the side at ${w} px`);
+          const line = pd.getElementById('portal-pay-how');
+          if (line) assert(line.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, 'the how-to-pay line fits');
+        }
+        f.remove();
+      }
+      // The server hands the page the state, from the one rule.
+      const R = await v232cRules();
+      const job = { id: 'j1', org_id: 'org-A', client_email: 'pat@bill.test' };
+      const over = v235Inv(now, { due_date: '2020-01-01' });
+      assertEqual(R.jobInvoice({ job, invoices: [over], nowMs: now }).state, 'overdue', 'overdue, from the rule');
+    } finally {
+      if (f && f.parentNode) f.remove();
+      delete window.__v232cStub;
     }
   });
 

@@ -17,7 +17,9 @@
 // moved clients have already been told when to expect you. Scope is in the
 // unusual position of knowing that last part, because send-client-message
 // stamps confirmation_sent_for_at and day_before_sent_for_at on the job and
-// sync pulls both down. Nothing is written here; the caller decides.
+// sync pulls both down, and (v234) the office notes "Client has been told"
+// for a booking made by phone (v235, hasBeenTold). Nothing is written here;
+// the caller decides.
 //
 // Pure module: no DOM, no database, injectable clock. Same reasoning as
 // availability.js, which it depends on for travel and nothing else.
@@ -148,11 +150,16 @@
     return { times, finishesAt: cursor };
   }
 
-  // A client who has been told a time. Both stamps are written server-side by
-  // send-client-message and pulled down read-only, so their presence is the
-  // closest thing to proof that a message actually left.
+  // A client who has been told a time, any time: a booking confirmation or
+  // day-before reminder sent, or (v235, Tal, 17 Dec 2026: "yes to 17") the
+  // office's "Client has been told". Moving any of them is a phone call. A
+  // client told a time the booking has since moved from still expects that
+  // time, so they count too, even though the diary marks them "client not
+  // told yet" (booking-notice.js knowsTime asks about the time booked now).
   function hasBeenTold(job) {
-    return !!(job && (job.confirmationSentForAt || job.dayBeforeSentForAt));
+    if (!job) return false;
+    const f = job.followUp && typeof job.followUp === 'object' ? job.followUp : {};
+    return !!(job.confirmationSentForAt || job.dayBeforeSentForAt || f.clientToldForAt);
   }
 
   function optimiseDay(opts) {

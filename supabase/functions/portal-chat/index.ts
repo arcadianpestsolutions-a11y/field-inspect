@@ -25,28 +25,21 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 import { businessFrom } from '../_shared/business.js';
-import { billedToClient, quoteFrom } from '../_shared/acceptance.js';
+import { quoteFrom } from '../_shared/acceptance.js';
 import { needsAgreement, agreementSignedOnSite } from '../_shared/agreement.js';
 import {
   BUSY_REPLY, CHAT_MODEL, FALLBACK_REPLY, LIMIT_REPLY, LIMITS, PROMPT_VERSION, runChat,
 } from '../_shared/portal-chat.js';
 
-// The invoice's total exactly as the app works it out (invoicing.js): GST per
-// line, none on a GST-free line, half a cent away from zero. Before v157 this
-// added GST to GST-free lines and rounded a credit line a cent differently, so
-// the client could see a total that was not on their invoice.
-function invoiceTotalCents(lines: unknown, gstRegistered: boolean): number {
-  let cents = 0;
-  for (const line of (lines as Array<Record<string, unknown>>) || []) {
-    const sub = Math.round((Number(line.quantity) || 0) * (Number(line.unitAmountCents) || 0));
-    const raw = gstRegistered && !line.taxExempt ? sub * 0.1 : 0;
-    cents += sub + Math.sign(raw) * Math.round(Math.abs(raw));
-  }
-  return cents;
-}
-// Sent: in Xero, or emailed from Scope. Paid: Xero says so, or marked paid by hand.
-const invoiceSent = (i: Record<string, unknown>) => i.status !== 'draft' || !!i.emailed_at;
-const invoicePaid = (i: Record<string, unknown>) => String(i.xero_status || '').toUpperCase() === 'PAID' || !!i.paid_at;
+// v235: the invoice the page shows, by the page's own rule (client-portal's
+// ?t= path): only one the server emailed to the client (migration 079). The
+// same code decides both, so the assistant never talks about an invoice the
+// page does not show. Its total is the app's (invoicing.js computeTotals).
+import { jobInvoice } from '../_shared/client-links.js';
+// The columns client-portal reads for it (CLIENT_INVOICE_COLUMNS there): line
+// items only to total them, the addresses only to check them, sent_changes
+// only for when each change was made. None of those reaches the model.
+const JOB_INVOICE_COLUMNS = 'id, org_id, job_id, number, issue_date, due_date, property_address, line_items, gst_registered, status, xero_status, email_status, paid_at, square_status, square_public_url, sent_changes, client_email, client_emailed_to, client_emailed_at, pay_link_sent_at';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -158,22 +151,17 @@ async function contextFor(g: Gate) {
     .eq('job_id', job.id)
     .maybeSingle();
 
-  const { data: invoices } = await admin
+  // v235: only the invoice the page shows (jobInvoice above): emailed by the
+  // server to the client's own address. Four fields, as before; the pay
+  // link is not given to the model.
+  const { data: invoices, error: invoiceError } = await admin
     .from('invoices')
-    .select('number, status, xero_status, due_date, line_items, gst_registered, emailed_at, paid_at, created_at, client_name, client_email')
+    .select(JOB_INVOICE_COLUMNS)
     .eq('job_id', job.id)
-    .order('created_at', { ascending: false });
-  // v218 (G03): only an invoice billed to this client, as on the client page.
-  const inv = (invoices || []).filter(invoiceSent).filter((i) => billedToClient(i, job))[0];
-  let invoice = null;
-  if (inv) {
-    invoice = {
-      number: inv.number,
-      totalCents: invoiceTotalCents(inv.line_items, inv.gst_registered !== false),
-      paid: invoicePaid(inv),
-      dueDate: inv.due_date,
-    };
-  }
+    .eq('org_id', job.org_id)
+    .not('client_emailed_at', 'is', null);
+  const inv = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: Date.now() });
+  const invoice = inv ? { number: inv.number, totalCents: inv.totalCents, paid: inv.paid, dueDate: inv.dueDate } : null;
 
   let quote = null;
   if (access.acceptance_requested_at && report && report.finalized_at) {

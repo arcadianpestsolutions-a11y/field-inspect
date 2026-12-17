@@ -632,6 +632,14 @@
     // v213 review (C5): nor are two jobs nobody has yet (the Unassigned
     // column, or the Unassigned chip): nobody is doing either of them.
     const nobodysColumn = mode === 'person' && person === '';
+    // v235 review (R2-1): a clash is two of the same person's jobs whose
+    // times really overlap. Sharing a half hour is not one: route planning
+    // books 2:20pm after a job ending 2:10pm, and the diary called that a
+    // clash. Such a job is still drawn beside, as an ordinary job.
+    const endOf = (j) => j.scheduledAt + durationOf(j) * 60000;
+    const overlapsOwn = (job) => list.some((k) => k.id !== job.id
+      && (mode !== 'everyone' || personKey(k) === personKey(job))
+      && k.scheduledAt < endOf(job) && job.scheduledAt < endOf(k));
     const clashesAt = new Map();
     for (const job of list) {
       const first = slotFloor(minsOfDay(job.scheduledAt));
@@ -640,7 +648,7 @@
         if (!clashesAt.has(first)) clashesAt.set(first, []);
         const own = ownOccupied.get(ownKey(job, first));
         const beside = nobodysColumn || (mode === 'everyone' && (!personKey(job) || !own || own.id === job.id));
-        clashesAt.get(first).push({ job, beside });
+        clashesAt.get(first).push({ job, beside, near: !beside && !overlapsOwn(job) });
       }
     }
     // Anything booked outside working hours still has to be visible.
@@ -726,9 +734,11 @@
     n.appendChild(document.createTextNode(`${typeIcon(job)} ${job.name}`));
     const m = document.createElement('span');
     m.className = 'slot-job-meta';
+    // v235 review (R2-1): the "client not told yet" mark, as on every job.
+    const unsent = window.BookingNotice && window.BookingNotice.needsSending(job) ? '✉ client not told yet' : null;
     m.textContent = (beside
-      ? [`${fmtTime(job.scheduledAt)} · ${durationOf(job)} min`, whoWords(job) || 'Unassigned', blockedNote(job)]
-      : [`⚠ Clash · ${fmtTime(job.scheduledAt)} · ${durationOf(job)} min`, blockedNote(job)]).filter(Boolean).join(' · ');
+      ? [`${fmtTime(job.scheduledAt)} · ${durationOf(job)} min`, unsent, whoWords(job) || 'Unassigned', blockedNote(job)]
+      : [`⚠ Clash · ${fmtTime(job.scheduledAt)} · ${durationOf(job)} min`, unsent, blockedNote(job)]).filter(Boolean).join(' · ');
     if (blockedNote(job)) b.classList.add('slot-job-blocked');
     b.append(n, m);
     b.addEventListener('click', () => {
@@ -888,7 +898,8 @@
     for (const c of state.clashesAt.get(slot) || []) {
       // Another person's job, on "Everyone": a row of its own (besideRows).
       if (state.mode === 'everyone' && personKey(c.job) !== mainWho) continue;
-      out.push(clashBlock(c.job, c.beside));
+      // v235 review (R2-1): only sharing the half hour: an ordinary job.
+      out.push(c.near ? jobBlock(state, c.job) : clashBlock(c.job, c.beside));
     }
     if (isLastRow && canChange(entry.job)) out.push(edgeHandle(entry.job, 'end'));
     return out;
@@ -916,7 +927,7 @@
       row.className = 'slot-row slot-row-beside';
       row.dataset.slot = String(slot);
       row.appendChild(hourLabel('', 'slot-hour-half'));
-      list.forEach((c, i) => row.appendChild(i === 0 && c.beside ? jobBlock(state, c.job) : clashBlock(c.job, c.beside)));
+      list.forEach((c, i) => row.appendChild((i === 0 && c.beside) || c.near ? jobBlock(state, c.job) : clashBlock(c.job, c.beside)));
       rows.push(row);
     }
     return rows;

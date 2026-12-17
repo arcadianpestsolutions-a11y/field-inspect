@@ -17,7 +17,9 @@
 //
 // WHAT IT RETURNS: the client's own name and address, the visit date, the
 // next due date, a short-lived signed URL for the finalised report, the
-// invoice total and status, and — when the link was issued asking for it —
+// invoice total and status (v235: only an invoice the server emailed to the
+// client, with Square's pay link only when that email carried it), and —
+// when the link was issued asking for it —
 // the quote figures and whether it has been accepted.
 //
 // WHAT IT MUST NEVER RETURN: technician notes, the audit trail, photographs,
@@ -49,7 +51,7 @@ import { loadBusiness } from '../_shared/business.js';
 // Shared with the browser test suite, which is where the rules below are
 // actually covered — see _shared/acceptance.js.
 import {
-  billedToClient, checkAcceptance, MAX_NAME_CHARS, quoteFrom, signedOnSite, str,
+  checkAcceptance, MAX_NAME_CHARS, quoteFrom, signedOnSite, str,
 } from '../_shared/acceptance.js';
 // The inspection agreement signed before the visit (migration 034). Same
 // rules as a quote acceptance: insert only, never the report.
@@ -64,26 +66,13 @@ import {
 } from '../_shared/quote-portal.js';
 // v232: one link per client (migration 076), opened as portal.html?c=<token>.
 // Read-only, its own handler below; the ?t= and ?q= paths are not changed.
+// v235: and the per-job link's invoice (jobInvoice), by the same rule as ?c=.
+// The total is worked out there exactly as the app does (invoicing.js
+// computeTotals: GST per line, none on a GST-free line, half a cent away from
+// zero).
 import {
-  clientView, linkUsable, TOKEN_RE as CLIENT_TOKEN_RE,
+  clientView, jobInvoice, linkUsable, TOKEN_RE as CLIENT_TOKEN_RE,
 } from '../_shared/client-links.js';
-
-// The invoice's total exactly as the app works it out (invoicing.js): GST per
-// line, none on a GST-free line, half a cent away from zero. Before v157 this
-// added GST to GST-free lines and rounded a credit line a cent differently, so
-// the client could see a total that was not on their invoice.
-function invoiceTotalCents(lines: unknown, gstRegistered: boolean): number {
-  let cents = 0;
-  for (const line of (lines as Array<Record<string, unknown>>) || []) {
-    const sub = Math.round((Number(line.quantity) || 0) * (Number(line.unitAmountCents) || 0));
-    const raw = gstRegistered && !line.taxExempt ? sub * 0.1 : 0;
-    cents += sub + Math.sign(raw) * Math.round(Math.abs(raw));
-  }
-  return cents;
-}
-// Sent: in Xero, or emailed from Scope. Paid: Xero says so, or marked paid by hand.
-const invoiceSent = (i: Record<string, unknown>) => i.status !== 'draft' || !!i.emailed_at;
-const invoicePaid = (i: Record<string, unknown>) => String(i.xero_status || '').toUpperCase() === 'PAID' || !!i.paid_at;
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -268,30 +257,25 @@ async function handleGet(req: Request) {
     reportUrl = signed ? signed.signedUrl : null;
   }
 
+  // v235 (Tal, 17 Dec 2026: "yes to 16"): the client page's rule, not "marked
+  // sent". Only an invoice the SERVER emailed to this client's own address
+  // (client_emailed_to / client_emailed_at, migration 079, written only by
+  // send-report-email), the address on the invoice and on the job; not one
+  // only pushed to Xero, a draft, one emailed to an agent, one that bounced,
+  // one voided in Xero, or one changed since. Pay online only when that email
+  // carried the button. jobInvoice() in _shared/client-links.js decides, the
+  // same code as ?c= (and the suite runs it). The columns are ?c='s: line
+  // items only to total them here, the addresses only to check them,
+  // sent_changes only for when each change was made. None of those leaves.
+  // Until 079 is applied the read fails and no invoice is shown.
   const { data: invoices, error: invoiceError } = await admin
     .from('invoices')
-    .select('id, number, status, xero_status, due_date, line_items, gst_registered, emailed_at, paid_at, created_at, client_name, client_email')
+    .select(CLIENT_INVOICE_COLUMNS)
     .eq('job_id', access.job_id)
-    .order('created_at', { ascending: false });
+    .eq('org_id', job.org_id)
+    .not('client_emailed_at', 'is', null);
   if (invoiceError) console.error('[client-portal] could not read invoices:', invoiceError.message);
-
-  // Totalled here rather than shipping line items, which name products and
-  // quantities the client has no need for and which are the business's own
-  // pricing. The newest invoice the client has been sent.
-  //
-  // v218 (G03): and billed to this client. A trade invoice to a partner
-  // business, or one to an agent, on the same job is not the homeowner's to
-  // see (billedToClient, _shared/acceptance.js). Its name and email are read
-  // for that test only and are not in the response.
-  const invoice = (invoices || [])
-    .filter(invoiceSent)
-    .filter((i) => billedToClient(i, job))
-    .map((i) => ({
-      number: i.number,
-      totalCents: invoiceTotalCents(i.line_items, i.gst_registered !== false),
-      paid: invoicePaid(i),
-      dueDate: i.due_date,
-    }))[0] || null;
+  const invoice = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: now });
 
   // Only built when the link was issued asking for acceptance. A link sent
   // purely so somebody can read their report does not put a contract in front
@@ -667,9 +651,10 @@ const CLIENT_LINK_COLUMNS = 'id, org_id, client_id, token, expires_at, revoked_a
 // v234: and whether the client was told of each visit at its time: the two
 // server stamps (migration 019) and the office's "Client has been told",
 // which lives in the job's follow-up record (one number read out of it, not
-// the record: client_told_for_at is follow_up->clientToldForAt). name and
-// client_email say which invoices are billed to this client
-// (billedToClient), as the ?t= path; neither is returned.
+// the record: client_told_for_at is follow_up->clientToldForAt).
+// client_email says which invoices were emailed to this client
+// (sentInvoices; v235 the ?t= path too, jobInvoice). Neither it nor name is
+// returned.
 const CLIENT_JOB_COLUMNS = 'id, org_id, client_id, address, job_type, service_name, inspection_date, inspection_ended_at, scheduled_at, scheduled_duration_mins, status, confirmation_sent_for_at, day_before_sent_for_at, client_told_for_at:follow_up->clientToldForAt, name, client_email';
 // v234: the client's live acceptances of the inspection agreement, and the
 // start each was for (one number out of what was presented). Not the name,

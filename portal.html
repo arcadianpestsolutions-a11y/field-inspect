@@ -150,6 +150,8 @@
     display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 16px;
     border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; text-decoration: none; flex: none;
   }
+  /* v235: Pay online on a job's own page, under its invoice. */
+  #portal-pay { margin-top: 12px; box-sizing: border-box; min-height: 44px; }
   textarea.chat-in {
     width: 100%; padding: 12px; font-size: 1rem; font-family: inherit; line-height: 1.4;
     border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink);
@@ -211,7 +213,7 @@
       client: { name: 'Sarah Whitmore', address: '9 Kendall Place, Glen Alpine NSW 2560' },
       visit: { jobType: 'termite', prePurchase: false, completedAt: now, nextDueAt: now + 365 * day },
       report: { url: '', urlMinutes: 0, finalizedAt: now },
-      invoice: { number: 'INV-2026-0001', totalCents: 22000, paid: false, dueDate: now + 14 * day },
+      invoice: { number: 'INV-2026-0001', totalCents: 22000, paid: false, state: 'due', dueDate: now + 14 * day },
     }, 'demo');
   }
 
@@ -998,16 +1000,31 @@
       parts.push(`<div class="card"><h2>Your service</h2><dl>${visitRows.join('')}</dl></div>`);
     }
 
+    // v235: only an invoice we have emailed to the client (the server
+    // decides, as on the client's own page), and Pay online only when that
+    // email carried Square's link.
+    // v235 review (R2-3): in the client page's words (overdue, nothing to
+    // pay, where to find how to pay). A server older than that sends no
+    // state: paid or unpaid, as before.
     if (d.invoice) {
-      parts.push(`<div class="card">
+      const inv = d.invoice;
+      const st = inv.paid ? 'paid' : (inv.state === 'overdue' || inv.state === 'nothing' ? inv.state : 'due');
+      const payUrl = (st === 'due' || st === 'overdue') && PAY_URL.test(String(inv.payUrl || '')) ? inv.payUrl : '';
+      const words = st === 'paid' ? 'Paid — thank you'
+        : st === 'nothing' ? 'Nothing to pay'
+        : st === 'overdue' ? (inv.dueDate ? `Overdue: was due ${fmtDate(inv.dueDate)}` : 'Overdue')
+        : 'Unpaid';
+      const how = !payUrl && (st === 'due' || st === 'overdue') ? '<p class="note" id="portal-pay-how">How to pay is on the invoice we emailed you.</p>' : '';
+      parts.push(`<div class="card" id="portal-invoice">
         <h2>Invoice</h2>
         <dl>
-          <div class="row"><dt>Invoice</dt><dd>${esc(d.invoice.number || '')}</dd></div>
-          <div class="row"><dt>Total</dt><dd>${esc(money(d.invoice.totalCents))}</dd></div>
-          <div class="row"><dt>Status</dt><dd class="${d.invoice.paid ? 'paid' : 'unpaid'}">${d.invoice.paid ? 'Paid — thank you' : 'Unpaid'}</dd></div>
-          ${!d.invoice.paid && d.invoice.dueDate
-            ? `<div class="row"><dt>Due</dt><dd>${esc(fmtDate(d.invoice.dueDate))}</dd></div>` : ''}
+          <div class="row"><dt>Invoice</dt><dd>${esc(inv.number || '')}</dd></div>
+          <div class="row"><dt>Total</dt><dd>${esc(money(inv.totalCents))}</dd></div>
+          <div class="row"><dt>Status</dt><dd class="${st === 'paid' || st === 'nothing' ? 'paid' : 'unpaid'}">${esc(words)}</dd></div>
+          ${st === 'due' && inv.dueDate
+            ? `<div class="row"><dt>Due</dt><dd>${esc(fmtDate(inv.dueDate))}</dd></div>` : ''}
         </dl>
+        ${payUrl ? `<a class="btn" id="portal-pay" href="${esc(payUrl)}" target="_blank" rel="noopener noreferrer">Pay online</a>` : ''}${how}
       </div>`);
     }
 
