@@ -60064,6 +60064,7 @@
       const box = doc.getElementById('whats-new-kind-paid');
       assert(box.checked, 'on to start');
       w237Tap(doc, box.closest('label'), 'Invoices paid');
+      assert(!box.checked && W.isOff('paid'), `the switch took: checked=${box.checked}`);
       await waitFor(() => !line('paid'), 'payments gone from the list');
       assert(W.isOff('paid'), 'kept as off');
       w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
@@ -60525,6 +60526,7 @@
 
       // R3-2: payments off, list closed, opened, payments on again: still read, the bell stays clear.
       w237Tap(doc, doc.getElementById('whats-new-kind-paid').closest('label'), 'Invoices paid');
+      assert(W.isOff('paid'), `the switch took: checked=${doc.getElementById('whats-new-kind-paid').checked}`);
       await waitFor(() => !line('paid'), 'payments off');
       // R3-1: something is off: it says so.
       const note = doc.getElementById('whats-new-off-note');

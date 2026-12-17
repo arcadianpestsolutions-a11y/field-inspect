@@ -904,6 +904,11 @@
       input.checked = !st.off[key];
       input.addEventListener('change', async () => {
         setOff(key, !input.checked);
+        // Switched off: gone from the list at once, not after the recount
+        // (a slow phone with years of jobs took seconds).
+        if (!input.checked && panelEl()) {
+          drawList({ ...lastModel, items: (lastModel.items || []).filter((it) => it.kind !== key) });
+        }
         const m = await refresh();
         if (!panelEl()) return;
         drawList(m);
