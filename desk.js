@@ -134,8 +134,9 @@
   // time and opening it again within half an hour carries on where it was.
   // While an import is saving, its Back is still pressed: it asks first.
   function leavesDirectly(v) {
-    if (v !== 'view-contacts-import') return false;
-    const ui = window.ContactsImportUI;
+    // v242: and Import bookings (calendar-import-ui.js), the same way.
+    if (v !== 'view-contacts-import' && v !== 'view-calendar-import') return false;
+    const ui = v === 'view-calendar-import' ? window.CalendarImportUI : window.ContactsImportUI;
     const s = ui && typeof ui.state === 'function' ? ui.state() : null;
     return !(s && s.running);
   }
@@ -287,6 +288,8 @@
     'view-scheduler': 'diary',
     'view-leads': 'leads', 'view-lead': 'leads',
     'view-clients': 'clients', 'view-client': 'clients', 'view-contacts-import': 'clients',
+    // v242: Import bookings lights the Diary (it is opened from there, and Clients).
+    'view-calendar-import': 'diary',
     'view-followups': 'followups',
     'view-business': 'money',
     'view-assets': 'stations', 'view-asset-property': 'stations', 'view-asset-stickers': 'stations',

@@ -328,6 +328,16 @@
       bar.appendChild(b);
       searchEl.parentNode.insertBefore(bar, searchEl);
     }
+    // v242: and bookings from a calendar (calendar-import-ui.js), beside it.
+    if (window.CalendarImportUI && !document.getElementById('clients-import-bookings-btn')) {
+      const c = document.createElement('button');
+      c.type = 'button';
+      c.id = 'clients-import-bookings-btn';
+      c.className = 'btn btn-secondary clients-import-btn';
+      c.textContent = 'Import bookings';
+      c.addEventListener('click', () => window.CalendarImportUI.open({ from: 'clients' }));
+      bar.appendChild(c);
+    }
   }
 
   // Offboard / Bring back on the client record (v162). Built here so a stale

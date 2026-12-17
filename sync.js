@@ -1987,6 +1987,15 @@
       row.service_id = String(job.serviceId).slice(0, 60);
       row.service_name = String(job.serviceName || '').slice(0, 120);
     }
+    // Migration 083 (v242): the calendar import that made the job and the
+    // booking it came from. Sent only for an imported job, so every other
+    // job is pushed exactly as before (and a database without 083 is never
+    // sent the columns for them). Switched off for the session (a mark on
+    // this function, set by pushJob) when the database has no 083 yet.
+    if (!localJobToRemote.importOff && job.importBatch) {
+      row.import_batch = String(job.importBatch).slice(0, 60);
+      row.import_ref = String(job.importRef || '').slice(0, 140);
+    }
     return row;
   }
 
@@ -2014,6 +2023,15 @@
     // writeActionPlan). Kept on this device only, so a pull keeps it; another
     // device finds the plan by its client and property instead.
     if (local && local.planForJobId) out.planForJobId = String(local.planForJobId);
+    // v242 (migration 083): the calendar import that made it. The server's
+    // when the database has the column and holds one; else this device's
+    // (a database without 083 sends no column, and the label stays here).
+    // Only when there is one, so a job never imported compares as before.
+    const importBatch = String(rj.import_batch || '') || String((local && local.importBatch) || '');
+    if (importBatch) {
+      out.importBatch = importBatch;
+      out.importRef = String(rj.import_batch ? (rj.import_ref || '') : ((local && local.importRef) || ''));
+    }
     // v212 (migration 060): who else the report goes to. The server's list
     // when the database has the column. An empty one comes down as nothing
     // for a phone that never had a list (so the two compare equal), and as
@@ -2721,6 +2739,15 @@
     if (currentRole === 'subcontractor') return pushJobAsSubcontractor(job);
     try {
       let { data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id');
+      // v242: checked first, like the columns below, so the catch-all never
+      // reads it as "no 011-013". The job goes without its import label,
+      // which stays on this device (remoteJobToLocal keeps it).
+      // (Migration 083: jobs.import_batch / import_ref.)
+      if (error && /import_batch|import_ref/.test(String(error.message || '')) && !localJobToRemote.importOff) {
+        localJobToRemote.importOff = true;
+        console.warn('[sync] jobs.import_batch / import_ref not in the database yet — run supabase-migration-083-calendar-import.sql. Job sync continues without them.');
+        ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
+      }
       let extrasSent = !jobExtraEmailsMissing && extraListOf(job && job.extraEmails).length > 0;
       // v212: checked before everything else, for the same reason as the
       // service columns below: the catch-all would drop assigned_to with it.

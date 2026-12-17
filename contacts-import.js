@@ -1063,7 +1063,9 @@
     const of = (id, c) => by.get(id) || { id, count: 0, sites: 0, at: batchTime(id) || (c && c.createdAt) || 0 };
     for (const c of clients || []) {
       if (!c) continue;
-      if (c.importBatch) {
+      // v242: a client a calendar import made (cal-...) is undone with that
+      // import's jobs (calendar-import-ui.js), not listed here.
+      if (c.importBatch && !/^cal-/.test(String(c.importBatch))) {
         const b = of(c.importBatch, c);
         b.count++;
         by.set(c.importBatch, b);

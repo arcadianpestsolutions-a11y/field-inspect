@@ -1294,6 +1294,29 @@ const DB = {
     return { saved, pushed };
   },
 
+  // v242: many jobs at once (the calendar import, calendar-import-ui.js),
+  // made whole by the caller in the shape addJob makes. One transaction per
+  // call, then each handed to sync as a job typed by hand is (pushJob).
+  // Returns the saved jobs and `pushed`, the promise of the cloud copies.
+  // Nothing here sends anything to anyone.
+  async saveJobsBatch(jobs) {
+    const list = (jobs || []).filter((j) => j && j.id);
+    if (!list.length) return { saved: [], pushed: Promise.resolve({ ok: true, none: true }) };
+    const store = await tx('jobs', 'readwrite');
+    await new Promise((resolve, reject) => {
+      const t = store.transaction;
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error || new Error('The jobs were not saved.'));
+      for (const j of list) store.put(j);
+    });
+    const S = window.Sync;
+    const pushed = S && typeof S.pushJob === 'function'
+      ? Promise.all(list.map((j) => Promise.resolve(S.pushJob(j)).catch(() => null))).then(() => ({ ok: true }))
+      : Promise.resolve({ ok: false, offline: true });
+    return { saved: list, pushed };
+  },
+
   // v214: "Undo this import" removes that import's clients that have no
   // jobs, in one go. Each leaves a tombstone, as deleteClient does, so no
   // other device brings it back. v214 review: the server part is the

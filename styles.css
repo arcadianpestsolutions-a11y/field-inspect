@@ -5819,6 +5819,25 @@ body.desk #home-orders { margin: 0; }
 .online-booking-settings .business-toggle { min-height: 44px; display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .online-booking-settings .business-toggle input { flex: none; width: 22px; height: 22px; margin: 0; }
 
+/* ---------- v242: Import bookings from a calendar (calendar-import-ui.js) ----------
+   Built on Import contacts' styles (.import-*, above); only what is new. */
+.clients-tools { flex-wrap: wrap; }
+.cal-import-howto { margin: 0 0 14px; padding-left: 1.3em; line-height: 1.45; font-size: 0.92rem; overflow-wrap: anywhere; }
+.cal-import-howto li { margin: 0 0 6px; }
+.cal-import-options { margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.cal-import-options .business-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cal-import-options .import-hint { margin: 0 0 6px; }
+.cal-import-tick { min-height: 44px; display: flex; align-items: center; gap: 10px; overflow-wrap: anywhere; cursor: pointer; min-width: 0; }
+.cal-import-tick input { flex: none; width: 22px; height: 22px; margin: 0; }
+.cal-import-when { color: var(--text); font-weight: 600; }
+.cal-import-why { overflow-wrap: anywhere; }
+/* v242 review (R3-242-10): inside the panel's 16px sides, as Generate link is. */
+.cal-import-open { min-height: 44px; margin: 8px 16px 24px; width: calc(100% - 32px); box-sizing: border-box; }
+/* v242 review: each booking's own service, and Leave out / Bring back in. */
+.cal-import-svc { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; min-width: 0; }
+.cal-import-leave { min-height: 44px; margin-top: 8px; white-space: normal; }
+.cal-import-cals .cal-import-tick span { overflow-wrap: anywhere; min-width: 0; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

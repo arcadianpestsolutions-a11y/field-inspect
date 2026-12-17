@@ -157,7 +157,8 @@
         // v234: "Client has been told" on a booking (booking-notice.js).
         out.push({
           at: e.at, kind: 'text',
-          title: 'Marked as told of the booking (by phone or in person)',
+          // v242: or by the owner bringing the booking in from a calendar.
+          title: e.via === 'import' ? 'Marked as told of the booking (it was booked before Scope)' : 'Marked as told of the booking (by phone or in person)',
           detail: [num(e.forAt) ? `For ${new Date(e.forAt).toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })} ${timeLabel(e.forAt)}` : '', job.address].filter(Boolean).join(' · '),
           status: '',
         });

@@ -32379,7 +32379,8 @@
     const found = pushJob.indexOf('/extra_emails/.test(');
     assert(found > 0 && found < pushJob.indexOf('isMissingColumnError(error)'), 'a missing column is caught before the catch-all, which would drop assigned_to with it');
     // v214 review: the sixth is the retry without the link to a client the server no longer has (23503).
-    assertEqual((pushJob.match(/upsert\(jobRowForPush\(job\)\)/g) || []).length, 6, 'every retry pushes rows from the same builder');
+    // v242: the seventh, the retry without the calendar import's labels before migration 083.
+    assertEqual((pushJob.match(/upsert\(jobRowForPush\(job\)\)/g) || []).length, 7, 'every retry pushes rows from the same builder');
     assertEqual((sync.match(/\.\.\.sendsStillCurrent\(existingLocal, /g) || []).length, 2,
       'a pull keeps each report\'s and invoice\'s list of who it went to (it stays on the device that sent it), while it is about the latest send');
   });
@@ -65338,6 +65339,1173 @@
       delete win.supabaseClient;
       delete win.__clientPageLinkOpened;
       await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
+    }
+  });
+
+  // =====================================================================
+  // v242 calendar import (calendar-import.js, calendar-import-ui.js): Tal's
+  // list item 1.11, bookings brought in from Google Calendar (or any
+  // calendar's .ics, or Google's .zip). The file is read on the device;
+  // nothing is sent to anyone; owner only; a preview first; never twice;
+  // Undo takes back only jobs nobody has touched.
+  // =====================================================================
+  const c242Now = Date.UTC(2026, 10, 1, 0, 0, 0); // 1 Nov 2026, 11am in Sydney
+  const c242Ics = (lines) => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//v242//EN', ...lines, 'END:VCALENDAR'].join('\r\n') + '\r\n';
+  const c242Ev = (...props) => ['BEGIN:VEVENT', ...props, 'END:VEVENT'];
+  const c242Iso = (ms) => (typeof ms === 'number' ? new Date(ms).toISOString() : String(ms));
+  function c242Occ(text, opts) {
+    const CI = frame.contentWindow.CalendarImport;
+    return CI.occurrences(CI.parseIcs(text), { now: c242Now, ...(opts || {}) });
+  }
+  const c242One = (text, uid) => c242Occ(text).find((o) => o.uid === uid);
+  function c242File(win, name, text, type) {
+    return new win.File([text], name, { type: type || 'text/calendar' });
+  }
+  function c242Pick(win, doc, file) {
+    const input = doc.getElementById('calendar-import-file');
+    const dt = new win.DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+  const c242Count = (doc, key) => {
+    const t = doc.querySelector(`#calendar-import-counts [data-count="${key}"] .import-count-num`);
+    return t ? Number(t.textContent.replace(/,/g, '')) : 0;
+  };
+  const c242Mine = (j) => j && /^cal-/.test(String(j.importBatch || ''));
+  async function c242Cleanup(win) {
+    for (const j of (await win.DB.getJobs()).filter((x) => c242Mine(x) || /^C242 /.test(x.name || ''))) await win.DB.deleteJobLocalOnly(j.id);
+    const cids = (await win.DB.getClients()).filter((c) => /^c242-/.test(String(c.id || '')) || /^cal-/.test(String(c.importBatch || ''))).map((c) => c.id);
+    if (cids.length) await win.DB.deleteClientsBatch(cids);
+    try { win.localStorage.removeItem('scope.calendar-imports.v1'); } catch (e) { /* fine */ }
+    if (win.hideAllAppViews) win.hideAllAppViews();
+  }
+  // A future day, as a Sydney date stamp (the test clock is 1 Nov 2026).
+  const c242Clients = () => [
+    { id: 'c242-ada', name: 'Ada Okafor', email: 'c242.ada@example.com', phone: '', address: '7 Banksia Crescent, Leumeah NSW 2560', sites: [] },
+    { id: 'c242-jess', name: 'Jess Hartley', email: '', phone: '0491 570 242', address: '', sites: [] },
+    { id: 'c242-site', name: 'Rachel Tanner', email: '', phone: '', address: '1 Other Street, Camden', sites: [{ id: 's1', label: 'Rental', address: '9 Kurrajong Close, Camden NSW 2570' }] },
+    { id: 'c242-sam', name: 'Sam Lee', email: '', phone: '0491 570 243', address: '', sites: [] },
+    { id: 'c242-kim', name: 'Kim Lee', email: '', phone: '0491 570 243', address: '', sites: [] },
+    { id: 'c242-dan', name: 'Desmond Whitcombe', email: '', phone: '', address: '', sites: [] },
+  ];
+  // The file the screen tests use: a client by email, by phone, by a
+  // location, two clients on one phone (asked), a name only (asked), someone
+  // new, a weekly booking, markup, an all-day day and an unread rule.
+  const c242ScreenIcs = () => c242Ics([
+    ...c242Ev('UID:s-1@test', 'DTSTART;TZID=Australia/Sydney:20270112T090000', 'DTEND;TZID=Australia/Sydney:20270112T110000', 'SUMMARY:Termite inspection', 'LOCATION:7 Banksia Crescent\\, Leumeah NSW 2560\\, Australia', 'ATTENDEE;CN=Ada:mailto:c242.ada@example.com'),
+    ...c242Ev('UID:s-2@test', 'DTSTART:20270113T220000Z', 'DURATION:PT45M', 'SUMMARY:General pest', 'DESCRIPTION:Ring 0491 570 242'),
+    ...c242Ev('UID:s-3@test', 'DTSTART;TZID=Australia/Sydney:20270115T133000', 'DTEND;TZID=Australia/Sydney:20270115T141500', 'SUMMARY:Rodents', 'LOCATION:9 Kurrajong Close\\, Camden NSW 2570'),
+    ...c242Ev('UID:s-4@test', 'DTSTART;TZID=Australia/Sydney:20270118T080000', 'DTEND;TZID=Australia/Sydney:20270118T090000', 'SUMMARY:Spray', 'DESCRIPTION:Phone 0491 570 243'),
+    ...c242Ev('UID:s-5@test', 'DTSTART;TZID=Australia/Sydney:20270119T100000', 'DTEND;TZID=Australia/Sydney:20270119T110000', 'SUMMARY:Desmond Whitcombe follow up'),
+    ...c242Ev('UID:s-6@test', 'DTSTART;TZID=Australia/Sydney:20270120T080000', 'DTEND;TZID=Australia/Sydney:20270120T084500', 'SUMMARY:Flea treatment - Priya Shanmugam', 'DESCRIPTION:Mob 0491 570 177\\, priya.c242@example.com'),
+    ...c242Ev('UID:s-7@test', 'DTSTART;TZID=Australia/Sydney:20270125T070000', 'DTEND;TZID=Australia/Sydney:20270125T080000', 'RRULE:FREQ=WEEKLY;COUNT=3', 'SUMMARY:Cafe <b>bait</b> check', 'DESCRIPTION:<img src=x onerror="window.__c242Pwned=1">Gate<br>code'),
+    ...c242Ev('UID:s-8@test', 'DTSTART;VALUE=DATE:20270201', 'DTEND;VALUE=DATE:20270202', 'SUMMARY:Day off'),
+    ...c242Ev('UID:s-9@test', 'DTSTART;TZID=Australia/Sydney:20270203T090000', 'RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1', 'SUMMARY:Stock check'),
+  ]);
+  async function c242Setup(win) {
+    await c242Cleanup(win);
+    const { pushed } = await win.DB.saveClientsBatch(c242Clients().map((c) => ({ ...c, createdAt: Date.now(), updatedAt: Date.now() })));
+    await pushed;
+  }
+  async function c242Open(win, doc) {
+    await win.CalendarImportUI.open({ from: 'clients' });
+    await waitFor(() => doc.getElementById('calendar-import-file') && b214Shown(doc.getElementById('view-calendar-import')), 'Import bookings is open');
+  }
+  // v242 review (R1-5): bookings with no service guessed need one before
+  // they come in. Picked on the select itself, as a person does.
+  async function c242PickService(win, doc, id) {
+    const sel = doc.getElementById('calendar-import-service');
+    if (!sel) return;
+    sel.value = id || 'general-pest-spray';
+    sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await waitFor(() => !/Choose a service/.test(doc.getElementById('calendar-import-go').textContent), 'a service chosen for the rest');
+  }
+  async function c242ToPreview(win, doc, text, name) {
+    await c242Open(win, doc);
+    c242Pick(win, doc, c242File(win, name || 'c242.ics', text));
+    await waitFor(() => doc.getElementById('calendar-import-counts'), 'the preview');
+  }
+
+  test('(v242 calendar import parsing) folded lines (also inside a letter), escaped commas, semicolons, backslashes and new lines, a quoted parameter, and an alarm\'s words are not the booking\'s', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    assert(CI, 'calendar-import.js is loaded');
+    const text = c242Ics(c242Ev('UID:fold@test', 'DTSTART:20270115T230000Z', 'SUMMARY:Termite inspec\r\n tion at the\r\n\t back shed',
+      'DESCRIPTION:Gate\\, side\\; code\\n1234\\\\x\\Nend', 'LOCATION:1 Test Street\\, Camden', 'ATTENDEE;CN="Lee, Sam";ROLE=REQ-PARTICIPANT:mailto:sam@example.com',
+      'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Reminder', 'TRIGGER:-PT30M', 'END:VALARM'));
+    const o = c242One(text, 'fold@test');
+    assertEqual(o.title, 'Termite inspection at the back shed', 'a fold (a space or a tab) is joined');
+    assertEqual(o.description, 'Gate, side; code\n1234\\x\nend', 'escapes read; the alarm\'s description is not the booking\'s');
+    assertEqual(o.location, '1 Test Street, Camden');
+    assert(o.emails.includes('sam@example.com'), 'the guest\'s email');
+    assert(o.names.some((x) => /Lee, Sam/.test(x)), `the quoted name with a comma (${o.names.join('|')})`);
+    // A fold in the middle of a letter written in two bytes (é).
+    const enc = new TextEncoder().encode(c242Ics(c242Ev('UID:utf@test', 'DTSTART:20270115T230000Z', 'SUMMARY:Café visit')));
+    const at = Array.from(enc).findIndex((b, i) => b === 0xC3 && enc[i + 1] === 0xA9);
+    const split = new Uint8Array(enc.length + 3);
+    split.set(enc.slice(0, at + 1), 0);
+    split.set([13, 10, 32], at + 1);
+    split.set(enc.slice(at + 1), at + 4);
+    const back = CI.decode(CI.unfoldBytes(split));
+    assertEqual(c242Occ(back).find((x) => x.uid === 'utf@test').title, 'Café visit', 'the letter is whole again');
+  });
+
+  test('(v242 calendar import parsing) times: Sydney either side of the April and October changes, a time that never happens and one that happens twice, Perth, a Windows zone name, UTC Z, floating, all day, DURATION and DTEND', () => {
+    const tz = (uid, when, more) => c242Ev(`UID:${uid}`, `DTSTART;TZID=${(more && more.zone) || 'Australia/Sydney'}:${when}`, ...((more && more.extra) || []), 'SUMMARY:x');
+    const text = c242Ics([
+      ...tz('apr-before', '20270401T090000'), ...tz('apr-after', '20270405T090000'),
+      ...tz('oct-before', '20271001T090000'), ...tz('oct-after', '20271004T090000'),
+      ...tz('gap', '20271003T023000'), ...tz('twice', '20270404T023000'),
+      ...tz('perth', '20270301T090000', { zone: 'Australia/Perth' }),
+      ...tz('windows', '20270301T090000', { zone: '"AUS Eastern Standard Time"' }),
+      ...tz('mozilla', '20270301T090000', { zone: '/mozilla.org/20050126_1/Australia/Sydney' }),
+      ...c242Ev('UID:z', 'DTSTART:20270115T230000Z', 'DTEND:20270116T010000Z', 'SUMMARY:x'),
+      ...c242Ev('UID:float', 'DTSTART:20270115T090000', 'DURATION:PT1H30M', 'SUMMARY:x'),
+      ...c242Ev('UID:none', 'DTSTART:20270115T090000Z', 'SUMMARY:x'),
+      ...c242Ev('UID:allday', 'DTSTART;VALUE=DATE:20270120', 'DTEND;VALUE=DATE:20270121', 'SUMMARY:Holiday'),
+      ...tz('mars', '20270301T090000', { zone: 'Mars/Olympus' }),
+    ]);
+    const occ = c242Occ(text);
+    const at = (uid) => occ.find((o) => o.uid === uid);
+    assertEqual(c242Iso(at('apr-before').start), '2027-03-31T22:00:00.000Z', '9am on 1 April is daylight saving (+11)');
+    assertEqual(c242Iso(at('apr-after').start), '2027-04-04T23:00:00.000Z', '9am on 5 April is standard time (+10)');
+    assertEqual(c242Iso(at('oct-before').start), '2027-09-30T23:00:00.000Z', '9am on 1 October is standard time (+10)');
+    assertEqual(c242Iso(at('oct-after').start), '2027-10-03T22:00:00.000Z', '9am on 4 October is daylight saving (+11)');
+    assertEqual(c242Iso(at('gap').start), '2027-10-02T16:30:00.000Z', '2:30am on the morning the clocks go forward does not exist: read with the time before the change (as Google does)');
+    assertEqual(c242Iso(at('twice').start), '2027-04-03T15:30:00.000Z', '2:30am on the morning the clocks go back happens twice: the first one');
+    assertEqual(c242Iso(at('perth').start), '2027-03-01T01:00:00.000Z', 'Perth is +8');
+    assertEqual(c242Iso(at('windows').start), '2027-02-28T22:00:00.000Z', 'Outlook\'s "AUS Eastern Standard Time" is Sydney');
+    assertEqual(c242Iso(at('mozilla').start), '2027-02-28T22:00:00.000Z', 'an old Thunderbird zone name is Sydney');
+    assertEqual(c242Iso(at('z').start), '2027-01-15T23:00:00.000Z', 'a Z time is that moment');
+    assertEqual(at('z').mins, 120, 'DTEND gives the length');
+    assertEqual(at('z').lengthGiven, true);
+    assertEqual(at('float').start, new Date(2027, 0, 15, 9, 0, 0, 0).getTime(), 'a floating time is 9am where this phone is');
+    assertEqual(at('float').mins, 90, 'DURATION gives the length');
+    assertEqual(at('none').lengthGiven, false, 'no end and no length: the length is not made up (the service\'s, or an hour, at saving)');
+    assertEqual(at('allday').status, 'allday', 'an all-day entry is left out');
+    assert(/all day/i.test(at('allday').why), `and says why: ${at('allday').why}`);
+    assertEqual(at('mars').status, 'zone', 'a time zone Scope does not know is left out, not guessed');
+    assert(at('mars').why, 'with its reason');
+  });
+
+  test('(v242 calendar import parsing) repeating bookings: weekly across the April change, every second day until a date, the first Tuesday with one taken out (EXDATE) and one moved (RECURRENCE-ID), yearly, no end (12 months only); a rule Scope does not read is left out with its reason', () => {
+    const text = c242Ics([
+      ...c242Ev('UID:weekly', 'DTSTART;TZID=Australia/Sydney:20270323T090000', 'DTEND;TZID=Australia/Sydney:20270323T100000', 'RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=4', 'SUMMARY:Weekly'),
+      ...c242Ev('UID:daily', 'DTSTART;TZID=Australia/Sydney:20270101T080000', 'RRULE:FREQ=DAILY;INTERVAL=2;UNTIL=20270107T235959Z', 'SUMMARY:Daily'),
+      ...c242Ev('UID:monthly', 'DTSTART;TZID=Australia/Sydney:20270105T070000', 'DTEND;TZID=Australia/Sydney:20270105T080000', 'RRULE:FREQ=MONTHLY;BYDAY=1TU;COUNT=4',
+        'EXDATE;TZID=Australia/Sydney:20270202T070000', 'SUMMARY:Cafe'),
+      ...c242Ev('UID:monthly', 'RECURRENCE-ID;TZID=Australia/Sydney:20270302T070000', 'DTSTART;TZID=Australia/Sydney:20270302T140000', 'DTEND;TZID=Australia/Sydney:20270302T150000', 'SUMMARY:Cafe (afternoon)'),
+      ...c242Ev('UID:yearly', 'DTSTART;TZID=Australia/Sydney:20250615T090000', 'RRULE:FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=15', 'SUMMARY:Yearly'),
+      ...c242Ev('UID:forever', 'DTSTART;TZID=Australia/Sydney:20261102T090000', 'RRULE:FREQ=WEEKLY', 'SUMMARY:Forever'),
+      ...c242Ev('UID:setpos', 'DTSTART;TZID=Australia/Sydney:20261130T090000', 'RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1', 'SUMMARY:Last weekday'),
+      ...c242Ev('UID:hourly', 'DTSTART;TZID=Australia/Sydney:20261130T090000', 'RRULE:FREQ=HOURLY;COUNT=3', 'SUMMARY:Hourly'),
+    ]);
+    const occ = c242Occ(text);
+    const of = (uid) => occ.filter((o) => o.uid === uid && o.status === 'ok').map((o) => c242Iso(o.start));
+    assertEqual(of('weekly').join(' '), '2027-03-22T22:00:00.000Z 2027-03-29T22:00:00.000Z 2027-04-05T23:00:00.000Z 2027-04-12T23:00:00.000Z',
+      'four Tuesdays at 9am Sydney: 9am stays 9am after the clocks go back');
+    assertEqual(of('daily').length, 4, 'every second day from 1 to 7 January: 1, 3, 5, 7');
+    const monthly = occ.filter((o) => o.uid === 'monthly' && o.status === 'ok');
+    assertEqual(monthly.map((o) => c242Iso(o.start)).join(' '), '2027-01-04T20:00:00.000Z 2027-03-02T03:00:00.000Z 2027-04-05T21:00:00.000Z',
+      'January, March (moved to 2pm), April; February taken out');
+    assertEqual(monthly[1].title, 'Cafe (afternoon)', 'the moved visit has its own title');
+    assert(new Set(monthly.map((o) => o.ref)).size === 3, 'each visit its own key');
+    assert(/:20270301T200000Z$/.test(monthly[1].ref), `a moved visit keeps the key of the time it was first set for (${monthly[1].ref})`);
+    assertEqual(of('yearly').join(' '), '2027-06-14T23:00:00.000Z', 'once a year: only the one ahead (the one in 2026 has happened)');
+    const forever = of('forever');
+    assert(forever.length >= 52 && forever.length <= 53, `no end: the next 12 months only (${forever.length})`);
+    const setpos = occ.find((o) => o.uid === 'setpos');
+    assertEqual(setpos.status, 'rule', '"the last weekday" is not read');
+    assert(/picks one day/.test(setpos.why), `the reason in plain words: ${setpos.why}`);
+    assertEqual(occ.find((o) => o.uid === 'hourly').status, 'rule', 'hourly is not read');
+    // The same file read again gives the same keys.
+    const again = c242Occ(text).map((o) => o.ref).join('|');
+    assertEqual(again, occ.map((o) => o.ref).join('|'), 'keys are the same every time the file is read');
+  });
+
+  test('(v242 calendar import parsing) a broken file: not a calendar, a broken date, a line with no colon, a cancelled booking, a past one; a photo or a spreadsheet is refused by name and bytes; a zip (stored and compressed) is read, its other files listed', async () => {
+    const win = frame.contentWindow;
+    const CI = win.CalendarImport;
+    assertEqual(CI.parseIcs('hello there').calendars, 0, 'plain words are not a calendar');
+    const p = CI.parseIcs(c242Ics([
+      ...c242Ev('UID:bad-date', 'DTSTART;TZID=Australia/Sydney:2027XX01T0900', 'SUMMARY:Bad'),
+      'THIS LINE HAS NO COLON',
+      ...c242Ev('UID:gone', 'DTSTART:20270115T230000Z', 'STATUS:CANCELLED', 'SUMMARY:Gone'),
+      ...c242Ev('UID:past', 'DTSTART:20261001T230000Z', 'SUMMARY:Past'),
+      ...c242Ev('UID:fine', 'DTSTART:20270115T230000Z', 'SUMMARY:Fine'),
+      ...c242Ev('UID:scope@field-inspect.arcadianpestsolutions', 'DTSTART:20270115T230000Z', 'SUMMARY:From Scope\'s own feed'),
+    ]));
+    assertEqual(p.broken, 1, 'the line with no colon is counted, not guessed at');
+    const occ = CI.occurrences(p, { now: c242Now });
+    const st = (uid) => occ.find((o) => o.uid === uid).status;
+    assertEqual(st('bad-date'), 'broken', 'a date that cannot be read');
+    assertEqual(st('gone'), 'cancelled');
+    assertEqual(st('past'), 'past');
+    assertEqual(st('fine'), 'ok', 'the rest is still read');
+    assertEqual(st('scope@field-inspect.arcadianpestsolutions'), 'scope', 'Scope\'s own calendar feed coming back is left out');
+    for (const o of occ) if (o.status !== 'ok') assert(o.why && o.why.length > 5, `${o.uid}: a reason in words`);
+    assert(CI.notCalendar('photo.jpg', new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0])), 'a photo is refused');
+    assert(CI.notCalendar('clients.xlsx', new Uint8Array([0x50, 0x4B, 3, 4])), 'a spreadsheet (a zip inside) is refused by its name');
+    assert(!CI.notCalendar('Calendar.ics', new TextEncoder().encode('BEGIN:VC')), 'an .ics is fine');
+    // Google's Export: a zip of .ics files. Stored (as zip-writer.js writes).
+    const z = win.ZipWriter.create();
+    await z.add('work@group.calendar.google.com.ics', c242Ics(c242Ev('UID:zip-1', 'DTSTART:20270115T230000Z', 'SUMMARY:From the zip')));
+    await z.add('notes.txt', 'not a calendar');
+    const stored = new Uint8Array(await z.finish().arrayBuffer());
+    assert(CI.isZip(stored), 'a zip is known by its first bytes');
+    const r = await CI.readZip(stored);
+    assertEqual(r.files.length, 1, 'one calendar in it');
+    assertEqual(r.files[0].name, 'work@group.calendar.google.com.ics');
+    assert(/From the zip/.test(CI.decode(r.files[0].bytes)), 'read whole');
+    assertEqual(r.skipped.length, 1, 'the other file is listed as not read');
+    // Compressed (deflate), as Google's is.
+    const ics = new TextEncoder().encode(c242Ics(c242Ev('UID:zip-2', 'DTSTART:20270115T230000Z', 'SUMMARY:Compressed one')));
+    const packed = new Uint8Array(await new Response(new Blob([ics]).stream().pipeThrough(new win.CompressionStream('deflate-raw'))).arrayBuffer());
+    const name = new TextEncoder().encode('cal.ics');
+    const crc = win.ZipWriter.crc32(ics);
+    const local = new Uint8Array(30 + name.length);
+    let v = new DataView(local.buffer);
+    v.setUint32(0, 0x04034b50, true); v.setUint16(4, 20, true); v.setUint16(8, 8, true); v.setUint32(14, crc, true);
+    v.setUint32(18, packed.length, true); v.setUint32(22, ics.length, true); v.setUint16(26, name.length, true); local.set(name, 30);
+    const central = new Uint8Array(46 + name.length);
+    v = new DataView(central.buffer);
+    v.setUint32(0, 0x02014b50, true); v.setUint16(4, 20, true); v.setUint16(6, 20, true); v.setUint16(10, 8, true); v.setUint32(16, crc, true);
+    v.setUint32(20, packed.length, true); v.setUint32(24, ics.length, true); v.setUint16(28, name.length, true); v.setUint32(42, 0, true); central.set(name, 46);
+    const end = new Uint8Array(22);
+    v = new DataView(end.buffer);
+    v.setUint32(0, 0x06054b50, true); v.setUint16(8, 1, true); v.setUint16(10, 1, true); v.setUint32(12, central.length, true); v.setUint32(16, local.length + packed.length, true);
+    const zip = new Uint8Array(await new Blob([local, packed, central, end]).arrayBuffer());
+    const r2 = await CI.readZip(zip);
+    assertEqual(r2.files.length, 1, 'the compressed calendar is read');
+    assert(/Compressed one/.test(CI.decode(r2.files[0].bytes)), 'and unpacked whole');
+    const r3 = await CI.readZip(zip.slice(0, zip.length - 30));
+    assert(r3.problem && !r3.files.length, `a damaged zip says so: ${r3.problem}`);
+  });
+
+  test('(v242 calendar import matching) a client by email, by phone, by one of their locations; two clients on one phone and a name only are asked; the service from the title; someone new offered, not made; Scope\'s own booking at that time skipped', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const parsed = CI.parseIcs(c242ScreenIcs());
+    const services = [{ id: 'svc-termite', name: 'Termite Inspection', documentType: 'termite_inspection', lengthMins: 90 }, { id: 'svc-pest', name: 'General Pest Treatment', documentType: 'general_pest', lengthMins: 60 }, { id: 'svc-rodent', name: 'Rodent Control', documentType: 'general_pest', lengthMins: 45 }];
+    const booked = { id: 'job-booked', name: 'Some job', address: '9 Kurrajong Close, Camden NSW 2570', scheduledAt: Date.UTC(2027, 0, 15, 2, 30), clientId: 'c242-site' };
+    const p = CI.plan(parsed, { clients: c242Clients(), jobs: [booked], services, now: c242Now });
+    const it = (uid) => p.items.find((x) => x.uid === uid);
+    assertEqual(it('s-1@test').match.client.id, 'c242-ada', 'by the guest\'s email');
+    assert(it('s-1@test').match.sure, 'and sure');
+    assertEqual(it('s-1@test').service && it('s-1@test').service.id, 'svc-termite', '"Termite inspection" is the Termite Inspection service');
+    assertEqual(it('s-2@test').match.client.id, 'c242-jess', 'by the phone in the description');
+    assertEqual(it('s-2@test').service && it('s-2@test').service.id, 'svc-pest', '"General pest"');
+    assertEqual(it('s-3@test').state, 'booked', 'Scope already has a job at that place and time: left out unless the owner says');
+    assertEqual(it('s-3@test').bookedWith.id, 'job-booked');
+    assertEqual(it('s-3@test').match.client.id, 'c242-site', 'and the client by one of their locations');
+    assertEqual(it('s-4@test').match.sure, false, 'two clients have that phone: asked');
+    assertEqual(it('s-4@test').match.others, 2);
+    assertEqual(it('s-4@test').clientChoice, 'not', 'until the owner says, not them');
+    assertEqual(it('s-5@test').match.how, 'name', 'a full name in the title');
+    assertEqual(it('s-5@test').match.sure, false, 'is only ever asked');
+    assertEqual(it('s-6@test').match, null, 'Priya is not in Scope');
+    assert(it('s-6@test').person, 'she is offered as a new client');
+    assertEqual(p.people.get(it('s-6@test').person).name, 'Priya Shanmugam', 'by her name, without the service words');
+    assertEqual(p.counts.newClients, 2, 'two new clients offered: Priya, and the phone two clients share until the owner says which (the rest have no phone or email, or a client)');
+    assertEqual(p.counts.possible, 2, 'two asked');
+    assertEqual(p.counts.bring, 8, 'eight to bring in: five single bookings, three weekly visits (the one already booked, the day off and the rule left out)');
+    // The owner's answers.
+    const p2 = CI.plan(parsed, { clients: c242Clients(), jobs: [booked], services, now: c242Now, choices: { [it('s-4@test').clientKey]: 'same', [it('s-5@test').clientKey]: 'skip', [it('s-3@test').bookedKey]: 'bring' } });
+    const it2 = (uid) => p2.items.find((x) => x.uid === uid);
+    assertEqual(it2('s-4@test').client.id, it('s-4@test').match.client.id, 'Same client: that one');
+    assertEqual(it2('s-5@test').state, 'asked-skip', 'Skip: left out');
+    assertEqual(it2('s-3@test').state, 'bring', 'Bring in as well');
+    assertEqual(p2.counts.bring, 8, 'one more in, one more out');
+    // The job a booking becomes.
+    const job = CI.jobFor(it('s-1@test'), { batchId: 'cal-20261101-1100-test', id: 'j1', now: c242Now, client: it('s-1@test').match.client, service: it('s-1@test').service, assignTo: '' });
+    assertEqual(job.scheduledAt, it('s-1@test').start);
+    assertEqual(job.scheduledDurationMins, 120, 'the calendar\'s length, not the service\'s');
+    assertEqual(job.clientId, 'c242-ada');
+    assertEqual(job.status, 'new');
+    assertEqual(job.serviceId, 'svc-termite');
+    assertEqual(job.address, '7 Banksia Crescent, Leumeah NSW 2560', '", Australia" off the end');
+    assertEqual(job.followUp, undefined, 'not marked as told unless the owner ticks it');
+    assert(/^cal:[0-9a-f]{8}-?[0-9a-f]{8}#[0-9a-f-]{8,10}$/.test(job.importRef), `the booking's key and a fingerprint (${job.importRef})`);
+    const noLen = CI.jobFor({ ...it('s-1@test'), lengthGiven: false }, { batchId: 'b', id: 'j2', service: services[0] });
+    assertEqual(noLen.scheduledDurationMins, 90, 'no length in the calendar: the service\'s');
+    const told = CI.jobFor(it('s-1@test'), { batchId: 'b', id: 'j3', told: true, me: 'owner@example.com' });
+    assertEqual(told.followUp.clientToldForAt, it('s-1@test').start, 'ticked: told for that time');
+    assertEqual(told.followUp.ownMessages[0].via, 'import', 'marked as from the import');
+  });
+
+  test('(v242 calendar import) 2,000 bookings are read and worked out in reasonable time, and a calendar too big for one go is refused in words', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const lines = [];
+    for (let i = 0; i < 2000; i++) {
+      const d = new Date(Date.UTC(2027, 0, 1) + (i % 300) * 86400000);
+      const day = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
+      lines.push(...c242Ev(`UID:bulk-${i}@test`, `DTSTART;TZID=Australia/Sydney:${day}T${String(7 + (i % 10)).padStart(2, '0')}0000`, 'DURATION:PT1H', `SUMMARY:Pest spray ${i}`, `DESCRIPTION:Call 04${String(10000000 + i)}`));
+    }
+    const clients = [];
+    for (let i = 0; i < 1500; i++) clients.push({ id: `bulk-c-${i}`, name: `Bulk Client ${i}`, phone: `04${String(10000000 + i)}`, email: `bulk${i}@example.com`, address: `${i} Long Road, Camden` });
+    const t0 = performance.now();
+    const parsed = CI.parseIcs(c242Ics(lines));
+    const p = CI.plan(parsed, { clients, jobs: [], services: [], now: c242Now });
+    const ms = performance.now() - t0;
+    assertEqual(p.counts.events, 2000);
+    assertEqual(p.counts.bring, 2000);
+    assertEqual(p.counts.sure, 1500, 'each matched by its phone');
+    assert(ms < 4000, `under 4 seconds (${Math.round(ms)} ms)`);
+    const many = [];
+    for (let i = 0; i <= CI.MAX_EVENTS; i++) many.push('BEGIN:VEVENT', `UID:m${i}`, 'END:VEVENT');
+    assert(CI.parseIcs(c242Ics(many)).tooMany, 'over the limit is said, not slowly worked through');
+  });
+
+  test('(v242 calendar import) only the owner: a technician has no Import bookings on Clients or in the Diary, and the screen and Undo refuse', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = false;
+    try {
+      await asTechnician(win, 'tech@example.com', async () => {
+        assertEqual(win.CalendarImportUI.canImport(), false, 'a technician cannot import');
+        const said = await catchToasts(win, async () => {
+          assertEqual(await win.CalendarImportUI.open({ from: 'clients' }), false, 'the screen does not open');
+          assertEqual(await win.CalendarImportUI.undo('cal-20261101-1100-abcd'), false, 'nor Undo');
+        });
+        assert(said.some((s) => /Only the business owner/.test(s)), `it says why: ${said.join(' / ')}`);
+        const v = doc.getElementById('view-calendar-import');
+        assert(!v || v.classList.contains('hidden'), 'nothing shown');
+        await win.ClientsUI.open();
+        assert(!doc.getElementById('clients-import-bookings-btn'), 'no Import bookings on Clients');
+        doc.getElementById('calendar-feed-open').click();
+        await wait(50);
+        const b = doc.getElementById('calendar-import-open');
+        assert(!b || b.classList.contains('hidden'), 'none in the Diary\'s calendar panel');
+        doc.getElementById('calendar-feed-panel').classList.add('hidden');
+      });
+      // A subcontractor neither.
+      const S = win.Subcontractor;
+      const real = S && S.isSub;
+      if (S) {
+        S.isSub = () => true;
+        try { assertEqual(win.CalendarImportUI.canImport(), false, 'a subcontractor cannot import'); } finally { S.isSub = real; }
+      }
+    } finally {
+      win.IS_DEMO = wasDemo;
+      if (win.hideAllAppViews) win.hideAllAppViews();
+    }
+  });
+
+  test('(v242 calendar import) real taps at 375 px: Clients > Import bookings, choose the file, decide the two asked, tick the new client, bring them in; nothing sent or alerted; the markup is text; the jobs are right; choosing the same file again brings in none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    const watch = b214WatchSends(win);
+    const realAssign = win.Team && win.Team.assignJob;
+    const assigned = [];
+    if (win.Team) win.Team.assignJob = (...a) => { assigned.push(a); return realAssign.apply(win.Team, a); };
+    try {
+      await frameViewport(win, 375);
+      await c242Setup(win);
+      await win.ClientsUI.open();
+      await waitFor(() => doc.getElementById('clients-import-bookings-btn'), 'Import bookings on Clients');
+      const entry = doc.getElementById('clients-import-bookings-btn');
+      assert(entry.getBoundingClientRect().height >= 44, 'a 44 px tap');
+      w237Tap(doc, entry, 'Import bookings');
+      await waitFor(() => doc.getElementById('calendar-import-file') && b214Shown(doc.getElementById('view-calendar-import')), 'the screen');
+      assert(/sends nothing/i.test(doc.getElementById('calendar-import-body').textContent), 'it says up front that nothing is sent');
+      assert(/Import & export/.test(doc.getElementById('calendar-import-howto').textContent), 'how to get the file from Google');
+      w237OnTop(doc, doc.getElementById('calendar-import-pick'), 'Choose the calendar file');
+      c242Pick(win, doc, c242File(win, 'Work calendar.ics', c242ScreenIcs()));
+      await waitFor(() => c242Count(doc, 'bring') === 9, 'nine to bring in');
+      const rows = doc.getElementById('calendar-import-rows');
+      assert(/Cafe <b>bait<\/b> check/.test(rows.textContent), 'the markup in the title is shown as text');
+      assert(!rows.querySelector('b, img, script'), 'and never drawn as markup');
+      assert(!win.__c242Pwned, 'nothing in the file ran');
+      assert(/Left out: .*All day, no time: 1.*Repeats in a way Scope does not read: 1/.test(doc.getElementById('calendar-import-why').textContent), `why the rest are left out: ${doc.getElementById('calendar-import-why').textContent}`);
+      // The two asked: same client for the phone, skip the name only.
+      const cards = () => Array.from(doc.querySelectorAll('#calendar-import-possibles .import-possible'));
+      assertEqual(cards().length, 2, 'two asked');
+      // Each card by its booking (the calendar side's first line is its title).
+      const titled = (t) => cards().find((c) => { const n = c.querySelector('.import-possible-name'); return n && n.textContent === t; });
+      const phoneCard = titled('Spray');
+      assert(phoneCard, `the card for the shared phone (${cards().map((c) => c.textContent.slice(0, 60)).join(' / ')})`);
+      const same = phoneCard.querySelector('input[data-choice="same"]');
+      w237Tap(doc, same, 'Same client');
+      await waitFor(() => win.CalendarImportUI.state().choices && Object.values(win.CalendarImportUI.state().choices).includes('same') && doc.querySelector('#calendar-import-possibles input[data-choice="same"]:checked'), 'Same client kept');
+      const nameCard = titled('Desmond Whitcombe follow up');
+      assert(nameCard, `the card for the name only (${cards().map((c) => c.textContent.slice(0, 60)).join(' / ')})`);
+      w237Tap(doc, nameCard.querySelector('input[data-choice="skip"]'), 'Skip this booking');
+      await waitFor(() => c242Count(doc, 'bring') === 8, 'eight to bring in once one is skipped');
+      // The new client, ticked (the box itself, not its words).
+      const tickBox = doc.getElementById('calendar-import-make-clients');
+      w237Tap(doc, tickBox, 'Add new clients');
+      await waitFor(() => win.CalendarImportUI.state().makeClients, 'new clients ticked');
+      assert(!doc.getElementById('calendar-import-told').checked, 'Told is off unless ticked');
+      // v242 review (R1-5): the three cafe visits have no service yet, so
+      // nothing comes in until one is chosen.
+      assertEqual(doc.getElementById('calendar-import-go').textContent, 'Choose a service for 3 bookings first');
+      assert(doc.getElementById('calendar-import-go').disabled, 'Bring in waits for a service');
+      await c242PickService(win, doc, 'general-pest-spray');
+      const go = doc.getElementById('calendar-import-go');
+      assertEqual(go.textContent, 'Bring in 8 bookings');
+      w237Tap(doc, go, 'Bring in');
+      go.click(); // a second quick tap
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const jobs = (await win.DB.getJobs()).filter(c242Mine);
+      assertEqual(jobs.length, 8, 'eight jobs, not sixteen');
+      assertEqual(new Set(jobs.map((j) => j.importBatch)).size, 1, 'one import');
+      const priya = (await win.DB.getClients()).find((c) => c.name === 'Priya Shanmugam');
+      assert(priya && /^cal-/.test(priya.importBatch), 'Priya added as a client, marked as from this import');
+      const by = (re) => jobs.find((j) => re.test(j.notes) || re.test(j.name));
+      assertEqual(by(/Ada Okafor/).clientId, 'c242-ada');
+      assertEqual(by(/Ada Okafor/).scheduledAt, Date.UTC(2027, 0, 11, 22, 0));
+      assertEqual(by(/Ada Okafor/).scheduledDurationMins, 120);
+      assertEqual(by(/Priya/).clientId, priya.id, 'her job points at her');
+      assert(['c242-sam', 'c242-kim'].includes(by(/Lee/).clientId), 'the phone one: the client chosen');
+      const cafe = jobs.filter((j) => /bait/.test(j.name));
+      assertEqual(cafe.length, 3, 'three weekly visits');
+      // v242 review (R3-242-8): Google's description markup becomes plain words.
+      assert(cafe[0].notes.includes('Gate\ncode') && !/<img|<br/.test(cafe[0].notes), `the description as plain words: ${JSON.stringify(cafe[0].notes)}`);
+      assert(cafe.every((j) => j.serviceId === 'general-pest-spray' && j.jobType === 'pest_treatment'), 'the service chosen, and the report it opens');
+      assert(jobs.every((j) => j.status === 'new' && !j.followUp), 'all new; none marked as told');
+      assert(jobs.every((j) => !win.BookingNotice || !win.BookingNotice.knowsTime(j)), 'so each still reminds the owner the client has not been told');
+      const done = doc.getElementById('calendar-import-done-words').textContent;
+      assert(/8 bookings brought in/.test(done) && /1 new client added/.test(done) && /Nothing was sent to anyone/.test(done), `the result: ${done}`);
+      assertEqual(watch.calls.join(' | '), '', 'not one call to anything that could send or alert');
+      assertEqual(assigned.length, 0, 'never through Team.assignJob (it alerts the technician)');
+      // The same file again: none twice.
+      await c242Open(win, doc);
+      assert(doc.querySelector('#calendar-import-past .import-undo-btn'), 'the import is listed with Undo');
+      c242Pick(win, doc, c242File(win, 'Work calendar.ics', c242ScreenIcs()));
+      await waitFor(() => doc.getElementById('calendar-import-counts') && c242Count(doc, 'already') === 8, 'eight brought in before');
+      assertEqual(c242Count(doc, 'bring'), 1, 'only the skipped one is offered again');
+      assertEqual((await win.DB.getJobs()).filter(c242Mine).length, 8, 'still eight');
+    } finally {
+      watch.stop();
+      if (win.Team && realAssign) win.Team.assignJob = realAssign;
+      win.IS_DEMO = wasDemo;
+      delete win.__c242Pwned;
+      frame.style.width = '';
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import) Undo removes only jobs nobody has touched: one moved, one started, one with a report stay; one the map filled in goes; its new client goes; nothing sent', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    const watch = b214WatchSends(win);
+    try {
+      await c242Setup(win);
+      await c242ToPreview(win, doc, c242ScreenIcs());
+      doc.getElementById('calendar-import-make-clients').click();
+      await waitFor(() => win.CalendarImportUI.state().makeClients, 'ticked');
+      await c242PickService(win, doc);
+      doc.getElementById('calendar-import-go').click();
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const jobs = (await win.DB.getJobs()).filter(c242Mine).sort((a, b) => a.scheduledAt - b.scheduledAt);
+      assertEqual(jobs.length, 9);
+      const batch = jobs[0].importBatch;
+      await win.DB.updateJob(jobs[0].id, { scheduledAt: jobs[0].scheduledAt + 3600000 }); // moved
+      await win.DB.updateJob(jobs[1].id, { status: 'in_progress' }); // started
+      await win.DB.saveReport({ jobId: jobs[2].id, sections: {}, updatedAt: Date.now() }); // a report
+      await win.DB.updateJob(jobs[3].id, { addressLat: -34.05, addressLng: 150.69 }); // the map, nobody's work
+      const asked = [];
+      win.confirm = (m) => { asked.push(String(m)); return true; };
+      await c242Open(win, doc);
+      const undoBtn = doc.querySelector(`#calendar-import-past [data-batch="${batch}"] .import-undo-btn`);
+      w237Tap(doc, undoBtn, 'Undo this import');
+      await waitFor(() => asked.length && /Undo this import/.test(asked[0]), 'asked first');
+      await waitFor(async () => (await win.DB.getJobs()).filter(c242Mine).length === 3, 'three kept');
+      assert(/6 jobs this import brought in/.test(asked[0]), `says how many go: ${asked[0]}`);
+      assert(/3 jobs are kept/.test(asked[0]), `and how many stay: ${asked[0]}`);
+      const left = (await win.DB.getJobs()).filter(c242Mine).map((j) => j.id).sort();
+      assertEqual(left.join(','), [jobs[0].id, jobs[1].id, jobs[2].id].sort().join(','), 'the moved, started and reported ones');
+      await waitFor(async () => !(await win.DB.getClients()).some((c) => c.name === 'Priya Shanmugam'), 'her client goes with her job');
+      assertEqual(watch.calls.join(' | '), '', 'nothing sent');
+    } finally {
+      watch.stop();
+      win.IS_DEMO = wasDemo;
+      for (const j of (await win.DB.getJobs()).filter(c242Mine)) await win.DB.deleteReportLocalOnly(j.id).catch(() => {});
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import) with Scope\'s cloud, Undo needs signal and checks the cloud first; a job changed on another phone is kept', async () => {
+    const win = frame.contentWindow;
+    const CI = win.CalendarImport;
+    const realSync = win.Sync;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = false;
+    try {
+      await c242Cleanup(win);
+      const parsed = CI.parseIcs(c242ScreenIcs());
+      const p = CI.plan(parsed, { clients: [], jobs: [], services: [], now: Date.now() });
+      const batch = 'cal-20261101-0700-test';
+      const made = p.items.filter((i) => i.state === 'bring').slice(0, 2).map((i) => CI.jobFor(i, { batchId: batch, id: win.DB.uid(), now: Date.now() }));
+      await (await win.DB.saveJobsBatch(made)).pushed;
+      let reach = false;
+      const calls = [];
+      win.Sync = {
+        isAdmin: () => true, role: () => 'admin', currentUser: () => ({ id: 'owner-c242', email: 'owner@example.test' }),
+        canReachServer: () => reach, isOnline: () => true,
+        pullAll: async () => {
+          calls.push('pull');
+          // Another phone moved the first one.
+          await win.DB.updateJob(made[0].id, { scheduledAt: made[0].scheduledAt + 7200000 });
+          return { ok: true };
+        },
+        pushJob: () => {}, deleteJobRemote: () => { calls.push('delete'); }, pushReport: () => {}, pushInvoice: () => {}, pushCapture: () => {},
+      };
+      win.confirm = () => true;
+      let said = await catchToasts(win, async () => { assertEqual(await win.CalendarImportUI.undo(batch), false, 'not undone'); });
+      assert(said.some((s) => /^Undo needs signal/.test(s)), `says it needs signal: ${said.join(' / ')}`);
+      assertEqual(calls.length, 0, 'nothing asked of the cloud');
+      assertEqual((await win.DB.getJobs()).filter((j) => j.importBatch === batch).length, 2, 'nothing removed');
+      reach = true;
+      said = await catchToasts(win, async () => { assertEqual(await win.CalendarImportUI.undo(batch), true, 'undone'); });
+      assertEqual(calls[0], 'pull', 'the cloud is read first');
+      const left = (await win.DB.getJobs()).filter((j) => j.importBatch === batch);
+      assertEqual(left.map((j) => j.id).join(), made[0].id, 'the one moved on another phone is kept');
+    } finally {
+      win.Sync = realSync;
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import) the demo\'s sample calendar: one tap (a double tap opens one preview), the left-out reasons, Back goes to the file step then to where it was opened', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      await win.Scheduler.open();
+      doc.getElementById('calendar-feed-open').click();
+      await waitFor(() => doc.getElementById('calendar-import-open'), 'the Diary\'s way in');
+      const b = doc.getElementById('calendar-import-open');
+      assert(!b.classList.contains('hidden'), 'shown to the owner');
+      w237Tap(doc, b, 'Bring in bookings from another calendar');
+      await waitFor(() => doc.getElementById('calendar-import-sample') && b214Shown(doc.getElementById('view-calendar-import')), 'Try a sample calendar');
+      const sample = doc.getElementById('calendar-import-sample');
+      w237Tap(doc, sample, 'Try a sample calendar');
+      sample.click();
+      await waitFor(() => doc.getElementById('calendar-import-counts') && c242Count(doc, 'bring') > 0, 'the sample\'s preview');
+      await wait(150);
+      assertEqual(doc.querySelectorAll('#calendar-import-counts').length, 1, 'one preview');
+      assertEqual(win.CalendarImportUI.state().fileName, 'sample-calendar.ics');
+      const why = doc.getElementById('calendar-import-why').textContent;
+      for (const w of ['Already happened', 'All day', 'Cancelled', 'Repeats in a way Scope does not read']) assert(why.includes(w), `${w} is listed: ${why}`);
+      assert(!doc.querySelector('#calendar-import-body b, #calendar-import-body script'), 'the sample\'s markup is text');
+      // Back: to the file step, then to the Diary.
+      w237Tap(doc, doc.getElementById('calendar-import-back-btn'), 'Back');
+      await waitFor(() => win.CalendarImportUI.state().step === 'pick' && doc.getElementById('calendar-import-file'), 'back to choosing the file');
+      w237Tap(doc, doc.getElementById('calendar-import-back-btn'), 'Back again');
+      await waitFor(() => !b214Shown(doc.getElementById('view-calendar-import')) && b214Shown(doc.getElementById('view-scheduler')), 'back in the Diary');
+      assertEqual((await win.DB.getJobs()).filter(c242Mine).length, 0, 'nothing brought in by looking');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import) fits 320 px at 125% text and a PC: no sideways scroll, every button, choice and tick 44 px and on top', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    const check = async (where) => {
+      const view = doc.getElementById('view-calendar-import');
+      const body = doc.getElementById('calendar-import-body');
+      assert(doc.documentElement.scrollWidth <= win.innerWidth + 1, `${where}: no sideways scroll (${doc.documentElement.scrollWidth} > ${win.innerWidth})`);
+      assert(body.scrollWidth <= body.clientWidth + 1, `${where}: nothing wider than the screen`);
+      const taps = Array.from(view.querySelectorAll('button, .import-pick, .import-possible-choice, .cal-import-tick, select')).filter((x) => x.getClientRects().length);
+      assert(taps.length >= 8, `${where}: the taps are there (${taps.length})`);
+      for (const t of taps) {
+        const r = t.getBoundingClientRect();
+        assert(r.height >= 43.5, `${where}: ${t.id || t.className || t.textContent} is ${Math.round(r.height)} px tall`);
+        assert(r.right <= win.innerWidth + 1, `${where}: ${t.id || t.textContent} inside the screen`);
+      }
+      for (const id of ['calendar-import-go', 'calendar-import-make-clients']) w237OnTop(doc, doc.getElementById(id), `${where}: ${id}`);
+      w237OnTop(doc, doc.querySelector('#calendar-import-possibles input[data-choice="same"]').closest('label'), `${where}: Same client`);
+    };
+    try {
+      await c242Setup(win);
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await c242ToPreview(win, doc, c242ScreenIcs());
+      await check('320 px at 125%');
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      await deskOn(win, doc);
+      await c242ToPreview(win, doc, c242ScreenIcs());
+      await check('a PC');
+      await c242PickService(win, doc);
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in on a PC');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      w237OnTop(doc, doc.getElementById('calendar-import-undo'), 'Undo this import on a PC');
+    } finally {
+      doc.documentElement.style.fontSize = '';
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      frame.style.width = '';
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import) the files: migration 083 only adds two columns (with column grants and a check), saving sends the labels, the scripts load in order and are kept for offline', async () => {
+    const sql = await (await fetch('../supabase-migration-083-calendar-import.sql', { cache: 'reload' })).text();
+    assert(/alter table public\.jobs add column if not exists import_batch text/i.test(sql), 'import_batch added if missing');
+    assert(/alter table public\.jobs add column if not exists import_ref text/i.test(sql), 'import_ref added if missing');
+    assert(/grant select\s*\(\s*import_batch,\s*import_ref\s*\)/i.test(sql) || /grant select, insert, update \(import_batch, import_ref\)/i.test(sql) || /grant\s+select[^;]*\(import_batch, import_ref\)[^;]*to authenticated/i.test(sql), 'column grants to signed-in users');
+    assert(!/\bdrop\s+(table|column)\b/i.test(sql) && !/\bdelete\s+from\b/i.test(sql) && !/\bupdate\s+public\.jobs\s+set\b/i.test(sql), 'nothing dropped, deleted or rewritten');
+    assert(/select[\s\S]*import_columns[\s\S]*;\s*$/i.test(sql.replace(/--[^\n]*\n/g, '\n').trim() + '\n'), 'ends with a read-only check');
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(/row\.import_batch\s*=/.test(sync) && /row\.import_ref\s*=/.test(sync), 'a saved job sends its import labels');
+    assert(/localJobToRemote\.importOff = true/.test(sync), 'and still saves before 083 is applied');
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const a = html.indexOf('<script src="calendar-import.js">');
+    const b = html.indexOf('<script src="calendar-import-ui.js">');
+    assert(a > 0 && b > a, 'calendar-import.js before its screen');
+    assert(html.indexOf('<script src="clients.js">') < a, 'after the clients code it matches against');
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./calendar-import.js'") && sw.includes("'./calendar-import-ui.js'"), 'both kept for offline');
+    const ui = await (await fetch('../calendar-import-ui.js', { cache: 'reload' })).text();
+    assert(!/innerHTML/.test(ui), 'the screen never writes markup from the file');
+    assert(!/Team\.assignJob|TechAlert|sendBookingConfirmation|BookingNotice\.(ask|offer)/.test(ui.replace(/\/\/[^\n]*/g, '')), 'and never calls anything that sends or alerts');
+  });
+
+  // ---------------------------------------------------------------------
+  // v242 review fixes (calendar import). Each test names the finding(s).
+  // ---------------------------------------------------------------------
+  const c242Jobs = (CI, plan, batchId, opts) => plan.items.filter((i) => i.state === 'bring').map((item, k) => CI.jobFor(item, {
+    id: `${batchId}-${k}`, batchId, now: c242Now, client: item.client || null, service: (opts && opts.service) || null, assignTo: '', ...(opts || {}),
+  }));
+
+  test('(v242 calendar import review R1-1, R2-242-4) Undo keeps a job the client has been sent anything about (a booking confirmation, a day-before reminder, a text by hand) and one given copies, a repeat or "no messages"; a trip through the cloud is not a change', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.CalendarImport;
+    const p = CI.plan(CI.parseIcs(c242ScreenIcs()), { clients: [], jobs: [], services: [], now: c242Now });
+    const item = p.items.find((i) => i.state === 'bring');
+    const job = CI.jobFor(item, { batchId: 'cal-20261101-1100-r11a', id: 'r11', now: c242Now });
+    assertEqual(CI.touched(job, {}), '', 'as it came in: nobody has touched it');
+    const toldByImport = CI.jobFor(item, { batchId: 'b', id: 'r11t', now: c242Now, told: true, me: 'owner@example.com' });
+    assertEqual(CI.touched(toldByImport, {}), '', 'marked as told by the import itself is nobody\'s work');
+    const cases = [
+      ['booking confirmation emailed (app.js stamps confirmationSentForAt)', { confirmationSentForAt: job.scheduledAt }, 'told'],
+      ['day-before reminder sent', { dayBeforeSentForAt: job.scheduledAt }, 'told'],
+      ['a reminder email sent', { reminderSentForDueAt: Date.UTC(2027, 5, 1) }, 'told'],
+      ['an "on my way" text logged', { followUp: { ownMessages: [{ kind: 'on_my_way', via: 'sms', at: c242Now }] } }, 'told'],
+      ['a text after the import\'s own "told"', { followUp: { ...toldByImport.followUp, ownMessages: toldByImport.followUp.ownMessages.concat([{ kind: 'booking_told', via: 'phone', at: c242Now }]) } }, 'told'],
+      ['copies to the agent', { extraEmails: ['agent@example.com'] }, 'changed'],
+      ['set to repeat every 12 months', { recurrenceMonths: 12 }, 'changed'],
+      ['messages turned off for the client', { commsOptOut: true }, 'changed'],
+    ];
+    for (const [what, change, why] of cases) assertEqual(CI.touched({ ...job, ...change, updatedAt: c242Now + 3 * 86400000 }, {}), why, what);
+    assertEqual(CI.touched({ ...job, addressLat: -34.05, addressLng: 150.69, updatedAt: c242Now + 60000 }, {}), '', 'the map filling in its place is not someone\'s work');
+    assertEqual(CI.touched({ ...job, extraEmails: [], commsOptOut: false, followUp: null, recurrenceMonths: null, reinspectionIntervalMonths: null, serviceName: '' }, {}), '', 'a job as it comes back from the cloud (empty lists, false, null) is the same job');
+    const u = CI.undoPlan([job, { ...job, id: 'r11b', confirmationSentForAt: job.scheduledAt }], job.importBatch, {});
+    assertEqual(u.remove.map((j) => j.id).join(), 'r11', 'Undo removes only the one nobody was told about');
+    assertEqual(u.keep[0].why, 'told');
+    // Through the screen: the confirm box says why one is kept.
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Cleanup(win);
+      const batch = 'cal-20261101-1100-r11c';
+      const made = p.items.filter((i) => i.state === 'bring').slice(0, 2).map((i, k) => CI.jobFor(i, { batchId: batch, id: `r11-ui-${k}`, now: Date.now() }));
+      await (await win.DB.saveJobsBatch(made)).pushed;
+      await win.DB.updateJob(made[0].id, { confirmationSentForAt: made[0].scheduledAt });
+      const asked = [];
+      win.confirm = (m) => { asked.push(String(m)); return true; };
+      await win.CalendarImportUI.undo(batch);
+      await waitFor(async () => (await win.DB.getJobs()).filter((j) => j.importBatch === batch).length === 1, 'one kept');
+      assert(/client sent details/.test(asked[0] || ''), `says why: ${asked[0]}`);
+      assertEqual((await win.DB.getJobs()).find((j) => j.importBatch === batch).id, made[0].id, 'the one the client was emailed about');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+      if (doc) { /* nothing drawn */ }
+    }
+  });
+
+  test('(v242 calendar import review R1-2, R1-7, R3-242-4) importing again after the calendar changed: a repeating booking moved an hour (or split "this and following") is asked once, never doubled; a booking moved, cancelled or deleted is listed with Scope\'s time, the job left as it is', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.CalendarImport;
+    const v1 = c242Ics([
+      ...c242Ev('UID:r12-series@google.com', 'DTSTART;TZID=Australia/Sydney:20270105T090000', 'DTEND;TZID=Australia/Sydney:20270105T100000', 'RRULE:FREQ=MONTHLY;BYDAY=1TU;COUNT=6', 'SUMMARY:Cockroach treatment - Minto Bakery', 'LOCATION:12 Brookes Street\\, Minto NSW 2566'),
+      ...c242Ev('UID:r12-moved@google.com', 'DTSTART:20270108T230000Z', 'DTEND:20270109T000000Z', 'SUMMARY:Termite inspection - 4 Fig Tree Lane'),
+      ...c242Ev('UID:r12-gone@google.com', 'DTSTART:20270119T230000Z', 'DTEND:20270120T000000Z', 'SUMMARY:Termite inspection - 8 Gum Road'),
+      ...c242Ev('UID:r12-cancel@google.com', 'DTSTART:20270121T230000Z', 'DTEND:20270122T000000Z', 'SUMMARY:Pest spray - 2 Wattle Way'),
+    ]);
+    const p1 = CI.plan(CI.parseIcs(v1), { now: c242Now });
+    assertEqual(p1.counts.bring, 9);
+    const jobs = c242Jobs(CI, p1, 'cal-20261101-1100-r12a');
+    assertEqual(CI.plan(CI.parseIcs(v1), { now: c242Now, jobs }).counts.already, 9, 'the same file again: all brought in before');
+    const v2 = c242Ics([
+      ...c242Ev('UID:r12-series@google.com', 'DTSTART;TZID=Australia/Sydney:20270105T100000', 'DTEND;TZID=Australia/Sydney:20270105T110000', 'RRULE:FREQ=MONTHLY;BYDAY=1TU;COUNT=6', 'SUMMARY:Cockroach treatment - Minto Bakery', 'LOCATION:12 Brookes Street\\, Minto NSW 2566'),
+      ...c242Ev('UID:r12-moved@google.com', 'DTSTART:20270112T220000Z', 'DTEND:20270112T230000Z', 'SUMMARY:Termite inspection - 4 Fig Tree Lane'),
+      ...c242Ev('UID:r12-cancel@google.com', 'DTSTART:20270121T230000Z', 'DTEND:20270122T000000Z', 'STATUS:CANCELLED', 'SUMMARY:Pest spray - 2 Wattle Way'),
+      ...c242Ev('UID:r12-new@google.com', 'DTSTART:20270125T230000Z', 'DTEND:20270126T000000Z', 'SUMMARY:Rodent treatment - 3 Oak Street'),
+    ]);
+    const p2 = CI.plan(CI.parseIcs(v2), { now: c242Now, jobs });
+    assertEqual(p2.counts.bring, 1, 'only the new booking comes in');
+    assertEqual(p2.counts.moved, 6, 'the six visits moved an hour are not brought in again');
+    assertEqual(new Set(p2.items.filter((i) => i.state === 'moved').map((i) => i.bookedKey)).size, 1, 'one question for the whole repeating booking');
+    const changed = p2.items.filter((i) => i.state === 'changed');
+    assertEqual(changed.map((i) => i.changed.kind).sort().join(), 'cancelled,gone,time', 'moved, cancelled and deleted are each listed');
+    const moved = changed.find((i) => i.changed.kind === 'time');
+    assertEqual(moved.changed.jobs[0].scheduledAt, Date.UTC(2027, 0, 8, 23), 'with the time Scope still has');
+    assertEqual(moved.start, Date.UTC(2027, 0, 12, 22), 'and the calendar\'s');
+    const p3 = CI.plan(CI.parseIcs(v2), { now: c242Now, jobs, choices: { [p2.items.find((i) => i.state === 'moved').bookedKey]: 'bring' } });
+    assertEqual(p3.counts.bring, 7, '"Bring these in as well" brings the six in, by the owner\'s choice');
+    // Google's "this and following": the old one ends, a new UID with _R<date> carries on at 10am.
+    const split = c242Ics([
+      ...c242Ev('UID:r12-series@google.com', 'DTSTART;TZID=Australia/Sydney:20270105T090000', 'DTEND;TZID=Australia/Sydney:20270105T100000', 'RRULE:FREQ=MONTHLY;BYDAY=1TU;UNTIL=20270301T000000Z', 'SUMMARY:Cockroach treatment - Minto Bakery'),
+      ...c242Ev('UID:r12-series_R20270302T090000@google.com', 'DTSTART;TZID=Australia/Sydney:20270302T100000', 'DTEND;TZID=Australia/Sydney:20270302T110000', 'RRULE:FREQ=MONTHLY;BYDAY=1TU;COUNT=4', 'SUMMARY:Cockroach treatment - Minto Bakery'),
+    ]);
+    const ps = CI.plan(CI.parseIcs(split), { now: c242Now, jobs: jobs.filter((j) => /Minto/.test(j.notes + j.name)) });
+    assertEqual(ps.counts.bring, 0, 'the split booking\'s visits are not brought in twice');
+    assertEqual(ps.counts.moved, 4, 'they are asked about');
+    // On the screen.
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Cleanup(win);
+      const live = c242Jobs(CI, CI.plan(CI.parseIcs(v1), { now: Date.now() }), 'cal-20261101-1100-r12b').map((j) => ({ ...j, id: win.DB.uid() }));
+      await (await win.DB.saveJobsBatch(live)).pushed;
+      await c242ToPreview(win, doc, v2);
+      await waitFor(() => c242Count(doc, 'changed') === 3, 'three changed since');
+      assert(/not the same in your calendar now/.test(doc.getElementById('calendar-import-changed').textContent), 'said up front');
+      w237Tap(doc, doc.querySelector('#calendar-import-counts [data-count="changed"]'), 'the changed count');
+      await waitFor(() => /Changed in your calendar/.test(doc.getElementById('calendar-import-list').textContent), 'the list');
+      const list = doc.getElementById('calendar-import-list').textContent;
+      assert(/Scope still has it at/.test(list) && /Cancelled in your calendar/.test(list) && /No longer in your calendar/.test(list), `each said: ${list.slice(0, 400)}`);
+      const card = doc.querySelector('#calendar-import-booked .cal-import-booked');
+      assert(card && /Leave Scope as it is/.test(card.textContent) && /5 more visits/.test(card.textContent), `one card for the moved repeating booking: ${card && card.textContent}`);
+      assertEqual(doc.querySelectorAll('#calendar-import-booked .cal-import-booked').length, 1);
+      assertEqual(c242Count(doc, 'bring'), 1);
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import review R1-3, R3-242-2) a technician or the office invited to bookings is never taken as the client: the organiser, its own domain, the team; a guest on bookings at different places is shown as a guest; a client\'s own guest email still counts', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const office = (uid, when, title, desc, loc) => c242Ev(`UID:${uid}`, `DTSTART;TZID=Australia/Sydney:${when}`, 'DURATION:PT1H', `SUMMARY:${title}`, ...(desc ? [`DESCRIPTION:${desc}`] : []), ...(loc ? [`LOCATION:${loc}`] : []),
+      'ORGANIZER;CN=Office:mailto:office@samplepest.example', 'ATTENDEE;CN=Office:mailto:office@samplepest.example', 'ATTENDEE;CN=Alex Chen:mailto:alex@samplepest.example');
+    const text = c242Ics([
+      ...office('r13-1', '20270111T070000', 'Pest spray - 2 Orchid Place', 'Client: Noor 0491 570 611', '2 Orchid Place\\, Camden'),
+      ...office('r13-2', '20270111T090000', 'Termite inspection - Mrs Rossi', 'Mob 0412 111 222', '9 Gum Road\\, Camden'),
+      ...office('r13-3', '20270112T090000', 'Rodent treatment - Bob Patel', 'bob.patel@example.com', '1 Fig Street\\, Camden'),
+      // A gmail organiser: the domain says nothing; a guest at three places is not their client.
+      ...c242Ev('UID:r13-4', 'DTSTART;TZID=Australia/Sydney:20270113T090000', 'DURATION:PT1H', 'SUMMARY:Spray - 1 Ash Street', 'LOCATION:1 Ash Street\\, Camden', 'ORGANIZER:mailto:bob.owner@gmail.com', 'ATTENDEE;CN=Dave:mailto:dave.helper@gmail.com', 'ATTENDEE;CN=Ana Ruiz:mailto:ana.ruiz@gmail.com'),
+      ...c242Ev('UID:r13-5', 'DTSTART;TZID=Australia/Sydney:20270114T090000', 'DURATION:PT1H', 'SUMMARY:Spray - 2 Ash Street', 'LOCATION:2 Ash Street\\, Camden', 'ORGANIZER:mailto:bob.owner@gmail.com', 'ATTENDEE;CN=Dave:mailto:dave.helper@gmail.com'),
+      ...c242Ev('UID:r13-6', 'DTSTART;TZID=Australia/Sydney:20270115T090000', 'DURATION:PT1H', 'SUMMARY:Spray - 3 Ash Street', 'LOCATION:3 Ash Street\\, Camden', 'ORGANIZER:mailto:bob.owner@gmail.com', 'ATTENDEE;CN=Dave:mailto:dave.helper@gmail.com'),
+      // A team member on an open mail service, known from Scope's team list.
+      ...c242Ev('UID:r13-7', 'DTSTART;TZID=Australia/Sydney:20270116T090000', 'DURATION:PT1H', 'SUMMARY:Spray - Kim Lo', 'ATTENDEE;CN=Sam Tech:mailto:sam.tech@hotmail.com'),
+      // A client on the same internet provider's mail as a team member is still the client.
+      ...c242Ev('UID:r13-8', 'DTSTART;TZID=Australia/Sydney:20270117T090000', 'DURATION:PT1H', 'SUMMARY:Spray - Jo Bell', 'ATTENDEE;CN=Jo Bell:mailto:jo.bell@iprimus.com.au', 'DESCRIPTION:or jo.work@iprimus.com.au'),
+    ]);
+    const p = CI.plan(CI.parseIcs(text), { now: c242Now, own: ['sam.tech@hotmail.com', 'mel.tech@iprimus.com.au'] });
+    const it = (uid) => p.items.find((i) => i.uid === uid);
+    for (const u of ['r13-1', 'r13-2', 'r13-3', 'r13-4', 'r13-5', 'r13-6', 'r13-7']) {
+      assert(!it(u).emails.some((e) => /alex@|office@|dave\.helper|sam\.tech/.test(e)), `${u}: no business address as the client's (${it(u).emails.join(', ')})`);
+      assert(!it(u).names.some((x) => /Alex|Office|Dave|Sam Tech/.test(x)), `${u}: no business name (${it(u).names.join(', ')})`);
+    }
+    assertEqual(it('r13-3').emails.join(), 'bob.patel@example.com', 'the client\'s own email in the description still counts');
+    assertEqual(it('r13-8').emails.join(), 'jo.bell@iprimus.com.au,jo.work@iprimus.com.au', 'a team member\'s mail provider is not the business: its other users are clients');
+    assert(it('r13-4').emails.includes('ana.ruiz@gmail.com'), 'a guest on one booking is that booking\'s client');
+    assertEqual(it('r13-5').guests.map((g) => g.email).join(), 'dave.helper@gmail.com', 'the guest at three places is shown as a guest');
+    const names = Array.from(p.people.values()).map((x) => x.name);
+    assert(!names.some((x) => /Alex|Dave|Office|Sam/.test(x)), `no new client named after the business (${names.join(', ')})`);
+    const job = CI.jobFor(it('r13-2'), { batchId: 'b', id: 'j', now: c242Now });
+    assertEqual(job.clientEmail, '', 'the job has no technician\'s email to send booking details to');
+    assertEqual(job.clientPhone, '0412 111 222');
+  });
+
+  test('(v242 calendar import review R1-4, R1-10) a repeating booking\'s changed visits: one cancelled, one moved to all day, one unreadable and a whole booking cancelled never bring a visit in at its old time; COUNT counts the first booking on a day the rule does not pick', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const weekly = (uid, extra) => c242Ev(`UID:${uid}`, 'DTSTART;TZID=Australia/Sydney:20270104T090000', 'DTEND;TZID=Australia/Sydney:20270104T100000', 'RRULE:FREQ=WEEKLY;COUNT=4', 'SUMMARY:Spray', ...(extra || []));
+    const text = c242Ics([
+      ...weekly('r14-a'), ...c242Ev('UID:r14-a', 'RECURRENCE-ID;TZID=Australia/Sydney:20270111T090000', 'DTSTART;TZID=Australia/Sydney:20270111T090000', 'STATUS:CANCELLED', 'SUMMARY:Spray'),
+      ...weekly('r14-b'), ...c242Ev('UID:r14-b', 'RECURRENCE-ID;TZID=Australia/Sydney:20270111T090000', 'DTSTART;VALUE=DATE:20270112', 'DTEND;VALUE=DATE:20270113', 'SUMMARY:Spray'),
+      ...weekly('r14-c'), ...c242Ev('UID:r14-c', 'RECURRENCE-ID;TZID=Australia/Sydney:2027XX11T090000', 'DTSTART;TZID=Australia/Sydney:20270111T140000', 'SUMMARY:Spray'),
+      ...weekly('r14-d', ['STATUS:CANCELLED']), ...c242Ev('UID:r14-d', 'RECURRENCE-ID;TZID=Australia/Sydney:20270111T090000', 'DTSTART;TZID=Australia/Sydney:20270111T140000', 'SUMMARY:Spray'),
+      ...c242Ev('UID:r14-e', 'DTSTART;TZID=Australia/Sydney:20270105T090000', 'RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3', 'SUMMARY:Bait check'),
+      ...weekly('r14-f'), ...c242Ev('UID:r14-f', 'RECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Australia/Sydney:20270111T090000', 'DTSTART;TZID=Australia/Sydney:20270111T100000', 'SUMMARY:Spray'),
+    ]);
+    const occ = CI.occurrences(CI.parseIcs(text), { now: c242Now });
+    const ok = (uid) => occ.filter((o) => o.uid === uid && o.status === 'ok').map((o) => c242Iso(o.start));
+    const jan11 = '2027-01-10T22:00:00.000Z';
+    assertEqual(ok('r14-a').length, 3, 'cancelled visit: three left');
+    assert(!ok('r14-a').includes(jan11), 'and not on 11 January at its old time');
+    assert(occ.some((o) => o.uid === 'r14-a' && o.status === 'cancelled'), 'the cancelled one is listed');
+    assert(!ok('r14-b').includes(jan11), 'moved to all day: not brought in at its old time');
+    assertEqual(ok('r14-c').length, 0, 'a changed visit that cannot be read: the whole booking is left out, not guessed');
+    assert(occ.some((o) => o.uid === 'r14-c' && o.status === 'rule' && /could not read/.test(o.why)), `with its reason: ${(occ.find((o) => o.uid === 'r14-c' && o.status === 'rule') || {}).why}`);
+    assertEqual(ok('r14-d').length, 0, 'the whole booking cancelled: its moved visit is not brought in either');
+    assertEqual(ok('r14-e').join(' '), '2027-01-04T22:00:00.000Z 2027-01-05T22:00:00.000Z 2027-01-10T22:00:00.000Z', 'COUNT=3 from a Tuesday on Mondays and Wednesdays: Tue 5, Wed 6, Mon 11 (the first booking is the first of the three)');
+    assertEqual(ok('r14-f').length, 0, '"this and following" changed: left out whole');
+  });
+
+  test('(v242 calendar import review R1-5) a booking with no service guessed never comes in as a termite job: a service is chosen for the rest and on any booking, and the job opens its report', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Cleanup(win);
+      await c242ToPreview(win, doc, c242Ics([
+        ...c242Ev('UID:r15-1', 'DTSTART;TZID=Australia/Sydney:20270112T090000', 'DURATION:PT1H', 'SUMMARY:C242 Jenny Moore - 14 Ash St', 'DESCRIPTION:ants in kitchen'),
+        ...c242Ev('UID:r15-2', 'DTSTART;TZID=Australia/Sydney:20270113T090000', 'DURATION:PT1H', 'SUMMARY:C242 Bob Lee - 3 Oak St'),
+      ]));
+      const go = () => doc.getElementById('calendar-import-go');
+      assertEqual(go().textContent, 'Choose a service for 2 bookings first');
+      assert(go().disabled, 'nothing comes in yet');
+      assert(!/or on the job/.test(doc.getElementById('calendar-import-body').textContent), 'no promise of choosing it on the job later');
+      // The first booking its own service, on its own card.
+      const own = doc.getElementById('calendar-import-svc-0');
+      w237OnTop(doc, own, 'the first booking\'s service');
+      assert(own.getBoundingClientRect().height >= 43.5, 'a 44 px select');
+      own.value = 'general-pest-spray';
+      own.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await waitFor(() => go().textContent === 'Choose a service for 1 booking first', 'one still to choose');
+      await c242PickService(win, doc, 'termite-inspection');
+      assertEqual(go().textContent, 'Bring in 2 bookings');
+      w237Tap(doc, go(), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const jobs = (await win.DB.getJobs()).filter(c242Mine);
+      const jenny = jobs.find((j) => /Jenny/.test(j.name));
+      const bob = jobs.find((j) => /Bob/.test(j.name));
+      assertEqual(`${jenny.serviceId}/${jenny.jobType}/${jenny.preferredDocumentType}`, 'general-pest-spray/pest_treatment/general_pest', 'Jenny: her own service, the general pest report');
+      assertEqual(`${bob.serviceId}/${bob.jobType}/${bob.preferredDocumentType}`, 'termite-inspection/termite/timber_pest_inspection', 'Bob: the one chosen for the rest');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import review R1-6) an address match with the booking\'s own, different phone and email is asked, not assumed; the job keeps the booking\'s phone and email', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const clients = [{ id: 'c-helen', name: 'Helen Vardy', phone: '0400 000 001', email: 'helen@example.com', address: '5 Waratah Street, Mount Annan NSW 2567' }];
+    const text = c242Ics([
+      ...c242Ev('UID:r16-1', 'DTSTART;TZID=Australia/Sydney:20270112T090000', 'DURATION:PT1H', 'SUMMARY:Pre-purchase termite - Sam Kerr', 'LOCATION:5 Waratah Street\\, Mount Annan NSW 2567', 'DESCRIPTION:0499 555 666 sam.kerr@example.com'),
+      ...c242Ev('UID:r16-2', 'DTSTART;TZID=Australia/Sydney:20270113T090000', 'DURATION:PT1H', 'SUMMARY:Spray', 'LOCATION:5 Waratah Street\\, Mount Annan NSW 2567'),
+    ]);
+    const p = CI.plan(CI.parseIcs(text), { now: c242Now, clients });
+    const sam = p.items.find((i) => i.uid === 'r16-1');
+    assertEqual(sam.match.sure, false, 'someone else\'s phone and email at Helen\'s address: asked');
+    assert(sam.match.differs, 'and why');
+    assertEqual(sam.client, null, 'not Helen until the owner says');
+    assertEqual(p.items.find((i) => i.uid === 'r16-2').client.id, 'c-helen', 'her address and nothing else: sure');
+    const p2 = CI.plan(CI.parseIcs(text), { now: c242Now, clients, choices: { [sam.clientKey]: 'same' } });
+    const job = CI.jobFor(p2.items.find((i) => i.uid === 'r16-1'), { batchId: 'b', id: 'j', now: c242Now, client: clients[0] });
+    assertEqual(`${job.clientId} ${job.clientPhone} ${job.clientEmail}`, 'c-helen 0499 555 666 sam.kerr@example.com', 'Same client: Helen\'s, with the booking\'s own phone and email kept');
+  });
+
+  test('(v242 calendar import review R1-8, R3-242-1) Google\'s zip with a personal calendar: no calendar comes in until ticked, each has its own "Who does them", and one booking can be left out and brought back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    const T = win.Team;
+    const real = { isTeamMode: T.isTeamMode, technicians: T.technicians };
+    const watch = b214WatchSends(win);
+    try {
+      await c242Cleanup(win);
+      T.isTeamMode = () => true;
+      T.technicians = () => [{ email: 'owner-c242@example.com', name: 'Owner', isMe: true }, { email: 'alex-c242@example.com', name: 'Alex Chen', isMe: false }];
+      const z = win.ZipWriter.create();
+      await z.add('bob.turner@example.com.ics', c242Ics(['X-WR-CALNAME:Bob Turner',
+        ...c242Ev('UID:r18-dentist', 'DTSTART;TZID=Australia/Sydney:20270112T100000', 'DURATION:PT1H', 'SUMMARY:Dentist'),
+        ...c242Ev('UID:r18-mum', 'DTSTART;TZID=Australia/Sydney:20270115T150000', 'DURATION:PT1H', 'RRULE:FREQ=WEEKLY;COUNT=4', 'SUMMARY:Pick up Mum')]));
+      await z.add('Alex jobs_abcdef1234567890@group.calendar.google.com.ics', c242Ics(['X-WR-CALNAME:Alex jobs',
+        ...c242Ev('UID:r18-1', 'DTSTART;TZID=Australia/Sydney:20270113T090000', 'DURATION:PT1H', 'SUMMARY:C242 General pest spray - 1 Elm Street'),
+        ...c242Ev('UID:r18-2', 'DTSTART;TZID=Australia/Sydney:20270114T090000', 'DURATION:PT1H', 'SUMMARY:C242 Golf with Steve')]));
+      const zip = await z.finish();
+      await c242Open(win, doc);
+      c242Pick(win, doc, new win.File([zip], 'bob.turner@example.com.ical.zip', { type: 'application/zip' }));
+      await waitFor(() => doc.getElementById('calendar-import-cals'), 'the calendars to choose from');
+      assertEqual(c242Count(doc, 'bring'), 0, 'nothing comes in until a calendar is ticked');
+      assert(doc.getElementById('calendar-import-none-ticked'), 'and it says so');
+      assert(doc.getElementById('calendar-import-go').disabled);
+      const box = doc.getElementById('calendar-import-cal-1');
+      assert(/Alex jobs/.test(box.closest('label').textContent), `named by the calendar (${box.closest('label').textContent})`);
+      w237Tap(doc, box, 'tick Alex jobs');
+      await waitFor(() => c242Count(doc, 'bring') === 2, 'its two bookings');
+      const who = doc.getElementById('calendar-import-assign-1');
+      assert(who, 'its own Who does them');
+      assertEqual(who.value, 'alex-c242@example.com', 'Alex\'s calendar goes to Alex');
+      assert(!doc.getElementById('calendar-import-cal-0').checked, 'Bob\'s own calendar stays out');
+      // Golf is not work: left out by itself, and brought back.
+      const golfCard = Array.from(doc.querySelectorAll('#calendar-import-rows .import-row')).find((c) => /Golf/.test(c.textContent));
+      w237Tap(doc, golfCard.querySelector('.cal-import-leave'), 'Leave this booking out');
+      await waitFor(() => c242Count(doc, 'bring') === 1, 'golf left out');
+      w237Tap(doc, doc.querySelector('#calendar-import-counts [data-count="left"]'), 'the left out count');
+      await waitFor(() => /You left this booking out/.test(doc.getElementById('calendar-import-list').textContent), 'listed as left out by you');
+      w237Tap(doc, doc.querySelector('#calendar-import-list .cal-import-leave'), 'Bring it back in');
+      await waitFor(() => c242Count(doc, 'bring') === 2, 'back in');
+      w237Tap(doc, Array.from(doc.querySelectorAll('#calendar-import-rows .import-row')).find((c) => /Golf/.test(c.textContent)).querySelector('.cal-import-leave'), 'Leave golf out again');
+      await waitFor(() => c242Count(doc, 'bring') === 1, 'golf out again');
+      await c242PickService(win, doc);
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const jobs = (await win.DB.getJobs()).filter(c242Mine);
+      assertEqual(jobs.map((j) => j.name).join(), 'C242 General pest spray - 1 Elm Street', 'only the work booking');
+      assertEqual(jobs[0].assignedTo, 'alex-c242@example.com', 'given to Alex in the record');
+      assertEqual(watch.calls.join(' | '), '', 'nobody alerted');
+    } finally {
+      watch.stop();
+      Object.assign(T, real);
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import review R1-9) one new client however their details are spread over bookings; an offboarded client is matched, brought back on the books, and offboarded again by Undo', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.CalendarImport;
+    const p = CI.plan(CI.parseIcs(c242Ics([
+      ...c242Ev('UID:r19-1', 'DTSTART;TZID=Australia/Sydney:20270112T090000', 'DURATION:PT1H', 'SUMMARY:Flea treatment - Priya Sharma', 'DESCRIPTION:0491 570 177 priya.sharma@example.com'),
+      ...c242Ev('UID:r19-2', 'DTSTART;TZID=Australia/Sydney:20270212T090000', 'DURATION:PT1H', 'SUMMARY:Flea follow up - Priya Sharma', 'DESCRIPTION:0491 570 177'),
+    ])), { now: c242Now });
+    assertEqual(p.counts.newClients, 1, 'one Priya, not two');
+    const priya = Array.from(p.people.values())[0];
+    assertEqual(`${priya.name} ${priya.email} ${priya.phone} x${priya.count}`, 'Priya Sharma priya.sharma@example.com 0491 570 177 x2');
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Cleanup(win);
+      const archivedAt = Date.now() - 86400000 * 30;
+      await (await win.DB.saveClientsBatch([{ id: 'c242-arch', name: 'Ken Lowe', email: 'ken.c242@example.com', phone: '', address: '', sites: [], archivedAt, archivedReason: 'moved away', createdAt: Date.now(), updatedAt: Date.now() }])).pushed;
+      await c242ToPreview(win, doc, c242Ics([...c242Ev('UID:r19-3', 'DTSTART;TZID=Australia/Sydney:20270312T090000', 'DURATION:PT1H', 'SUMMARY:Termite inspection - Ken Lowe', 'DESCRIPTION:ken.c242@example.com')]));
+      await waitFor(() => /offboarded and come back on your books/.test((doc.getElementById('calendar-import-rows') || {}).textContent || ''), 'said on the booking').catch(async (e) => {
+        const it = (win.CalendarImportUI.state().plan.items || [])[0] || {};
+        const kens = (await win.DB.getClients()).filter((c) => /ken/i.test(c.name || '') || /ken\.c242/.test(c.email || '')).map((c) => `${c.id}:${c.email}:${c.archivedAt}`);
+        throw new Error(`${e.message} :: state ${it.state} match ${JSON.stringify(it.match && { id: it.match.client.id, how: it.match.how, sure: it.match.sure })} kens ${kens.join(' ')} rows ${((doc.getElementById('calendar-import-rows') || {}).textContent || '').slice(0, 300)}`);
+      });
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      assert(/back on your books/.test(doc.getElementById('calendar-import-done-words').textContent), 'and on the result');
+      const ken = await win.DB.getClient('c242-arch');
+      assert(!ken.archivedAt, 'Ken is back on the books');
+      const job = (await win.DB.getJobs()).find(c242Mine);
+      assertEqual(job.clientId, 'c242-arch', 'his job is his, not a second Ken');
+      assertEqual((await win.DB.getClients()).filter((c) => c.email === 'ken.c242@example.com').length, 1, 'one Ken');
+      win.confirm = () => true;
+      await win.CalendarImportUI.undo(job.importBatch);
+      await waitFor(async () => !(await win.DB.getJobs()).some(c242Mine), 'the job removed');
+      await waitFor(async () => (await win.DB.getClient('c242-arch')).archivedAt === archivedAt, 'Ken offboarded again, as he was');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await win.DB.deleteClientsBatch(['c242-arch']).catch(() => {});
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import review R2-242-1, R2-242-2, R2-242-3) a file built to be slow is not: daily bookings since 1900, 5,000 daily bookings, 20,000 extra dates, 100,000 nested blocks and a description of 160,000 letters are each worked out quickly, with a cap said in words', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const time = (fn) => { const t0 = performance.now(); const r = fn(); return { r, ms: performance.now() - t0 }; };
+    const old = [];
+    for (let i = 0; i < 10; i++) old.push(...c242Ev(`UID:r21-old-${i}`, 'DTSTART;TZID=Australia/Sydney:19000101T090000', 'RRULE:FREQ=DAILY', 'SUMMARY:x'));
+    const a = time(() => CI.plan(CI.parseIcs(c242Ics(old)), { now: c242Now }));
+    assert(a.ms < 1500, `ten daily bookings from 1900: ${Math.round(a.ms)} ms`);
+    assert(a.r.counts.bring >= 3640 && a.r.counts.bring <= 3660, `the next 12 months of each (${a.r.counts.bring})`);
+    const many = [];
+    for (let i = 0; i < 5000; i++) many.push(...c242Ev(`UID:r21-many-${i}`, 'DTSTART:20270101T090000', 'RRULE:FREQ=DAILY', 'SUMMARY:x'));
+    const b = time(() => CI.plan(CI.parseIcs(c242Ics(many)), { now: c242Now }));
+    assert(b.ms < 4000, `5,000 daily bookings: ${Math.round(b.ms)} ms`);
+    assert(b.r.counts.bring <= CI.FILE_VISITS, `at most ${CI.FILE_VISITS} visits from one file (${b.r.counts.bring})`);
+    assert(b.r.items.some((i) => i.status === 'rule' && /more repeating visits than Scope brings in at once/.test(i.why)), 'the rest left out, in words');
+    const dates = [];
+    for (let i = 0; i < 20000; i++) dates.push(`2027${String(1 + (i % 12)).padStart(2, '0')}${String(1 + (i % 28)).padStart(2, '0')}T${String(i % 24).padStart(2, '0')}0000`);
+    const c = time(() => CI.plan(CI.parseIcs(c242Ics(c242Ev('UID:r21-rdate', 'DTSTART;TZID=Australia/Sydney:20270101T090000', `RDATE;TZID=Australia/Sydney:${dates.join(',')}`, 'SUMMARY:x'))), { now: c242Now }));
+    assert(c.ms < 1500, `20,000 extra dates: ${Math.round(c.ms)} ms`);
+    assert(c.r.items.some((i) => i.status === 'rule' && /too many dates/.test(i.why)), 'left out, in words');
+    const N = 100000;
+    const nest = `BEGIN:VCALENDAR\r\n${'BEGIN:A\r\n'.repeat(N)}${'END:B\r\n'.repeat(N)}END:VCALENDAR\r\n`;
+    const d = time(() => CI.parseIcs(nest));
+    assert(d.ms < 1500, `100,000 nested blocks: ${Math.round(d.ms)} ms`);
+    assert(d.r.broken > 0, 'counted as broken lines');
+    const e = time(() => CI.plan(CI.parseIcs(c242Ics(c242Ev('UID:r21-long', 'DTSTART;TZID=Australia/Sydney:20270101T090000', 'RRULE:FREQ=DAILY', 'SUMMARY:x', `DESCRIPTION:${'a'.repeat(160000)} jo@example.com`))), { now: c242Now }));
+    assert(e.ms < 1500, `a daily booking with 160,000 letters in it: ${Math.round(e.ms)} ms`);
+    assertEqual(CI.emailsIn(`${'a'.repeat(50)} write to jo.bloggs@example.com.au today`).join(), 'jo.bloggs@example.com.au', 'emails are still found');
+  });
+
+  test('(v242 calendar import review R3-242-3) a weekly booking for a possible client is asked once, and the answer is for every visit', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const clients = [{ id: 'c-cafe', name: 'Minto Marketplace Cafe', phone: '', email: '', address: '' }];
+    const text = c242Ics(c242Ev('UID:r33', 'DTSTART;TZID=Australia/Sydney:20270105T063000', 'DURATION:PT1H', 'RRULE:FREQ=WEEKLY;COUNT=17', 'SUMMARY:Cockroach treatment - Minto Marketplace Cafe'));
+    const p = CI.plan(CI.parseIcs(text), { now: c242Now, clients });
+    assertEqual(p.counts.possible, 1, 'one question');
+    assertEqual(p.counts.possibleVisits, 17, 'for seventeen visits');
+    const first = p.items.find((i) => i.clientKey);
+    assertEqual(first.askedVisits, 17, 'the card says how many');
+    const p2 = CI.plan(CI.parseIcs(text), { now: c242Now, clients, choices: { [first.clientKey]: 'same' } });
+    assertEqual(p2.items.filter((i) => i.state === 'bring' && i.client && i.client.id === 'c-cafe').length, 17, 'Same client: every visit is the cafe\'s');
+    assertEqual(`${p2.counts.possibleSame} ${p2.counts.possibleNot}`, '1 0', 'counted once');
+  });
+
+  test('(v242 calendar import review R3-242-5) a new client\'s name is never made from a service ("Spider"): a name in the title, else one the description gives, else "Client from your calendar" with their phone', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const one = (title, desc) => ({ title, description: desc || '', names: [] });
+    assertEqual(CI.personName(one('Spider spray'), null), '', '"Spider spray" has no name in it');
+    assertEqual(CI.personName(one('General pest spray', '0491 570 201 new customer Tom Nguyen'), null), 'Tom Nguyen', 'the name the description gives');
+    assertEqual(CI.personName(one('Termite Inspection - 4 Fig Tree Lane'), null), '', 'a capitalised service and a street are not a name');
+    assertEqual(CI.personName(one('Flea treatment - Priya Sharma'), null), 'Priya Sharma');
+    assertEqual(CI.personName(one('Jenny Moore - 14 Ash St Camden'), null), 'Jenny Moore');
+    const p = CI.plan(CI.parseIcs(c242Ics(c242Ev('UID:r35', 'DTSTART;TZID=Australia/Sydney:20270105T090000', 'DURATION:PT1H', 'SUMMARY:Spider spray', 'DESCRIPTION:Kai 0491 570 488'))), { now: c242Now });
+    assertEqual(Array.from(p.people.values())[0].name, 'Client from your calendar (0491 570 488)', 'nothing made up');
+  });
+
+  test('(v242 calendar import review R3-242-6) bookings given to someone in their blocked-out time are said before they come in, and on the result', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const U = win.Unavailability;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    let block = null;
+    try {
+      await c242Cleanup(win);
+      const start = new Date(2027, 0, 11, 0, 0).getTime();
+      block = await U.add({ personEmail: '', startsAt: start, endsAt: start + 2 * 86400000, allDay: true, reason: 'Leave' });
+      await c242ToPreview(win, doc, c242Ics([
+        ...c242Ev('UID:r36-1', 'DTSTART:20270111T090000', 'DURATION:PT1H', 'SUMMARY:C242 Pest spray - 2 Orchid Place'),
+        ...c242Ev('UID:r36-2', 'DTSTART:20270112T130000', 'DURATION:PT1H', 'SUMMARY:C242 Pest spray - 4 Orchid Place'),
+        ...c242Ev('UID:r36-3', 'DTSTART:20270115T090000', 'DURATION:PT1H', 'SUMMARY:C242 Pest spray - 6 Orchid Place'),
+      ]));
+      const hint = doc.getElementById('calendar-import-blocked');
+      assert(hint, 'said in the preview');
+      assert(/2 bookings fall while the business is blocked out \(Leave\)/.test(hint.textContent), hint.textContent);
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      assert(/2 bookings fall in blocked-out time/.test(doc.getElementById('calendar-import-done-words').textContent), 'and on the result');
+    } finally {
+      if (block && block.id) await U.remove(block.id).catch(() => {});
+      else for (const b of U.all().filter((x) => x.reason === 'Leave' && x.startsAt === new Date(2027, 0, 11).getTime())) await U.remove(b.id).catch(() => {});
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import review R3-242-7) Back from the preview keeps every answer for that file (choices, ticks, service); another file starts all of them afresh', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      await c242Open(win, doc);
+      const file = c242File(win, 'Jobs.ics', c242ScreenIcs());
+      c242Pick(win, doc, file);
+      await waitFor(() => doc.getElementById('calendar-import-counts'), 'the preview');
+      const phoneCard = Array.from(doc.querySelectorAll('#calendar-import-possibles .import-possible')).find((c) => c.querySelector('.import-possible-name').textContent === 'Spray');
+      w237Tap(doc, phoneCard.querySelector('input[data-choice="same"]'), 'Same client');
+      await waitFor(() => Object.values(win.CalendarImportUI.state().choices).includes('same'), 'answered');
+      w237Tap(doc, doc.getElementById('calendar-import-make-clients'), 'Add new clients');
+      await waitFor(() => win.CalendarImportUI.state().makeClients, 'ticked');
+      await c242PickService(win, doc, 'rodent-treatment');
+      w237Tap(doc, doc.getElementById('calendar-import-back-btn'), 'Back');
+      await waitFor(() => win.CalendarImportUI.state().step === 'pick', 'back at step 1');
+      c242Pick(win, doc, file);
+      await waitFor(() => doc.getElementById('calendar-import-counts'), 'the preview again');
+      const s = win.CalendarImportUI.state();
+      assert(Object.values(s.choices).includes('same') && s.makeClients && s.serviceId === 'rodent-treatment', `all kept: ${JSON.stringify({ c: s.choices, m: s.makeClients, sv: s.serviceId })}`);
+      assert(doc.querySelector('#calendar-import-possibles input[data-choice="same"]:checked') && doc.getElementById('calendar-import-make-clients').checked, 'and drawn');
+      w237Tap(doc, doc.getElementById('calendar-import-back-btn'), 'Back');
+      await waitFor(() => win.CalendarImportUI.state().step === 'pick', 'back at step 1');
+      c242Pick(win, doc, c242File(win, 'Other.ics', c242ScreenIcs()));
+      await waitFor(() => doc.getElementById('calendar-import-counts') && win.CalendarImportUI.state().fileName === 'Other.ics', 'another file');
+      const t = win.CalendarImportUI.state();
+      assert(!Object.keys(t.choices).length && !t.makeClients && !t.serviceId && !t.told, `all afresh together: ${JSON.stringify(t.choices)} ${t.makeClients}`);
+      assert(!doc.getElementById('calendar-import-make-clients').checked, 'the tick too');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import review R3-242-8) Google\'s description markup becomes plain words in the notes: tags out, line breaks kept, entities read, a link\'s number kept; never drawn', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    assertEqual(CI.tidyDescription('<a href="tel:0491570201">0491 570 201</a>&nbsp;new customer Tom Nguyen. <b>Dog</b> in backyard'), '0491 570 201 new customer Tom Nguyen. Dog in backyard');
+    assertEqual(CI.tidyDescription('<span style="font-size:11pt">Buyer: Sam</span><br><u>Agent has keys</u> &amp; will meet'), 'Buyer: Sam\nAgent has keys & will meet');
+    assertEqual(CI.tidyDescription('<a href="https://maps.example.com/x">Map</a>'), 'Map (https://maps.example.com/x)', 'a link keeps where it goes');
+    assertEqual(CI.tidyDescription('Gate<script>alert(1)</script> code &lt;b&gt;'), 'Gate code <b>', 'a script\'s words go; an escaped tag stays as words');
+    assertEqual(CI.tidyDescription('Temp < 5 and > 2, R&D'), 'Temp < 5 and > 2, R&D', 'plain words with < and & are left alone');
+  });
+
+  test('(v242 calendar import review R3-242-9) the preview says what it read: entries (a repeating one counted once), no "0 left out" tile, no service list with nothing to apply to', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Cleanup(win);
+      await c242ToPreview(win, doc, c242Ics([
+        ...c242Ev('UID:r39-1', 'DTSTART;TZID=Australia/Sydney:20270112T090000', 'DURATION:PT1H', 'SUMMARY:C242 Termite inspection - 1 Elm Street'),
+        ...c242Ev('UID:r39-2', 'DTSTART;TZID=Australia/Sydney:20270113T090000', 'DURATION:PT1H', 'RRULE:FREQ=WEEKLY;COUNT=3', 'SUMMARY:C242 Rodent treatment - 2 Elm Street'),
+      ]));
+      assert(/2 calendar entries read \(a repeating booking counts once\)/.test(doc.querySelector('#calendar-import-body .import-file-line').textContent), doc.querySelector('#calendar-import-body .import-file-line').textContent);
+      assertEqual(c242Count(doc, 'bring'), 4, 'four visits');
+      assert(!doc.querySelector('#calendar-import-counts [data-count="left"]'), 'no "0 left out" tile');
+      assert(!doc.getElementById('calendar-import-service'), 'no service list: every booking has one');
+      assertEqual(doc.getElementById('calendar-import-go').textContent, 'Bring in 4 bookings');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v242 calendar import, main-session check) the same phone or email as a client, but the booking names someone else, is asked, never joined; the client\'s own name, or no name, is still sure', () => {
+    const CI = frame.contentWindow.CalendarImport;
+    const clients = [{ id: 'c242-lena', name: 'Lena Fischer', phone: '0491 570 222', email: 'lena.f@example.com', address: '' }];
+    const ev = (uid, title, desc) => c242Ev(`UID:${uid}`, 'DTSTART;TZID=Australia/Sydney:20270111T090000', 'DURATION:PT1H', `SUMMARY:${title}`, `DESCRIPTION:${desc}`);
+    const text = c242Ics([
+      ...ev('mx-1', 'Termite inspection - Noah Patel', 'Mob 0491 570 222'),
+      ...ev('mx-2', 'Termite inspection - Lena Fischer', 'Mob 0491 570 222'),
+      ...ev('mx-3', 'Termite inspection', 'lena.f@example.com'),
+      ...ev('mx-4', 'Pest spray - Noah Patel', 'lena.f@example.com'),
+    ]);
+    const p = CI.plan(CI.parseIcs(text), { clients, jobs: [], services: [], now: c242Now });
+    const it = (uid) => p.items.find((x) => x.uid === uid);
+    assertEqual(it('mx-1').match.sure, false, 'Lena\'s number on a booking for Noah Patel: asked');
+    assertEqual(it('mx-1').match.otherName, 'Noah Patel', 'and says who the booking names');
+    assertEqual(it('mx-4').match.sure, false, 'the same by email');
+    assert(it('mx-2').match.sure && it('mx-2').match.client.id === 'c242-lena', 'her own name on her number: sure');
+    assert(it('mx-3').match.sure && it('mx-3').match.client.id === 'c242-lena', 'no name in the booking: sure');
+  });
+
+  test('(v242 calendar import review R3-242-10) the Diary\'s "Bring in bookings from another calendar" sits inside the panel\'s sides, as Generate link does, on a phone and a PC', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    const look = async (where) => {
+      await win.Scheduler.open();
+      doc.getElementById('calendar-feed-open').click();
+      await waitFor(() => doc.getElementById('calendar-import-open') && doc.getElementById('calendar-import-open').getClientRects().length, 'the button');
+      const panel = doc.getElementById('calendar-feed-panel').getBoundingClientRect();
+      const b = doc.getElementById('calendar-import-open').getBoundingClientRect();
+      assert(b.left >= panel.left + 15 && b.right <= panel.right - 15, `${where}: inside the panel's sides (${Math.round(b.left)}-${Math.round(b.right)} in ${Math.round(panel.left)}-${Math.round(panel.right)})`);
+      assert(b.height >= 43.5, `${where}: 44 px`);
+      w237OnTop(doc, doc.getElementById('calendar-import-open'), `${where}: the button`);
+      doc.getElementById('calendar-feed-panel').classList.add('hidden');
+    };
+    try {
+      await frameViewport(win, 375);
+      await look('a phone');
+      frame.style.width = '';
+      await deskOn(win, doc);
+      await look('a PC');
+    } finally {
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      frame.style.width = '';
+      win.IS_DEMO = wasDemo;
+      if (win.hideAllAppViews) win.hideAllAppViews();
     }
   });
 
