@@ -180,6 +180,18 @@
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
   }
   document.addEventListener('click', guardTap, true);
+  // v239 review (R3-7): the press of a tap the guard drops is dropped too.
+  // Only the click was, so the second tap of a double tap on "Book
+  // pre-slab" still put the cursor in New Job's Address (the phone's
+  // keyboard came up over the form) and a mouse double click selected a
+  // word. Its press moves no cursor and selects nothing; nothing else
+  // changes (the same taps, the same spot, the same moment).
+  function guardPress(e) {
+    if (!swallowsTap(e)) return false;
+    e.preventDefault();
+    return true;
+  }
+  document.addEventListener('mousedown', guardPress, true);
 
   function present(overlay, { onCancel, initialFocus }) {
     const previouslyFocused = document.activeElement;
@@ -715,5 +727,5 @@
 
   // armForNewScreen (v226): the same guard for a list or card drawn again in
   // place, armed only when a click just now caused it (never a sync's redraw).
-  window.Dialog = { confirm, prompt, alert, copyText, photoFiling, swallowsTap, armTapGuard, armOpenGuard, armForNewScreen };
+  window.Dialog = { confirm, prompt, alert, copyText, photoFiling, swallowsTap, guardPress, armTapGuard, armOpenGuard, armForNewScreen };
 })();

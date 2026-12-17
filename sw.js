@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v238';
+const CACHE_NAME = 'field-inspect-v239';
 const APP_SHELL = [
   './',
   './index.html',
@@ -81,6 +81,9 @@ const APP_SHELL = [
   './stock-ui.js',
   './quotes.js',
   './quotes-ui.js',
+  // v239: the Builds board.
+  './builds.js',
+  './builds-ui.js',
   './assets-ui.js',
   './leads-ui.js',
   './client-history.js',

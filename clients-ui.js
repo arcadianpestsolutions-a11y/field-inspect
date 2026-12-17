@@ -475,6 +475,15 @@
       bookRow.appendChild(book);
       propsEl.appendChild(bookRow);
     }
+    // v239: a builder's new builds, stage by stage (builds-ui.js), for the
+    // owner and the office.
+    if (current.contactType === 'builder' && window.BuildsUI && window.BuildsUI.canUse() && !(locForm && locForm.mode === 'add')) {
+      const buildsRow = textEl('li', 'client-location-add-row client-location-builds-row');
+      const see = locButton('See their builds, stage by stage', 'client-location-builds', () => openBuildsForClient());
+      see.id = 'client-builds-btn';
+      buildsRow.appendChild(see);
+      propsEl.appendChild(buildsRow);
+    }
     if (locForm && locForm.mode === 'add') {
       propsEl.appendChild(locationForm(null));
     } else {
@@ -1130,6 +1139,21 @@
       if (!client) return;
       current = null;
       window.openNewJobForClient(client);
+    } finally {
+      leaving = false;
+    }
+  }
+
+  // v239: the Builds board for this builder. What was typed is kept first,
+  // as Back keeps it; Back on the board comes back to this card.
+  async function openBuildsForClient() {
+    if (leaving || locBusy || !current || !window.BuildsUI) return;
+    leaving = true;
+    try {
+      const id = current.id;
+      if (!(await keepWhatWasTyped())) return;
+      current = null;
+      await window.BuildsUI.open({ builderId: id, from: 'client' });
     } finally {
       leaving = false;
     }

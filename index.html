@@ -63,6 +63,7 @@
       <button id="open-assets-btn" class="more-item"><span>🏷️</span> Station register</button>
       <button id="open-business-btn" class="more-item"><span>📊</span> Business figures</button>
       <button id="open-chem-register-btn" class="more-item"><span>🧴</span> Chemical register</button>
+      <button id="open-builds-btn" class="more-item hidden"><span>🏗️</span> Builds</button>
       <button id="open-chem-stock-btn" class="more-item"><span>📦</span> Chemical stock <span id="stock-more-badge" class="followups-badge hidden"></span></button>
       <button id="open-archive-btn" class="more-item"><span>🗂️</span> Saved reports</button>
       <button id="open-subcontractors-btn" class="more-item hidden"><span>🧰</span> Subcontractors</button>
@@ -731,6 +732,20 @@
   </main>
 </section>
 
+<!-- ============ BUILDS (v239, builds.js, builds-ui.js) ============ -->
+<section id="view-builds" class="view hidden">
+  <header class="topbar">
+    <button id="builds-back-btn" class="icon-btn" aria-label="Back">←</button>
+    <div class="topbar-title">
+      <h1>Builds</h1>
+      <span class="subtitle" id="builds-subtitle">New builds, stage by stage</span>
+    </div>
+  </header>
+  <main class="content">
+    <div id="builds-body"></div>
+  </main>
+</section>
+
 <!-- ============ QUOTES (v230, quotes.js, quotes-ui.js) ============ -->
 <section id="view-quotes" class="view hidden">
   <header class="topbar">
@@ -1167,6 +1182,9 @@
 <!-- v230: stand-alone quotes. After invoicing.js (money) and sync.js. -->
 <script src="quotes.js"></script>
 <script src="quotes-ui.js"></script>
+<!-- v239: the Builds board, worked out from the jobs at each build. -->
+<script src="builds.js"></script>
+<script src="builds-ui.js"></script>
 <script src="assets-ui.js"></script>
 <script src="leads-ui.js"></script>
 <script src="client-history.js"></script>

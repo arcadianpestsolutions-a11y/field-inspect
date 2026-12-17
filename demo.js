@@ -425,6 +425,37 @@
       clientPhone: '0491 570 160', clientEmail: 'rentals@harbourlane.example.com',
       dayOffset: 8, hour: 10, mins: 90,
     },
+    // v239: a builder with three new builds at different stages, for the
+    // Builds board (builds.js). Lot 8 is handed over: both stages done, the
+    // certificate signed with the durable notice fixed, its first inspection
+    // due in about ten months. Lot 112 has its pre-slab done and its
+    // post-slab booked. Lot 31 is saved with nothing booked yet (seeded
+    // below, after the clients). The notes say which stage each job is, as
+    // booking a stage from the board writes them.
+    {
+      key: 'ferrisEightPre', name: 'Ferris Homes', address: '7 Grevillea Street, Oran Park NSW 2570',
+      lat: -34.0016, lng: 150.7392, jobType: 'termite', service: 'new-construction-certificate',
+      clientPhone: '0491 570 108', clientEmail: 'build@ferrishomes.example.com', notes: 'New build: pre-slab (Part A). Lot 8.',
+      unbooked: true, status: 'completed', report: 'preSlabCertificate', dayOffset: -150, hour: 8, mins: 120,
+    },
+    {
+      key: 'ferrisEightPost', name: 'Ferris Homes', address: '7 Grevillea Street, Oran Park NSW 2570',
+      lat: -34.0016, lng: 150.7392, jobType: 'termite', service: 'new-construction-certificate',
+      clientPhone: '0491 570 108', clientEmail: 'build@ferrishomes.example.com', notes: 'New build: post-slab (Part B). Lot 8.',
+      unbooked: true, status: 'completed', report: 'postSlabCertificate', dueOffset: 310, dayOffset: -55, hour: 8, mins: 120,
+    },
+    {
+      key: 'ferrisTwelvePre', name: 'Ferris Homes', address: '15 Cascade Avenue, Gregory Hills NSW 2557',
+      lat: -34.0262, lng: 150.7735, jobType: 'termite', service: 'new-construction-certificate',
+      clientPhone: '0491 570 108', clientEmail: 'build@ferrishomes.example.com', notes: 'New build: pre-slab (Part A). Lot 112.',
+      unbooked: true, status: 'completed', report: 'preSlabCertificate', dayOffset: -21, hour: 8, mins: 120,
+    },
+    {
+      key: 'ferrisTwelvePost', name: 'Ferris Homes', address: '15 Cascade Avenue, Gregory Hills NSW 2557',
+      lat: -34.0262, lng: 150.7735, jobType: 'termite', service: 'new-construction-certificate',
+      clientPhone: '0491 570 108', clientEmail: 'build@ferrishomes.example.com', notes: 'New build: post-slab (Part B). Lot 112.',
+      dayOffset: 9, hour: 8, mins: 120,
+    },
   ];
 
   // ---------- report builders ----------
@@ -930,6 +961,75 @@
       return s;
     },
 
+    // v239: a builder's new build, AS 3660.1. The pre-slab (Part A): a sheet
+    // under the slab and collars on every penetration, before the pour. The
+    // durable notice is fixed at handover, with the post-slab certificate.
+    preSlabCertificate(spec, media) {
+      const s = REPORTS.reticCertificate(spec, media);
+      const day = localDate(spec.dayOffset || 0);
+      s.installation = {
+        ...s.installation,
+        standardApplied: 'AS 3660.1-2014 — new construction',
+        systemType: ['Physical barrier — sheet', 'Collar / penetration seal'],
+        areasTreated: ['Slab penetrations', 'Construction joints'],
+        singleOrIntegrated: 'Integrated system (more than one component)',
+        productsUsed: [{ id: 'ps1', productName: 'Termite sheet barrier and collars (sample)', activeConstituent: 'Not applicable: a physical barrier', areaApplied: ['External'], totalMixApplied: 'About 230 m² of sheet; 14 collars', batchNumber: 'TS-2026-0731' }],
+        physicalSystemName: 'A termite-resistant sheet laid under the whole slab and lapped up the edge forms, and a collar on each of the 14 service penetrations. Installed to the maker\'s instructions before the pour.',
+        partialInstallation: 'No',
+        installationLimitations: 'Pre-slab only. The perimeter (Part B) is done once the house is built.',
+      };
+      for (const id of ['labelServiceLife', 'areaTreatedM2', 'linearMetresTreated', 'reticMaxPressure', 'reticFillPointTable', 'drainRiskChecked']) delete s.installation[id];
+      Object.assign(s.construction, {
+        floorConstruction: ['Concrete slab'], slabType: 'Formed-void (waffle)', slabConformance: 'Yes',
+        slabInclusions: 'None known', slabWorks: '14 penetrations collared. 2 construction joints (31 m) covered by the sheet.',
+      });
+      s.durableNotice = { noticeInstalled: 'No', noticeOmittedReason: 'Fixed at handover, with the post-slab (Part B) certificate.' };
+      Object.assign(s.warranty, {
+        warrantyPeriod: '8 years', warrantyStart: day, reinspectionInterval: '12 months',
+        nextInspectionDue: localDate((spec.dayOffset || 0) + 365),
+        maintenanceAdvice: 'Do not cut or move the sheet or the collars. Tell us before any new pipe or cable goes through the slab.',
+      });
+      Object.assign(s.acknowledgement, { clientAckName: 'Callum Ferris', clientAckDate: day });
+      return s;
+    },
+
+    // v239: the post-slab (Part B) for the same kind of build: a chemical
+    // treated zone along the slab edge once the house is built, and the
+    // durable notice fixed in the meter box.
+    postSlabCertificate(spec, media) {
+      const s = REPORTS.reticCertificate(spec, media);
+      const day = localDate(spec.dayOffset || 0);
+      s.installation = {
+        ...s.installation,
+        standardApplied: 'AS 3660.1-2014 — new construction',
+        systemType: ['Chemical soil treated zone'],
+        areasTreated: ['External perimeter'],
+        productsUsed: [{ id: 'pb1', productName: 'Bifenthrin 100 SC (sample)', activeConstituent: 'Bifenthrin 100 g/L', areaApplied: ['External'], concentrateUsed: '1.60 L', totalMixApplied: '320 L', dilutionRate: '5 mL / L', batchNumber: 'BF-2026-0904' }],
+        labelServiceLife: 'Up to 8 years',
+        areaTreatedM2: 'About 19 m²: a 300 mm strip along the slab edge',
+        linearMetresTreated: '64 m external perimeter, along the slab edge',
+        installationLimitations: 'None. The paths and the driveway were treated under before they were poured.',
+      };
+      for (const id of ['reticMaxPressure', 'reticFillPointTable']) delete s.installation[id];
+      Object.assign(s.construction, {
+        floorConstruction: ['Concrete slab'], slabType: 'Formed-void (waffle)', slabConformance: 'Yes',
+        slabInclusions: 'None known', slabWorks: 'No penetrations treated. Slab edge treated all round.',
+      });
+      s.durableNotice = {
+        noticeInstalled: 'Yes', noticeLocation: 'Meter box', noticePhoto: s.durableNotice.noticePhoto,
+        reapplicationExpected: 'Yes',
+        reapplicationProduct: 'Bifenthrin 100 SC (sample), or another product registered for a treated zone',
+        reapplicationVolumes: 'Sprayed or injected along the slab edge: about 5 L of mix a metre. Not into drains.',
+      };
+      Object.assign(s.warranty, {
+        warrantyPeriod: '8 years', warrantyStart: day, reinspectionInterval: '12 months',
+        nextInspectionDue: localDate((spec.dayOffset || 0) + 365),
+        maintenanceAdvice: 'Keep soil, mulch and paving off the strip along the slab edge. Tell us before any building or garden works near the house.',
+      });
+      Object.assign(s.acknowledgement, { clientAckName: 'Callum Ferris', clientAckDate: day });
+      return s;
+    },
+
     // v214: an action plan with Options and Prices (plan-options.js). The
     // quoted amount is worked out from the options, as the app does it.
     okaforPlan(spec, media) {
@@ -1012,7 +1112,7 @@
     },
   };
   // v212: which document each sample report is (the others are the job's own).
-  const REPORT_DOCUMENT = { reticCertificate: 'termite_certificate', baitCertificate: 'termite_certificate', reticRefill: 'termite_monitoring', okaforPlan: 'termite_action_plan' };
+  const REPORT_DOCUMENT = { reticCertificate: 'termite_certificate', baitCertificate: 'termite_certificate', reticRefill: 'termite_monitoring', okaforPlan: 'termite_action_plan', preSlabCertificate: 'termite_certificate', postSlabCertificate: 'termite_certificate' };
 
   // ---------- gallery captures ----------
   const CAPTURE_PLAN = {
@@ -1229,6 +1329,8 @@
         [0.80, 0.50, 'Fill point 3', 'note'], [0.16, 0.84, 'Fill point 4', 'note']],
       baitCertificate: [[0.16, 0.18, 'Station 1', 'note'], [0.50, 0.18, 'Station 4', 'note'],
         [0.80, 0.40, 'Station 7', 'note'], [0.40, 0.60, 'Station 13 (above-ground)', 'note']],
+      preSlabCertificate: [[0.22, 0.26, 'Sheet under the slab', 'note'], [0.48, 0.50, 'Collars on penetrations', 'note']],
+      postSlabCertificate: [[0.16, 0.18, 'Treated zone (slab edge)', 'note'], [0.80, 0.50, 'Treated zone (slab edge)', 'note']],
     };
     // v221: the termite sketch's marked spot says what that report found. It
     // used to say "Active workings" on every one, which contradicted the
@@ -1288,6 +1390,8 @@
           ? service.documentType : undefined,
         clientPhone: spec.clientPhone,
         clientEmail: spec.clientEmail,
+        // v239: which stage of a new build (the Builds board reads it).
+        notes: spec.notes,
         scheduledAt: spec.unbooked ? null : atLocal(spec.dayOffset, spec.hour),
         scheduledDurationMins: spec.mins || 60,
         serviceId: service ? service.id : undefined,
@@ -1423,7 +1527,7 @@
         'Campbelltown Early Learning': 'business', 'Raby Road Warehouse': 'business',
         'Minto Marketplace Cafe': 'business', 'Narellan Town Dental': 'business',
         'Rydal Street Units': 'strata', 'Pemberton Street Units': 'strata', "St George's Parish Hall": 'other',
-        'Harbour Lane Property': 'agent',
+        'Harbour Lane Property': 'agent', 'Ferris Homes': 'builder',
       };
       for (const c of await DB.getClients()) {
         if (TYPES[c.name] && !c.contactType) await DB.saveClient({ ...c, contactType: TYPES[c.name] });
@@ -1443,6 +1547,22 @@
           if (inv.jobId === job.id) await DB.saveInvoice({ ...inv, emailedAt: doneAt + 5 * 60000, emailStatus: 'delivered' });
         }
         await DB.saveClient({ ...ada, followUp: { log: [{ at: atLocal(-2, 11, 20), outcome: 'thinking', note: 'Went through the action plan options with her.' }] } });
+      }
+    }
+    // v239: Ferris Homes, a builder. Its office is its main address, and its
+    // three builds are saved locations labelled with the lot. Lot 31 has no
+    // job yet, so the Builds board offers "Book pre-slab" for it.
+    if (DB.getClients && DB.saveClient && window.Clients && window.Clients.addSite) {
+      const fh = (await DB.getClients()).find((c) => c.name === 'Ferris Homes');
+      if (fh && !window.Clients.sitesOf(fh).length) {
+        let next = { ...fh, address: fh.address || 'Unit 4, 10 Hartley Road, Smeaton Grange NSW 2567' };
+        const builds = [
+          { address: '7 Grevillea Street, Oran Park NSW 2570', label: 'Lot 8', notes: '' },
+          { address: '15 Cascade Avenue, Gregory Hills NSW 2557', label: 'Lot 112', notes: 'Site manager: Dean, on the builder\'s number.' },
+          { address: 'Lot 31, Ironbark Road, Leppington NSW 2179', label: 'Lot 31', notes: 'Site gate code in the builder\'s email. Slab pour not booked yet.' },
+        ];
+        builds.forEach((p, i) => { next = window.Clients.addSite(next, p, { now: atLocal(-160 + i * 60, 10) }).client; });
+        await DB.saveClient(next);
       }
     }
     // v227: Harbour Lane Property's office is its main address, and three of

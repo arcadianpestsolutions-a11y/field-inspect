@@ -61679,6 +61679,896 @@
     assert(/stays on the phone that took the photo, so the office does not see it/.test(s.node.textContent), `Settings says the office does not see it: ${s.node.textContent}`);
   });
 
+  // =====================================================================
+  // v239: the Builds board (builds.js, builds-ui.js). Tal's list, item
+  // 2.6: "Builder jobs board: each new build's stages (pre-slab, post-slab,
+  // certificate, renewals)". A build is a builder's saved location (or an
+  // address of an installation job of theirs); every stage is worked out
+  // from the jobs at that address. No new data, no server, nothing sent;
+  // the owner and the office only.
+  // =====================================================================
+  const b239Day = 86400000;
+  function b239Builder(id, extra) {
+    return { id, name: `B239 Builder ${id}`, phone: '0491 570 239', email: `${id}@b239.example`, contactType: 'builder', address: '1 Office Way, Narellan NSW 2567', sites: [], ...(extra || {}) };
+  }
+  // The app's "now" (the suite's fixed clock), set by each test that makes jobs here.
+  let b239Now = 0;
+  function b239Job(id, over) {
+    return { id, name: 'B239 Builder', jobType: 'termite', preferredDocumentType: 'termite_certificate', address: '', notes: '', status: 'new', scheduledAt: null, createdAt: b239Now - 200 * b239Day, ...(over || {}) };
+  }
+  function b239Cert(jobId, o) {
+    const sections = { installation: { areasTreated: o.areas || [] }, durableNotice: {}, warranty: {} };
+    if (o.notice) sections.durableNotice = { noticeInstalled: o.notice, noticeLocation: o.where || '' };
+    if (o.due) sections.warranty = { nextInspectionDue: o.due };
+    return { jobId, documentType: 'termite_certificate', finalizedAt: o.signed || null, sections, auditLog: [] };
+  }
+  const b239Iso = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  // A builder saved in the test database, with its builds as locations.
+  async function b239SaveBuilder(win, name, sites) {
+    const C = win.Clients;
+    const made = await win.DB.addClient({ name, phone: '0491 570 239', email: `${name.toLowerCase().replace(/\W+/g, '.')}@b239.example`, address: '1 Office Way, Narellan NSW 2567' });
+    let c = { ...made, contactType: 'builder' };
+    for (const s of sites || []) c = C.addSite(c, s).client;
+    return win.DB.saveClient(c);
+  }
+  async function b239AddJob(win, client, fields, after) {
+    const job = await win.DB.addJob({ name: client.name, clientId: client.id, clientPhone: client.phone, clientEmail: client.email, jobType: 'termite', preferredDocumentType: 'termite_certificate', serviceId: 'new-construction-certificate', serviceName: 'New Construction - Certificate of Installation', ...fields });
+    if (after) await win.DB.updateJob(job.id, after);
+    return win.DB.getJob(job.id);
+  }
+  async function b239Tidy(win, jobs, clients) {
+    for (const j of jobs) if (j) await win.DB.deleteJob(j.id).catch(() => {});
+    for (const c of clients) if (c) await win.DB.deleteClient(c.id).catch(() => {});
+    for (const id of ['build-add-panel']) { const p = frame.contentDocument.getElementById(id); if (p) p.remove(); }
+  }
+  const b239Card = (doc, key) => doc.querySelector(`#builds-body .build-card[data-build-key="${key}"]`);
+  const b239Stage = (doc, key, stage) => doc.querySelector(`#builds-body .build-card[data-build-key="${key}"] .build-stage[data-stage="${stage}"]`);
+  const b239Shown = (doc, id) => !doc.getElementById(id).classList.contains('hidden');
+  async function b239OpenBoard(win, doc) {
+    // A test before may leave no screen at all (hideAllAppViews): Back then
+    // has nowhere to go and the bar is not drawn. The job list first.
+    if (!doc.querySelector('section.view:not(.hidden)') && win.showJobListView) win.showJobListView();
+    await atJobList(win, doc);
+    w237Tap(doc, doc.getElementById('tab-more'), 'More');
+    await waitFor(() => !doc.getElementById('more-sheet').classList.contains('hidden'), 'More opens');
+    const item = doc.getElementById('open-builds-btn');
+    await waitFor(() => win.getComputedStyle(item).display !== 'none' && item.getBoundingClientRect().height > 0, 'More offers Builds');
+    w237Tap(doc, item, 'Builds');
+    await waitFor(() => b239Shown(doc, 'view-builds'), 'the Builds board opens');
+  }
+
+  test('(v239 builder board) the stages are worked out from the jobs at each address: the stage named in the notes, else what the signed certificate covered, else the order; a cancelled booking keeps its job, a deleted job is gone; two jobs at one address; spelling differences; only builders\' places; a technician\'s own jobs; nothing is changed', async () => {
+    const win = frame.contentWindow;
+    const B = win.Builds;
+    const C = win.Clients;
+    assert(B && B.list && B.STAGES, 'builds.js is loaded');
+    assertEqual(B.STAGES.map((s) => s.label).join('|'), 'Pre-slab (Part A)|Post-slab (Part B)|Certificate|Durable notice|Next inspection', 'the stages, in order');
+    const now = win.Date.now();
+    b239Now = now;
+    // The address key: the street word short or long, no state, a lot before the number.
+    assertEqual(B.buildKey('Lot 8, 7 Grevillea Street, Oran Park NSW 2570'), B.buildKey('7 grevillea st oran park 2570'), 'a lot before the street number, "Street" and "St", the state: one place');
+    assert(B.buildKey('Lot 31 Ironbark Road, Leppington') !== B.buildKey('Lot 32 Ironbark Road, Leppington'), 'two lots on a street with no numbers yet are two places');
+    assertEqual(B.buildKey('7 Grevillea Street, Oran Park'), B.buildKey('7 Grevillea St, Oran Park NSW 2570'), 'a job typed on site with no postcode is the same place');
+    assert(B.buildKey('7 Grevillea Street, Oran Park') !== B.buildKey('9 Grevillea Street, Oran Park'), 'another number is another place');
+    assert(B.buildKey('7 Grevillea Street, Oran Park') !== B.buildKey('7 Grevillea Road, Oran Park'), 'a street is not a road');
+
+    let builder = b239Builder('bA');
+    builder = C.addSite(builder, { address: 'Lot 8, 7 Grevillea Street, Oran Park NSW 2570', label: 'Lot 8' }).client;
+    builder = C.addSite(builder, { address: '15 Cascade Avenue, Gregory Hills NSW 2557', label: 'Lot 112' }).client;
+    builder = C.addSite(builder, { address: 'Lot 31 Ironbark Road, Leppington NSW 2179', label: 'Lot 31' }).client;
+    const before = JSON.stringify(builder);
+    const reports = new Map();
+    let jobs = [];
+    const lot = (label, opts) => B.list([builder], jobs, reports, { now, ...(opts || {}) }).find((b) => b.label === label);
+
+    // Nothing booked: each build's next stage is the pre-slab.
+    let all = B.list([builder], jobs, reports, { now });
+    assertEqual(all.map((b) => b.label).join(','), 'Lot 8,Lot 112,Lot 31', 'one build for each saved location');
+    assert(all.every((b) => b.stages.pre.state === 'next' && b.stages.post.state === 'none' && b.stages.cert.state === 'later'
+      && b.stages.notice.state === 'later' && b.stages.inspect.state === 'later' && b.needsAction && !b.finished), 'pre-slab is next for each, the rest later');
+
+    // Two jobs at one address, typed differently from the saved location:
+    // the one that says pre-slab, done; the one that says Part B, booked.
+    jobs = [
+      b239Job('p8', { address: '7 Grevillea St, Oran Park 2570', status: 'completed', inspectionEndedAt: now - 60 * b239Day, notes: 'New build: pre-slab (Part A). Lot 8.' }),
+      b239Job('q8', { address: '7 GREVILLEA STREET  ORAN PARK NSW 2570', scheduledAt: now + 3 * b239Day, notes: 'Part B perimeter, builder to leave the gate open' }),
+    ];
+    let b = lot('Lot 8');
+    assertEqual(b.jobCount, 2, 'both jobs belong to Lot 8 whatever the spelling');
+    assertEqual(`${b.stages.pre.state}:${b.stages.pre.job.id}`, 'done:p8', 'the pre-slab is done, by its job');
+    assertEqual(`${b.stages.post.state}:${b.stages.post.job.id}`, 'booked:q8', 'the post-slab is booked, by its job');
+    assertEqual(b.stages.cert.state, 'later', 'the certificate comes after the post-slab');
+    // The notes outrank the order: the post-slab job done first is still the post-slab.
+    jobs[1] = { ...jobs[1], status: 'completed', scheduledAt: null, inspectionEndedAt: now - 100 * b239Day };
+    jobs[0] = { ...jobs[0], inspectionEndedAt: now - 10 * b239Day };
+    b = lot('Lot 8');
+    assertEqual(`${b.stages.pre.job.id},${b.stages.post.job.id}`, 'p8,q8', 'the notes say which stage, not the order');
+
+    // Nothing said: the certificate signed says what it covered.
+    jobs = [b239Job('x8', { address: '7 Grevillea Street, Oran Park', status: 'completed', inspectionEndedAt: now - 10 * b239Day })];
+    reports.set('x8', b239Cert('x8', { signed: now - 10 * b239Day, areas: ['External perimeter'], notice: 'Yes', where: 'Meter box', due: b239Iso(now - 2 * b239Day) }));
+    b = lot('Lot 8');
+    assertEqual(b.stages.post.job && b.stages.post.job.id, 'x8', 'a certificate for the external perimeter is the post-slab');
+    assertEqual(b.stages.pre.state, 'none', 'the pre-slab was not ours: no job, and not the next thing either');
+    assertEqual(`${b.stages.cert.state}:${b.stages.cert.job.id}`, 'done:x8', 'its certificate is signed');
+    assertEqual(`${b.stages.notice.state}:${b.stages.notice.where}`, 'done:Meter box', 'the durable notice is fixed, and where');
+    assert(b.finished, 'handed over');
+    assertEqual(b.stages.inspect.state, 'due', 'the next inspection is due');
+    assert(b.stages.inspect.overdue && b.needsAction, 'from the certificate\'s own date, which has passed: overdue, said quietly');
+    // The reminders' date on the job wins over the certificate's.
+    jobs[0] = { ...jobs[0], nextDueAt: now + 300 * b239Day };
+    b = lot('Lot 8');
+    assert(b.stages.inspect.dueAt === now + 300 * b239Day && !b.stages.inspect.overdue && !b.needsAction, 'the job\'s next-due date, not overdue');
+    // An inspection booked there since: booked.
+    jobs.push(b239Job('i8', { address: '7 Grevillea St Oran Park', preferredDocumentType: '', createdAt: now - b239Day, scheduledAt: now + 280 * b239Day }));
+    b = lot('Lot 8');
+    assertEqual(`${b.stages.inspect.state}:${b.stages.inspect.job.id}`, 'booked:i8', 'the inspection booked is shown');
+    assertEqual(`${b.stages.post.job.id}`, 'x8', 'an inspection is never taken for an installation stage');
+    reports.set('x8', b239Cert('x8', { signed: now - 10 * b239Day, areas: ['External perimeter'], notice: 'No' }));
+    b = lot('Lot 8');
+    assert(b.stages.notice.state === 'todo' && !b.finished && b.needsAction, 'a certificate saying no notice was fixed: not handed over, said');
+    reports.delete('x8');
+
+    // Nothing said, no certificate: the order (the first done is the pre-slab).
+    jobs = [
+      b239Job('o1', { address: '15 Cascade Ave, Gregory Hills', status: 'completed', inspectionEndedAt: now - 90 * b239Day }),
+      b239Job('o2', { address: '15 Cascade Avenue Gregory Hills NSW 2557', status: 'review', inspectionEndedAt: now - 5 * b239Day }),
+    ];
+    b = lot('Lot 112');
+    assertEqual(`${b.stages.pre.job.id},${b.stages.post.job.id}`, 'o1,o2', 'the earlier is the pre-slab, the later the post-slab');
+    assertEqual(b.stages.cert.state, 'todo', 'the post-slab is done but its certificate not signed: to do');
+    // A cancelled booking keeps its job (no time); a deleted job is simply gone.
+    jobs = [b239Job('c1', { address: '15 Cascade Avenue, Gregory Hills', notes: 'New build: pre-slab (Part A).\nBooking for Tue 9 Dec cancelled 8 Dec: slab pour moved.' })];
+    b = lot('Lot 112');
+    assertEqual(`${b.stages.pre.state}:${b.stages.pre.job.id}`, 'waiting:c1', 'a cancelled booking: the job, with no time');
+    assertEqual(b.stages.post.state, 'none', 'and the post-slab is not next yet');
+    jobs = [];
+    b = lot('Lot 112');
+    assertEqual(b.stages.pre.state, 'next', 'deleted: the pre-slab is to book again');
+    // A booking whose day has gone, not done: booked, said quietly.
+    jobs = [b239Job('l1', { address: '15 Cascade Avenue, Gregory Hills', notes: 'pre-slab', scheduledAt: now - 2 * b239Day })];
+    b = lot('Lot 112');
+    assert(b.stages.pre.state === 'booked' && b.stages.pre.late && b.needsAction, 'a booking passed and not done is late');
+
+    // Only builders: an owner's places are not builds; a builder's office is
+    // not one; an address of a builder's installation job is one; another
+    // job of theirs (a spray at the display home) is not.
+    const owner = { ...b239Builder('own'), contactType: 'owner', sites: builder.sites };
+    assertEqual(B.list([owner], jobs, reports, { now }).length, 0, 'an owner\'s locations are not builds');
+    const gone = { ...builder, archivedAt: now };
+    assertEqual(B.list([gone], jobs, reports, { now }).length, 0, 'nor an offboarded builder\'s');
+    jobs = [
+      b239Job('off', { clientId: 'bA', address: builder.address, jobType: 'pest_treatment', preferredDocumentType: 'general_pest' }),
+      b239Job('disp', { clientId: 'bA', address: '2 Display Way, Oran Park', jobType: 'pest_treatment', preferredDocumentType: 'general_pest' }),
+      b239Job('jobonly', { clientId: 'bA', address: '40 Bluegum Street, Leppington', status: 'completed', inspectionEndedAt: now - b239Day, notes: 'pre-slab' }),
+    ];
+    all = B.list([builder], jobs, reports, { now });
+    assertEqual(all.map((x) => x.label || x.address).join(','), 'Lot 8,Lot 112,Lot 31,40 Bluegum Street, Leppington', 'the saved builds and the installation job\'s address only');
+    assertEqual(all[3].source, 'job', 'that one is from the job');
+    assertEqual(all.filter((x) => x.builderId === 'bA').length, 4, 'all the builder\'s');
+    // A technician (me): only their own jobs, and only builds with one.
+    jobs = [
+      b239Job('t1', { address: '7 Grevillea St Oran Park', assignedTo: 'Alex@B239.example', status: 'completed', inspectionEndedAt: now - b239Day, notes: 'pre-slab' }),
+      b239Job('t2', { address: '7 Grevillea St Oran Park', assignedTo: 'sam@b239.example', scheduledAt: now + b239Day, notes: 'post-slab' }),
+    ];
+    const mine = B.list([builder], jobs, reports, { now, me: 'alex@b239.example' });
+    assertEqual(mine.length, 1, 'one build has a job of theirs');
+    assert(mine[0].stages.pre.job.id === 't1' && !mine[0].stages.post.job, 'and only their job is in it');
+    // One builder only.
+    const other = C.addSite(b239Builder('bB'), { address: '3 Other Close, Camden', label: 'Lot 3' }).client;
+    assertEqual(B.list([builder, other], [], reports, { now, builderId: 'bB' }).map((x) => x.label).join(), 'Lot 3', 'one builder\'s board');
+    // Nothing is changed or kept.
+    assertEqual(JSON.stringify(builder), before, 'the builder record is never changed');
+    for (const s of C.sitesOf(builder)) assertEqual(Object.keys(s).sort().join(), 'addedAt,address,id,label,notes', 'a location keeps only what it always had');
+  });
+
+  test('(v239 builder board) booking the next stage by real taps at 375 px: New Job filled in for that stage (the builder, the place, the installation service, the stage in the notes); a double tap opens it once; Cancel comes back to the board with nothing made; saved, the job is that stage and its Back comes back here; the inspection after handover is booked for the place only', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const now = win.Date.now();
+    const made = [];
+    let builder = null;
+    try {
+      builder = await b239SaveBuilder(win, 'B239 Booking Homes', [
+        { address: '9 Saltbush Way, Oran Park NSW 2570', label: 'Lot 9' },
+        { address: '11 Saltbush Way, Oran Park NSW 2570', label: 'Lot 11' },
+      ]);
+      const B = win.Builds;
+      const k9 = B.buildKey('9 Saltbush Way, Oran Park NSW 2570');
+      const k11 = B.buildKey('11 Saltbush Way, Oran Park NSW 2570');
+      made.push(await b239AddJob(win, builder, { address: '9 Saltbush Way, Oran Park NSW 2570', notes: 'New build: pre-slab (Part A). Lot 9.' }, { status: 'completed', inspectionEndedAt: now - 20 * b239Day }));
+      // Lot 11: handed over (post-slab signed, notice fixed), its inspection due.
+      const post11 = await b239AddJob(win, builder, { address: '11 Saltbush Way, Oran Park', notes: 'New build: post-slab (Part B). Lot 11.' }, { status: 'completed', inspectionEndedAt: now - 40 * b239Day, nextDueAt: now + 320 * b239Day });
+      made.push(post11);
+      await win.DB.putReportRaw(b239Cert(post11.id, { signed: now - 40 * b239Day, areas: ['External perimeter'], notice: 'Yes', where: 'Meter box' }));
+      const count = async () => (await win.DB.getJobs()).length;
+      const startCount = await count();
+
+      await b239OpenBoard(win, doc);
+      await waitFor(() => b239Card(doc, k9), 'Lot 9 is on the board');
+      const card9 = b239Card(doc, k9);
+      assertEqual(card9.querySelector('.build-title').textContent, 'Lot 9', 'named by its lot');
+      assert(/Next: book post-slab/.test(card9.textContent), `it says what is next: ${card9.querySelector('.build-summary').textContent}`);
+      assert(/Done/.test(b239Stage(doc, k9, 'pre').textContent), 'the pre-slab is done');
+      const book = b239Stage(doc, k9, 'post').querySelector('.build-book');
+      assert(book && book.textContent === 'Book post-slab', 'Book post-slab is offered');
+      assert(book.classList.contains('btn-primary'), 'as the next thing to do');
+      // A double tap: one form.
+      w237Tap(doc, book, 'Book post-slab');
+      book.click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New job opens, filled in');
+      assertEqual(doc.getElementById('job-name').value, builder.name, 'for the builder');
+      assertEqual(doc.getElementById('job-phone').value, builder.phone, 'their phone');
+      assertEqual(doc.getElementById('job-email').value, builder.email, 'their email');
+      assertEqual(doc.getElementById('job-address').value, '9 Saltbush Way, Oran Park NSW 2570', 'at the build');
+      assertEqual(doc.getElementById('job-notes').value, 'New build: post-slab (Part B). Lot 9.', 'the stage, in the notes');
+      const chip = doc.querySelector('#job-type-picker .job-type-chip.active');
+      assert(chip && chip.dataset.serviceId === 'new-construction-certificate' && chip.getAttribute('aria-checked') === 'true', `the installation service is picked: ${chip && chip.dataset.serviceId}`);
+      assert(chip.getBoundingClientRect().height > 0, 'and shown, even when it is one of More services');
+      assertEqual(doc.querySelectorAll('#job-type-picker .job-type-chip.active').length, 1, 'only that one');
+      assertEqual(win.newJobBuild().stage, 'post', 'New Job knows it is a stage of a build');
+      // Cancel: nothing typed, so no question; back on the board; nothing made.
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'Cancel comes back to the board');
+      assertEqual(await count(), startCount, 'nothing was made');
+      assertEqual(win.newJobBuild(), null, 'and New Job forgot the build');
+
+      // Book it again, and save it.
+      await waitFor(() => b239Stage(doc, k9, 'post') && b239Stage(doc, k9, 'post').querySelector('.build-book'), 'Book post-slab again');
+      w237Tap(doc, b239Stage(doc, k9, 'post').querySelector('.build-book'), 'Book post-slab again');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'the form again');
+      w237Tap(doc, doc.getElementById('job-form-save'), 'Create Job');
+      await waitFor(() => b239Shown(doc, 'view-job'), 'the job is made and opens');
+      await waitFor(async () => (await count()) === startCount + 1, 'one job made');
+      const job = (await win.DB.getJobs()).find((j) => j.clientId === builder.id && /post-slab/.test(j.notes || ''));
+      assert(job, 'the job is the builder\'s');
+      made.push(job);
+      assertEqual(job.preferredDocumentType, 'termite_certificate', 'its form is the Certificate of Installation');
+      assertEqual(job.serviceId, 'new-construction-certificate', 'its service');
+      assertEqual(job.address, '9 Saltbush Way, Oran Park NSW 2570', 'its place');
+      assertEqual(job.scheduledAt, null, 'no time was given, so none is booked');
+      // Its Back comes back to the board, where it is now the post-slab.
+      w237Tap(doc, doc.getElementById('back-btn'), 'the job\'s Back');
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'Back comes back to the board');
+      await waitFor(() => b239Stage(doc, k9, 'post') && b239Stage(doc, k9, 'post').dataset.state === 'waiting', 'the post-slab is that job now, with no time');
+      assert(/Job made, no time booked/.test(b239Stage(doc, k9, 'post').textContent), 'said in words');
+      assert(!b239Stage(doc, k9, 'post').querySelector('.build-book'), 'and it is not offered to book twice');
+
+      // Lot 11 is handed over: under "Handed over", its inspection booked for the place only.
+      const toggle = doc.getElementById('builds-handed-btn');
+      assert(toggle && /Show handed over/.test(toggle.textContent), 'the handed-over builds are folded away');
+      assert(!b239Card(doc, k11).getBoundingClientRect().height, 'Lot 11 is not drawn until asked');
+      w237Tap(doc, toggle, 'Show handed over');
+      await waitFor(() => b239Card(doc, k11).getBoundingClientRect().height > 0, 'Lot 11 shows');
+      assertEqual(toggle.getAttribute('aria-expanded'), 'true', 'the toggle says it is open');
+      assert(/Due/.test(b239Stage(doc, k11, 'inspect').textContent), 'its next inspection is due');
+      w237Tap(doc, b239Stage(doc, k11, 'inspect').querySelector('.build-book'), 'Book the inspection');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New job for the inspection');
+      assertEqual(doc.getElementById('job-name').value, '', 'no client: the owner who moved in books it, not the builder');
+      assertEqual(doc.getElementById('job-address').value, '11 Saltbush Way, Oran Park NSW 2570', 'at the build');
+      assertEqual(doc.getElementById('job-notes').value, 'New build, handed over: next inspection. Lot 11.', 'said in the notes');
+      const chip2 = doc.querySelector('#job-type-picker .job-type-chip.active');
+      assertEqual(chip2 && chip2.dataset.serviceId, 'termite-renewal', 'the renewal and yearly inspection service');
+      assertEqual(win.newJobClientId(), null, 'linked to no client yet');
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'back to the board');
+      assertEqual(await count(), startCount + 1, 'nothing more made');
+    } finally {
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      await b239Tidy(win, made, [builder]);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v239 builder board) one tap opens the signed certificate (from Certificate or Durable notice) and Back comes back; a stage opens its job and Back comes back; the certificate and its report are never changed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const now = win.Date.now();
+    const made = [];
+    let builder = null;
+    try {
+      builder = await b239SaveBuilder(win, 'B239 Certificate Homes', [{ address: '21 Wattle Grove, Oran Park NSW 2570', label: 'Lot 21' }]);
+      const key = win.Builds.buildKey('21 Wattle Grove, Oran Park NSW 2570');
+      const pre = await b239AddJob(win, builder, { address: '21 Wattle Grove, Oran Park NSW 2570', notes: 'New build: pre-slab (Part A).' }, { status: 'completed', inspectionEndedAt: now - 90 * b239Day });
+      const post = await b239AddJob(win, builder, { address: '21 Wattle Grove, Oran Park NSW 2570', notes: 'New build: post-slab (Part B).' }, { status: 'completed', inspectionEndedAt: now - 30 * b239Day, nextDueAt: now + 330 * b239Day });
+      made.push(pre, post);
+      const cert = b239Cert(post.id, { signed: now - 30 * b239Day, areas: ['External perimeter'], notice: 'Yes', where: 'Garage wall' });
+      cert.sections.clientDetails = { clientName: builder.name, propertyAddress: '21 Wattle Grove, Oran Park NSW 2570' };
+      await win.DB.putReportRaw(cert);
+      const stored = JSON.stringify(await win.DB.getReport(post.id));
+      const jobsBefore = JSON.stringify([await win.DB.getJob(pre.id), await win.DB.getJob(post.id)]);
+
+      await b239OpenBoard(win, doc);
+      await waitFor(() => doc.getElementById('builds-handed-btn'), 'handed over');
+      w237Tap(doc, doc.getElementById('builds-handed-btn'), 'Show handed over');
+      await waitFor(() => b239Card(doc, key) && b239Card(doc, key).getBoundingClientRect().height > 0, 'the build');
+      const certBtn = b239Stage(doc, key, 'cert').querySelector('.build-stage-btn');
+      assert(certBtn && /Signed/.test(certBtn.textContent) && certBtn.dataset.action === 'open-cert', `the certificate is signed, one tap to open: ${certBtn && certBtn.textContent}`);
+      assert(/Fixed: Garage wall/.test(b239Stage(doc, key, 'notice').textContent), 'the durable notice, and where it was fixed');
+      w237Tap(doc, certBtn, 'Certificate');
+      certBtn.click(); // the second tap of a double tap
+      await waitFor(() => b239Shown(doc, 'view-report'), 'the certificate opens');
+      assertEqual(doc.getElementById('report-title').textContent, 'Certificate of Installation', 'it is the Certificate of Installation');
+      w237Tap(doc, doc.getElementById('report-back-btn'), 'the certificate\'s Back');
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'Back comes back to the board');
+      // The Durable notice line opens the same certificate.
+      await waitFor(() => b239Stage(doc, key, 'notice') && b239Stage(doc, key, 'notice').getBoundingClientRect().height > 0, 'the board is drawn again, handed over still open');
+      w237Tap(doc, b239Stage(doc, key, 'notice').querySelector('.build-stage-btn'), 'Durable notice');
+      await waitFor(() => b239Shown(doc, 'view-report'), 'the certificate opens from the notice too');
+      win.NavHistory.handleBack();
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'the phone\'s Back comes back to the board');
+      // A stage opens its job.
+      await waitFor(() => b239Stage(doc, key, 'pre') && b239Stage(doc, key, 'pre').getBoundingClientRect().height > 0, 'the pre-slab line');
+      w237Tap(doc, b239Stage(doc, key, 'pre').querySelector('.build-stage-btn'), 'Pre-slab');
+      await waitFor(() => b239Shown(doc, 'view-job') && doc.getElementById('job-title').textContent === builder.name, 'the pre-slab job opens');
+      win.NavHistory.handleBack();
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'Back comes back to the board');
+      // Nothing was changed.
+      assertEqual(JSON.stringify(await win.DB.getReport(post.id)), stored, 'the signed certificate is exactly as it was');
+      assertEqual(JSON.stringify([await win.DB.getJob(pre.id), await win.DB.getJob(post.id)]), jobsBefore, 'and so are the jobs');
+      const src = await (await fetch('../builds.js', { cache: 'reload' })).text() + await (await fetch('../builds-ui.js', { cache: 'reload' })).text();
+      assert(!/saveReport|putReportRaw|deleteReport|updateJob|saveJob|deleteJob/.test(src), 'the board never writes a report or a job');
+    } finally {
+      await b239Tidy(win, made, [builder]);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v239 builder board) a technician is not offered the board (More, the client card) and it does not open for them; a subcontractor neither; another business\'s records are never read: the board reads only this device\'s own clients, jobs and reports, and sends nothing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const made = [];
+    let builder = null;
+    try {
+      builder = await b239SaveBuilder(win, 'B239 Tech Homes', [{ address: '5 Kurrajong Close, Leppington NSW 2179', label: 'Lot 5' }]);
+      made.push(await b239AddJob(win, builder, { address: '5 Kurrajong Close, Leppington', notes: 'pre-slab' }, { assignedTo: 'alex@b239.example' }));
+      // The owner sees it on the card.
+      await win.ClientsUI.openClient(builder.id);
+      await waitFor(() => doc.getElementById('client-builds-btn'), 'the owner has "See their builds" on a builder\'s card');
+      await atJobList(win, doc);
+      await asTechnician(win, 'alex@b239.example', async () => {
+        await atJobList(win, doc);
+        w237Tap(doc, doc.getElementById('tab-more'), 'More');
+        await waitFor(() => !doc.getElementById('more-sheet').classList.contains('hidden'), 'More opens');
+        assertEqual(win.getComputedStyle(doc.getElementById('open-builds-btn')).display, 'none', 'no Builds in More');
+        await atJobList(win, doc);
+        await win.BuildsUI.open();
+        assert(!b239Shown(doc, 'view-builds'), 'the board does not open');
+        assertEqual(win.BuildsUI.canUse(), false, 'not theirs');
+        await win.ClientsUI.openClient(builder.id);
+        await waitFor(() => b239Shown(doc, 'view-client'), 'the client card');
+        assert(!doc.getElementById('client-builds-btn'), 'no "See their builds"');
+        await atJobList(win, doc);
+      });
+      const realSub = win.Subcontractor && win.Subcontractor.isSub;
+      win.Subcontractor.isSub = () => true;
+      try {
+        assertEqual(win.BuildsUI.canUse(), false, 'a subcontractor: no board');
+        await win.BuildsUI.open();
+        assert(!b239Shown(doc, 'view-builds'), 'it does not open');
+      } finally {
+        win.Subcontractor.isSub = realSub;
+      }
+      // Only this device's own records, through the database it already
+      // has (one business's, behind the business walls); no server, no send.
+      const src = await (await fetch('../builds.js', { cache: 'reload' })).text() + await (await fetch('../builds-ui.js', { cache: 'reload' })).text();
+      assert(!/fetch\(|supabase|Sync\.(pull|push|client)|CommsService|sendBooking|sendClientMessage|XMLHttpRequest|navigator\.sendBeacon/.test(src), 'nothing is fetched from or sent to anywhere');
+      assert(!/console\.(log|warn|info)\(/.test(src), 'nothing about a client is written to the log');
+      const migration = await fetch('../supabase-migration-081-builds.sql', { cache: 'reload' });
+      assert(!migration.ok, 'no database change: no new table');
+      const C = win.Clients;
+      const cleaned = C.cleanSite({ id: 's', address: '1 A St', label: 'Lot 1', build: { stage: 'pre' }, org: 'other' });
+      assertEqual(Object.keys(cleaned).sort().join(), 'addedAt,address,id,label,notes', 'a location still keeps only its own fields');
+    } finally {
+      await b239Tidy(win, made, [builder]);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v239 builder board) from a builder\'s client card: their board only, Back returns to the card; + Add a build saves the lot and address as one of their locations (a double tap saves once; the same place again is refused in words; Esc and Back close it); All builders shows the rest', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const C = win.Clients;
+    const made = [];
+    let builder = null;
+    let other = null;
+    try {
+      builder = await b239SaveBuilder(win, 'B239 Card Homes', [{ address: '2 Banksia Crescent, Gregory Hills NSW 2557', label: 'Lot 2' }]);
+      other = await b239SaveBuilder(win, 'B239 Other Builders', [{ address: '8 Lilly Pilly Lane, Camden NSW 2570', label: 'Lot 80' }]);
+      const kOther = win.Builds.buildKey('8 Lilly Pilly Lane, Camden NSW 2570');
+      await win.ClientsUI.openClient(builder.id);
+      await waitFor(() => doc.getElementById('client-builds-btn'), 'See their builds');
+      w237Tap(doc, doc.getElementById('client-builds-btn'), 'See their builds');
+      await waitFor(() => b239Shown(doc, 'view-builds') && doc.querySelector('#builds-body .build-card'), 'their board opens');
+      assert(/B239 Card Homes/.test(doc.getElementById('builds-subtitle').textContent), `it says whose: ${doc.getElementById('builds-subtitle').textContent}`);
+      assert(!b239Card(doc, kOther), 'another builder\'s build is not on it');
+      assert(Array.from(doc.querySelectorAll('#builds-body .build-card')).every((c) => !/Lot 80/.test(c.textContent)), 'only theirs');
+      // Back: to the card.
+      w237Tap(doc, doc.getElementById('builds-back-btn'), 'Back');
+      await waitFor(() => b239Shown(doc, 'view-client') && win.ClientsUI.currentId() === builder.id, 'Back returns to their card');
+
+      // + Add a build, from their board.
+      w237Tap(doc, doc.getElementById('client-builds-btn'), 'See their builds');
+      await waitFor(() => b239Shown(doc, 'view-builds') && doc.getElementById('builds-add-btn'), 'their board, with + Add a build');
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      doc.getElementById('builds-add-btn').click();
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet opens');
+      await wait(100);
+      assertEqual(doc.querySelectorAll('#build-add-panel').length, 1, 'a double tap opens one');
+      assertEqual(doc.getElementById('build-add-builder').value, builder.id, 'for this builder');
+      doc.getElementById('build-add-address').value = '4 Banksia Cres, Gregory Hills NSW 2557';
+      doc.getElementById('build-add-lot').value = 'Lot 4';
+      const save = doc.getElementById('build-add-save');
+      w237Tap(doc, save, 'Save build');
+      save.click();
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'saved, the sheet closes');
+      await waitFor(async () => C.sitesOf(await win.DB.getClient(builder.id)).length === 2, 'one location added');
+      await wait(200);
+      assertEqual(C.sitesOf(await win.DB.getClient(builder.id)).filter((s) => s.label === 'Lot 4').length, 1, 'a double tap saved it once');
+      const k4 = win.Builds.buildKey('4 Banksia Cres, Gregory Hills NSW 2557');
+      await waitFor(() => b239Card(doc, k4), 'the new build is on the board');
+      assertEqual(b239Stage(doc, k4, 'pre').dataset.state, 'next', 'with its pre-slab to book');
+      // The same place again: refused, in words.
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet again');
+      doc.getElementById('build-add-address').value = '4 Banksia Crescent Gregory Hills 2557';
+      w237Tap(doc, doc.getElementById('build-add-save'), 'Save build');
+      await waitFor(() => !doc.getElementById('build-add-error').classList.contains('hidden'), 'it says why');
+      assertEqual(doc.getElementById('build-add-error').textContent, 'That address is already saved for this builder.', 'already theirs');
+      doc.getElementById('build-add-address').value = '';
+      w237Tap(doc, doc.getElementById('build-add-save'), 'Save build');
+      await waitFor(() => doc.getElementById('build-add-error').textContent === 'Type the address.', 'no address: says so');
+      // Esc closes it, then Back closes it.
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'Esc closes the sheet');
+      assert(b239Shown(doc, 'view-builds'), 'and only the sheet');
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet again');
+      win.NavHistory.handleBack();
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'Back closes the sheet');
+      assert(b239Shown(doc, 'view-builds'), 'and stays on the board');
+      // All builders.
+      w237Tap(doc, doc.getElementById('builds-all-btn'), 'All builders');
+      await waitFor(() => b239Card(doc, kOther), 'every builder\'s builds');
+      const heads = Array.from(doc.querySelectorAll('#builds-open .builds-builder')).map((h) => h.textContent);
+      assert(heads.includes('B239 Card Homes') && heads.includes('B239 Other Builders'), `grouped under each builder: ${heads.join(', ')}`);
+      win.NavHistory.handleBack();
+      await waitFor(() => b239Shown(doc, 'view-joblist'), 'Back from all builders goes to the job list');
+    } finally {
+      await b239Tidy(win, made, [builder, other]);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v239 builder board) fits 320 px at 125% text: every tap 44 px and on top, nothing wider than the screen; and on a PC from the bar\'s More', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const now = win.Date.now();
+    const made = [];
+    let builder = null;
+    const root = doc.documentElement;
+    try {
+      builder = await b239SaveBuilder(win, 'B239 Bartholomew-Featherstonehaugh Constructions Pty Ltd', [
+        { address: 'Lot 1207, 1234 A Very Long Street Name Boulevard, Gregory Hills NSW 2557', label: 'Lot 1207 (corner block, display home)' },
+        { address: '6 Short St, Camden NSW 2570', label: 'Lot 6' },
+      ]);
+      const kLong = win.Builds.buildKey('Lot 1207, 1234 A Very Long Street Name Boulevard, Gregory Hills NSW 2557');
+      made.push(await b239AddJob(win, builder, { address: '1234 A Very Long Street Name Blvd, Gregory Hills', notes: 'pre-slab' }, { status: 'completed', inspectionEndedAt: now - 30 * b239Day }));
+      made.push(await b239AddJob(win, builder, { address: '1234 A Very Long Street Name Boulevard, Gregory Hills NSW 2557', notes: 'post-slab', scheduledAt: now - 2 * b239Day }));
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      await b239OpenBoard(win, doc);
+      await waitFor(() => b239Card(doc, kLong), 'the long build');
+      const content = doc.querySelector('#view-builds .content');
+      assert(content.scrollWidth <= content.clientWidth + 1, `the board fits 320 px at 125% text: ${content.scrollWidth} in ${content.clientWidth}`);
+      const card = b239Card(doc, kLong);
+      assert(card.getBoundingClientRect().right <= win.innerWidth + 0.5, 'the card is on the screen');
+      assert(/not done yet/.test(b239Stage(doc, kLong, 'post').textContent), 'a booking passed and not done is said');
+      assert(b239Stage(doc, kLong, 'post').classList.contains('build-stage-late'), 'quietly marked');
+      for (const b of doc.querySelectorAll('#view-builds button')) {
+        if (!b.offsetParent) continue;
+        assert(b.getBoundingClientRect().height >= 44, `${b.id || b.className || b.textContent.slice(0, 30)} is ${Math.round(b.getBoundingClientRect().height)} px tall`);
+        assert(b.getBoundingClientRect().right <= win.innerWidth + 0.5, `${b.textContent.slice(0, 30)} is on the screen`);
+      }
+      for (const b of card.querySelectorAll('.build-stage-btn, .build-book')) w237OnTop(doc, b, `"${b.textContent.slice(0, 30)}"`);
+      for (const t of card.querySelectorAll('.build-stage-state, .build-title, .build-address')) assert(t.getBoundingClientRect().right <= card.getBoundingClientRect().right + 0.5, 'long words wrap inside the card');
+      // The add sheet too.
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet');
+      const sheet = doc.querySelector('#build-add-panel .business-card');
+      assert(sheet.scrollWidth <= sheet.clientWidth + 1 && sheet.getBoundingClientRect().right <= win.innerWidth + 0.5, 'the sheet fits');
+      for (const b of sheet.querySelectorAll('button, input, select')) assert(b.getBoundingClientRect().height >= 44, `${b.id} is 44 px`);
+      w237OnTop(doc, doc.getElementById('build-add-cancel'), 'Cancel');
+      w237Tap(doc, doc.getElementById('build-add-cancel'), 'Cancel');
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'closed');
+    } finally {
+      root.style.fontSize = '';
+      frame.style.width = '';
+      const p = doc.getElementById('build-add-panel');
+      if (p) p.remove();
+      await atJobList(win, doc);
+    }
+    try {
+      await deskOn(win, doc);
+      win.hideAllAppViews();
+      doc.querySelector('#desk-bar [data-desk="more"]').click();
+      await waitFor(() => deskShown(win, doc.getElementById('open-builds-btn')), 'the bar\'s More offers Builds');
+      doc.getElementById('open-builds-btn').click();
+      await waitFor(() => deskShown(win, doc.getElementById('view-builds')) && doc.querySelector('#builds-body .build-card'), 'the board on a PC');
+      const lit = doc.querySelector('#desk-bar [data-desk="more"]');
+      assert(lit && (lit.classList.contains('active') || lit.getAttribute('aria-current') === 'page'), 'More is lit');
+      const content = doc.querySelector('#view-builds .content');
+      assert(content.scrollWidth <= content.clientWidth + 1, 'fits on a PC');
+      const book = doc.querySelector('#builds-body .build-book');
+      w237OnTop(doc, book, 'a Book button on a PC');
+    } finally {
+      await deskOff(win, doc);
+      await b239Tidy(win, made, [builder]);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v239 builder board) registered and cached for no signal, before app.js; the demo has a builder with three builds at different stages (handed over, post-slab booked, nothing booked) and its certificates say which stage', async () => {
+    const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    const at = (s) => scripts.indexOf(s);
+    assert(at('clients.js') >= 0 && at('builds.js') > at('clients.js') && at('builds-ui.js') > at('builds.js') && at('builds-ui.js') < at('app.js'), `loaded in order: ${at('builds.js')}, ${at('builds-ui.js')}, app ${at('app.js')}`);
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(sw.includes("'./builds.js',") && sw.includes("'./builds-ui.js',"), 'cached for no signal');
+    assert(/id="open-builds-btn" class="more-item hidden"/.test(html), 'in More, hidden until the owner opens it');
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    assert(/'Ferris Homes': 'builder'/.test(demo), 'the demo has a builder');
+    const win = frame.contentWindow;
+    const { K } = await k231Kit(win);
+    const specs = K.SEED_JOBS.filter((s) => /^ferris/.test(s.key));
+    assertEqual(specs.length, 4, 'four sample jobs for the builder');
+    const block = demo.slice(demo.indexOf("find((c) => c.name === 'Ferris Homes')"), demo.indexOf("// v227: Harbour Lane Property's office"));
+    const places = Array.from(block.matchAll(/\{ address: '([^']+)', label: '([^']+)'/g)).map((m) => ({ address: m[1], label: m[2] }));
+    assertEqual(places.map((p) => p.label).join(), 'Lot 8,Lot 112,Lot 31', 'three builds, by lot');
+    const C = win.Clients;
+    let builder = { id: 'demo-ferris', name: 'Ferris Homes', contactType: 'builder', address: 'Unit 4, 10 Hartley Road, Smeaton Grange NSW 2567' };
+    places.forEach((p) => { builder = C.addSite(builder, p).client; });
+    const now = win.Date.now();
+    const jobs = [];
+    const reports = new Map();
+    for (const spec of specs) {
+      const done = spec.status === 'completed';
+      const svc = win.Services.get(spec.service);
+      assert(svc && svc.documentType === 'termite_certificate', `${spec.key}: booked as an installation`);
+      const job = { id: `d-${spec.key}`, name: spec.name, address: spec.address, clientId: builder.id, jobType: 'termite', preferredDocumentType: svc.documentType, serviceId: svc.id, serviceName: svc.name,
+        notes: spec.notes || '', status: spec.status || 'new', createdAt: now + (spec.dayOffset - 3) * b239Day,
+        scheduledAt: spec.unbooked ? null : now + spec.dayOffset * b239Day, inspectionEndedAt: done ? now + spec.dayOffset * b239Day : null,
+        nextDueAt: typeof spec.dueOffset === 'number' ? now + spec.dueOffset * b239Day : null };
+      jobs.push(job);
+      if (spec.report) {
+        const media = await K.buildMedia(spec);
+        const sections = K.REPORTS[spec.report](spec, media, { seeded: {} });
+        assertEqual(K.REPORT_DOCUMENT[spec.report], 'termite_certificate', `${spec.key}: a certificate`);
+        assertEqual(sections.installation.standardApplied, 'AS 3660.1-2014 — new construction', `${spec.key}: new construction`);
+        reports.set(job.id, { jobId: job.id, documentType: 'termite_certificate', sections, finalizedAt: done ? job.inspectionEndedAt : null });
+        // What the certificate covered says the same stage as the notes.
+        assertEqual(win.Builds.stageHint({}, reports.get(job.id)), /pre-slab/.test(spec.notes) ? 'pre' : 'post', `${spec.key}: its certificate says which stage`);
+      }
+    }
+    const builds = win.Builds.list([builder], jobs, reports, { now });
+    const by = Object.fromEntries(builds.map((b) => [b.label, b]));
+    assert(by['Lot 8'].finished && by['Lot 8'].stages.notice.where === 'Meter box' && by['Lot 8'].stages.inspect.state === 'due' && !by['Lot 8'].stages.inspect.overdue, 'Lot 8: handed over, notice in the meter box, inspection due');
+    assert(by['Lot 112'].stages.pre.state === 'done' && by['Lot 112'].stages.post.state === 'booked' && !by['Lot 112'].finished, 'Lot 112: pre-slab done, post-slab booked');
+    assert(by['Lot 31'].stages.pre.state === 'next' && by['Lot 31'].jobCount === 0, 'Lot 31: nothing booked, pre-slab next');
+    assertEqual(builds.length, 3, 'three builds');
+  });
+
+  // v239 review fixes (R1-1..R1-5, R3-1..R3-7).
+  test('(v239 builder board) review: a knock-down rebuild does not take the old house\'s jobs or certificate (R1-1); two lots at one street number are two builds, each job going to the lot its address or notes name (R1-2); a due date met by an inspection done since is not overdue (R1-4); a place two builders have is one build, under the builder whose job is there (R1-5)', async () => {
+    const win = frame.contentWindow;
+    const B = win.Builds;
+    const C = win.Clients;
+    const now = win.Date.now();
+    b239Now = now;
+    const D = b239Day;
+    const show = (x) => JSON.stringify({ fin: x.finished, pre: x.stages.pre.state, post: x.stages.post.state, cert: x.stages.cert.state, notice: x.stages.notice.state, insp: x.stages.inspect.state });
+
+    // R1-1: the build saved 5 days ago; the old house's installation there,
+    // signed with a durable notice, about 2000 days ago, for its owner.
+    const rebuild = C.addSite(b239Builder('rA'), { address: '9 Wattle Ave, Camden NSW 2570', label: 'Lot 7' }, { now: now - 5 * D }).client;
+    const old = b239Job('old', { clientId: 'oldOwner', address: '9 Wattle Ave, Camden NSW 2570', status: 'completed', inspectionEndedAt: now - 2000 * D, createdAt: now - 2001 * D, nextDueAt: now - 1600 * D });
+    const reports = new Map([['old', b239Cert('old', { signed: now - 2000 * D, areas: ['External perimeter'], notice: 'Yes', where: 'Meter box' })]]);
+    let b = B.list([rebuild], [old], reports, { now })[0];
+    assert(b && !b.finished && b.stages.pre.state === 'next' && !b.stages.post.job && b.stages.cert.state === 'later'
+      && b.stages.notice.state === 'later' && b.stages.inspect.state === 'later' && !b.stages.inspect.overdue, `the old house is not this build: ${show(b)}`);
+    assertEqual(b.jobCount, 0, 'no job of this build yet');
+    // Someone else's installation saying no stage, done before the builder's
+    // first job there (inside the year): not a stage either.
+    const prior = b239Job('prior', { clientId: 'oldOwner', address: '9 Wattle Ave, Camden', status: 'completed', inspectionEndedAt: now - 200 * D, createdAt: now - 210 * D });
+    const pre7 = b239Job('pre7', { clientId: 'rA', address: '9 Wattle Avenue, Camden NSW 2570', createdAt: now - 10 * D, scheduledAt: now + 3 * D, notes: 'New build: pre-slab (Part A). Lot 7.' });
+    b = B.list([rebuild], [old, prior, pre7], reports, { now })[0];
+    assertEqual(`${b.stages.pre.state}:${b.stages.pre.job.id}`, 'booked:pre7', 'the builder\'s pre-slab');
+    assertEqual(b.stages.post.state, 'none', 'the earlier installation is not the post-slab');
+    assertEqual(b.jobCount, 1, 'only the build\'s own job');
+    // The office saving the build after the pre-slab was done (booked for
+    // no client, said in its notes): that job still counts.
+    const early = b239Job('early', { address: '9 Wattle Ave, Camden', status: 'completed', inspectionEndedAt: now - 90 * D, createdAt: now - 100 * D, notes: 'pre-slab' });
+    b = B.list([rebuild], [old, early], reports, { now })[0];
+    assertEqual(`${b.stages.pre.state}:${b.stages.pre.job.id}`, 'done:early', 'a pre-slab done before the build was saved still counts');
+    assertEqual(b.stages.post.state, 'next', 'and the post-slab is next');
+
+    // R1-2: a duplex, Lot 1 saved as the label, Lot 2 in its address.
+    let duplex = b239Builder('rB');
+    duplex = C.addSite(duplex, { address: '5 Smith St, Oran Park NSW 2570', label: 'Lot 1' }).client;
+    duplex = C.addSite(duplex, { address: 'Lot 2, 5 Smith St, Oran Park NSW 2570', label: 'Lot 2' }).client;
+    assertEqual(C.sitesOf(duplex).length, 2, 'both saved');
+    assertEqual(`${B.lotOf('Lot 2, 5 Smith St', '')}|${B.lotOf('5 Smith St', 'Lot 12a')}|${B.lotOf('5 Smith St', 'Display home')}`, '2|12a|', 'the lot from the address, else the label');
+    const dj = [
+      b239Job('d1', { clientId: 'rB', address: '5 Smith St, Oran Park NSW 2570', notes: 'New build: pre-slab (Part A). Lot 1.', status: 'completed', inspectionEndedAt: now - 30 * D }),
+      b239Job('d2', { clientId: 'rB', address: 'Lot 2, 5 Smith Street, Oran Park', scheduledAt: now + 2 * D, notes: 'pre-slab' }),
+      b239Job('d3', { clientId: 'rB', address: '5 Smith St, Oran Park', scheduledAt: now + 5 * D, notes: 'post-slab' }),
+    ];
+    const two = B.list([duplex], dj, new Map(), { now });
+    assertEqual(two.map((x) => x.label).join(), 'Lot 1,Lot 2', `two builds, not one: ${two.map((x) => x.key).join(' / ')}`);
+    assert(two[0].key !== two[1].key, 'each with its own key');
+    assertEqual(`${two[0].stages.pre.state}:${two[0].stages.pre.job.id}`, 'done:d1', 'Lot 1: its job, by the lot in its notes');
+    assertEqual(two[0].stages.post.state, 'next', 'Lot 1: post-slab next');
+    assertEqual(`${two[1].stages.pre.state}:${two[1].stages.pre.job.id}`, 'booked:d2', 'Lot 2: the job with the lot in its address');
+    assert(two.every((x) => !x.stages.post.job), 'a job naming no lot at a shared street number goes to neither, not guessed');
+    // One build at an address: a job typed without its lot is that build's, as before.
+    const single = C.addSite(b239Builder('rC'), { address: 'Lot 9, 12 Ash St, Camden NSW 2570', label: 'Lot 9' }).client;
+    const one = B.list([single], [b239Job('s1', { address: '12 Ash Street Camden', notes: 'pre-slab', scheduledAt: now + D })], new Map(), { now });
+    assert(one.length === 1 && one[0].stages.pre.state === 'booked' && one[0].key === B.buildKey('12 Ash St, Camden NSW 2570'), 'one lot there: the job is its, and its key is the address');
+
+    // R1-4: the yearly inspection done 20 days ago, after the date; its job keeps no new date.
+    const gum = C.addSite(b239Builder('rD'), { address: '3 Gum Rd, Oran Park NSW 2570', label: 'Lot 3' }).client;
+    const certAt = now - 400 * D;
+    const gj = [
+      b239Job('ga', { clientId: 'rD', address: '3 Gum Rd, Oran Park', notes: 'pre-slab', status: 'completed', inspectionEndedAt: certAt - 200 * D, createdAt: certAt - 210 * D }),
+      b239Job('gb', { clientId: 'rD', address: '3 Gum Rd, Oran Park', notes: 'post-slab', status: 'completed', inspectionEndedAt: certAt, createdAt: certAt - 10 * D, nextDueAt: certAt + 365 * D }),
+      b239Job('gi', { clientId: 'owner', address: '3 Gum Road, Oran Park', preferredDocumentType: 'timber_pest_inspection', status: 'completed', inspectionEndedAt: now - 20 * D, createdAt: now - 60 * D, scheduledAt: now - 20 * D }),
+    ];
+    const gr = new Map([['gb', b239Cert('gb', { signed: certAt, areas: ['External perimeter'], notice: 'Yes', where: 'Meter box' })]]);
+    b = B.list([gum], gj, gr, { now })[0];
+    assert(b.finished && b.stages.inspect.state === 'none' && !b.stages.inspect.overdue && !b.needsAction, `met by the inspection done: ${show(b)}`);
+    assertEqual(b.stages.inspect.lastJob && b.stages.inspect.lastJob.id, 'gi', 'the inspection done is kept');
+    // Done well before the date (more than six weeks): the date still stands.
+    gj[2] = { ...gj[2], createdAt: certAt + 190 * D, scheduledAt: certAt + 200 * D, inspectionEndedAt: certAt + 200 * D };
+    b = B.list([gum], gj, gr, { now })[0];
+    assert(b.stages.inspect.state === 'due' && b.stages.inspect.overdue && b.needsAction, `an early inspection does not meet a later date: ${show(b)}`);
+
+    // R1-5: two builders have the same place; Zeta's pre-slab is booked there.
+    const alpha = C.addSite({ ...b239Builder('rAl'), name: 'B239 Alpha Homes' }, { address: '12 Fig St, Oran Park NSW 2570', label: 'Lot 40' }).client;
+    const zeta = C.addSite({ ...b239Builder('rZe'), name: 'B239 Zeta Homes' }, { address: '12 Fig St, Oran Park NSW 2570', label: 'Lot 40' }).client;
+    const zj = [b239Job('z1', { clientId: 'rZe', address: '12 Fig St, Oran Park NSW 2570', notes: 'New build: pre-slab (Part A). Lot 40.', createdAt: now, scheduledAt: now + D })];
+    const every = B.list([alpha, zeta], zj, new Map(), { now });
+    assertEqual(every.map((x) => `${x.builderName} ${x.label} ${x.stages.pre.state}`).join(), 'B239 Zeta Homes Lot 40 booked', 'once, under the builder whose job is there');
+    assertEqual(B.list([alpha, zeta], zj, new Map(), { now, builderId: 'rAl' }).length, 0, 'not on the other builder\'s board');
+    assertEqual(B.list([alpha, zeta], zj, new Map(), { now, builderId: 'rZe' }).length, 1, 'on theirs');
+    assertEqual(B.bookingFor(every[0], 'post', zeta).clientId, 'rZe', 'booking the next stage fills in that builder');
+    assertEqual(B.list([alpha, zeta], [], new Map(), { now }).map((x) => x.builderName).join(), 'B239 Alpha Homes', 'no job there yet: once, under the first by name');
+  });
+
+  test('(v239 builder board) review: the board reads right: a started stage says started, not booked on that day (R3-1); a handed-over build whose inspection is overdue stays in view (R3-2); clear words for stages not reached (R3-4); those stages folded into one line, and the builds that need something first (R3-5); a second lot at a saved street number is its own build (R1-2); the locations go up merged, never as the whole list (R1-3)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const now = win.Date.now();
+    const D = b239Day;
+    const made = [];
+    let builder = null;
+    const S = win.Sync;
+    const realFills = S && S.pushClientFills;
+    const realPush = S && S.pushClient;
+    const fills = [];
+    const whole = [];
+    try {
+      builder = await b239SaveBuilder(win, 'B239 Review Homes', [
+        { address: '51 Quandong St, Oran Park NSW 2570', label: 'Lot 51' },
+        { address: '52 Quandong St, Oran Park NSW 2570', label: 'Lot 52' },
+        { address: '53 Quandong St, Oran Park NSW 2570', label: 'Lot 53' },
+        { address: '54 Quandong St, Oran Park NSW 2570', label: 'Lot 54' },
+      ]);
+      // Lot 51: pre-slab done and signed; post-slab booked in 9 days, started today.
+      const pre51 = await b239AddJob(win, builder, { address: '51 Quandong St, Oran Park NSW 2570', notes: 'New build: pre-slab (Part A). Lot 51.' }, { status: 'completed', inspectionEndedAt: now - 30 * D });
+      made.push(pre51);
+      await win.DB.putReportRaw(b239Cert(pre51.id, { signed: now - 30 * D, areas: ['Full under-slab'] }));
+      made.push(await b239AddJob(win, builder, { address: '51 Quandong St, Oran Park NSW 2570', notes: 'New build: post-slab (Part B). Lot 51.' }, { scheduledAt: now + 9 * D, inspectionStartedAt: now - 3600000, status: 'in_progress' }));
+      // Lot 52: handed over long ago, its inspection overdue.
+      made.push(await b239AddJob(win, builder, { address: '52 Quandong St, Oran Park', notes: 'pre-slab' }, { status: 'completed', inspectionEndedAt: now - 500 * D }));
+      const post52 = await b239AddJob(win, builder, { address: '52 Quandong St, Oran Park', notes: 'post-slab' }, { status: 'completed', inspectionEndedAt: now - 400 * D, nextDueAt: now - 5 * D });
+      made.push(post52);
+      await win.DB.putReportRaw(b239Cert(post52.id, { signed: now - 400 * D, areas: ['External perimeter'], notice: 'Yes', where: 'Meter box' }));
+      // Lot 54: handed over, its inspection not due for months.
+      const post54 = await b239AddJob(win, builder, { address: '54 Quandong St, Oran Park', notes: 'post-slab' }, { status: 'completed', inspectionEndedAt: now - 40 * D, nextDueAt: now + 300 * D });
+      made.push(post54);
+      await win.DB.putReportRaw(b239Cert(post54.id, { signed: now - 40 * D, areas: ['External perimeter'], notice: 'Yes', where: 'Garage wall' }));
+
+      await atJobList(win, doc);
+      await win.BuildsUI.open({ builderId: builder.id });
+      await waitFor(() => doc.querySelectorAll('#builds-open .build-card').length === 3, 'three builds in view');
+      const cardOf = (label) => Array.from(doc.querySelectorAll('#builds-body .build-card')).find((c) => c.querySelector('.build-title').textContent === label);
+      const row = (label, stage) => cardOf(label).querySelector(`.build-stage[data-stage="${stage}"]`);
+      // R3-5: the builds that need something first.
+      assertEqual(Array.from(doc.querySelectorAll('#builds-open .build-title')).map((t) => t.textContent).join(), 'Lot 52,Lot 53,Lot 51', 'what needs doing first');
+      // R3-1: started, not "booked" on the day it was started.
+      assertEqual(cardOf('Lot 51').querySelector('.build-summary').textContent, 'Post-slab started', 'the summary');
+      assert(/Started/.test(row('Lot 51', 'post').textContent), 'the post-slab row says started');
+      // R3-4 (b): the pre-slab's own certificate is not the Certificate row.
+      assert(/Done/.test(row('Lot 51', 'pre').textContent) && !/certificate signed/.test(row('Lot 51', 'pre').textContent), `pre-slab: ${row('Lot 51', 'pre').textContent}`);
+      // R3-5 + R3-4 (a): the stages not reached are one quiet line.
+      const then = row('Lot 51', 'then');
+      assert(then && then.getBoundingClientRect().height > 0, 'one line for what comes later');
+      assertEqual(then.querySelector('.build-stage-state').textContent, 'Then: certificate, durable notice, next inspection', 'in words');
+      assert(!row('Lot 51', 'cert') && !row('Lot 51', 'notice') && !row('Lot 51', 'inspect'), 'not three greyed rows');
+      assert(then.getBoundingClientRect().height < 44, 'quieter than a stage');
+      // R3-4 (c): a post-slab that can be booked ahead says so.
+      assert(/Not booked yet/.test(row('Lot 53', 'post').textContent) && row('Lot 53', 'post').querySelector('.build-book'), 'Lot 53: post-slab not booked yet, with Book');
+      assert(!/Later/.test(cardOf('Lot 53').textContent), 'no "Later" beside a Book button');
+      // R3-2: the overdue inspection is not folded away.
+      const c52 = cardOf('Lot 52');
+      assert(doc.getElementById('builds-open').contains(c52) && c52.classList.contains('build-card-act') && c52.getBoundingClientRect().height > 0, 'Lot 52 is in view, marked');
+      assert(/overdue/.test(c52.querySelector('.build-summary').textContent), `said: ${c52.querySelector('.build-summary').textContent}`);
+      w237OnTop(doc, row('Lot 52', 'inspect').querySelector('.build-book'), 'Book the inspection on Lot 52');
+      assert(doc.getElementById('builds-handed').contains(cardOf('Lot 54')) && !cardOf('Lot 54').getBoundingClientRect().height, 'Lot 54, nothing to do, is folded away');
+      assertEqual(doc.getElementById('builds-handed-btn').textContent, 'Show handed over (1)', 'one folded');
+
+      // R1-2 + R1-3: another lot at 53 Quandong St, from + Add a build.
+      if (S) {
+        S.pushClientFills = (list) => { fills.push(...list); return Promise.resolve({ ok: true, sent: list.length, failed: 0 }); };
+        S.pushClient = (c) => { whole.push(c && c.id); return Promise.resolve(true); };
+      }
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet opens');
+      doc.getElementById('build-add-address').value = '53 Quandong Street, Oran Park NSW 2570';
+      doc.getElementById('build-add-lot').value = 'Lot 60';
+      w237Tap(doc, doc.getElementById('build-add-save'), 'Save build');
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'saved');
+      await waitFor(() => cardOf('Lot 60') && cardOf('Lot 53'), 'Lot 60 and Lot 53 are two builds');
+      const site60 = win.Clients.sitesOf(await win.DB.getClient(builder.id)).find((s) => s.label === 'Lot 60');
+      assertEqual(site60 && site60.address, 'Lot 60, 53 Quandong Street, Oran Park NSW 2570', 'saved with its lot at the start of the address');
+      assert(cardOf('Lot 60').dataset.buildKey !== cardOf('Lot 53').dataset.buildKey, 'each its own key');
+      assertEqual(row('Lot 60', 'pre').dataset.state, 'next', 'its pre-slab to book');
+      if (S) {
+        assertEqual(fills.length, 1, 'the locations went up once');
+        assertEqual(fills[0].fields.join(), 'sites', 'as the locations alone, merged with the server\'s');
+        assert(win.Clients.sitesOf(fills[0].client).some((s) => s.label === 'Lot 60'), 'with the new one');
+        assertEqual(whole.filter((id) => id === builder.id).length, 0, 'never the builder\'s whole record over another device\'s list');
+      }
+      // The same lot again: refused in words.
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet again');
+      doc.getElementById('build-add-address').value = '53 Quandong St, Oran Park NSW 2570';
+      doc.getElementById('build-add-lot').value = 'Lot 60';
+      w237Tap(doc, doc.getElementById('build-add-save'), 'Save build');
+      await waitFor(() => !doc.getElementById('build-add-error').classList.contains('hidden'), 'it says why');
+      assertEqual(doc.getElementById('build-add-error').textContent, 'That address is already saved for this builder.', 'already theirs');
+      doc.getElementById('build-add-address').value = '';
+      doc.getElementById('build-add-lot').value = '';
+      w237Tap(doc, doc.getElementById('build-add-cancel'), 'Cancel');
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'closed');
+      const src = await (await fetch('../builds-ui.js', { cache: 'reload' })).text();
+      assert(/S\.pushClientFills\(\[\{ client: kept, fields: \['sites'\] \}\]\)/.test(src), 'the one thing that goes up: the builder\'s locations, to this business\'s own records');
+    } finally {
+      if (S) { S.pushClientFills = realFills; S.pushClient = realPush; }
+      await b239Tidy(win, made, [builder]);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v239 builder board) review: a booking half typed and left is there again by the way it was made (R3-3); another booking half typed asks first; a half-filled + Add a build asks before Back, Esc or a tap outside throws it away (R3-6); the press of a dropped second tap moves no cursor (R3-7)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const now = win.Date.now();
+    const D = b239Day;
+    const made = [];
+    let builder = null;
+    const count = async () => (await win.DB.getJobs()).length;
+    const toBoard = async () => {
+      w237Tap(doc, doc.getElementById('tab-more'), 'More');
+      await waitFor(() => !doc.getElementById('more-sheet').classList.contains('hidden'), 'More opens');
+      const item = doc.getElementById('open-builds-btn');
+      await waitFor(() => item.getBoundingClientRect().height > 0, 'Builds in More');
+      w237Tap(doc, item, 'Builds');
+      await waitFor(() => b239Shown(doc, 'view-builds') && doc.querySelector('#builds-body .build-card'), 'the board');
+    };
+    try {
+      builder = await b239SaveBuilder(win, 'B239 Interrupted Homes', [
+        { address: '31 Ironbark Rd, Leppington NSW 2179', label: 'Lot 31' },
+        { address: '33 Ironbark Rd, Leppington NSW 2179', label: 'Lot 33' },
+      ]);
+      made.push(await b239AddJob(win, builder, { address: '31 Ironbark Rd, Leppington', notes: 'pre-slab' }, { status: 'completed', inspectionEndedAt: now - 10 * D }));
+      const k31 = win.Builds.buildKey('31 Ironbark Rd, Leppington NSW 2179');
+      const k33 = win.Builds.buildKey('33 Ironbark Rd, Leppington NSW 2179');
+      const startCount = await count();
+      await atJobList(win, doc);
+      await toBoard();
+      await waitFor(() => b239Stage(doc, k31, 'post') && b239Stage(doc, k31, 'post').querySelector('.build-book'), 'Book post-slab on Lot 31');
+      w237Tap(doc, b239Stage(doc, k31, 'post').querySelector('.build-book'), 'Book post-slab');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job, filled in');
+      // R3-7: the press of the second tap of a double tap on Book.
+      const realD = win.__realDialog || win.Dialog;
+      realD.armTapGuard();
+      let stopped = false;
+      const press = (target) => ({ isTrusted: true, target, clientX: 0, clientY: 0, detail: 2, preventDefault: () => { stopped = true; } });
+      assertEqual(realD.guardPress(press(doc.getElementById('job-address'))), true, 'a press inside the tap guard is dropped');
+      assert(stopped, 'so it puts no cursor in the Address and selects nothing');
+      await wait(700);
+      stopped = false;
+      assertEqual(realD.guardPress(press(doc.getElementById('job-address'))), false, 'a press after it acts as ever');
+      assert(!stopped, 'and is left alone');
+      const dsrc = await (await fetch('../dialog.js', { cache: 'reload' })).text();
+      assert(/document\.addEventListener\('mousedown', guardPress, true\)/.test(dsrc), 'every press goes past the guard');
+
+      // R3-3: a date and a word typed, then the Diary; back by the board.
+      doc.getElementById('job-scheduled-date').value = '2027-01-22';
+      const notes = doc.getElementById('job-notes');
+      notes.value = `${notes.value} Dean says slab`;
+      notes.dispatchEvent(new win.Event('input', { bubbles: true }));
+      // A tap outside the field first: the bar steps aside while a box has the keyboard.
+      if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+      await waitFor(() => doc.getElementById('tab-diary').getBoundingClientRect().height > 0, 'the bar is back');
+      w237Tap(doc, doc.getElementById('tab-diary'), 'Diary');
+      await waitFor(() => doc.getElementById('job-form').getBoundingClientRect().height === 0, 'the Diary, the form out of sight');
+      await toBoard();
+      w237Tap(doc, b239Stage(doc, k31, 'post').querySelector('.build-book'), 'Book post-slab again');
+      await waitFor(() => doc.getElementById('job-form').getBoundingClientRect().height > 0, 'New Job again');
+      assertEqual(doc.getElementById('job-scheduled-date').value, '2027-01-22', 'the date typed is still there');
+      assertEqual(doc.getElementById('job-notes').value, 'New build: post-slab (Part B). Lot 31. Dean says slab', 'and the words');
+      assertEqual(win.newJobBuild().stage, 'post', 'the same booking');
+      // Another stage of another build: asked first. Keep editing keeps it.
+      // A tap outside the field first: the bar steps aside while a box has the keyboard.
+      if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+      await waitFor(() => doc.getElementById('tab-diary').getBoundingClientRect().height > 0, 'the bar is back');
+      w237Tap(doc, doc.getElementById('tab-diary'), 'Diary');
+      await waitFor(() => doc.getElementById('job-form').getBoundingClientRect().height === 0, 'away again');
+      await toBoard();
+      let answer = expectQuestion(win, doc, 'Keep editing', false);
+      w237Tap(doc, b239Stage(doc, k33, 'pre').querySelector('.build-book'), 'Book pre-slab on Lot 33');
+      await answer();
+      await waitFor(() => doc.getElementById('job-form').getBoundingClientRect().height > 0, 'back on the booking kept');
+      assertEqual(doc.getElementById('job-scheduled-date').value, '2027-01-22', 'kept');
+      assertEqual(win.newJobBuild().stage, 'post', 'still the post-slab of Lot 31');
+      // A tap outside the field first: the bar steps aside while a box has the keyboard.
+      if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+      await waitFor(() => doc.getElementById('tab-diary').getBoundingClientRect().height > 0, 'the bar is back');
+      w237Tap(doc, doc.getElementById('tab-diary'), 'Diary');
+      await waitFor(() => doc.getElementById('job-form').getBoundingClientRect().height === 0, 'away again');
+      await toBoard();
+      answer = expectQuestion(win, doc, 'Discard', true);
+      w237Tap(doc, b239Stage(doc, k33, 'pre').querySelector('.build-book'), 'Book pre-slab on Lot 33');
+      await answer();
+      await waitFor(() => doc.getElementById('job-notes').value === 'New build: pre-slab (Part A). Lot 33.', 'Discard: the new booking');
+      assertEqual(doc.getElementById('job-scheduled-date').value, '', 'with no date');
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'back on the board');
+      assertEqual(await count(), startCount, 'nothing was made');
+
+      // R3-6: + Add a build, half filled.
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet');
+      doc.getElementById('build-add-address').value = '22 Wattle Way, Oran Park NSW 2570';
+      doc.getElementById('build-add-lot').value = 'Lot 205';
+      answer = expectQuestion(win, doc, 'Keep editing', false);
+      win.NavHistory.handleBack();
+      await answer();
+      await wait(150);
+      assert(doc.getElementById('build-add-panel'), 'Back asked, Keep editing: the sheet stays');
+      assertEqual(doc.getElementById('build-add-address').value, '22 Wattle Way, Oran Park NSW 2570', 'with what was typed');
+      answer = expectQuestion(win, doc, 'Keep editing', false);
+      doc.getElementById('build-add-panel').click();
+      await answer();
+      await wait(150);
+      assert(doc.getElementById('build-add-panel'), 'a tap outside asks too');
+      answer = expectQuestion(win, doc, 'Discard', true);
+      doc.getElementById('build-add-address').dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await answer();
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'Esc, Discard: closed');
+      assertEqual(win.Clients.sitesOf(await win.DB.getClient(builder.id)).length, 2, 'nothing saved');
+      assert(b239Shown(doc, 'view-builds'), 'still on the board');
+    } finally {
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      const p = doc.getElementById('build-add-panel');
+      if (p) p.remove();
+      await b239Tidy(win, made, [builder]);
+      await atJobList(win, doc);
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

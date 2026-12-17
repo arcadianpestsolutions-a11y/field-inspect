@@ -836,6 +836,8 @@
     'view-quote': () => window.QuotesUI && window.QuotesUI.reopen(),
     // The PC home screen (v208).
     'view-home': () => window.HomeUI && window.HomeUI.open(),
+    // v239: a job opened from the Builds board goes back there.
+    'view-builds': () => window.BuildsUI && window.BuildsUI.reopen(),
   };
   function noteJobReturn(jobId) {
     const open = Array.from(document.querySelectorAll('section.view')).filter((v) => !v.classList.contains('hidden'));
@@ -2665,6 +2667,7 @@
     newJobFrom = prefill && prefill.scheduledAt ? { ...prefill } : null;
     newJobClientId = null;
     newJobQuoteId = null;
+    newJobBuild = null;
     showNewJobQuote(null);
     jobNameInput.value = '';
     jobAddressInput.value = '';
@@ -2839,6 +2842,78 @@
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
   };
   window.newJobQuoteId = () => newJobQuoteId;
+
+  // v239: New Job for one stage of a new build (builds-ui.js "Book
+  // post-slab"): the builder (not for the inspection, which the owner who
+  // moved in books), the place, the service, and a note saying which stage
+  // ("New build: post-slab (Part B). Lot 112."), which is how the board
+  // knows the job is that stage. Cancel goes back to the board; once saved,
+  // the job's Back does. Nothing is sent by opening it.
+  let newJobBuild = null;
+  window.openNewJobForBuild = async function openNewJobForBuild(plan) {
+    if (!plan || !plan.address) return;
+    // v239 review (R3-3): a booking half typed and left (the phone rang,
+    // Diary was tapped) is not wiped by coming back the way it was made.
+    // The same stage of the same build: shown again as it was left.
+    // Another booking half typed: asked first, as Cancel asks.
+    if (newJobFormTyped()) {
+      const same = !!newJobBuild && newJobBuild.stage === plan.stage && newJobBuild.buildKey === (plan.buildKey || '');
+      let keep = same;
+      if (!same) {
+        keep = !(await window.Dialog.confirm('What you have typed for this booking will be lost.', {
+          title: 'Discard this booking?', okLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+        }));
+      }
+      if (keep) {
+        showJobListView();
+        show(jobForm);
+        if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+        return;
+      }
+    }
+    const client = plan.clientId ? await DB.getClient(plan.clientId).catch(() => null) : null;
+    showJobListView();
+    openNewJobForm(null);
+    newJobBuild = { stage: plan.stage, buildKey: plan.buildKey || '' };
+    newJobClientId = client ? client.id : null;
+    jobNameInput.value = plan.name || (client && client.name) || '';
+    jobPhoneInput.value = plan.phone || (client && client.phone) || '';
+    jobEmailInput.value = plan.email || (client && client.email) || '';
+    jobAddressInput.value = plan.address;
+    jobNotesInput.value = String(plan.notes || '').slice(0, 1000);
+    const service = plan.serviceId && window.Services ? window.Services.get(plan.serviceId) : null;
+    if (service) {
+      useService(service);
+      if (jobTypePicker) {
+        jobTypePicker.querySelectorAll('.job-type-chip').forEach((chip) => {
+          const on = chip.dataset.serviceId === service.id;
+          chip.classList.toggle('active', on);
+          // Shown even when it is one of the phone's "More services".
+          if (on) chip.classList.remove('hidden');
+          if (chip.hasAttribute('role')) chip.setAttribute('aria-checked', on ? 'true' : 'false');
+        });
+      }
+    } else {
+      selectedServiceId = '';
+      selectedJobType = plan.jobType === 'pest_treatment' ? 'pest_treatment' : 'termite';
+      selectedDocType = plan.documentType || 'termite_certificate';
+      if (jobTypePicker) {
+        jobTypePicker.querySelectorAll('.job-type-chip').forEach((chip) => {
+          const on = !chip.dataset.serviceId && chip.dataset.docType === selectedDocType;
+          chip.classList.toggle('active', on);
+          if (chip.hasAttribute('role')) chip.setAttribute('aria-checked', on ? 'true' : 'false');
+        });
+      }
+    }
+    syncAgreementRow();
+    // Filled in for them, not typed: Cancel asks only about what is typed next.
+    markNewJobFormStart();
+    refreshNewJobLocations();
+    if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+  };
+  window.newJobBuild = () => (newJobBuild ? { ...newJobBuild } : null);
   function showNewJobQuote(quote) {
     let line = document.getElementById('job-form-quote');
     if (!quote) { if (line) line.remove(); return; }
@@ -2861,6 +2936,7 @@
     newJobFrom = null;
     newJobClientId = null;
     newJobQuoteId = null;
+    newJobBuild = null;
     showNewJobQuote(null);
     resetNewJobLocations();
     showNewJobFor();
@@ -2890,7 +2966,10 @@
       }
       if (!discard || jobForm.classList.contains('hidden')) return;
     }
+    // v239: opened from the Builds board: back to it.
+    const fromBuild = newJobBuild;
     closeNewJobForm();
+    if (fromBuild && window.BuildsUI && window.BuildsUI.reopen) await window.BuildsUI.reopen();
   });
 
   // Recognising a returning customer without a client database: match the
@@ -3224,6 +3303,9 @@
     // v230: booked from a quote: the quote reads Booked, with this job.
     const fromQuote = newJobQuoteId;
     newJobQuoteId = null;
+    // v239: booked from the Builds board: the job's Back goes back there.
+    const fromBuild = newJobBuild;
+    newJobBuild = null;
     showNewJobQuote(null);
     if (fromQuote && window.Quotes && window.Quotes.bookedAs) {
       try { await window.Quotes.bookedAs(fromQuote, job); } catch (err) {
@@ -3246,6 +3328,7 @@
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     await renderJobList();
     await showJobView(job.id);
+    if (fromBuild && window.BuildsUI && currentJobId === job.id) jobReturn = () => window.BuildsUI.reopen();
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
     // Asked, never sent on its own (v149): part of the job may be wrong.
     if (!asSub && job.scheduledAt && window.BookingNotice) {

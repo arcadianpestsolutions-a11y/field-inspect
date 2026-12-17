@@ -37,6 +37,7 @@
     'view-chem-register': 'more',
     'view-chem-stock': 'more',
     'view-quotes': 'more',
+    'view-builds': 'more',
     'view-archive': 'more',
   };
 

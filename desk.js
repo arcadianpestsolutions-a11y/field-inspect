@@ -104,7 +104,7 @@
   const TOP_VIEWS = new Set([
     'view-home', 'view-joblist', 'view-login', 'view-scheduler', 'view-leads', 'view-clients', 'view-followups',
     'view-business', 'view-assets', 'view-archive', 'view-referrals', 'view-sops', 'view-swms-list', 'view-chem-register',
-    'view-chem-stock', 'view-quotes',
+    'view-chem-stock', 'view-quotes', 'view-builds',
   ]);
   const visible = (b) => !!b && b.getBoundingClientRect().width > 1 && !b.closest('.hidden');
   const dialogUp = () => !!document.querySelector('body > .app-dialog');
@@ -297,6 +297,8 @@
     'view-chem-stock': 'more',
     // v230: quotes (quotes-ui.js).
     'view-quotes': 'more', 'view-quote': 'more',
+    // v239: the Builds board (builds-ui.js).
+    'view-builds': 'more',
   };
   // Help, Team and Settings open as panels over the screen; while one is
   // open, it is where you are.

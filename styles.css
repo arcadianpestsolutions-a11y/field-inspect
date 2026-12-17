@@ -5751,6 +5751,56 @@ body.desk .desk-actions .whats-new-btn { width: 44px; height: 44px; flex-shrink:
   font-size: 0.9rem; line-height: 1.35; overflow-wrap: anywhere;
 }
 
+/* ---------- v239: the Builds board (builds.js, builds-ui.js) ----------
+   One card a build, its stages in order. Every control is a 44 px target and
+   wraps at 320 px and 125% text. Something to do is said in words and a
+   quiet amber edge, never a red block. */
+#builds-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.builds-hint { margin: 0; font-size: 0.86rem; color: var(--text-dim); line-height: 1.45; overflow-wrap: anywhere; }
+.builds-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+.builds-tools .btn { flex: 1 1 140px; min-height: 44px; min-width: 0; margin: 0; white-space: normal; }
+.builds-empty { margin: 4px 0; }
+.builds-list { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.builds-list[hidden] { display: none; }
+.builds-builder { margin: 6px 0 0; font-size: 0.95rem; overflow-wrap: anywhere; }
+.builds-handed-toggle { min-height: 44px; margin: 4px 0 0; white-space: normal; }
+.build-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; box-sizing: border-box; }
+.build-card-act { border-left: 4px solid var(--warning); }
+.build-title { margin: 0; font-size: 1.02rem; overflow-wrap: anywhere; }
+.build-address, .build-builder { margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.build-summary { margin: 0; font-size: 0.9rem; font-weight: 600; overflow-wrap: anywhere; }
+.build-summary-act { color: var(--warning); }
+.build-stages { list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.build-stage { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.build-stage-btn, .build-stage-row {
+  flex: 1 1 200px; display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 44px; box-sizing: border-box;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; text-align: left;
+  background: var(--bg-elev); color: inherit; font: inherit;
+}
+.build-stage-btn { cursor: pointer; }
+.build-stage-btn:active { transform: scale(0.99); }
+.build-stage-row { border-style: dashed; }
+.build-stage-mark { flex: none; width: 1.4em; text-align: center; font-weight: 700; }
+.build-stage-done .build-stage-mark { color: var(--success); }
+.build-stage-words { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
+.build-stage-name { font-weight: 600; font-size: 0.9rem; overflow-wrap: anywhere; }
+.build-stage-state { font-size: 0.82rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.build-stage-later .build-stage-name, .build-stage-none .build-stage-name { color: var(--text-dim); font-weight: 500; }
+.build-stage-late .build-stage-state, .build-stage-todo .build-stage-state { color: var(--warning); }
+.build-stage-go { flex: none; color: var(--text-dim); }
+/* v239 review (R3-5): the stages not reached yet, one quiet line (not a tap). */
+.build-stage-then .build-stage-row { min-height: 0; padding: 2px 10px; border: none; background: none; }
+.build-book { flex: 1 1 140px; min-height: 44px; min-width: 0; margin: 0; white-space: normal; }
+#build-add-panel { align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.72); padding: 20px; box-sizing: border-box; }
+.build-add-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.build-add-title { margin: 0; overflow-wrap: anywhere; }
+.build-add-title:focus { outline: none; }
+.build-add-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.build-add-input { min-height: 44px; box-sizing: border-box; max-width: 100%; width: 100%; }
+.build-add-actions { margin-top: 6px; flex-wrap: wrap; }
+.build-add-actions .btn { min-height: 44px; flex: 1 1 120px; }
+body.desk .build-add-card { width: min(560px, 92vw); }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

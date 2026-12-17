@@ -2320,7 +2320,8 @@
       // to its inspection), it keeps where it came from first.
       const from = visibleViewId();
       if (from && from !== 'view-report' && from !== 'view-report-section' && from !== 'view-check-sign') {
-        reportReturn = from === 'view-archive' ? 'archive' : 'job';
+        // v239: a certificate opened from the Builds board goes back there.
+        reportReturn = from === 'view-archive' ? 'archive' : (from === 'view-builds' ? 'builds' : 'job');
       }
       hideAllAppViews();
       show(viewReport);
@@ -4521,6 +4522,10 @@
       // Its list drawn again where it stands, never shown a second time: a
       // quick tap on its own Back meanwhile must not be undone.
       await renderArchiveList();
+      return;
+    }
+    if (reportReturn === 'builds' && window.BuildsUI && window.BuildsUI.reopen) {
+      await window.BuildsUI.reopen();
       return;
     }
     if (window.showJobViewById && jobId) {
