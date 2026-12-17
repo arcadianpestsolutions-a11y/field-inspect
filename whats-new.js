@@ -915,7 +915,7 @@
         // On the screen now: looked at, as when the list opens (R3-2).
         markRead(m.items);
       });
-      box.appendChild(el('label', { class: 'whats-new-kind', for: `whats-new-kind-${key}` }, [
+      box.appendChild(el('label', { class: 'whats-new-kind' }, [
         input, el('span', { text: role === 'admin' ? k.label : (k.techLabel || k.label) }),
       ]));
     }

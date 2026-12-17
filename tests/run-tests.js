@@ -59711,6 +59711,10 @@
   }
   function w237Tap(doc, el, what) {
     w237OnTop(doc, el, what);
+    // A finger lifts any text selection first; Chromium 129 skips a label's
+    // tap while text is selected.
+    const sel = doc.getSelection && doc.getSelection();
+    if (sel && sel.removeAllRanges) sel.removeAllRanges();
     el.click();
   }
   // A fresh store for this person, as if it had been there all along (so
@@ -60064,7 +60068,7 @@
       const box = doc.getElementById('whats-new-kind-paid');
       assert(box.checked, 'on to start');
       w237Tap(doc, box.closest('label'), 'Invoices paid');
-      assert(!box.checked && W.isOff('paid'), `the switch took: checked=${box.checked}`);
+      assert(!box.checked && W.isOff('paid'), `the switch took: checked=${box.checked} ids=${doc.querySelectorAll('#whats-new-kind-paid').length} for=${box.closest('label').getAttribute('for')} control=${box.closest('label').control === box}`);
       await waitFor(() => !line('paid'), 'payments gone from the list');
       assert(W.isOff('paid'), 'kept as off');
       w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
