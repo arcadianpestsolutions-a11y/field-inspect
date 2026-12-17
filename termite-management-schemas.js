@@ -548,7 +548,21 @@
       subtitle: 'Mark where the system components are — treated zone, drill lines, stations, reticulation fill points.',
       icon: '🗺️', color: '#0d9488',
       fields: [
-        { id: 'systemSketch', label: 'Diagram of the system components', type: 'sketch', required: true },
+        // v243 (plan-markup.js), question set 16: on a new build, the
+        // builder's plan with the barrier marked on it. The plan as added is
+        // kept unchanged; the marked-up copy is what prints. A certificate
+        // signed before set 16 never had it (`since`), so it is not shown or
+        // printed there.
+        // v243 review (R3-7): first on the page, above the sketch pad, so a
+        // technician on a new build sees it before starting to draw.
+        {
+          id: 'builderPlan', since: 16, label: 'Builder\'s plan, marked up', type: 'planMarkup', dataField: 'builderPlanData',
+          help: 'New build? Add the builder\'s plan (a PDF, or a photo of the paper plan) and mark where the barrier is. It counts as the diagram, so the drawing below is then not needed.',
+        },
+        { id: 'builderPlanData', since: 16, label: 'Builder\'s plan marks', type: 'sketchData' },
+        // v243: not needed when the builder's plan above is marked up: that
+        // plan is the diagram (requiredUnless).
+        { id: 'systemSketch', label: 'Diagram of the system components', type: 'sketch', required: true, requiredUnless: 'builderPlan' },
         { id: 'sketchData', label: 'Diagram marker data', type: 'sketchData' },
       ],
     },

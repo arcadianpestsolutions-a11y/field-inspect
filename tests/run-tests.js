@@ -7007,7 +7007,9 @@
       // v212 (system-records.js): fill point rows and bait station counts.
       'fillPointList', 'baitStationCounts',
       // v214 (plan-options.js): the action plan's Options and Prices lines.
-      'priceOptions']);
+      'priceOptions',
+      // v243 (plan-markup.js): the builder's plan, marked up.
+      'planMarkup']);
     const schemas = [
       ['action plan', win.TERMITE_ACTION_PLAN_SCHEMA],
       ['certificate', win.TERMITE_CERTIFICATE_SCHEMA],
@@ -66506,6 +66508,1336 @@
       frame.style.width = '';
       win.IS_DEMO = wasDemo;
       if (win.hideAllAppViews) win.hideAllAppViews();
+    }
+  });
+
+  // =====================================================================
+  // v243: the builder's plan, marked up (plan-markup.js), on the
+  // certificate's System Diagram page. Tal's list item 1.12.
+  // =====================================================================
+  // A small, valid PDF: `pages` pages, page n with n filled squares.
+  function p243Pdf(win, pages, name) {
+    const kids = []; let n = 3; const pageObjs = [];
+    for (let i = 0; i < pages; i++) { const p = n++; const c = n++; kids.push(p); pageObjs.push([p, c, i]); }
+    const parts = [];
+    parts[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+    parts[2] = `<< /Type /Pages /Kids [${kids.map((k) => `${k} 0 R`).join(' ')}] /Count ${pages} >>`;
+    for (const [p, c, i] of pageObjs) {
+      let s = '0 0 0 RG 4 w 100 100 600 380 re S\n';
+      for (let k = 0; k <= i; k++) s += `${120 + k * 40} 120 30 30 re f\n`;
+      parts[p] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Contents ${c} 0 R /Resources << >> >>`;
+      parts[c] = `<< /Length ${s.length} >>\nstream\n${s}\nendstream`;
+    }
+    let out = '%PDF-1.4\n'; const offs = [];
+    for (let i = 1; i < parts.length; i++) { offs[i] = out.length; out += `${i} 0 obj\n${parts[i]}\nendobj\n`; }
+    const xref = out.length;
+    out += `xref\n0 ${parts.length}\n0000000000 65535 f \n${offs.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+    out += `trailer\n<< /Size ${parts.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    return new win.File([out], name || 'plans.pdf', { type: 'application/pdf' });
+  }
+  // The demo's sample plan, as a photo of a plan would come in (100 px to
+  // the metre: the slab's top edge runs (300,350)-(1900,350), 16.0 m).
+  async function p243Photo(win) {
+    const s = await win.PlanMarkup.samplePlanBlob();
+    return new win.File([s.blob], 'IMG_2041.jpg', { type: 'image/jpeg' });
+  }
+  async function p243Cert(win, doc, o) {
+    const opts = o || {};
+    const job = await win.DB.addJob({ name: opts.name || 'P243 Ferris Build', address: '', jobType: 'termite', preferredDocumentType: 'termite_certificate', ...(opts.job || {}) });
+    if (opts.assignedTo) await win.DB.updateJob(job.id, { assignedTo: opts.assignedTo });
+    if (opts.report) await win.DB.saveReport({ jobId: job.id, ...opts.report });
+    await win.ReportUI.openReview(job.id, 'termite_certificate');
+    await wait(120);
+    openReportSection(doc, 'System Diagram');
+    await waitFor(() => sectionEditorUp(doc) && doc.querySelector('#report-section-fields [data-field-row="builderPlan"]'), 'the System Diagram page with the builder\'s plan');
+    return job;
+  }
+  async function p243Choose(win, doc, file, { waitEditor = true } = {}) {
+    const add = doc.getElementById('plan-add-btn') || doc.getElementById('plan-replace-btn');
+    const input = doc.getElementById('plan-file-input');
+    if (add && add.id === 'plan-add-btn') {
+      // The tap opens the phone's file chooser (its click() is counted here,
+      // as a headless browser's chooser can't be answered).
+      let opened = 0;
+      input.click = () => { opened += 1; };
+      try { w237Tap(doc, add, 'Add the builder\'s plan'); } finally { delete input.click; }
+      assertEqual(opened, 1, 'the tap opens the file chooser');
+    }
+    const dt = new win.DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new win.Event('change', { bubbles: true }));
+    if (waitEditor) await p243EditorUp(win);
+  }
+  async function p243EditorUp(win) {
+    await waitFor(() => {
+      const ed = win.PlanMarkup._editor();
+      return ed && ed.view.fit !== 1 && Math.abs(ed.view.s - ed.view.fit) < 1e-9 && ed.canvas.width > 10;
+    }, 'the plan is open full screen, fitted', 8000);
+    return win.PlanMarkup._editor();
+  }
+  // A real tap (or click) on the plan at a point in the plan's own pixels,
+  // after checking the plan is what is drawn there.
+  function p243Tap(win, doc, p, o) {
+    const opt = o || {};
+    const ed = win.PlanMarkup._editor();
+    const r = ed.canvas.getBoundingClientRect();
+    const s = ed.toScreen(p);
+    const x = r.left + s[0];
+    const y = r.top + s[1];
+    const hit = doc.elementFromPoint(x, y);
+    assert(hit === ed.canvas, `the plan is on top at (${Math.round(x)}, ${Math.round(y)}) (found ${hit && (hit.id || hit.className)})`);
+    const ev = { clientX: x, clientY: y, pointerId: opt.id || 1, pointerType: opt.type || 'touch', isPrimary: true, button: 0, buttons: 1, bubbles: true, cancelable: true };
+    ed.canvas.dispatchEvent(new win.PointerEvent('pointerdown', ev));
+    ed.canvas.dispatchEvent(new win.PointerEvent('pointerup', { ...ev, buttons: 0 }));
+  }
+  // A finger (or the mouse) pressed at one screen spot and moved to another.
+  function p243Drag(win, from, to, o) {
+    const opt = o || {};
+    const ed = win.PlanMarkup._editor();
+    const r = ed.canvas.getBoundingClientRect();
+    const ev = (pt, id) => ({ clientX: r.left + pt[0], clientY: r.top + pt[1], pointerId: id, pointerType: opt.type || 'touch', isPrimary: id === 1, button: 0, buttons: 1, bubbles: true, cancelable: true });
+    ed.canvas.dispatchEvent(new win.PointerEvent('pointerdown', ev(from, 1)));
+    for (let k = 1; k <= 4; k++) ed.canvas.dispatchEvent(new win.PointerEvent('pointermove', ev([from[0] + (to[0] - from[0]) * k / 4, from[1] + (to[1] - from[1]) * k / 4], 1)));
+    ed.canvas.dispatchEvent(new win.PointerEvent('pointerup', ev(to, 1)));
+  }
+  // The usual marks: the barrier along three sides of the slab (37.0 m),
+  // the scale from the 16.0 m dimension, an 11.0 m measurement, a label.
+  async function p243Mark(win, doc) {
+    const realPrompt = win.prompt;
+    try {
+      w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+      for (const p of [[300, 350], [1900, 350], [1900, 1450], [900, 1450]]) p243Tap(win, doc, p);
+      w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      win.prompt = () => '16.0';
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => win.PlanMarkup._editor().marks().scale, 'the scale is set');
+      w237Tap(doc, doc.getElementById('plan-tool-measure'), 'Measure');
+      p243Tap(win, doc, [1960, 350]);
+      p243Tap(win, doc, [1960, 1450]);
+      w237Tap(doc, doc.getElementById('plan-tool-label'), 'Label');
+      win.prompt = () => 'Physical barrier to penetrations';
+      p243Tap(win, doc, [1200, 1000]);
+      await waitFor(() => win.PlanMarkup._editor().marks().labels.length === 1, 'the label is on');
+    } finally { win.prompt = realPrompt; }
+  }
+  async function p243Save(win, doc) {
+    w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save');
+    await waitFor(() => !doc.getElementById('plan-markup') && doc.getElementById('plan-caption'), 'saved: the plan is back on the page with its caption', 8000);
+  }
+  // Pixel colour at a point of a picture.
+  async function p243Pixel(win, blob, x, y) {
+    const img = await new Promise((res, rej) => { const i = new win.Image(); i.onload = () => res(i); i.onerror = rej; i.src = win.URL.createObjectURL(blob); });
+    const c = win.document.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0);
+    const d = g.getImageData(x, y, 1, 1).data;
+    return { r: d[0], g: d[1], b: d[2], w: img.naturalWidth, h: img.naturalHeight };
+  }
+  // A button of the plan question, drawn on the open page (an earlier page's
+  // stays in the document, hidden, until the next one is drawn).
+  function p243Shown(win, doc, id) {
+    const el = doc.getElementById(id);
+    return sectionEditorUp(doc) && el && el.getClientRects().length ? el : null;
+  }
+  const p243Red = (px) => px.r > 160 && px.g < 80 && px.b < 80;
+  async function p243Bytes(blob) { return Array.from(new Uint8Array(await blob.arrayBuffer())).join(','); }
+  async function p243Leave(win, doc) {
+    const p = doc.getElementById('plan-markup');
+    if (p) { const real = win.confirm; win.confirm = () => true; try { win.NavHistory.handleBack(); await wait(80); } finally { win.confirm = real; } }
+    const pages = doc.getElementById('plan-pages-panel');
+    if (pages) pages.remove();
+    const left = doc.getElementById('plan-markup');
+    if (left) left.remove();
+    if (win.hideAllAppViews) win.hideAllAppViews();
+  }
+
+  test('(v243 plan markup) opening: a photo of the plan (a see-through PNG goes on white), a one-page PDF opens straight away, a three-page PDF asks which page with a picture of each (real taps; Cancel and Back add nothing), and a broken PDF, an empty file, a text file and one over 30 MB are refused in words; pdf.js is loaded only when a PDF is chosen', async () => {
+    await reloadFrame();
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const pdfjsLoaded = () => win.performance.getEntriesByType('resource').some((e) => /vendor\/pdfjs\//.test(e.name));
+    try {
+      await frameViewport(win, 375);
+      assert(!pdfjsLoaded(), 'the app starts without the PDF reader');
+      await p243Cert(win, doc);
+      assert(!pdfjsLoaded(), 'the certificate page opens without it too');
+      // A photo of the plan.
+      await p243Choose(win, doc, await p243Photo(win));
+      let ed = win.PlanMarkup._editor();
+      assertEqual(`${ed.size.w}x${ed.size.h}`, '2400x1700', 'the photo at its own size (under 3000 px)');
+      assertEqual(doc.querySelector('#plan-markup .subtitle').textContent, 'Photo of the plan');
+      assert(!pdfjsLoaded(), 'a photo never loads the PDF reader');
+      await p243Leave(win, doc);
+      // A see-through PNG, 4000 px across: on white, made 3000 px.
+      const c = doc.createElement('canvas');
+      c.width = 4000; c.height = 1000;
+      c.getContext('2d').fillStyle = '#000';
+      c.getContext('2d').fillRect(1000, 300, 2000, 400);
+      const png = await new Promise((r) => c.toBlob(r, 'image/png'));
+      const plan = await win.PlanMarkup.planFromFile(new win.File([png], 'plan.png', { type: 'image/png' }));
+      assertEqual(`${plan.w}x${plan.h} ${plan.from}`, '3000x750 image', 'at most 3000 px on its long side');
+      const corner = await p243Pixel(win, plan.blob, 5, 5);
+      assert(corner.r > 240 && corner.g > 240 && corner.b > 240, `the see-through part is white, not black (${corner.r},${corner.g},${corner.b})`);
+      // A one-page PDF.
+      await p243Cert(win, doc, { name: 'P243 One Page' });
+      await p243Choose(win, doc, p243Pdf(win, 1));
+      ed = win.PlanMarkup._editor();
+      assert(pdfjsLoaded(), 'the PDF reader is fetched once a PDF is chosen');
+      assertEqual(doc.querySelector('#plan-markup .subtitle').textContent, 'Page 1 of 1', 'straight to the page');
+      assertEqual(Math.max(ed.size.w, ed.size.h), 3000, 'drawn 3000 px on its long side');
+      assert(!doc.getElementById('plan-pages-panel'), 'no page question for one page');
+      await p243Leave(win, doc);
+      // Three pages: which one?
+      await p243Cert(win, doc, { name: 'P243 Three Pages' });
+      await p243Choose(win, doc, p243Pdf(win, 3), { waitEditor: false });
+      await waitFor(() => doc.getElementById('plan-pages-panel'), 'it asks which page');
+      assertEqual(doc.querySelectorAll('#plan-pages-panel .plan-page-choice').length, 3, 'a choice for each page');
+      await waitFor(() => doc.querySelectorAll('#plan-pages-panel canvas.plan-page-thumb').length === 3, 'with a picture of each');
+      win.NavHistory.handleBack();
+      await waitFor(() => !doc.getElementById('plan-pages-panel'), 'Back closes it');
+      await waitFor(() => !doc.getElementById('plan-status'), 'the file is put away');
+      await wait(150);
+      assert(!doc.getElementById('plan-markup'), 'and nothing opens');
+      assert(doc.getElementById('plan-add-btn'), 'nothing was added');
+      await p243Choose(win, doc, p243Pdf(win, 3), { waitEditor: false });
+      await waitFor(() => doc.getElementById('plan-pages-cancel'), 'asked again after Back');
+      w237Tap(doc, doc.getElementById('plan-pages-cancel'), 'Cancel');
+      await waitFor(() => !doc.getElementById('plan-pages-panel'), 'Cancel closes it');
+      await waitFor(() => !doc.getElementById('plan-status'), 'the file is put away');
+      assert(doc.getElementById('plan-add-btn') && !doc.getElementById('plan-markup'), 'Cancel adds nothing');
+      await p243Choose(win, doc, p243Pdf(win, 3), { waitEditor: false });
+      await waitFor(() => doc.querySelector('#plan-pages-panel .plan-page-choice[data-page="2"]'), 'asked again after Cancel');
+      w237Tap(doc, doc.querySelector('#plan-pages-panel .plan-page-choice[data-page="2"]'), 'Page 2');
+      ed = await p243EditorUp(win);
+      assertEqual(doc.querySelector('#plan-markup .subtitle').textContent, 'Page 2 of 3', 'page 2 is open');
+      await p243Leave(win, doc);
+      // Refused, in words.
+      const refused = async (file) => { try { await win.PlanMarkup.planFromFile(file); return 'opened'; } catch (e) { return e.userMessage || `no words: ${e.message}`; } };
+      assert(/couldn't open that PDF\. It may be damaged/.test(await refused(new win.File(['%PDF-1.4\nnot really a pdf'], 'bad.pdf', { type: 'application/pdf' }))), 'a broken PDF');
+      assert(/empty/.test(await refused(new win.File([], 'none.jpg', { type: 'image/jpeg' }))), 'an empty file');
+      assert(/can't read that file as a plan/.test(await refused(new win.File(['hello'], 'notes.txt', { type: 'text/plain' }))), 'a text file');
+      const huge = await refused(new win.File([new Uint8Array(31 * 1024 * 1024)], 'huge.pdf', { type: 'application/pdf' }));
+      assert(/too big \(31\.0 MB\)\. Scope takes a plan up to 30 MB/.test(huge), `over 30 MB (${huge})`);
+      // And on the page, the refusal is said and nothing is kept.
+      await p243Cert(win, doc, { name: 'P243 Broken' });
+      const said = await catchToasts(win, async (got) => {
+        await p243Choose(win, doc, new win.File(['%PDF-1.4 junk'], 'bad.pdf', { type: 'application/pdf' }), { waitEditor: false });
+        await waitFor(() => got.length, 'a word about it');
+      });
+      assert(/It may be damaged/.test(said[0]), `said: ${said[0]}`);
+      assert(doc.getElementById('plan-add-btn') && !doc.getElementById('plan-markup'), 'nothing kept');
+    } finally {
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) marking by real taps at 375 px: the barrier line (a tap on the same corner adds nothing, a double tap ends it), the scale from a 16.0 m dimension, an 11.0 m side measured as 11.0 m, the barrier 37.0 m, a label (and changing it); undo and redo; Clear asks first; a drag, a pinch and the wheel move and zoom but never mark', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    const realConfirm = win.confirm;
+    try {
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 Marking' });
+      await p243Choose(win, doc, await p243Photo(win));
+      const ed = win.PlanMarkup._editor();
+      assertEqual(ed.tool(), 'line', 'it opens on the barrier line');
+      assertEqual(doc.getElementById('plan-tool-line').getAttribute('aria-pressed'), 'true');
+      p243Tap(win, doc, [300, 350]);
+      p243Tap(win, doc, [1900, 350]);
+      p243Tap(win, doc, [1900, 1450]);
+      assertEqual(ed.current().pts.length, 3, 'three corners');
+      await wait(450);
+      p243Tap(win, doc, [1900, 1450]);
+      assertEqual(ed.current().pts.length, 3, 'a tap on the same corner adds nothing');
+      p243Tap(win, doc, [900, 1450]);
+      await wait(450);
+      p243Tap(win, doc, [900, 1450]);
+      p243Tap(win, doc, [900, 1450]);
+      assert(!ed.current(), 'a double tap on the last corner ends the line');
+      assertEqual(ed.marks().lines.length, 1, 'one barrier line');
+      assertEqual(JSON.stringify(ed.marks().lines[0].pts), '[[300,350],[1900,350],[1900,1450],[900,1450]]', 'where it was tapped, in the plan\'s own pixels');
+      assert(!/m in total|Barrier in total/.test(doc.getElementById('plan-markup-hint').textContent), 'no length without a scale');
+      // Measure before a scale: said, nothing marked.
+      w237Tap(doc, doc.getElementById('plan-tool-measure'), 'Measure');
+      const told = await catchToasts(win, async () => p243Tap(win, doc, [1960, 350]));
+      assert(/Set the scale first/.test(told[0]), 'measuring needs a scale first');
+      assertEqual(ed.marks().measures.length, 0);
+      // The scale: both ends of the 16.0 dimension, and its length.
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      let asked = '';
+      const asks = [];
+      win.prompt = (m) => { asks.push(m); return 'twelve'; };
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => asks.length === 2, 'asked how long, and once more when it could not be read');
+      assert(/How long is that dimension on the plan\? Type it as printed/.test(asks[0]), asks[0]);
+      assert(/can't read "twelve" as a length/.test(asks[1]), asks[1]);
+      await wait(60);
+      assert(!ed.marks().scale, 'a length that is not a number sets no scale');
+      win.prompt = () => '16.0';
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [300, 300]);
+      assert(ed.pending(), 'the same spot twice (a double tap) is one end, not a scale');
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => ed.marks().scale, 'the scale is set');
+      assertEqual(ed.marks().scale.m, 16, '16.0 m');
+      assert(/Barrier in total: 37\.0 m/.test(doc.getElementById('plan-markup-hint').textContent), `the barrier comes to 37.0 m (${doc.getElementById('plan-markup-hint').textContent})`);
+      // A known distance, measured: the right side, 11.0 m on the plan.
+      w237Tap(doc, doc.getElementById('plan-tool-measure'), 'Measure');
+      p243Tap(win, doc, [1960, 350]);
+      p243Tap(win, doc, [1960, 1450]);
+      const L = win.PlanMarkup.lengthsOf(ed.marks());
+      assertEqual(L.measures.map((m) => m.toFixed(1)).join(), '11.0', 'the 11.0 m side measures 11.0 m');
+      assertEqual(L.barrierTotal.toFixed(1), '37.0', 'and the barrier 16 + 11 + 10 = 37.0 m');
+      // A label, then changed.
+      w237Tap(doc, doc.getElementById('plan-tool-label'), 'Label');
+      win.prompt = () => '  Physical   barrier to penetrations ';
+      p243Tap(win, doc, [1200, 1000]);
+      await waitFor(() => ed.marks().labels.length === 1, 'the label is on');
+      assertEqual(ed.marks().labels[0].text, 'Physical barrier to penetrations', 'tidied');
+      win.prompt = (m, d) => { asked = d; return 'Chemical zone'; };
+      p243Tap(win, doc, [1210, 1000]);
+      await waitFor(() => ed.marks().labels[0].text === 'Chemical zone', 'a tap on the label changes it');
+      assertEqual(asked, 'Physical barrier to penetrations', 'starting from its words');
+      assertEqual(ed.marks().labels.length, 1, 'still one label');
+      // Undo and redo.
+      w237Tap(doc, doc.getElementById('plan-undo'), 'Undo');
+      assertEqual(ed.marks().labels[0].text, 'Physical barrier to penetrations', 'undo puts the words back');
+      w237Tap(doc, doc.getElementById('plan-undo'), 'Undo');
+      assertEqual(ed.marks().labels.length, 0, 'and then takes the label off');
+      w237Tap(doc, doc.getElementById('plan-redo'), 'Redo');
+      w237Tap(doc, doc.getElementById('plan-redo'), 'Redo');
+      assertEqual(ed.marks().labels.length === 1 && ed.marks().labels[0].text, 'Chemical zone', 'redo brings both back');
+      assert(doc.getElementById('plan-redo').disabled, 'nothing more to redo');
+      // Move and zoom: never a mark.
+      const before = JSON.stringify(ed.marks());
+      const v0 = { ...ed.view };
+      p243Drag(win, [150, 150], [210, 190]);
+      assert(Math.abs(ed.view.x - v0.x - 60) < 1 && Math.abs(ed.view.y - v0.y - 40) < 1, 'a drag moves the plan');
+      const r = ed.canvas.getBoundingClientRect();
+      const ev = (x, y, id, type) => ({ clientX: r.left + x, clientY: r.top + y, pointerId: id, pointerType: 'touch', isPrimary: id === 1, buttons: 1, bubbles: true, cancelable: true });
+      const s0 = ed.view.s;
+      ed.canvas.dispatchEvent(new win.PointerEvent('pointerdown', ev(150, 150, 1)));
+      ed.canvas.dispatchEvent(new win.PointerEvent('pointerdown', ev(200, 150, 2)));
+      ed.canvas.dispatchEvent(new win.PointerEvent('pointermove', ev(100, 150, 1)));
+      ed.canvas.dispatchEvent(new win.PointerEvent('pointermove', ev(250, 150, 2)));
+      ed.canvas.dispatchEvent(new win.PointerEvent('pointerup', ev(250, 150, 2)));
+      ed.canvas.dispatchEvent(new win.PointerEvent('pointerup', ev(100, 150, 1)));
+      assert(Math.abs(ed.view.s / s0 - 3) < 0.01, `a pinch zooms (x${(ed.view.s / s0).toFixed(2)})`);
+      const s1 = ed.view.s;
+      ed.canvas.dispatchEvent(new win.WheelEvent('wheel', { clientX: r.left + 150, clientY: r.top + 150, deltaY: 200, bubbles: true, cancelable: true }));
+      assert(ed.view.s < s1, 'the wheel zooms out');
+      assertEqual(JSON.stringify(ed.marks()), before, 'no mark from any of them');
+      w237Tap(doc, doc.getElementById('plan-fit'), 'Fit');
+      assertEqual(ed.view.s, ed.view.fit, 'Fit shows the whole plan again');
+      // Clear asks first.
+      let q = '';
+      win.confirm = (m) => { q = m; return false; };
+      w237Tap(doc, doc.getElementById('plan-clear'), 'Clear');
+      await waitFor(() => q, 'Clear asks');
+      assert(/Clear the marks\?/.test(q), q);
+      await wait(50);
+      assertEqual(JSON.stringify(ed.marks()), before, 'Keep them keeps them');
+      win.confirm = () => true;
+      w237Tap(doc, doc.getElementById('plan-clear'), 'Clear');
+      await waitFor(() => ed.marks().lines.length === 0 && !ed.marks().scale, 'cleared, the scale too');
+      w237Tap(doc, doc.getElementById('plan-undo'), 'Undo');
+      assertEqual(JSON.stringify(ed.marks()), before, 'and Undo brings them all back');
+    } finally {
+      win.prompt = realPrompt;
+      win.confirm = realConfirm;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) saved: the marked-up copy is a picture of its own and the plan as added is kept unchanged; the page\'s Save keeps both; the certificate PDF prints "Builder\'s plan (marked up by ..., date)" with the scale note, never the original; the drawn diagram is not needed once the plan is there, and the Standard check counts it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      await frameViewport(win, 375);
+      const job = await p243Cert(win, doc, { name: 'P243 Saved', report: { documentType: 'termite_certificate', sections: { inspector: { inspectorName: 'Alex Nguyen' } }, auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION } });
+      const sketchDot = () => !!doc.querySelector('#report-section-fields [data-field-row="systemSketch"] .field-label .required-dot');
+      assert(sketchDot(), 'the diagram is starred while there is no plan');
+      await p243Choose(win, doc, await p243Photo(win));
+      await p243Mark(win, doc);
+      await p243Save(win, doc);
+      assert(!sketchDot(), 'once the plan is marked up, the drawn diagram is not needed');
+      const cap = doc.getElementById('plan-caption').textContent;
+      assert(/Marked up by Alex Nguyen, \d{1,2} [A-Z][a-z]{2} 20\d\d\./.test(cap), `the page says who and when (${cap})`);
+      assert(/Barrier line 37\.0 m/.test(cap), 'and the barrier length');
+      assert(doc.getElementById('plan-remove-btn'), 'not signed: it can be removed');
+      w237OnTop(doc, doc.getElementById('plan-thumb'), 'the marked-up plan on the page');
+      await b212SaveSection(doc);
+      const report = await win.DB.getReport(job.id);
+      const vals = report.sections.systemDiagram;
+      assertEqual(vals.builderPlan.length, 2, 'two pictures kept');
+      const data = JSON.parse(vals.builderPlanData);
+      const orig = vals.builderPlan.find((e) => e.id === data.originalId);
+      const marked = vals.builderPlan.find((e) => e.id === data.markedId);
+      assert(orig && marked && orig !== marked && /^pln-o-/.test(orig.id) && /^pln-m-/.test(marked.id), 'the plan as added and the marked-up copy, apart');
+      assert(orig.blob instanceof win.Blob && marked.blob instanceof win.Blob, 'both on this phone');
+      assertEqual(data.lines.length + data.labels.length + data.measures.length, 3, 'the marks kept as marks');
+      assertEqual(data.scale.m, 16);
+      assertEqual(data.by, 'Alex Nguyen');
+      // The plan as added has no red on it; the copy has the barrier.
+      const op = await p243Pixel(win, orig.blob, 1100, 350);
+      const mp = await p243Pixel(win, marked.blob, 1100, 350);
+      assert(!p243Red(op), 'the plan as added is not drawn on');
+      assert(p243Red(mp), 'the marked-up copy shows the barrier line');
+      assertEqual(`${op.w}x${op.h}`, '2400x1700', 'the plan at its size');
+      assert(mp.w === 2400 && mp.h > 1700, 'the copy is the plan with the key and note under it');
+      // The certificate PDF.
+      const P = win.ReportPrint;
+      const urls = [];
+      const given = [];
+      const realUrl = win.URL.createObjectURL;
+      win.URL.createObjectURL = (b) => { const u = realUrl.call(win.URL, b); given.push({ u, b }); return u; };
+      let html;
+      try { html = P.buildBodyHtml(await win.DB.getJob(job.id), report, urls); } finally { win.URL.createObjectURL = realUrl; }
+      assert(/Builder&#39;s plan \(marked up by Alex Nguyen, \d{1,2} [A-Z][a-z]{2} 20\d\d\)/.test(html), 'printed: Builder\'s plan (marked up by Alex Nguyen, date)');
+      // v243 review (R3-6): the honest note is on the picture (its strip),
+      // said once; the total is said again under it in words.
+      assert(!html.includes('Scale set by technician'), 'the note about the scale is not said twice');
+      assert(html.includes('Termite barrier line: 37.0 m in total (from the scale set on the plan).'), 'the total, in words');
+      const imgs = Array.from(html.matchAll(/class="sketch-img plan-print-img" src="([^"]+)"/g)).map((m) => m[1]);
+      assertEqual(imgs.length, 1, 'one picture of the plan');
+      const printed = given.find((g) => g.u === imgs[0]);
+      assert(printed && printed.b.size === marked.blob.size && printed.b.size !== orig.blob.size, 'the marked-up copy, not the original');
+      urls.forEach((u) => win.URL.revokeObjectURL(u));
+      // The rules: the diagram, and the Standard check.
+      const U = win.ReportSchemaUtils;
+      const diagram = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'systemDiagram');
+      assert(U.sectionValidationErrors(diagram, {}).some((e) => e.fieldId === 'systemSketch'), 'no diagram and no plan: the diagram is needed');
+      assert(!U.sectionValidationErrors(diagram, { builderPlan: vals.builderPlan, builderPlanData: vals.builderPlanData }).some((e) => e.fieldId === 'systemSketch'), 'a marked-up plan stands in for it');
+      const sections = await b212Fill(win, win.TERMITE_CERTIFICATE_SCHEMA);
+      delete sections.systemDiagram.systemSketch;
+      const cert = { jobId: job.id, documentType: 'termite_certificate', finalizedAt: null, schemaVersion: win.REPORT_SCHEMA_VERSION, sections };
+      const item = () => win.StandardCheck.check(cert, { id: job.id, address: '1 Test St, Camden NSW 2570' }).items.find((i) => i.id === 'diagram');
+      assert(item() && !item().done, 'the Standard check: no diagram, item open');
+      sections.systemDiagram.builderPlan = vals.builderPlan;
+      assert(item().done, 'the Standard check counts the marked-up plan as the diagram');
+    } finally {
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) before signing: Change the marks opens the marks as marks, Save makes a new copy (a new id, never written over) and the plan as added stays the same bytes; Use a different plan asks first; Remove asks first and takes both off', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realConfirm = win.confirm;
+    try {
+      await frameViewport(win, 375);
+      const job = await p243Cert(win, doc, { name: 'P243 Change' });
+      await p243Choose(win, doc, await p243Photo(win));
+      await p243Mark(win, doc);
+      await p243Save(win, doc);
+      await b212SaveSection(doc);
+      let r = await win.DB.getReport(job.id);
+      const first = JSON.parse(r.sections.systemDiagram.builderPlanData);
+      const origBytes = await p243Bytes(r.sections.systemDiagram.builderPlan.find((e) => e.id === first.originalId).blob);
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => p243Shown(win, doc, 'plan-edit-btn'), 'the plan is there');
+      assertEqual(doc.getElementById('plan-edit-btn').textContent, 'Change the marks');
+      w237Tap(doc, doc.getElementById('plan-edit-btn'), 'Change the marks');
+      const ed = await p243EditorUp(win);
+      assertEqual(ed.marks().lines.length, 1, 'the barrier line back as a line');
+      assertEqual(ed.marks().scale.m, 16, 'the scale back');
+      w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+      p243Tap(win, doc, [900, 1100]);
+      p243Tap(win, doc, [300, 1100]);
+      w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+      await p243Save(win, doc);
+      await b212SaveSection(doc);
+      r = await win.DB.getReport(job.id);
+      const second = JSON.parse(r.sections.systemDiagram.builderPlanData);
+      assertEqual(second.originalId, first.originalId, 'the same plan');
+      assert(second.markedId !== first.markedId, 'a new marked-up copy with an id of its own');
+      assertEqual(second.lines.length, 2, 'two barrier lines now');
+      assertEqual(r.sections.systemDiagram.builderPlan.length, 2, 'the plan and the newest copy');
+      assertEqual(await p243Bytes(r.sections.systemDiagram.builderPlan.find((e) => e.id === second.originalId).blob), origBytes, 'the plan as added: the very same bytes');
+      const hist = r.auditLog.filter((a) => a.fieldId === 'builderPlan');
+      assert(hist.length >= 2 && hist[hist.length - 1].to === 'Builder\'s plan, marked up', 'the history says what changed in words');
+      assert(r.auditLog.some((a) => a.fieldId === 'builderPlanData' && /^Plan marks: 2 barrier lines, 1 label, 1 measurement, scale set$/.test(a.to)), 'and the marks, never the raw data');
+      // Use a different plan: asked first.
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => p243Shown(win, doc, 'plan-replace-btn'), 'Use a different plan');
+      let q = '';
+      win.confirm = (m) => { q = m; return false; };
+      w237Tap(doc, doc.getElementById('plan-replace-btn'), 'Use a different plan');
+      await waitFor(() => q, 'asked');
+      assert(/Use a different plan\?/.test(q) && /starts with no marks/.test(q), q);
+      // Remove: asked first, then both go.
+      q = '';
+      w237Tap(doc, doc.getElementById('plan-remove-btn'), 'Remove the plan');
+      await waitFor(() => q, 'asked');
+      assert(/Remove the plan\?/.test(q), q);
+      await wait(50);
+      assert(doc.getElementById('plan-thumb'), 'Keep it keeps it');
+      win.confirm = () => true;
+      w237Tap(doc, doc.getElementById('plan-remove-btn'), 'Remove the plan');
+      await waitFor(() => doc.getElementById('plan-add-btn'), 'removed');
+      await b212SaveSection(doc);
+      r = await win.DB.getReport(job.id);
+      assertEqual((r.sections.systemDiagram.builderPlan || []).length, 0, 'both pictures off the certificate');
+      assertEqual(r.sections.systemDiagram.builderPlanData || '', '', 'and the marks');
+    } finally {
+      win.confirm = realConfirm;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) a signed certificate: the page says a change is an amendment and offers no Remove; a changed plan asks for the reason on Save (none given: nothing changes); with a reason it is in the history with the reason and the plan as added is kept; one signed before question set 16 never shows or prints it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    try {
+      await frameViewport(win, 375);
+      const job = await b212SignedCert(win, { name: 'P243 Signed', address: '' });
+      await win.ReportUI.openReview(job.id);
+      await wait(120);
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => sectionEditorUp(doc) && doc.getElementById('plan-add-btn'), 'a certificate signed under set 16 has the question');
+      await p243Choose(win, doc, await p243Photo(win));
+      await p243Mark(win, doc);
+      await p243Save(win, doc);
+      assert(doc.getElementById('plan-signed-note') && /amendment/.test(doc.getElementById('plan-signed-note').textContent), 'it says a change is an amendment');
+      assert(!doc.getElementById('plan-remove-btn'), 'no Remove on a signed certificate');
+      const before = await win.DB.getReport(job.id);
+      let asked = '';
+      win.prompt = (m) => { asked = m; return ''; };
+      const told = await catchToasts(win, async () => {
+        doc.getElementById('section-save-btn').click();
+        await waitFor(() => asked, 'the reason is asked');
+        await wait(150);
+      });
+      assert(/Builder's plan, marked up/.test(asked), `it names what is changing (${asked.slice(0, 160)})`);
+      assert(told.some((t) => /a reason is required/.test(t)), 'no reason: not saved');
+      let r = await win.DB.getReport(job.id);
+      assertEqual(JSON.stringify(r.sections.systemDiagram.builderPlanData || ''), JSON.stringify(before.sections.systemDiagram.builderPlanData || ''), 'nothing changed');
+      win.prompt = () => 'The builder sent the final slab plan';
+      await b212SaveSection(doc);
+      r = await win.DB.getReport(job.id);
+      assert(r.finalizedAt, 'still signed');
+      const data = JSON.parse(r.sections.systemDiagram.builderPlanData);
+      assert(r.sections.systemDiagram.builderPlan.some((e) => e.id === data.originalId), 'the plan as added is kept');
+      const lines = r.auditLog.filter((a) => a.afterFinalize && (a.fieldId === 'builderPlan' || a.fieldId === 'builderPlanData'));
+      assertEqual(lines.length, 2, 'both in the history, after signing');
+      assert(lines.every((a) => a.reason === 'The builder sent the final slab plan'), 'with the reason');
+      const html = win.ReportPrint.buildAmendmentsAppendixHtml ? win.ReportPrint.buildAmendmentsAppendixHtml(r, await win.DB.getJob(job.id)) : '';
+      assert(!html || /Builder&#39;s plan, marked up/.test(html), 'the printed amendments say it in words');
+      // Signed before set 16.
+      const old = await b212SignedCert(win, { name: 'P243 Old Signed', address: '', schemaVersion: 15 });
+      await win.ReportUI.openReview(old.id);
+      await wait(120);
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => sectionEditorUp(doc) && doc.querySelector('#report-section-fields [data-field-row="systemSketch"]'), 'the page');
+      const row = doc.querySelector('#report-section-fields [data-field-row="builderPlan"]');
+      assert(!row || row.classList.contains('hidden') || !row.getClientRects().length, 'signed under set 15: no builder\'s plan question');
+      const oldHtml = win.ReportPrint.buildBodyHtml(await win.DB.getJob(old.id), await win.DB.getReport(old.id), []);
+      assert(!/Builder&#39;s plan/.test(oldHtml), 'and nothing printed for it');
+      assert(!win.ReportSchemaUtils.questionSetChangedFor('termite_certificate', 15, win.REPORT_SCHEMA_VERSION, await win.DB.getReport(old.id)), 'and it is not told its questions changed');
+    } finally {
+      win.prompt = realPrompt;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) no signal on site: saved on the phone, then the sync sends both pictures to the job\'s own folder (named by their ids, never written over) and the marks as text; another phone gets the paths, says the plan is not on it yet, and the PDF waits for the picture', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      await frameViewport(win, 375);
+      const job = await p243Cert(win, doc, { name: 'P243 Offline' });
+      await p243Choose(win, doc, await p243Photo(win));
+      await p243Mark(win, doc);
+      await p243Save(win, doc);
+      await b212SaveSection(doc);
+      const report = await win.DB.getReport(job.id);
+      const data = JSON.parse(report.sections.systemDiagram.builderPlanData);
+      assert(win.SyncSections.isMediaArray(report.sections.systemDiagram.builderPlan), 'sync sees the plan as pictures, like photos');
+      const rig = v223Rig(win, { reports: [report], jobs: [job.id] });
+      await rig.run();
+      const want = [`${job.id}/report/systemDiagram-builderPlan-${data.originalId}`, `${job.id}/report/systemDiagram-builderPlan-${data.markedId}`];
+      assertEqual(rig.uploads.map((u) => u.replace(/\.jpg$/, '')).sort().join(' '), want.sort().join(' '), 'both pictures, into this job\'s folder, named by their ids');
+      const sent = rig.pushed.find((p) => p.table === 'reports');
+      assert(sent, 'the report is sent with their paths');
+      const sv = sent.rec.sections.systemDiagram;
+      assert(sv.builderPlan.every((e) => e.path && !e.blob), 'paths, not the pictures, in the record');
+      assertEqual(sv.builderPlanData, report.sections.systemDiagram.builderPlanData, 'the marks as text');
+      // Another phone.
+      const merged = win.SyncSections.mergeRemoteSections(sent.rec.sections, {});
+      const elsewhere = { ...report, sections: merged };
+      const pr = win.PlanMarkup.forPrint(merged.systemDiagram, win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'systemDiagram').fields.find((f) => f.id === 'builderPlan'));
+      assert(pr && pr.entry.path && !pr.entry.blob, 'the copy to print is known by its path');
+      const missing = win.ReportPrint.photosLeftOut(await win.DB.getJob(job.id), elsewhere);
+      assert(missing.some((e) => e.id === data.markedId), 'the PDF waits for it to come down (listed as not on this phone)');
+      const host = { values: () => merged.systemDiagram, signed: () => false, markerName: () => '' };
+      const field = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'systemDiagram').fields.find((f) => f.id === 'builderPlan');
+      const el = win.PlanMarkup.render(field, host);
+      assert(/not on this phone yet/.test(el.textContent), 'the page says it is not on this phone yet');
+    } finally {
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) who: a technician on their own job marks it up and is named on it by name; a subcontractor on theirs is named by their own name, and once their report is submitted a change is not saved; no email address is ever put on the plan', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realName = win.Team.nameFor;
+    try {
+      await frameViewport(win, 375);
+      win.Team.nameFor = (e) => (e === 'tech@example.com' ? 'Terry Tech' : e);
+      let job;
+      await asTechnician(win, 'tech@example.com', async () => {
+        job = await p243Cert(win, doc, { name: 'P243 Tech', assignedTo: 'tech@example.com' });
+        await p243Choose(win, doc, await p243Photo(win));
+        await p243Mark(win, doc);
+        await p243Save(win, doc);
+        assert(/Marked up by Terry Tech,/.test(doc.getElementById('plan-caption').textContent), 'the technician, by name');
+        await b212SaveSection(doc);
+      });
+      const r = await win.DB.getReport(job.id);
+      assertEqual(JSON.parse(r.sections.systemDiagram.builderPlanData).by, 'Terry Tech');
+      win.Team.nameFor = realName;
+      // Only an email known: never printed.
+      let named = '';
+      await asTechnician(win, 'nobody@example.com', async () => {
+        await p243Cert(win, doc, { name: 'P243 No Name', assignedTo: 'nobody@example.com' });
+        await p243Choose(win, doc, await p243Photo(win));
+        p243Tap(win, doc, [300, 350]);
+        p243Tap(win, doc, [1900, 350]);
+        await p243Save(win, doc);
+        named = doc.getElementById('plan-caption').textContent;
+      });
+      assert(!/@/.test(named) && /Marked up by the technician/.test(named), `no email on it (${named})`);
+      // A subcontractor on their own job.
+      let sjob;
+      await asSubcontractor(win, {}, async () => {
+        sjob = await p243Cert(win, doc, { name: 'P243 Sub', assignedTo: 'sub@example.com' });
+        await p243Choose(win, doc, await p243Photo(win));
+        await p243Mark(win, doc);
+        await p243Save(win, doc);
+        assert(/Marked up by Sam Subbie,/.test(doc.getElementById('plan-caption').textContent), 'the subcontractor by their own name');
+        await b212SaveSection(doc);
+      });
+      const sr = await win.DB.getReport(sjob.id);
+      assert(sr.sections.systemDiagram.builderPlan.length === 2, 'saved on their job');
+      // Submitted: with the business now.
+      await win.DB.saveReport({ ...sr, finalizedAt: Date.now() });
+      const before = (await win.DB.getReport(sjob.id)).sections.systemDiagram.builderPlanData;
+      await asSubcontractor(win, {}, async () => {
+        await win.ReportUI.openReview(sjob.id);
+        await wait(120);
+        openReportSection(doc, 'System Diagram');
+        await waitFor(() => p243Shown(win, doc, 'plan-edit-btn'), 'the plan');
+        w237Tap(doc, doc.getElementById('plan-edit-btn'), 'Change the marks');
+        await p243EditorUp(win);
+        w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+        p243Tap(win, doc, [600, 600]);
+        p243Tap(win, doc, [800, 600]);
+        await p243Save(win, doc);
+        const told = await catchToasts(win, async () => { doc.getElementById('section-save-btn').click(); await wait(300); });
+        assert(told.some((t) => /has been submitted/.test(t)), 'a submitted report is not changed from their phone');
+      });
+      assertEqual((await win.DB.getReport(sjob.id)).sections.systemDiagram.builderPlanData, before, 'nothing saved');
+    } finally {
+      win.Team.nameFor = realName;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) fits 320 px at 125% text and a PC (mouse: click to mark, drag to move, wheel to zoom): every button 44 px, inside the screen and on top; the plan keeps room; nothing wider than the screen', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const check = (where) => {
+      const panel = doc.getElementById('plan-markup');
+      assert(panel.scrollWidth <= panel.clientWidth + 1, `${where}: nothing wider than the screen`);
+      assert(doc.querySelector('#plan-markup .plan-stage').getBoundingClientRect().height >= 150, `${where}: the plan keeps room (${Math.round(doc.querySelector('#plan-markup .plan-stage').getBoundingClientRect().height)} px)`);
+      const taps = Array.from(panel.querySelectorAll('button')).filter((b) => b.getClientRects().length);
+      assert(taps.length >= 10, `${where}: the buttons (${taps.length})`);
+      for (const t of taps) {
+        const r = t.getBoundingClientRect();
+        assert(r.height >= 43.5 && r.width >= 43.5, `${where}: ${t.id} is ${Math.round(r.width)}x${Math.round(r.height)}`);
+        assert(r.left >= -1 && r.right <= win.innerWidth + 1, `${where}: ${t.id} inside the screen`);
+        w237OnTop(doc, t, `${where}: ${t.id}`);
+      }
+    };
+    const checkPage = (where) => {
+      const taps = Array.from(doc.querySelectorAll('#report-section-fields [data-field-row="builderPlan"] button')).filter((b) => b.getClientRects().length);
+      assert(taps.length >= 1, `${where}: the page's buttons`);
+      for (const t of taps) {
+        const r = t.getBoundingClientRect();
+        assert(r.height >= 43.5, `${where}: ${t.id} is ${Math.round(r.height)} px tall`);
+        assert(r.right <= win.innerWidth + 1, `${where}: ${t.id} inside the screen`);
+      }
+      assert(doc.documentElement.scrollWidth <= win.innerWidth + 1, `${where}: no sideways scroll`);
+    };
+    try {
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await p243Cert(win, doc, { name: 'P243 Narrow' });
+      checkPage('320 px, no plan');
+      await p243Choose(win, doc, await p243Photo(win));
+      p243Tap(win, doc, [300, 350]);
+      check('320 px at 125%');
+      w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+      await p243Leave(win, doc);
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      await deskOn(win, doc);
+      await p243Cert(win, doc, { name: 'P243 PC' });
+      checkPage('a PC');
+      await p243Choose(win, doc, await p243Photo(win));
+      check('a PC');
+      const ed = win.PlanMarkup._editor();
+      for (const p of [[300, 350], [1900, 350]]) p243Tap(win, doc, p, { type: 'mouse' });
+      assertEqual(ed.current().pts.length, 2, 'a click marks a corner');
+      const x0 = ed.view.x;
+      p243Drag(win, [200, 200], [260, 200], { type: 'mouse' });
+      assert(Math.abs(ed.view.x - x0 - 60) < 1, 'a mouse drag moves the plan');
+      assertEqual(ed.current().pts.length, 2, 'and marks nothing');
+      const s0 = ed.view.s;
+      const r = ed.canvas.getBoundingClientRect();
+      ed.canvas.dispatchEvent(new win.WheelEvent('wheel', { clientX: r.left + 300, clientY: r.top + 200, deltaY: -300, bubbles: true, cancelable: true }));
+      assert(ed.view.s > s0, 'the wheel zooms in');
+      w237Tap(doc, doc.getElementById('plan-zoom-out'), 'Zoom out');
+      assert(ed.view.s < s0 * 1.6, 'the − button zooms out');
+    } finally {
+      doc.documentElement.style.fontSize = '';
+      await p243Leave(win, doc);
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) double taps and Back: Save tapped twice saves once; Back with unsaved marks asks once (a second Back while asked does not ask again; Keep marking keeps them; Leave keeps nothing); Back with nothing marked closes and says the plan was not added; Esc the same; a second file chosen while one opens is ignored', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realConfirm = win.confirm;
+    try {
+      await frameViewport(win, 375);
+      const job = await p243Cert(win, doc, { name: 'P243 Taps' });
+      // Nothing marked: Back closes, says so, keeps nothing.
+      await p243Choose(win, doc, await p243Photo(win));
+      let asks = 0;
+      win.confirm = () => { asks += 1; return true; };
+      const said = await catchToasts(win, async () => { win.NavHistory.handleBack(); await waitFor(() => !doc.getElementById('plan-markup'), 'closed'); });
+      assertEqual(asks, 0, 'nothing to lose: not asked');
+      assert(said.includes('The plan was not added.'), 'and it says the plan was not added');
+      assert(doc.getElementById('plan-add-btn'), 'nothing kept');
+      assert(sectionEditorUp(doc), 'Back closed the plan only, not the page');
+      // Unsaved marks: asked once.
+      await p243Choose(win, doc, await p243Photo(win));
+      p243Tap(win, doc, [300, 350]);
+      p243Tap(win, doc, [1900, 350]);
+      let answer = null;
+      asks = 0;
+      win.confirm = (m) => { asks += 1; assert(/Leave without saving\?/.test(m), m); return new Promise((r) => { answer = r; }); };
+      win.NavHistory.handleBack();
+      await waitFor(() => asks === 1, 'asked');
+      win.NavHistory.handleBack();
+      win.NavHistory.escape();
+      await wait(80);
+      assertEqual(asks, 1, 'a second Back (or Esc) while asked does not ask again');
+      answer(false);
+      await wait(80);
+      assert(doc.getElementById('plan-markup'), 'Keep marking keeps the plan open');
+      assertEqual(win.PlanMarkup._editor().current().pts.length, 2, 'with the marks');
+      win.confirm = () => true;
+      win.NavHistory.escape();
+      await waitFor(() => !doc.getElementById('plan-markup'), 'Esc then Leave closes it');
+      assert(doc.getElementById('plan-add-btn'), 'Leave keeps nothing');
+      // Save tapped twice.
+      await p243Choose(win, doc, await p243Photo(win));
+      p243Tap(win, doc, [300, 350]);
+      p243Tap(win, doc, [1900, 350]);
+      const saved = await catchToasts(win, async () => {
+        const b = doc.getElementById('plan-markup-save');
+        w237Tap(doc, b, 'Save');
+        b.click();
+        await waitFor(() => !doc.getElementById('plan-markup') && doc.getElementById('plan-caption'), 'saved');
+        await wait(200);
+      });
+      assertEqual(saved.filter((t) => /Marked-up plan added/.test(t)).length, 1, 'saved once');
+      assertEqual(doc.querySelectorAll('#plan-markup').length, 0, 'closed once');
+      // Two files at once: one opens.
+      w237Tap(doc, doc.getElementById('plan-replace-btn'), 'Use a different plan');
+      const input = doc.getElementById('plan-file-input');
+      const f = await p243Photo(win);
+      const dt = new win.DataTransfer();
+      dt.items.add(f);
+      input.files = dt.files;
+      input.dispatchEvent(new win.Event('change', { bubbles: true }));
+      const dt2 = new win.DataTransfer();
+      dt2.items.add(f);
+      input.files = dt2.files;
+      input.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await p243EditorUp(win);
+      await wait(300);
+      assertEqual(doc.querySelectorAll('#plan-markup').length, 1, 'one plan open');
+      await p243Leave(win, doc);
+      assert(job, 'job made');
+    } finally {
+      win.confirm = realConfirm;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup) the files: registered after the sketch pad and kept for offline; pdf.js 6.5.438 vendored with its licence, not in the offline list, loaded with import() only by plan-markup.js; question set 16 only adds; nothing in it sends or logs; the demo offers the sample plan and says it is not a real plan', async () => {
+    const get = async (f) => (await fetch(`../${f}`, { cache: 'reload' })).text();
+    const html = await get('index.html');
+    const a = html.indexOf('<script src="report-sketch.js">');
+    const b = html.indexOf('<script src="plan-markup.js">');
+    assert(a > 0 && b > a && b < html.indexOf('<script src="report.js">'), 'after the sketch pad, before report.js');
+    assert(!/vendor\/pdfjs/.test(html), 'pdf.js is not on the page');
+    const sw = await get('sw.js');
+    assert(sw.includes("'./plan-markup.js'"), 'kept for offline');
+    assert(!/'\.\/vendor\/pdfjs/.test(sw), 'pdf.js is not precached (1.9 MB); kept on first use');
+    const lib = await get('vendor/pdfjs/pdf.min.js');
+    assert(/pdfjsVersion = 6\.5\.438/.test(lib), 'the pinned version');
+    assert(/pdfjsVersion = 6\.5\.438/.test(await get('vendor/pdfjs/pdf.worker.min.js')), 'its worker, the same version');
+    assert(/Apache License/.test(await get('vendor/pdfjs/LICENSE')), 'its licence kept');
+    const notices = await get('THIRD-PARTY-NOTICES.md');
+    assert(/pdfjs-dist/.test(notices) && /6\.5\.438/.test(notices) && /sha512-vg8Pw1x\+AFKy4AMDvhuWl5cOYV8d698UoEANoFFhc79hqXDnZQqnOXoxw3HG907WHOg1JYOvLhP756boddFxpA==/.test(notices), 'listed, with the integrity it was checked against');
+    const src = await get('plan-markup.js');
+    const code = src.replace(/\/\/[^\n]*/g, '');
+    assert(/import\(new URL\(PDFJS_SRC/.test(code), 'loaded with import() when a PDF is chosen');
+    const others = ['report.js', 'app.js', 'report-print.js', 'report-sketch.js'];
+    for (const f of others) assert(!/vendor\/pdfjs/.test(await get(f)), `${f} never loads it`);
+    assert(!/\bfetch\(|XMLHttpRequest|sendBeacon|supabaseClient|\.upload\(|console\.(log|info)/.test(code), 'it sends nothing and logs nothing (sync carries the pictures, like photos)');
+    assert(/isEvalSupported: false/.test(code), 'pdf.js runs without eval');
+    assert(/task\.destroy\(\)/.test(code) && !/doc\.destroy\(\)/.test(code), 'each PDF is closed after, its worker too (pdf.js closes the loading task)');
+    const win = frame.contentWindow;
+    assertEqual(win.REPORT_SCHEMA_VERSION, 16, 'question set 16');
+    const diagram = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'systemDiagram');
+    const plan = diagram.fields.find((f) => f.id === 'builderPlan');
+    assert(plan && plan.since === 16 && plan.type === 'planMarkup' && !plan.required, 'the builder\'s plan: set 16, not required');
+    assertEqual(diagram.fields.find((f) => f.id === 'systemSketch').requiredUnless, 'builderPlan', 'the drawn diagram is not needed with it');
+    assert(!win.ReportSchemaUtils.questionSetChangedFor('termite_certificate', 15, 16), 'no signed certificate is told its questions changed');
+    assert(['standard', 'scope'].includes(win.ReportTemplates.locksFor('termite_certificate')['systemDiagram.builderPlan']), 'a report template cannot hide or rename it');
+    // The demo.
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 Demo' });
+      w237Tap(doc, doc.getElementById('plan-sample-btn'), 'Try the sample plan');
+      await p243EditorUp(win);
+      assertEqual(doc.querySelector('#plan-markup .subtitle').textContent, 'Sample plan (demo)');
+      const s = await win.PlanMarkup.samplePlanBlob();
+      const px = await p243Pixel(win, s.blob, 1100, 350);
+      assert(px.r < 60 && px.g < 60 && px.b < 60, 'the sample\'s slab edge is drawn where the tests mark it');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  // =====================================================================
+  // v243 review: the plan markup's findings (R1-R3), one test or more each.
+  // =====================================================================
+  // A one-page PDF of pictures, as a scanner or copier makes them: each
+  // `images` entry is { dict, bytes } for one 100 x 100 picture, drawn side
+  // by side, with a blue border drawn as lines.
+  function p243ImagePdf(win, images) {
+    const enc = new win.TextEncoder();
+    const parts = [];
+    const offs = [];
+    let len = 0;
+    const push = (x) => { const b = typeof x === 'string' ? enc.encode(x) : x; parts.push(b); len += b.length; };
+    push('%PDF-1.4\n');
+    const obj = (n, head, stream) => { offs[n] = len; push(`${n} 0 obj\n${head}`); if (stream) { push('stream\n'); push(stream); push('\nendstream'); } push('\nendobj\n'); };
+    const W = 40 + images.length * 160;
+    let content = '';
+    images.forEach((im, i) => { content += `q 100 0 0 100 ${20 + i * 160} 50 cm /I${i} Do Q `; });
+    content += `0 0 1 RG 4 w 10 10 ${W - 20} 180 re S`;
+    const xo = images.map((im, i) => `/I${i} ${4 + i} 0 R`).join(' ');
+    const contentNo = 4 + images.length;
+    obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+    obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+    obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} 200] /Resources << /XObject << ${xo} >> >> /Contents ${contentNo} 0 R >>`);
+    images.forEach((im, i) => obj(4 + i, `<< /Type /XObject /Subtype /Image /Width 100 /Height 100 ${im.dict} /Length ${im.bytes.length} >>\n`, im.bytes));
+    obj(contentNo, `<< /Length ${content.length} >>\n`, enc.encode(content));
+    const xref = len;
+    let x = `xref\n0 ${contentNo + 1}\n0000000000 65535 f \n`;
+    for (let n = 1; n <= contentNo; n++) x += `${String(offs[n]).padStart(10, '0')} 00000 n \n`;
+    push(`${x}trailer\n<< /Size ${contentNo + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+    return { file: new win.File(parts, 'scan.pdf', { type: 'application/pdf' }), width: W };
+  }
+  // 100 rows of white in CCITT G4, made black by /Decode [1 0].
+  function p243CcittImage() {
+    let bits = `${'1'.repeat(100)}000000000001000000000001`;
+    while (bits.length % 8) bits += '0';
+    const g4 = new Uint8Array(bits.length / 8);
+    for (let i = 0; i < g4.length; i++) g4[i] = parseInt(bits.slice(i * 8, i * 8 + 8), 2);
+    return { dict: '/ColorSpace /DeviceGray /BitsPerComponent 1 /Decode [1 0] /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 100 /Rows 100 >>', bytes: g4 };
+  }
+  // A one-page PDF whose page draws `ops` lines one by one (a big CAD export).
+  function p243HeavyPdf(win, ops) {
+    const line = '0 0 m 600 400 l S\n';
+    const content = `0 0 0 RG 0.2 w\n${line.repeat(ops)}`;
+    const parts = [];
+    parts[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+    parts[2] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+    parts[3] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 400] /Contents 4 0 R /Resources << >> >>';
+    parts[4] = `<< /Length ${content.length} >>\nstream\n${content}\nendstream`;
+    let out = '%PDF-1.4\n'; const offs = [];
+    for (let i = 1; i < parts.length; i++) { offs[i] = out.length; out += `${i} 0 obj\n${parts[i]}\nendobj\n`; }
+    const xref = out.length;
+    out += `xref\n0 ${parts.length}\n0000000000 65535 f \n${offs.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+    out += `trailer\n<< /Size ${parts.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    return new win.File([out], 'cad-export.pdf', { type: 'application/pdf' });
+  }
+  // The plan's Dialog.prompt answered from a list, every question kept.
+  function p243Answers(win, answers) {
+    const real = win.Dialog.prompt;
+    const asked = [];
+    win.Dialog.prompt = (msg, def, opts) => { asked.push({ msg, opts: opts || {} }); return Promise.resolve(answers.length ? answers.shift() : null); };
+    return { asked, restore: () => { win.Dialog.prompt = real; } };
+  }
+
+  test('(v243 plan markup, main-session check) on a PC, Ctrl+Z and Ctrl+Y work after Finish line greys out and focus leaves the plan; never while a label is being typed; the keys do nothing once the editor is closed', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const key = (target, k, extra) => target.dispatchEvent(new win.KeyboardEvent('keydown', Object.assign({ key: k, ctrlKey: true, bubbles: true, cancelable: true }, extra || {})));
+    try {
+      await deskOn(win, doc);
+      await p243Cert(win, doc, { name: 'P243 Keys' });
+      await p243Choose(win, doc, await p243Photo(win));
+      const ed = win.PlanMarkup._editor();
+      for (const p of [[300, 350], [1900, 350]]) p243Tap(win, doc, p, { type: 'mouse' });
+      w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+      await waitFor(() => ed.marks().lines.length === 1, 'the line is finished');
+      doc.activeElement && doc.activeElement.blur && doc.activeElement.blur();
+      key(doc.body, 'z');
+      await waitFor(() => ed.marks().lines.length === 0, 'Ctrl+Z with focus on the page undoes');
+      key(doc.body, 'y');
+      await waitFor(() => ed.marks().lines.length === 1, 'Ctrl+Y redoes');
+      const box = doc.createElement('input');
+      doc.body.appendChild(box);
+      try { key(box, 'z'); } finally { box.remove(); }
+      await new Promise((r) => setTimeout(r, 50));
+      assertEqual(ed.marks().lines.length, 1, 'Ctrl+Z typed in a box is the box\'s, not the plan\'s');
+    } finally {
+      await p243Leave(win, doc);
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      frame.style.width = '';
+    }
+    assert(!win.PlanMarkup._editor(), 'the editor is closed');
+    key(doc.body, 'z');
+  });
+
+  test('(v243 plan markup review R1-1) a scanned PDF plan: a CCITT fax picture (the usual copier format) is drawn, not left white, by pdf.js\'s own JavaScript decoders vendored beside it (no WebAssembly, so the security policy is unchanged); a page whose picture still cannot be decoded is refused in words, never opened blank', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      const raw = { dict: '/ColorSpace /DeviceGray /BitsPerComponent 1', bytes: new Uint8Array(13 * 100) };
+      const scan = p243ImagePdf(win, [raw, p243CcittImage()]);
+      const plan = await win.PlanMarkup.planFromFile(scan.file);
+      assert(plan && plan.from === 'pdf', 'the scanned PDF opens');
+      const k = plan.w / scan.width;
+      const at = async (px, py) => p243Pixel(win, plan.blob, Math.round(px * k), Math.round(py * k));
+      const plain = await at(70, 100);
+      assert(plain.r < 60 && plain.g < 60 && plain.b < 60, `the plain picture is drawn (${plain.r},${plain.g},${plain.b})`);
+      const fax = await at(230, 100);
+      assert(fax.r < 60 && fax.g < 60 && fax.b < 60, `the CCITT fax picture is drawn black, not left white (${fax.r},${fax.g},${fax.b})`);
+      const src = await (await fetch('../plan-markup.js', { cache: 'reload' })).text();
+      assert(/useWasm: false/.test(src) && /wasmUrl: new URL\(PDFJS_DIR/.test(src), 'decoded as JavaScript, from the vendored folder');
+      const html = await (await fetch('../index.html', { cache: 'reload' })).text();
+      assert(!/wasm-unsafe-eval|unsafe-eval/.test(html), 'the security policy still allows no WebAssembly or eval');
+      for (const f of ['jbig2_nowasm_fallback.js', 'openjpeg_nowasm_fallback.js', 'LICENSE_JBIG2', 'LICENSE_OPENJPEG', 'LICENSE_PDFJS_JBIG2', 'LICENSE_PDFJS_OPENJPEG']) {
+        const r = await fetch(`../vendor/pdfjs/${f}`, { cache: 'reload' });
+        assert(r.ok, `vendor/pdfjs/${f} is there`);
+        if (/\.js$/.test(f)) assert(/^\/\* THIS FILE IS GENERATED - DO NOT EDIT \*\/\s*export default function/.test(await r.text()), `${f}: pdf.js's own module, as published`);
+      }
+      // A picture that can't be decoded (a broken JPEG 2000): refused.
+      const broken = p243ImagePdf(win, [{ dict: '/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode', bytes: new Uint8Array([0, 0, 0, 12, 106, 80, 32, 32, 13, 10, 135, 10, 1, 2, 3, 4, 5, 6, 7, 8]) }]);
+      let said = '';
+      try { await win.PlanMarkup.planFromFile(broken.file); said = 'opened'; } catch (e) { said = e.userMessage || e.message; }
+      assert(/Part of this page could not be shown/.test(said) && /Take a photo of the plan instead/.test(said), `a picture that can't be shown is said, not opened blank (${said})`);
+      // And on the page: said, nothing kept.
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 Broken Scan' });
+      const told = await catchToasts(win, async (got) => {
+        await p243Choose(win, doc, p243ImagePdf(win, [{ dict: '/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode', bytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]) }]).file, { waitEditor: false });
+        await waitFor(() => got.length, 'a word about it', 15000);
+      });
+      assert(/Part of this page could not be shown/.test(told[0]), `said: ${told[0]}`);
+      assert(doc.getElementById('plan-add-btn') && !doc.getElementById('plan-markup'), 'nothing opened or kept');
+    } finally {
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup review R2-1, R2-2, R2-3) a PDF claiming more pages than any set of plans is refused before a list is drawn; a page too detailed to draw is stopped at the time limit and said; Opening the plan has a Cancel (44 px, really tapped) that stops it and keeps nothing; a file just over 30 MB is not said to be 30 MB', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    try {
+      // 250 pages, each the same page (a page list can repeat one).
+      const parts = [];
+      parts[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+      parts[2] = `<< /Type /Pages /Kids [${'3 0 R '.repeat(250)}] /Count 250 >>`;
+      parts[3] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 400] /Contents 4 0 R /Resources << >> >>';
+      parts[4] = '<< /Length 22 >>\nstream\n0 0 0 RG 10 10 50 50 re S\nendstream';
+      let out = '%PDF-1.4\n'; const offs = [];
+      for (let i = 1; i < parts.length; i++) { offs[i] = out.length; out += `${i} 0 obj\n${parts[i]}\nendobj\n`; }
+      const xref = out.length;
+      out += `xref\n0 ${parts.length}\n0000000000 65535 f \n${offs.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size ${parts.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+      let chooser = 0;
+      let said = '';
+      try { await win.PlanMarkup.planFromFile(new win.File([out], 'many.pdf', { type: 'application/pdf' }), { choosePage: () => { chooser += 1; return 1; } }); said = 'opened'; } catch (e) { said = e.userMessage || e.message; }
+      assert(/This PDF has 250 pages, more than Scope opens \(200\)/.test(said), `refused in words (${said})`);
+      assertEqual(chooser, 0, 'no page list drawn for it');
+      // Too detailed: stopped at the limit (shortened here), and said.
+      const heavy = p243HeavyPdf(win, 300000);
+      const t0 = performance.now();
+      said = '';
+      try { await win.PlanMarkup.planFromFile(heavy, { limitMs: 300 }); said = 'opened'; } catch (e) { said = e.userMessage || e.message; }
+      assertEqual(said, 'That plan is too detailed to open on this phone. Take a photo of it instead.');
+      assert(performance.now() - t0 < 15000, `stopped soon after the limit (${Math.round(performance.now() - t0)} ms)`);
+      // Cancelled from outside: nothing, and nothing said.
+      const ac = new win.AbortController();
+      const p = win.PlanMarkup.planFromFile(heavy, { signal: ac.signal });
+      setTimeout(() => ac.abort(), 300);
+      assertEqual(await p, null, 'Cancel gives nothing');
+      // On the page: the Cancel beside "Opening the plan".
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 Heavy' });
+      const told = await catchToasts(win, async (got) => {
+        await p243Choose(win, doc, heavy, { waitEditor: false });
+        await waitFor(() => doc.getElementById('plan-status-cancel'), 'Opening the plan, with a Cancel');
+        const c = doc.getElementById('plan-status-cancel');
+        const r = c.getBoundingClientRect();
+        assert(r.height >= 43.5 && r.width >= 43.5, `Cancel is ${Math.round(r.width)}x${Math.round(r.height)}`);
+        assert(/Opening the plan/.test(doc.getElementById('plan-status').textContent), 'it says what is happening');
+        w237Tap(doc, c, 'Cancel');
+        await waitFor(() => !doc.getElementById('plan-status'), 'stopped', 15000);
+        await waitFor(() => got.includes('The plan was not added.'), 'and says so');
+      });
+      assert(told.includes('The plan was not added.'), told.join(' | '));
+      assert(doc.getElementById('plan-add-btn') && !doc.getElementById('plan-markup'), 'nothing kept');
+      // The size, said truthfully.
+      said = '';
+      try { await win.PlanMarkup.planFromFile(new win.File([new Uint8Array(30 * 1024 * 1024 + 1)], 'big.pdf', { type: 'application/pdf' })); } catch (e) { said = e.userMessage; }
+      assert(/too big \(30\.1 MB\)/.test(said), `just over 30 MB is not "30 MB" (${said})`);
+      // The thumbnails' drawing is stopped when a page is chosen.
+      const src = await (await fetch('../plan-markup.js', { cache: 'reload' })).text();
+      assert(/hold\.stopped = true;\s*try \{ if \(hold\.task\) hold\.task\.cancel\(\)/.test(src), 'a page chosen stops the small picture being drawn');
+    } finally {
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup review R1-3, R1-4, R1-2) honest saving: a plan with no barrier line or label is not saved as the diagram (said why); Save with nothing changed saves nothing (no new copy, no amendment, the same "marked up by"); the marks are never kept in a draft apart from their picture, and a picture is never printed with another\'s lengths', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    try {
+      await frameViewport(win, 375);
+      // R1-4: no marks, or only a scale: refused, the plan stays open.
+      const job = await p243Cert(win, doc, { name: 'P243 No Marks', report: { documentType: 'termite_certificate', sections: { inspector: { inspectorName: 'Alex Nguyen' } }, auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION } });
+      await p243Choose(win, doc, await p243Photo(win));
+      let told = await catchToasts(win, async () => { w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save'); await wait(150); });
+      assert(told.some((t) => /Mark where the barrier is first/.test(t)), `said why (${told.join(' | ')})`);
+      assert(doc.getElementById('plan-markup'), 'the plan stays open');
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      win.prompt = () => '16.0';
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => win.PlanMarkup._editor().marks().scale, 'the scale is set');
+      told = await catchToasts(win, async () => { w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save'); await wait(150); });
+      assert(told.some((t) => /Mark where the barrier is first/.test(t)) && doc.getElementById('plan-markup'), 'a scale alone shows nowhere: not saved');
+      assert(!doc.getElementById('plan-caption'), 'nothing on the page');
+      w237Tap(doc, doc.getElementById('plan-tool-label'), 'Label');
+      win.prompt = () => 'Termite barrier: chemical zone';
+      p243Tap(win, doc, [1200, 1000]);
+      await waitFor(() => win.PlanMarkup._editor().marks().labels.length === 1, 'a label');
+      await p243Save(win, doc);
+      assert(/Marked up by Alex Nguyen/.test(doc.getElementById('plan-caption').textContent), 'with a label it is saved');
+      // R1-2: the editor's Save is in the page, not saved yet: the draft
+      // (what the app keeps if the phone is locked now) holds no marks
+      // without their picture.
+      await win.ReportUI.saveDraftNow();
+      const draft = await win.DB.getSectionDraft(job.id, 'systemDiagram').catch(() => null);
+      assert(!draft || !draft.values || !('builderPlanData' in draft.values), 'no marks in a draft');
+      const P = win.PlanMarkup;
+      const field = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'systemDiagram').fields.find((f) => f.id === 'builderPlan');
+      const blob = new win.Blob(['x'], { type: 'image/jpeg' });
+      const mismatched = {
+        builderPlan: [{ id: 'pln-o-1', blob }, { id: 'pln-m-OLD', blob }],
+        builderPlanData: JSON.stringify({ plan: 1, originalId: 'pln-o-1', markedId: 'pln-m-NEW', lines: [{ id: 'a', pts: [[0, 0], [100, 0]] }, { id: 'b', pts: [[0, 0], [200, 0]] }], labels: [], measures: [], scale: { a: [0, 0], b: [100, 0], m: 10 }, by: 'Someone', at: Date.now() }),
+      };
+      const pr = P.forPrint(mismatched, field);
+      assert(pr && pr.entry.id === 'pln-m-OLD', 'the copy there is printed');
+      assertEqual(pr.note, '', 'with no lengths from marks that are not on it');
+      assertEqual(pr.caption, 'Builder\'s plan, marked up');
+      const shown = P.render(field, { values: () => mismatched, signed: () => false, markerName: () => '' });
+      assert(!/Barrier line|Someone/.test(shown.textContent) && /Marked up\./.test(shown.textContent), `the page says nothing it can't show (${shown.textContent.slice(0, 120)})`);
+      // R1-3: saved, then looked at and Save tapped: nothing changes.
+      await b212SaveSection(doc);
+      const before = await win.DB.getReport(job.id);
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => p243Shown(win, doc, 'plan-thumb'), 'the plan on the page');
+      await wait(30);
+      w237Tap(doc, doc.getElementById('plan-thumb'), 'the plan');
+      await p243EditorUp(win);
+      told = await catchToasts(win, async () => {
+        w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save');
+        await waitFor(() => !doc.getElementById('plan-markup'), 'closed');
+      });
+      assert(told.includes('No change to the marks.'), told.join(' | '));
+      let asks = 0;
+      win.prompt = () => { asks += 1; return 'looked only'; };
+      await b212SaveSection(doc);
+      const after = await win.DB.getReport(job.id);
+      assertEqual(after.sections.systemDiagram.builderPlanData, before.sections.systemDiagram.builderPlanData, 'the marks, who and when: the same');
+      assertEqual(after.sections.systemDiagram.builderPlan.map((e) => e.id).join(), before.sections.systemDiagram.builderPlan.map((e) => e.id).join(), 'no new copy');
+      assertEqual(asks, 0, 'nothing to ask about');
+      // Signed: looking is not an amendment.
+      await win.DB.saveReport({ ...after, finalizedAt: Date.now() - 1000 });
+      await win.ReportUI.openReview(job.id);
+      await wait(120);
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => p243Shown(win, doc, 'plan-thumb') && doc.getElementById('plan-signed-note'), 'the signed plan');
+      w237Tap(doc, doc.getElementById('plan-thumb'), 'the plan');
+      await p243EditorUp(win);
+      w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save');
+      await waitFor(() => !doc.getElementById('plan-markup'), 'closed');
+      await b212SaveSection(doc);
+      assertEqual(asks, 0, 'a signed certificate: no amendment reason asked for a look');
+      const signed = await win.DB.getReport(job.id);
+      assertEqual(signed.sections.systemDiagram.builderPlanData, before.sections.systemDiagram.builderPlanData, 'and nothing changed on it');
+      assert(!(signed.auditLog || []).some((a) => a.afterFinalize), 'no amendment in the history');
+    } finally {
+      win.prompt = realPrompt;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup review R3-1, R3-5, R3-4) a finger on a phone: the zoom buttons are beside the plan, never on it, and the plan keeps its size while a line is drawn (375 px, and 320 px at 125%); a double tap that lands a little off the last corner ends the line with no hook, and a double tap with no line under way starts nothing; the scale says to zoom in on each end, then to check it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    const overlaps = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const look = async (where) => {
+      await p243Choose(win, doc, await p243Photo(win));
+      const ed = win.PlanMarkup._editor();
+      const plan = ed.canvas.getBoundingClientRect();
+      for (const id of ['plan-zoom-in', 'plan-zoom-out', 'plan-fit']) {
+        const b = doc.getElementById(id);
+        const r = b.getBoundingClientRect();
+        assert(!overlaps(r, plan), `${where}: ${id} is not on the plan`);
+        assert(r.height >= 43.5 && r.width >= 43.5 && r.bottom <= win.innerHeight + 1, `${where}: ${id} is ${Math.round(r.width)}x${Math.round(r.height)}, on screen`);
+        w237OnTop(doc, b, `${where}: ${id}`);
+      }
+      w237Tap(doc, doc.getElementById('plan-fit'), 'Fit');
+      const h0 = ed.canvas.getBoundingClientRect().height;
+      // The plan's bottom-right corner, where the buttons used to be.
+      const s = ed.toScreen([2400, 1700]);
+      const corner = ed.toPlan(Math.min(s[0], plan.width) - 6, Math.min(s[1], plan.height) - 6);
+      p243Tap(win, doc, corner);
+      assertEqual(ed.current().pts.length, 1, `${where}: a tap at the plan's corner marks it`);
+      await wait(20);
+      assertEqual(ed.canvas.getBoundingClientRect().height, h0, `${where}: the plan keeps its size once a line is under way`);
+      assert(!doc.getElementById('plan-finish').disabled, `${where}: Finish line is ready`);
+      await p243Leave(win, doc);
+    };
+    try {
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 Finger' });
+      await look('375 px');
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await p243Cert(win, doc, { name: 'P243 Finger Narrow' });
+      await look('320 px at 125%');
+      doc.documentElement.style.fontSize = '';
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 Double Tap' });
+      await p243Choose(win, doc, await p243Photo(win));
+      const ed = win.PlanMarkup._editor();
+      assert(doc.getElementById('plan-finish').disabled, 'Finish line is there, greyed, before a line starts');
+      p243Tap(win, doc, [300, 350]);
+      p243Tap(win, doc, [1900, 350]);
+      p243Tap(win, doc, [1900, 1450]);
+      await wait(450);
+      // A double tap on the last corner, its first tap 7 px off.
+      p243Tap(win, doc, [1900 + 7 / ed.view.s, 1450]);
+      p243Tap(win, doc, [1900, 1450]);
+      assert(!ed.current(), 'the double tap ends the line');
+      assertEqual(JSON.stringify(ed.marks().lines[0].pts), '[[300,350],[1900,350],[1900,1450]]', 'with no stray corner from the first tap');
+      await wait(450);
+      // A double tap on an empty part of the plan: nothing starts.
+      p243Tap(win, doc, [1200, 900]);
+      p243Tap(win, doc, [1200, 900]);
+      assert(!ed.current(), 'a double tap with no line under way starts nothing');
+      await wait(450);
+      p243Tap(win, doc, [900, 1450]);
+      p243Tap(win, doc, [300, 1450]);
+      p243Tap(win, doc, [300, 350]);
+      assertEqual(JSON.stringify(ed.current().pts), '[[900,1450],[300,1450],[300,350]]', 'the next line starts where it was tapped');
+      // The scale: zoom in on each end, then check it.
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      assert(/Zoom in \(\+\) on one end/.test(doc.getElementById('plan-markup-hint').textContent), doc.getElementById('plan-markup-hint').textContent);
+      win.prompt = () => '16.0';
+      p243Tap(win, doc, [300, 300]);
+      assert(/Now zoom in \(\+\) on the other end/.test(doc.getElementById('plan-markup-hint').textContent), 'and on the other end');
+      const said = await catchToasts(win, async (got) => {
+        p243Tap(win, doc, [1900, 300]);
+        await waitFor(() => got.some((t) => /Scale set/.test(t)), 'the scale is set');
+      });
+      assert(said.some((t) => /Check it: measure another dimension printed on the plan\./.test(t)), said.join(' | '));
+    } finally {
+      win.prompt = realPrompt;
+      doc.documentElement.style.fontSize = '';
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup review R3-2, R1-5) the scale typed as the plan prints it: 12000 (millimetres) is 12.0 m and says so; a length that can\'t be read is asked again with both taps kept; the number pad is asked for; the note, the tag and the toast show the length typed (2.45 m, 10.25 m, 12.345 m), never rounded to another figure', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let answers = null;
+    try {
+      const P = win.PlanMarkup;
+      const note = (m) => P.scaleNote({ scale: { a: [0, 0], b: [100, 0], m } });
+      for (const [m, shown] of [[2.45, '2.45'], [10.25, '10.25'], [3.05, '3.05'], [12.345, '12.345'], [10, '10.0'], [16, '16.0']]) {
+        assert(note(m).includes(`from a ${shown} m dimension on the plan`), `${m}: ${note(m)}`);
+      }
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 Millimetres' });
+      await p243Choose(win, doc, await p243Photo(win));
+      const ed = win.PlanMarkup._editor();
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      answers = p243Answers(win, ['12000']);
+      let said = await catchToasts(win, async (got) => {
+        p243Tap(win, doc, [300, 300]);
+        p243Tap(win, doc, [1500, 300]);
+        await waitFor(() => got.some((t) => /Scale set/.test(t)), 'set');
+      });
+      assertEqual(ed.marks().scale.m, 12, '12000 is read as millimetres: 12 m');
+      assert(said.some((t) => /^Scale set: 12\.0 m \(12000 mm\) between those points\./.test(t)), said.join(' | '));
+      assertEqual(answers.asked[0].opts.inputMode, 'decimal', 'the number pad');
+      assert(/millimetres \(e\.g\. 12000\)/.test(answers.asked[0].msg), answers.asked[0].msg);
+      answers.restore();
+      // Not readable: asked again, the two taps kept.
+      answers = p243Answers(win, ['abc', '2.45']);
+      said = await catchToasts(win, async (got) => {
+        p243Tap(win, doc, [300, 300]);
+        p243Tap(win, doc, [545, 300]);
+        await waitFor(() => got.some((t) => /Scale set/.test(t)), 'set');
+      });
+      assertEqual(answers.asked.length, 2, 'asked again once');
+      assert(/can't read "abc" as a length/.test(answers.asked[1].msg), answers.asked[1].msg);
+      assertEqual(ed.marks().scale.m, 2.45, 'set from the same two taps');
+      assertEqual(JSON.stringify(ed.marks().scale.b.map(Math.round)), '[545,300]', 'the second end kept');
+      assert(said.some((t) => /^Scale set: 2\.45 m between/.test(t)), said.join(' | '));
+      answers.restore();
+      // Not readable twice: not set, and said.
+      answers = p243Answers(win, ['abc', 'xyz']);
+      said = await catchToasts(win, async (got) => {
+        p243Tap(win, doc, [300, 300]);
+        p243Tap(win, doc, [1900, 300]);
+        await waitFor(() => got.some((t) => /The scale was not set/.test(t)), 'said');
+      });
+      assertEqual(ed.marks().scale.m, 2.45, 'the scale before stays');
+      answers.restore();
+      answers = null;
+      // The real dialog shows the number pad.
+      const p = win.__realDialog.prompt('How long?', '', { inputMode: 'decimal', title: 'Set the scale' });
+      await waitFor(() => doc.querySelector('.app-dialog .app-dialog-input'), 'the box');
+      assertEqual(doc.querySelector('.app-dialog .app-dialog-input').getAttribute('inputmode'), 'decimal', 'inputmode="decimal"');
+      dialogButton(doc, 'Cancel').click();
+      assertEqual(await p, null);
+    } finally {
+      if (answers) answers.restore();
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v243 plan markup review R3-3, R3-6, R3-7) the printed copy: a label or figure near the plan\'s edge is moved inside, not cut off, and a measurement\'s figure is drawn over a barrier line, never under it; the certificate says the scale note once; an amendment to the plan names one change; on the page the plan comes before the sketch pad, said once', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    try {
+      const P = win.PlanMarkup;
+      const c = doc.createElement('canvas');
+      c.width = 800; c.height = 600;
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff'; g.fillRect(0, 0, 800, 600);
+      const marks = {
+        lines: [{ id: 'l', pts: [[100, 312], [700, 312]] }],
+        measures: [{ id: 'm', a: [100, 298], b: [700, 298] }],
+        labels: [{ id: 'x', x: 780, y: 100, text: 'Perimeter collar and reticulation fill point near meter' }],
+        scale: { a: [700, 580], b: [790, 580], m: 12 },
+      };
+      const blob = await P.flatten(c, 800, 600, marks, { by: 'Alex Nguyen', at: Date.now() });
+      // The label, too long for the space right of its spot, is put left of it.
+      let yellow = 0;
+      for (let x = 450; x <= 760; x += 10) {
+        const px = await p243Pixel(win, blob, x, 100);
+        if (px.r > 220 && px.g > 210 && px.b < 200) yellow += 1;
+      }
+      assert(yellow >= 5, `the label is drawn inside the plan, left of its spot (${yellow} of 32 points on it)`);
+      // The measurement's figure is on top of the barrier line through it.
+      const u = 800 / 900;
+      const tx = 400 + 6 * u;
+      for (const dx of [6, 14, 22]) {
+        const px = await p243Pixel(win, blob, Math.round(tx + dx), 312);
+        assert(!p243Red(px), `the figure is not under the barrier line at +${dx} (${px.r},${px.g},${px.b})`);
+      }
+      // The note: on the picture, and only the total under it.
+      const field = win.TERMITE_CERTIFICATE_SCHEMA.find((s) => s.id === 'systemDiagram').fields.find((f) => f.id === 'builderPlan');
+      const pr = P.forPrint({ builderPlan: [{ id: 'pln-o-1', blob }, { id: 'pln-m-1', blob }], builderPlanData: JSON.stringify({ plan: 1, originalId: 'pln-o-1', markedId: 'pln-m-1', ...marks, by: 'Alex Nguyen', at: Date.now() }) }, field);
+      assert(!/Scale set by technician/.test(pr.note), `not said again under the picture (${pr.note})`);
+      assert(/^Termite barrier line: \d+\.\d m in total \(from the scale set on the plan\)\.$/.test(pr.note), pr.note);
+      // The page: the plan first, said once.
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'P243 First' });
+      const row = (id) => doc.querySelector(`#report-section-fields [data-field-row="${id}"]`);
+      assert(row('builderPlan').getBoundingClientRect().top < row('systemSketch').getBoundingClientRect().top, 'the builder\'s plan comes before the sketch pad');
+      const words = row('builderPlan').textContent;
+      assertEqual((words.match(/builder's plan \(a PDF/gi) || []).length, 1, `said once (${words.slice(0, 200)})`);
+      assert(/New build\?/.test(words) && /drawing below is then not needed/.test(words), words.slice(0, 200));
+      assert(!doc.querySelector('.plan-field-hint'), 'no second paragraph');
+      // An amendment names the plan once.
+      const job = await b212SignedCert(win, { name: 'P243 Amend Once', address: '' });
+      await win.ReportUI.openReview(job.id);
+      await wait(120);
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => sectionEditorUp(doc) && doc.getElementById('plan-add-btn'), 'the question');
+      await p243Choose(win, doc, await p243Photo(win));
+      await p243Mark(win, doc);
+      await p243Save(win, doc);
+      let asked = '';
+      win.prompt = (m) => { asked = m; return 'The builder sent the slab plan'; };
+      const said = await catchToasts(win, async (got) => { await b212SaveSection(doc); await waitFor(() => got.some((t) => /Amendment recorded/.test(t)), 'the amendment is recorded'); });
+      assert(/You are amending: Builder's plan, marked up\./.test(asked), `named once (${asked.slice(0, 200)})`);
+      assert(!/Builder's plan marks/.test(asked), 'not its marks as a second thing');
+      assert(said.some((t) => /^Amendment recorded \(1 field\)\./.test(t)), said.join(' | '));
+    } finally {
+      win.prompt = realPrompt;
+      await p243Leave(win, doc);
+      frame.style.width = '';
     }
   });
 

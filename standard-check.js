@@ -271,7 +271,8 @@
     { id: 'underSlab', words: "Drilling under the whole slab: the builder's or engineer's advice", fields: ['installation.underSlabApproval'] },
     { id: 'limitations', words: 'What the system does not cover, and why',
       fields: ['installation.installationLimitations', 'installation.partialInstallation', 'installation.partialDetail'] },
-    { id: 'diagram', words: 'A diagram showing where the system is', fields: ['systemDiagram.systemSketch'] },
+    // v243: the builder's plan, marked up, is that diagram too.
+    { id: 'diagram', words: 'A diagram showing where the system is', fields: [['systemDiagram.systemSketch', 'systemDiagram.builderPlan']] },
     { id: 'floor', words: 'The floor: slab or suspended, and the details that apply',
       fields: ['construction.floorConstruction', 'construction.slabType', 'construction.slabConformance', 'construction.subfloorClearance'] },
     { id: 'notice', words: 'A durable notice fixed, and where (or why not)',

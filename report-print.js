@@ -276,6 +276,8 @@
     .amendments-table th,.amendments-table td{border:1px solid #ccc;padding:5px 6px;text-align:left;vertical-align:top;}
     .amendments-table th{background:#f2f2f2;}
     .sketch-img{max-width:100%;border:1px solid #ddd;border-radius:4px;}
+    .plan-print .plan-print-img{display:block;width:auto;height:auto;max-width:100%;max-height:880px;}
+    .plan-print-note{font-size:12px;color:#333;margin-top:6px;}
     .product-pdf-card{border:1px solid #ccc;border-radius:6px;padding:8px 12px;margin-top:8px;font-size:13px;}
     .product-pdf-title{font-weight:bold;font-size:14px;margin-bottom:4px;}
     .limits-box{border:2px solid #c0552a;border-radius:6px;padding:8px 14px;margin:10px 0;font-size:13px;}
@@ -445,6 +447,17 @@
           } else if (field.type === 'sketch') {
             if (!val) continue;
             html += `<div class="field sketch-page"><div class="field-label">${escapeHtml(field.label)}</div><img class="sketch-img" src="${HtmlSafe.imageSrc(val)}"></div>`;
+          } else if (field.type === 'planMarkup') {
+            // v243 (plan-markup.js): the marked-up copy of the builder's
+            // plan on a page of its own, with who marked it up and when (the
+            // note about the scale is on the picture; the barrier's total is
+            // said again under it). The plan as added is not printed.
+            const pr = window.PlanMarkup && window.PlanMarkup.forPrint ? window.PlanMarkup.forPrint(values, field) : null;
+            if (!pr) continue;
+            if (!pr.entry.blob) { if (Array.isArray(missing)) missing.push(pr.entry); continue; }
+            const url = URL.createObjectURL(pr.entry.blob);
+            if (trackedUrls) trackedUrls.push(url); else trackUrl(url);
+            html += `<div class="field sketch-page plan-print"><div class="field-label">${escapeHtml(pr.caption)}</div><img class="sketch-img plan-print-img" src="${url}">${pr.note ? `<div class="plan-print-note">${escapeHtml(pr.note)}</div>` : ''}</div>`;
           } else if (field.type === 'productList') {
             const products = val || [];
             if (!products.length) continue;

@@ -340,6 +340,8 @@
       const input = document.createElement(opts.multiline ? 'textarea' : 'input');
       input.className = 'app-dialog-input';
       if (!opts.multiline) input.type = opts.inputType || 'text';
+      // v243 review (R3-2): the number pad for a figure (the plan's scale).
+      if (opts.inputMode) input.setAttribute('inputmode', opts.inputMode);
       if (opts.placeholder) input.placeholder = opts.placeholder;
       // v217: a short note (a job request's) has a limit the box keeps to.
       if (Number.isInteger(opts.maxLength) && opts.maxLength > 0) input.maxLength = opts.maxLength;

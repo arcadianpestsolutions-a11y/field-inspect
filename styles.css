@@ -5838,6 +5838,46 @@ body.desk #home-orders { margin: 0; }
 .cal-import-leave { min-height: 44px; margin-top: 8px; white-space: normal; }
 .cal-import-cals .cal-import-tick span { overflow-wrap: anywhere; min-width: 0; }
 
+/* ---------- v243: the builder's plan, marked up (plan-markup.js) ----------
+   The question on the certificate's System Diagram page, the page chooser
+   for a PDF, and the full-screen plan with its tools. Every tap 44 px. */
+.plan-field { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.plan-field-caption, .plan-field-status { margin: 0; font-size: 0.88rem; line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
+.plan-field-caption { color: var(--text); }
+/* v243 review (R2-2): Opening the plan... with its Cancel beside it. */
+.plan-field-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.plan-field-status > span { flex: 1 1 120px; min-width: 0; }
+.plan-field-status .plan-status-cancel { flex: 0 0 auto; }
+.plan-field-signed { margin: 0; font-size: 0.86rem; line-height: 1.45; color: var(--warning); font-weight: 600; overflow-wrap: anywhere; }
+.plan-field-btn { min-height: 44px; margin-top: 0; white-space: normal; }
+.plan-field-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.plan-field-buttons .plan-field-btn { flex: 1 1 140px; min-width: 0; }
+.plan-thumb { display: block; width: 100%; min-height: 44px; padding: 0; border: 1px solid var(--border); border-radius: 10px; background: #fff; overflow: hidden; cursor: pointer; }
+.plan-thumb img { display: block; width: 100%; height: auto; max-height: 320px; object-fit: contain; background: #fff; }
+.plan-thumb-none { display: block; padding: 14px; color: #333; font-size: 0.9rem; line-height: 1.4; }
+.plan-bar-btn { min-height: 44px; margin-top: 0; padding: 8px 14px; flex: none; }
+.modal.plan-pages-panel { background: var(--bg); }
+.plan-pages-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; align-content: start; }
+.plan-page-choice { display: flex; flex-direction: column; align-items: center; gap: 6px; min-height: 44px; padding: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elev); color: var(--text); font-size: 0.95rem; font-weight: 600; cursor: pointer; min-width: 0; }
+.plan-page-pic { display: flex; align-items: center; justify-content: center; width: 100%; min-height: 0; }
+.plan-page-thumb { display: block; max-width: 100%; height: auto; max-height: 160px; background: #fff; border-radius: 4px; }
+.modal.plan-markup { background: var(--bg); }
+.plan-markup-bar { gap: 8px; }
+/* v243 review (R3-1): the zoom buttons in a strip beside the plan, never on it. */
+.plan-stage { position: relative; flex: 1 1 auto; min-height: 160px; overflow: hidden; background: #d9dde3; display: flex; }
+.plan-canvas-wrap { position: relative; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.plan-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; display: block; }
+.plan-zoom { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 6px; background: var(--bg-elev); border-left: 1px solid var(--border); overflow: hidden; }
+.plan-zoom-btn { min-width: 44px; min-height: 44px; padding: 0 8px; border-radius: 10px; border: 1px solid rgba(0,0,0,0.25); background: rgba(255,255,255,0.94); color: #111; font-size: 1.05rem; font-weight: 700; box-shadow: 0 2px 6px rgba(0,0,0,0.2); cursor: pointer; }
+/* Three lines, always: the plan above keeps its size while a line is drawn (v243 review, R3-1). */
+.plan-hint { margin: 0; padding: 8px 12px; font-size: 0.86rem; line-height: 1.4; height: calc(4.2em + 16px); box-sizing: border-box; overflow-y: auto; flex: none; color: var(--text); background: var(--bg-elev); border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.plan-tools, .plan-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; background: var(--bg-elev); }
+.plan-actions { padding-bottom: calc(8px + var(--safe-bottom)); }
+.plan-tool, .plan-action { flex: 1 1 0; min-width: 96px; min-height: 44px; margin-top: 0; padding: 8px 10px; white-space: normal; font-size: 0.92rem; }
+.plan-tool.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.plan-action:disabled { opacity: 0.45; cursor: default; }
+.plan-markup .plan-tools { border-top: 1px solid var(--border); }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

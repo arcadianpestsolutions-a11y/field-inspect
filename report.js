@@ -478,6 +478,9 @@
     // v214: the action plan's options (plan-options.js).
     const po = window.PlanOptions && window.PlanOptions.summarise(value);
     if (po) return po;
+    // v243: the builder's plan and its marks (plan-markup.js).
+    const pm = window.PlanMarkup && window.PlanMarkup.summarise(value);
+    if (pm) return pm;
     if (Array.isArray(value)) {
       if (!value.length) return '(none)';
       if (value.every((v) => typeof v === 'string')) {
@@ -5949,6 +5952,10 @@
     for (const [fieldId, value] of Object.entries(values || {})) {
       if (Array.isArray(value) && value.some((v) => v && typeof v === 'object' && 'blob' in v)) continue;
       if (typeof value === 'string' && value.startsWith('data:image/')) continue;
+      // v243 review (R1-2): the builder's plan's marks go with its pictures,
+      // which a draft never keeps: a restored draft would print one picture
+      // with another's lengths. Kept together, or not at all.
+      if (typeof value === 'string' && value.startsWith('{"plan":1')) continue;
       out[fieldId] = value;
     }
     return out;
@@ -7836,6 +7843,9 @@
     customFields: {
       photos: (field) => renderPhotosField(field),
       sketch: (field) => renderSketchField(field),
+      // v243 (plan-markup.js): the builder's plan, marked up, on the
+      // certificate's System Diagram page.
+      planMarkup: (field) => (window.PlanMarkup ? renderPlanField(field) : systemRecordsMissing()),
       productList: (field) => renderProductListField(field),
       stationList: (field) => renderStationListField(field),
       // v212 (system-records.js): fill point rows and bait station counts.
@@ -9350,6 +9360,43 @@
     });
   }
 
+  // v243: the builder's plan, marked up (plan-markup.js). It writes the plan
+  // and its marked-up copy into the open page's answers, like the sketch, so
+  // the page's own Save keeps it, and on a signed certificate asks for the
+  // amendment's reason. "Marked up by" is the person doing it, by name: a
+  // team member's name, a subcontractor's own name, else the technician
+  // named on the certificate. Never an email address on the plan.
+  function planMarkerName() {
+    const named = (email) => {
+      const e = String(email || '').toLowerCase();
+      if (!e.includes('@') || !window.Team || !window.Team.nameFor) return '';
+      const n = String(window.Team.nameFor(e) || '').trim();
+      return n && !n.includes('@') ? n : '';
+    };
+    if (isSubUser()) {
+      const st = window.Subcontractor && window.Subcontractor.state ? window.Subcontractor.state() : null;
+      const own = st && st.me && st.me.fullName ? String(st.me.fullName).trim() : '';
+      if (own) return own;
+    }
+    const me = named(auditActor().userEmail)
+      || named(window.Unavailability && window.Unavailability.currentEmail ? window.Unavailability.currentEmail() : '');
+    if (me) return me;
+    const insp = currentReport && currentReport.sections && currentReport.sections.inspector;
+    const typed = insp && insp.inspectorName ? String(insp.inspectorName).trim() : '';
+    return typed && !typed.includes('@') ? typed : '';
+  }
+  function renderPlanField(field) {
+    return window.PlanMarkup.render(field, {
+      job: () => currentJob,
+      values: () => pendingSectionValues,
+      signed: () => !!(currentReport && currentReport.finalizedAt),
+      markerName: planMarkerName,
+      // The diagram above is not needed once a plan is marked up
+      // (requiredUnless), so its star follows.
+      changed: () => { if (formRenderer && formRenderer.refreshVisibility) formRenderer.refreshVisibility(); },
+    });
+  }
+
   function renderSummary() {
     const s = (id) => currentReport.sections[id] || {};
     const access = s('access');
@@ -9574,11 +9621,15 @@
         return null;
       }
     }
+    // v243 review (R3-6): an answer's own data (the builder's plan's marks,
+    // `dataField`) is part of that answer, not a second change to name.
+    const named = changes.filter((c) => !(section && section.fields.some((f) => f.dataField === c.fieldId
+      && changes.some((o) => o.fieldId === f.id))));
     if (currentReport.finalizedAt && changes.length) {
-      const summary = changes.slice(0, 3).map((c) => c.label).join(', ');
+      const summary = named.slice(0, 3).map((c) => c.label).join(', ');
       reason = (await askPrompt(
         `This report was finalized on ${fmtDate(currentReport.finalizedAt)}.\n\n`
-        + `You are amending: ${summary}${changes.length > 3 ? ` and ${changes.length - 3} more` : ''}.\n\n`
+        + `You are amending: ${summary}${named.length > 3 ? ` and ${named.length - 3} more` : ''}.\n\n`
         + 'Give a brief reason for the amendment (recorded in the report\'s audit trail):',
         '',
         { title: 'Reason for amendment', okLabel: 'Record amendment', multiline: true,
@@ -9653,7 +9704,7 @@
     await leaveDraftBehind(currentReport.jobId, currentSectionId, changes.map((c) => c.fieldId));
     keepSignatureIfAsked();
     await carryContactToJob(pendingSectionValues);
-    return { section, changes, reason, sectionsBefore, registerWords };
+    return { section, changes, named, reason, sectionsBefore, registerWords };
   }
 
   // v218 (30-user test, B27): a phone number or email typed into the report
@@ -9723,7 +9774,8 @@
     if (backToCheckSign()) { announceSectionChanges(saved.sectionsBefore, saved.section); return; }
     renderSectionList();
     show(viewReport);
-    if (saved.reason) toast(`Amendment recorded (${saved.changes.length} field${saved.changes.length === 1 ? '' : 's'}).${saved.registerWords ? ` ${saved.registerWords}` : ''}`);
+    const namedCount = (saved.named || saved.changes).length;
+    if (saved.reason) toast(`Amendment recorded (${namedCount} field${namedCount === 1 ? '' : 's'}).${saved.registerWords ? ` ${saved.registerWords}` : ''}`);
 
     announceSectionChanges(saved.sectionsBefore, saved.section);
   });

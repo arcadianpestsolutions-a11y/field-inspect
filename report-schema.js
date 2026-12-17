@@ -1297,7 +1297,13 @@ function defaultValuesForSection(section, org) {
 //       signature like set 14 (SCHEMA_CHANGED_DOCUMENTS[15] is empty).
 //       The product lists on termite documents offer termite products only
 //       (`termiteProducts`); a row already holding another keeps it.
-const SCHEMA_VERSION = 15;
+//  16 — v243. Certificate of Installation: "Builder's plan, marked up" on
+//       the System Diagram page (plan-markup.js), and the diagram itself is
+//       not needed once that plan is there (`requiredUnless`). Only added:
+//       a certificate signed before 16 never shows or prints it (`since`),
+//       so for a signed report no document's questions changed
+//       (SCHEMA_CHANGED_DOCUMENTS[16] is empty).
+const SCHEMA_VERSION = 16;
 
 // v212: which documents each question set changed, from 12 on. A signed
 // report is told its questions changed only when its own document's did, so
@@ -1315,6 +1321,9 @@ const SCHEMA_CHANGED_DOCUMENTS = {
   // v226: set 15 took starting answers away and widened one check, all off
   // on a report signed before it. Same as 14 for a signed report.
   15: [],
+  // v243: set 16 only added the builder's plan to the certificate, never
+  // shown on one signed before it.
+  16: [],
 };
 // v212 review: within a document, the records a set changed. Set 12 changed
 // the service record's Refill page only, so a station visit (bait stations,

@@ -85,7 +85,7 @@
   // Answers that are not a plain answer: signatures, sketches, product and
   // station tables, the plan's options, fixed lines.
   const SPECIAL_TYPES = new Set(['signature', 'productList', 'sketch', 'sketchData', 'static', 'priceOptions',
-    'stationList', 'fillPointList', 'baitStationCounts', 'choiceCards']);
+    'stationList', 'fillPointList', 'baitStationCounts', 'choiceCards', 'planMarkup']);
   // Questions Scope's code reads by name outside the form (the client's
   // copy, the summary, the walk, the chemical register, the records pack,
   // sending and signing), which the rules below do not already lock. Worked
