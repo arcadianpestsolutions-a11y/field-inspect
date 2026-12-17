@@ -570,6 +570,18 @@
     return section('home-requests-section', n === 1 ? 'Requests' : `Requests (${n})`, body);
   }
 
+  // v240: inspections agents ordered from their client page
+  // (client-orders.js), for the owner to book or decline. Nothing when none
+  // are waiting.
+  function ordersBlock(w) {
+    const O = window.ClientOrders;
+    if (!O || !O.card || w.sub || !w.admin) return null;
+    const body = O.card({ id: 'home-orders', noHeading: true });
+    if (!body) return null;
+    const n = O.waiting().length;
+    return section('home-orders-section', n === 1 ? 'Order from a client' : (n ? `Orders from clients (${n})` : 'Orders from clients'), body);
+  }
+
   // The rows under Needs attention, in the order they are shown.
   function attentionRows(model, w) {
     const c = model.counts;
@@ -739,7 +751,7 @@
       syncBlock(),
     ]);
     const cols = el('div', { class: 'home-cols' }, [
-      el('div', { class: 'home-main' }, [requestsBlock(data, w), tilesBlock(w), attentionBlock(model, w, loading), todayBlock(model, w, loading, team)]),
+      el('div', { class: 'home-main' }, [requestsBlock(data, w), ordersBlock(w), tilesBlock(w), attentionBlock(model, w, loading), todayBlock(model, w, loading, team)]),
       el('div', { class: 'home-side' }, [activityBlock(model, loading)]),
     ]);
     const frag = document.createDocumentFragment();
@@ -884,6 +896,8 @@
   // v217: a request asked, answered or closed: the Requests card, from what
   // was already read (an approve also saves the job, which refresh reads).
   document.addEventListener('scope-job-requests', () => { if (shown()) { if (live()) refresh(); else redraw(); } });
+  // v240: an order read, booked or declined (client-orders.js).
+  document.addEventListener('scope-client-orders', () => { if (shown()) redraw(); });
   // Each minute the greeting, "today", the times and the sync line move on.
   // Nothing is read again unless it was written to.
   setInterval(() => {

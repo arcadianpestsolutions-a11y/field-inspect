@@ -23,6 +23,10 @@
 //           Messages or email opens with the words filled in: quick-texts.js
 //           openComposer; Scope sends nothing), Turn off link (asks first).
 //           Shows when it was last opened and when it was last sent.
+//           v240: "Let them order inspections from this page" (off until
+//           ticked; client_links.orders_on, migration 081): their page
+//           offers "Order an inspection" (client-orders.js has the office's
+//           side).
 // SIGNAL    Making, sending's record and turning off need signal; it says so
 //           plainly. Nothing here is kept on the device, so nothing breaks
 //           offline: the card just says to try again with signal.
@@ -49,6 +53,11 @@
   const SECTION_ID = 'client-page-link-section';
   const SHARES_MAX = 20;
   const COLUMNS = 'id, token, client_id, expires_at, revoked_at, created_at, created_by_email, last_seen_at, view_count, shares';
+  // v240: the owner's "Let them order inspections" switch (migration 081).
+  // Read when the server has it; until then the tick is not offered.
+  const ORDERS_COLUMN = 'orders_on';
+  let ordersMissing = false;
+  const ordersColumnMissing = (e) => !!e && /orders_on/.test(String(e.message || e.details || '')) && (String(e.code) === '42703' || String(e.code) === 'PGRST204' || /does not exist|could not find/i.test(String(e.message || '')));
 
   const supa = () => window.supabaseClient || null;
   const toast = (m) => { if (window.Common && window.Common.toast) window.Common.toast(m); };
@@ -77,11 +86,13 @@
   const urlFor = (token) => `${base()}portal.html?c=${token}`;
 
   // `off`: the sample of what a turned-off link shows.
-  function demoUrl(off) {
+  // `orders`: the sample of an agent's page with ordering switched on (v240).
+  function demoUrl(off, orders) {
     const o = window.Org && window.Org.get ? window.Org.get() : {};
     const name = (window.Org && window.Org.businessName && window.Org.businessName()) || '';
     const q = new URLSearchParams({ demo: '1', kind: 'client' });
     if (off) q.set('off', '1');
+    if (orders && !off) q.set('orders', '1');
     if (name) q.set('n', name);
     if (/^#[0-9a-f]{6}$/i.test(String((o && o.brandColour) || ''))) q.set('c', o.brandColour);
     return `${base()}portal.html?${q.toString()}`;
@@ -130,12 +141,18 @@
     if (!c) return null;
     // No signal: not even asked; the card says it needs signal.
     if (navigator.onLine === false) throw new Error('Failed to fetch');
-    const { data, error } = await c.from('client_links')
-      .select(COLUMNS)
+    const read = (cols) => c.from('client_links')
+      .select(cols)
       .eq('client_id', clientId)
       .is('revoked_at', null)
       .order('created_at', { ascending: false })
       .limit(1);
+    let { data, error } = await read(ordersMissing ? COLUMNS : `${COLUMNS}, ${ORDERS_COLUMN}`);
+    // v240: a server without migration 081: read as before, no tick.
+    if (error && !ordersMissing && ordersColumnMissing(error)) {
+      ordersMissing = true;
+      ({ data, error } = await read(COLUMNS));
+    } else if (!error) ordersMissing = false;
     if (error) throw error;
     const row = (data || [])[0] || null;
     return row && Number(row.expires_at) > Date.now() ? row : null;
@@ -148,7 +165,9 @@
     if (!mayUse()) { const e = new Error('Only the owner can make a client page.'); e.code = '42501'; throw e; }
     const now = Date.now();
     if (window.IS_DEMO) {
-      const row = { id: `demo-${client.id}`, token: 'demo', client_id: client.id, expires_at: now + LIFETIME_DAYS * DAY, revoked_at: null, created_at: now, created_by_email: '', last_seen_at: null, view_count: 0, shares: [], demo: true };
+      // v240: the sample agent's page shows ordering switched on, so the
+      // demo shows both sides; anyone else's starts off, as a real link.
+      const row = { id: `demo-${client.id}`, token: 'demo', client_id: client.id, expires_at: now + LIFETIME_DAYS * DAY, revoked_at: null, created_at: now, created_by_email: '', last_seen_at: null, view_count: 0, shares: [], orders_on: client.contactType === 'agent', demo: true };
       demoLinks.set(client.id, row);
       demoOff.delete(client.id);
       return row;
@@ -180,6 +199,21 @@
     }
     const saved = await current(client.id).catch(() => null);
     return saved || { ...row, revoked_at: null, created_at: now, created_by_email: myEmail(), last_seen_at: null, view_count: 0, shares: [] };
+  }
+
+  // v240: the owner lets this client order inspections from their page (or
+  // stops it). Needs signal; the demo keeps it on the sample link.
+  async function setOrders(row, on) {
+    if (!row) return false;
+    if (!mayUse()) { const e = new Error('Only the owner'); e.code = '42501'; throw e; }
+    if (row.demo || window.IS_DEMO) { row.orders_on = !!on; return true; }
+    const c = supa();
+    if (!c) { const e = new Error('Sign in'); e.code = 'signed-out'; throw e; }
+    if (navigator.onLine === false) throw new Error('Failed to fetch');
+    const { error } = await c.from('client_links').update({ orders_on: !!on }).eq('id', row.id).is('revoked_at', null);
+    if (error) throw error;
+    row.orders_on = !!on;
+    return true;
   }
 
   async function turnOff(row) {
@@ -217,11 +251,12 @@
   }
 
   // The words: short, plain, the link at the end.
-  function words(client, url) {
+  // v240: with ordering on, it says they can order there too.
+  function words(client, url, ordersOn) {
     const SR = window.ServiceReminders;
     const hi = SR && SR.greeting ? SR.greeting({}, client) : 'Hi there';
     const biz = bizName();
-    return `${hi}, this link has your reports, quotes, invoices and booked visits${biz ? ` with ${biz}` : ''} in one place: ${url}`;
+    return `${hi}, this link has your reports, quotes, invoices and booked visits${biz ? ` with ${biz}` : ''} in one place${ordersOn ? ', and you can order an inspection there too' : ''}: ${url}`;
   }
 
   // ---------- The card's section ----------
@@ -354,7 +389,7 @@
       return;
     }
 
-    const url = row.demo ? demoUrl() : urlFor(row.token);
+    const url = row.demo ? demoUrl(false, row.orders_on === true) : urlFor(row.token);
     hint.textContent = openedLine(row);
     const box = make$('input', 'client-page-link-url');
     box.id = 'client-page-link-url';
@@ -397,7 +432,7 @@
           name,
           mobile: who.mobile,
           email: who.email,
-          text: words(client, url),
+          text: words(client, url, row.orders_on === true),
           subject: biz ? `Your reports and quotes from ${biz}` : 'Your reports and quotes',
           how: who.mobile || who.email
             ? `Your ${who.mobile ? 'Messages' : 'email'} app opens with this filled in. Nothing is sent until you press send there.`
@@ -451,9 +486,46 @@
       actions.appendChild(sample);
     }
     actions.appendChild(off);
-    body.append(box, shared, warn, actions, err);
+
+    // v240: ordering from the page (client-orders.js, migration 081). Off
+    // until ticked. Not offered before the server has the switch.
+    let ordersRow = null;
+    if (!ordersMissing || row.demo) {
+      ordersRow = make$('div', 'client-page-link-orders');
+      const lab = make$('label', 'business-toggle client-page-link-orders-toggle');
+      const tick = make$('input');
+      tick.type = 'checkbox';
+      tick.id = 'client-page-link-orders';
+      tick.checked = row.orders_on === true;
+      lab.append(tick, document.createTextNode(' Let them order inspections from this page'));
+      const why = make$('p', 'business-hint client-page-link-orders-hint',
+        'For agents and property managers. Orders come to you on Home to book or decline, with the place, the days that suit and how to get in. Nothing is booked or sent until you book it.');
+      let saving = false;
+      tick.addEventListener('change', async () => {
+        if (saving) { tick.checked = row.orders_on === true; return; }
+        saving = true;
+        const want = tick.checked;
+        tick.disabled = true;
+        say('');
+        try {
+          await setOrders(row, want);
+          toast(want
+            ? (row.demo ? 'Demo: ordering is on. See the sample page to try it. Nothing is sent.' : 'Ordering is on. Their page now has "Order an inspection".')
+            : 'Ordering is off. Their page no longer offers it.');
+          redraw(row, '');
+        } catch (e) {
+          if (window.ErrorLog) window.ErrorLog.note(e, 'client link: ordering switch');
+          tick.checked = row.orders_on === true;
+          say(e && e.code === 'signed-out' ? 'Sign in to change this. It needs signal.' : problemOf(e));
+        } finally { saving = false; tick.disabled = false; }
+      });
+      ordersRow.append(lab, why);
+    }
+    body.append(box, shared, warn);
+    if (ordersRow) body.appendChild(ordersRow);
+    body.append(actions, err);
     if (problem) say(problem);
   }
 
-  window.ClientPageLink = { renderClientSection, clear, current, make, turnOff, noteShare, words, urlFor, mayUse, problemOf, LIFETIME_DAYS, SECTION_ID };
+  window.ClientPageLink = { renderClientSection, clear, current, make, turnOff, setOrders, noteShare, words, urlFor, demoUrl, mayUse, problemOf, LIFETIME_DAYS, SECTION_ID };
 })();

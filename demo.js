@@ -1580,6 +1580,10 @@
         ];
         places.forEach((p, i) => { next = window.Clients.addSite(next, p, { now: atLocal(-20 + i, 10) }).client; });
         await DB.saveClient(next);
+        // v240: an inspection the agent ordered from their client page for
+        // the rental with no job yet, waiting on Home for the owner to book
+        // or decline (client-orders.js). Kept on this device only.
+        if (window.ClientOrders && window.ClientOrders.seedDemo) window.ClientOrders.seedDemo(next);
       }
     }
     // v210: the starting services' prices, from the sample invoices just made.

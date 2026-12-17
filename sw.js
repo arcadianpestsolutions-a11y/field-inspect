@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v239';
+const CACHE_NAME = 'field-inspect-v240';
 const APP_SHELL = [
   './',
   './index.html',
@@ -91,6 +91,8 @@ const APP_SHELL = [
   './zip-writer.js',
   './records-pack.js',
   './client-page-link.js',
+  // v240: orders agents send from their client page.
+  './client-orders.js',
   './contacts-import-ui.js',
   './clients-ui.js',
   './referrals.js',

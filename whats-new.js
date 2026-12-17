@@ -52,6 +52,9 @@
 //   quote         A quote's client answer (quotes.js clientResponse, written
 //                 only by the server), from the quotes already synced.
 //   request       The open job requests the owner has to decide (job-requests.js).
+//   order         v240: inspections agents ordered from their client page,
+//                 waiting for the owner (client-orders.js, read after each
+//                 sync). A tap goes to the order on Home.
 //   opened, signed  The only new read: after each sync (at most every five
 //                 minutes, the owner only, with signal) Scope asks the server
 //                 which client links were opened in the last 30 days
@@ -108,6 +111,8 @@
     Object.freeze({ key: 'signed', label: 'Agreements and action plans signed' }),
     Object.freeze({ key: 'quote', label: 'Quote answers' }),
     Object.freeze({ key: 'request', label: 'Job requests from your team' }),
+    // v240: inspections agents ordered from their client page (client-orders.js).
+    Object.freeze({ key: 'order', label: 'Orders from clients' }),
   ]);
 
   const lower = (s) => String(s == null ? '' : s).trim().toLowerCase();
@@ -443,6 +448,23 @@
       }
     }
 
+    // v240: inspections agents ordered from their client page, waiting for
+    // the owner to book or decline (client-orders.js). A tap goes to the
+    // order on Home.
+    if (on('order')) {
+      for (const r of (o.orders || [])) {
+        if (!r || r.status !== 'waiting' || !r.id || !recent(num(r.createdAt))) continue;
+        const who = String(r.clientName || '').trim() || 'A client';
+        const street = String(r.address || '').split(',')[0].trim();
+        const where = [String(r.unit || '').trim(), street].filter(Boolean).join(', ');
+        items.push({
+          key: `order:${r.id}`, kind: 'order', at: num(r.createdAt), verb: 'Ordered',
+          text: `Order from ${who}: ${String(r.serviceName || '').trim() || 'an inspection'}${where ? ` (${where})` : ''}`,
+          ref: { type: 'order', id: r.id },
+        });
+      }
+    }
+
     items.sort((a, b) => b.at - a.at);
     const shown = items.slice(0, MAX_ITEMS);
     const read = keyMap(o.read, now);
@@ -679,6 +701,7 @@
           events: st.events, opened: st.opened, signed: st.signed,
           jobs: got.jobs, invoices: got.invoices, quotes: got.quotes,
           requests: role === 'admin' ? openRequests() : [],
+          orders: role === 'admin' && window.ClientOrders && window.ClientOrders.waiting ? window.ClientOrders.waiting() : [],
         });
       }
       drawCount(lastModel.unread);
@@ -820,6 +843,7 @@
         return;
       }
       if (ref.type === 'quote' && window.QuotesUI && window.QuotesUI.openQuote) { await window.QuotesUI.openQuote(ref.id, back || undefined); }
+      if (ref.type === 'order' && window.ClientOrders && window.ClientOrders.show) { await window.ClientOrders.show(ref.id); }
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'whats new: opening ' + ref.type);
     }

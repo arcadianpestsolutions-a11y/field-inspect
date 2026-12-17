@@ -2200,6 +2200,8 @@
     if (window.TodayUI) window.TodayUI.render(jobs);
     // v217: the owner's Requests card at the top of Home (job-requests.js).
     if (window.JobRequests && window.JobRequests.renderHome) window.JobRequests.renderHome().catch(() => {});
+    // v240: the owner's orders from clients, under it (client-orders.js).
+    if (window.ClientOrders && window.ClientOrders.renderHome) window.ClientOrders.renderHome();
   }
 
   // "Due" isn't a job status — it's a completed job whose property has come
@@ -2668,7 +2670,10 @@
     newJobClientId = null;
     newJobQuoteId = null;
     newJobBuild = null;
+    forgetNewJobOrder();
     showNewJobQuote(null);
+    showNewJobOrder(null);
+    fitNewJobNotes(0);
     jobNameInput.value = '';
     jobAddressInput.value = '';
     jobPhoneInput.value = '';
@@ -2914,6 +2919,99 @@
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
   };
   window.newJobBuild = () => (newJobBuild ? { ...newJobBuild } : null);
+
+  // v240: New Job for an inspection an agent ordered from their client page
+  // (client-orders.js "Book it"): the agent as the client (their name,
+  // phone and email from their record), the address, the service ordered,
+  // and in the notes who ordered it, the days that suit and how to get in.
+  // No time is filled in: the office picks it. Saving the job marks the
+  // order booked (ClientOrders.bookedAs); Cancel leaves it waiting. A new
+  // address is offered as one of their locations by New Job itself (v227).
+  // Nothing is sent by opening it.
+  let newJobOrderId = null;
+  // v240 review R1-2: the Orders card shows Decline again once New Job is
+  // no longer open for the order (it is hidden while it is).
+  function forgetNewJobOrder() {
+    const was = newJobOrderId;
+    newJobOrderId = null;
+    if (was) document.dispatchEvent(new CustomEvent('scope-client-orders'));
+  }
+  // v240 review R3-4: the order's lines (who ordered, the days, how to get
+  // in, their notes) all show without scrolling inside the box; back to its
+  // usual 2 rows for anything else. v240 verifier: 6 rows was too few at
+  // 390 px for an order with a few lines of notes; it grows to fit, up to
+  // NOTES_ORDER_ROWS (only the longest notes scroll inside it then).
+  const NOTES_ORDER_ROWS = 12;
+  function fitNewJobNotes(max) {
+    if (!jobNotesInput) return;
+    jobNotesInput.rows = 2;
+    if (!max) return;
+    for (let r = 3; r <= max && jobNotesInput.scrollHeight > jobNotesInput.clientHeight + 1; r++) jobNotesInput.rows = r;
+  }
+  window.openNewJobForOrder = async function openNewJobForOrder(order) {
+    if (!order || !order.id || !order.address) return;
+    // A booking half typed and left: the same order is shown again as it
+    // was left; another booking half typed is asked about first (as v239).
+    if (newJobFormTyped()) {
+      let keep = newJobOrderId === order.id;
+      if (!keep) {
+        keep = !(await window.Dialog.confirm('What you have typed for this booking will be lost.', {
+          title: 'Discard this booking?', okLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+        }));
+      }
+      if (keep) {
+        showJobListView();
+        show(jobForm);
+        if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
+        if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+        return;
+      }
+    }
+    const client = order.clientId ? await DB.getClient(order.clientId).catch(() => null) : null;
+    showJobListView();
+    openNewJobForm(null);
+    newJobOrderId = order.id;
+    newJobClientId = client ? client.id : null;
+    jobNameInput.value = (client && client.name) || order.clientName || '';
+    jobPhoneInput.value = (client && client.phone) || '';
+    jobEmailInput.value = (client && client.email) || '';
+    jobAddressInput.value = String(order.unit ? `${order.unit}, ${order.address}` : order.address).slice(0, 300);
+    jobNotesInput.value = window.ClientOrders && window.ClientOrders.notesFor ? window.ClientOrders.notesFor(order) : '';
+    const service = order.serviceId && window.Services ? window.Services.get(order.serviceId) : null;
+    if (service) {
+      useService(service);
+      if (jobTypePicker) {
+        jobTypePicker.querySelectorAll('.job-type-chip').forEach((chip) => {
+          const on = chip.dataset.serviceId === service.id;
+          chip.classList.toggle('active', on);
+          // Shown even when it is one of the phone's "More services".
+          if (on) chip.classList.remove('hidden');
+          if (chip.hasAttribute('role')) chip.setAttribute('aria-checked', on ? 'true' : 'false');
+        });
+      }
+    }
+    showNewJobOrder(order, client);
+    syncAgreementRow();
+    fitNewJobNotes(NOTES_ORDER_ROWS);
+    // Filled in for them, not typed: Cancel asks only about what is typed next.
+    markNewJobFormStart();
+    refreshNewJobLocations();
+    if (jobForm && jobForm.scrollIntoView) jobForm.scrollIntoView({ block: 'start' });
+    if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+  };
+  window.newJobOrderId = () => newJobOrderId;
+  function showNewJobOrder(order, client) {
+    let line = document.getElementById('job-form-order');
+    if (!order) { if (line) line.remove(); return; }
+    if (!line) {
+      line = document.createElement('p');
+      line.id = 'job-form-order';
+      line.className = 'job-form-from';
+      jobForm.insertBefore(line, jobForm.firstChild);
+    }
+    const who = (client && client.name) || order.clientName || '';
+    line.textContent = `📥 Booking an order${who ? ` from ${who}` : ''}: ${order.serviceName || 'inspection'}. Pick a time; saving marks the order booked.`;
+  }
   function showNewJobQuote(quote) {
     let line = document.getElementById('job-form-quote');
     if (!quote) { if (line) line.remove(); return; }
@@ -2937,7 +3035,10 @@
     newJobClientId = null;
     newJobQuoteId = null;
     newJobBuild = null;
+    forgetNewJobOrder();
     showNewJobQuote(null);
+    showNewJobOrder(null);
+    fitNewJobNotes(0);
     resetNewJobLocations();
     showNewJobFor();
     showNewJobFrom();
@@ -3306,7 +3407,20 @@
     // v239: booked from the Builds board: the job's Back goes back there.
     const fromBuild = newJobBuild;
     newJobBuild = null;
+    // v240: booked from an agent's order: the order reads Booked, with this job.
+    const fromOrder = newJobOrderId;
+    newJobOrderId = null;
     showNewJobQuote(null);
+    showNewJobOrder(null);
+    if (fromOrder && window.ClientOrders && window.ClientOrders.bookedAs) {
+      // Marked here at once and sent in the background (v240 review R1-5).
+      let marked = false;
+      try { marked = await window.ClientOrders.bookedAs(fromOrder, job); } catch (err) {
+        console.warn('[app] could not mark the order booked:', err.message || err);
+      }
+      // v240 review R1-2: said, so the same place is not booked twice.
+      if (!marked) toast('The job is saved, but the order it came from is no longer on this device. Check it has not been booked twice.');
+    }
     if (fromQuote && window.Quotes && window.Quotes.bookedAs) {
       try { await window.Quotes.bookedAs(fromQuote, job); } catch (err) {
         console.warn('[app] could not mark the quote booked:', err.message || err);
@@ -3322,6 +3436,7 @@
       await window.Team.assignJob(job.id, chosen, { skipBlockedCheck: true, skipClashCheck: true, quiet: !chosen || chosen === window.Team.me() });
     }
     hide(jobForm);
+    fitNewJobNotes(0);
     // v211 (button-mash run): the second tap of a double tap on Create Job
     // landed on the new job's Directions link and left the app. A tap on that
     // spot as the screens change under it is dropped (dialog.js).

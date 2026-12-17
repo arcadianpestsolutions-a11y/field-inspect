@@ -152,6 +152,36 @@
   }
   /* v235: Pay online on a job's own page, under its invoice. */
   #portal-pay { margin-top: 12px; box-sizing: border-box; min-height: 44px; }
+  /* v240: an agent orders an inspection from their client page. */
+  .ofs { border: 0; margin: 14px 0 0; padding: 0; min-width: 0; }
+  .ofs legend { font-size: .82rem; color: var(--dim); padding: 0; margin: 0 0 4px; }
+  .oradio {
+    display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 0;
+    border-bottom: 1px solid var(--line); cursor: pointer; overflow-wrap: anywhere;
+  }
+  .oradio:last-child { border-bottom: 0; }
+  .oradio input { width: 22px; height: 22px; margin: 0; flex: none; accent-color: var(--accent); }
+  .oradio span { min-width: 0; }
+  .ohalf { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .ohalf > div { min-width: 0; }
+  .ohalf label.f { margin-top: 10px; }
+  input.t[type=date] { min-height: 46px; }
+  textarea.t {
+    width: 100%; padding: 12px; font-size: 1rem; font-family: inherit; line-height: 1.4;
+    border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); resize: vertical; min-height: 80px;
+  }
+  .obtns { display: grid; gap: 10px; margin-top: 16px; }
+  .obtns .btn, #order-open, #order-again { min-height: 48px; }
+  .odone { border-left: 3px solid var(--accent); padding-left: 12px; margin: 0 0 12px; }
+  .odone strong { display: block; }
+  .corder { padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .corder:last-child { border-bottom: 0; }
+  .corder strong { display: block; }
+  .corder .csub { display: block; color: var(--dim); font-size: .86rem; }
+  .corder .oreason { display: block; font-size: .88rem; white-space: pre-wrap; }
+  .cstate.no { color: var(--dim); }
+  @media (max-width: 360px) { .ohalf { grid-template-columns: 1fr; } }
+  #wrap [hidden] { display: none !important; }
   textarea.chat-in {
     width: 100%; padding: 12px; font-size: 1rem; font-family: inherit; line-height: 1.4;
     border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink);
@@ -325,6 +355,13 @@
     parts.push('<h1>Your visits, reports, quotes and invoices</h1>');
     parts.push('<p class="addr">Everything we have sent you, in one place.</p>');
 
+    // v240: ordering, when the business switched it on for this page, and
+    // the orders already sent. Drawn as text; wired after the page is drawn.
+    const ordering = orderingOf(d.ordering);
+    if (ordering) parts.push(orderCard(ordering));
+    const orders = ordersOf(d.orders);
+    parts.push(`<div class="card" id="client-orders"${orders.length ? '' : ' hidden'}><h2>Your orders</h2><ul class="clist" id="client-orders-list">${orderRows(orders)}</ul></div>`);
+
     const visits = (d.visits || []).filter((v) => v && Number.isFinite(Number(v.startAt)));
     if (visits.length) {
       const rows = visits.map((v) => {
@@ -390,7 +427,7 @@
 
     // v234 review (R3-1): a coming visit is something shared too; "Nothing
     // shared yet" under it would contradict it.
-    if (!visits.length && !jobs.length && !quotes.length && !invoices.length) {
+    if (!visits.length && !jobs.length && !quotes.length && !invoices.length && !orders.length) {
       parts.push(`<div class="card" id="client-nothing"><h2>Nothing shared yet</h2>
         <p class="note" style="margin-top:0">When we send you a report, a quote or an invoice, it will show here.</p></div>`);
     }
@@ -401,6 +438,7 @@
     parts.push(`<p class="contact">Any questions: ${bits.join(' · ') || 'get in touch'}.</p>`);
     if (d.expiresAt) parts.push(`<p class="contact" id="client-until">This page works until ${esc(fmtDate(Number(d.expiresAt)))}.</p>`);
     wrap.innerHTML = parts.join('');
+    if (ordering) wireOrder(ordering, d.business, token);
     if (token === 'demo') {
       const note = document.createElement('div');
       note.className = 'msg demo-note';
@@ -408,6 +446,324 @@
       note.textContent = 'Demo: this is a sample of the one page a client opens from their client link. The client, jobs, invoices and prices are made up, and nothing here is sent or saved.';
       wrap.insertBefore(note, wrap.firstChild);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // v240: an agent orders an inspection (the client-portal function's POST
+  // ?c=, migration 081). Shown only when the business switched it on for
+  // this page. The agent picks one of their saved places or types a new
+  // address, what they want done, the days that suit, how to get in and
+  // their name. Nothing is booked: the business confirms a time with them.
+  // One key per order, kept for every try, so a double tap or a retry makes
+  // one order. Everything the server sends back is drawn as text.
+  // -------------------------------------------------------------------------
+  const ORDER_STATE = {
+    waiting: ['Waiting for a time', 'wait'], booked: ['Booked', ''], declined: ['Not booked', 'no'],
+  };
+  const ACCESS_DEFAULT = [
+    { key: 'keys', label: 'Pick up keys from our office' },
+    { key: 'tenant', label: 'The tenant will let you in' },
+    { key: 'vacant', label: 'It is vacant (keys from our office)' },
+  ];
+  const str = (v) => (typeof v === 'string' ? v.trim() : '');
+  function orderingOf(o) {
+    if (!o || typeof o !== 'object' || !Array.isArray(o.services)) return null;
+    const services = o.services.filter((s) => s && str(s.id) && str(s.name)).slice(0, 10);
+    if (!services.length) return null;
+    const places = (Array.isArray(o.places) ? o.places : []).filter((p) => p && str(p.id) && str(p.address)).slice(0, 100);
+    const access = (Array.isArray(o.access) ? o.access : ACCESS_DEFAULT).filter((a) => a && /^(keys|tenant|vacant)$/.test(String(a.key)) && str(a.label));
+    return { services, places, access: access.length ? access : ACCESS_DEFAULT };
+  }
+  function ordersOf(list) {
+    return (Array.isArray(list) ? list : []).filter((o) => o && str(o.address)).slice(0, 20);
+  }
+  // v240 verifier: the days that suit, in the same words as the office's
+  // (client-orders.js daysWords): "Suits from", "Suits until", "Suits ...
+  // to ...". Nothing when any day suits.
+  function orderDaysWords(o) {
+    const from = o && o.fromDay ? fmtDate(o.fromDay) : '';
+    const to = o && o.toDay ? fmtDate(o.toDay) : '';
+    if (from && to) return o.fromDay === o.toDay ? `Suits ${from}` : `Suits ${from} to ${to}`;
+    if (from) return `Suits from ${from}`;
+    if (to) return `Suits until ${to}`;
+    return '';
+  }
+  function orderRows(orders) {
+    return orders.map((o) => {
+      const st = ORDER_STATE[o.state] || ORDER_STATE.waiting;
+      const days = orderDaysWords(o);
+      const sub = [str(o.service), o.at ? `Sent ${fmtDate(Number(o.at))}` : '', days].filter(Boolean).join(' · ');
+      const why = o.state === 'declined' && str(o.reason) ? `<span class="oreason">${esc(str(o.reason))}</span>` : '';
+      return `<li class="corder"><strong>${esc(str(o.address))}</strong>${sub ? `<span class="csub">${esc(sub)}</span>` : ''}
+        <span class="cstate${st[1] ? ' ' + st[1] : ''}">${esc(st[0])}</span>${why}</li>`;
+    }).join('');
+  }
+  function sydneyToday() {
+    try {
+      const p = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+      const g = (t) => (p.find((x) => x.type === t) || {}).value || '';
+      return `${g('year')}-${g('month')}-${g('day')}`;
+    } catch (e) { return new Date().toISOString().slice(0, 10); }
+  }
+  function orderCard(o) {
+    const radio = (name, value, label, checked) => `<label class="oradio"><input type="radio" name="${name}" value="${esc(value)}"${checked ? ' checked' : ''}><span>${esc(label)}</span></label>`;
+    const places = o.places.length
+      ? `<fieldset class="ofs" id="order-where"><legend>Where?</legend>${o.places.map((p, i) => radio('order-place', p.id, p.address, i === 0)).join('')}${radio('order-place', '', 'Another address', false)}</fieldset>`
+      : '';
+    const today = sydneyToday();
+    return `<div class="card" id="client-order"><h2>Order an inspection</h2>
+      <div id="order-done" hidden></div>
+      <p class="note" id="order-intro" style="margin-top:0">Tell us where and which days suit. We will confirm a time with you before anyone comes.</p>
+      <button type="button" class="btn" id="order-open">Order an inspection</button>
+      <div id="order-form" hidden>
+        ${places}
+        <div id="order-new"${o.places.length ? ' hidden' : ''}>
+          <label class="f" for="order-address">Address of the property</label>
+          <input class="t" id="order-address" type="text" maxlength="200" autocomplete="street-address">
+          <label class="f" for="order-unit">Unit or lot (optional)</label>
+          <input class="t" id="order-unit" type="text" maxlength="40">
+        </div>
+        <fieldset class="ofs" id="order-what"><legend>What would you like done?</legend>${o.services.map((s, i) => radio('order-service', s.id, s.name, o.services.length === 1 && i === 0)).join('')}</fieldset>
+        <div class="ohalf">
+          <div><label class="f" for="order-from">Suits from (optional)</label><input class="t" id="order-from" type="date" min="${esc(today)}"></div>
+          <div><label class="f" for="order-to">Until (optional)</label><input class="t" id="order-to" type="date" min="${esc(today)}"></div>
+        </div>
+        <fieldset class="ofs" id="order-access"><legend>How do we get in?</legend>${o.access.map((a, i) => radio('order-access', a.key, a.label, i === 0)).join('')}</fieldset>
+        <div id="order-tenant" hidden>
+          <label class="f" for="order-tenant-name">Tenant's name (optional)</label>
+          <input class="t" id="order-tenant-name" type="text" maxlength="80">
+          <label class="f" for="order-tenant-phone">Tenant's phone</label>
+          <input class="t" id="order-tenant-phone" type="tel" maxlength="30" autocomplete="off">
+        </div>
+        <label class="f" for="order-notes">Anything else we should know (optional)</label>
+        <textarea class="t" id="order-notes" maxlength="500" rows="3"></textarea>
+        <label class="f" for="order-name">Your name</label>
+        <input class="t" id="order-name" type="text" maxlength="80" autocomplete="name">
+        <label class="f" for="order-phone">Your phone (optional)</label>
+        <input class="t" id="order-phone" type="tel" maxlength="30" autocomplete="tel">
+        <p class="err" id="order-err" role="alert" hidden></p>
+        <div class="obtns">
+          <button type="button" class="btn" id="order-send">Send order</button>
+          <button type="button" class="btn btn-quiet" id="order-cancel">Not now</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  function newOrderKey() {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
+  // The same checks as the server's (_shared/client-orders.js checkOrder),
+  // so most mistakes are said before anything is sent. The server checks
+  // again: this copy is the agent's.
+  function orderProblem(f, places) {
+    // v240 review R3-1: nothing picked under Where? (Order another starts so).
+    if (places.length && f.placeId === null) return 'Pick where, or type the address.';
+    if (!f.placeId && (f.address.length < 5 || !/[a-z]/i.test(f.address))) return 'Type the address of the property.';
+    if (f.placeId && !places.some((p) => p.id === f.placeId)) return 'Pick where, or type the address.';
+    if (!f.serviceId) return 'Pick what you would like done.';
+    // v240 verifier: nothing picked under How do we get in? (Order another
+    // starts so, as Where?).
+    if (f.access === null) return 'Pick how we get in.';
+    const today = sydneyToday();
+    if ((f.fromDay && f.fromDay < today) || (f.toDay && f.toDay < (f.fromDay || today))) return 'Check the days: from today on, and the second day not before the first.';
+    if (f.access === 'tenant' && !f.tenantPhone) return 'Add the tenant\'s phone number, so we can arrange a time with them.';
+    if (f.name.length < 2) return 'Type your name, so we know who to talk to.';
+    const phoneOk = (p) => !p || (/^[0-9 +()\-]+$/.test(p) && p.replace(/\D/g, '').length >= 8 && p.replace(/\D/g, '').length <= 15);
+    if (!phoneOk(f.phone) || !phoneOk(f.tenantPhone)) return 'Check the phone number: digits only, like 0412 345 678.';
+    return '';
+  }
+  function wireOrder(o, business, token) {
+    const $ = (id) => document.getElementById(id);
+    const form = $('order-form');
+    const open = $('order-open');
+    const intro = $('order-intro');
+    const done = $('order-done');
+    const err = $('order-err');
+    const send = $('order-send');
+    if (!form || !open || !send) return;
+    let key = newOrderKey();
+    let sending = false;
+    const say = (m) => { err.textContent = m || ''; err.hidden = !m; };
+    const val = (id) => { const n = $(id); return n ? String(n.value || '').trim() : ''; };
+    // The value picked, or null when nothing is picked.
+    const picked = (name) => { const n = form.querySelector(`input[name="${name}"]:checked`); return n ? n.value : null; };
+    const syncWhere = () => { const nw = $('order-new'); if (nw && o.places.length) nw.hidden = picked('order-place') !== ''; };
+    const syncAccess = () => { const t = $('order-tenant'); if (t) t.hidden = picked('order-access') !== 'tenant'; };
+    form.addEventListener('change', () => { syncWhere(); syncAccess(); say(''); });
+    syncWhere();
+    syncAccess();
+
+    // v240 review R3-2: the form opens where the button was, so the second
+    // tap of a double tap would land on a place and quietly pick it. A real
+    // tap inside the form just after it opens, near the spot that opened
+    // it, is dropped (as the app's Dialog.armTapGuard). A script's click and
+    // a deliberate tap a moment later always act.
+    const TAP_GUARD_MS = 500;
+    const TAP_GUARD_PX = 40;
+    let revealAt = 0;
+    let revealPoint = null;
+    const armGuard = (e) => {
+      revealAt = Date.now();
+      revealPoint = e && e.isTrusted && (e.clientX || e.clientY) ? { x: e.clientX, y: e.clientY } : null;
+    };
+    const swallows = (e, nowMs) => {
+      if (!e || !e.isTrusted) return false;
+      if ((nowMs == null ? Date.now() : nowMs) - revealAt > TAP_GUARD_MS) return false;
+      if (revealPoint && (e.clientX || e.clientY)) return Math.hypot(e.clientX - revealPoint.x, e.clientY - revealPoint.y) <= TAP_GUARD_PX;
+      return true;
+    };
+    form.addEventListener('click', (e) => { if (swallows(e)) { e.preventDefault(); e.stopPropagation(); } }, true);
+
+    // v240 review R3-3: the phone's Back while the form is open folds it
+    // away, what was typed kept (as Not now), rather than leaving the page.
+    // One history entry, made the first time the form opens and kept while
+    // the page is open; Back takes it.
+    let pushed = false;
+    const canHistory = () => { try { return window.top === window || window.__orderBackTest === true; } catch (e) { return false; } };
+    const keepBack = () => {
+      if (pushed || !canHistory()) return;
+      try { history.pushState({ scopeOrderForm: 1 }, ''); pushed = true; } catch (e) { /* Back leaves the page */ }
+    };
+    const fold = () => {
+      form.hidden = true;
+      open.hidden = false;
+      if (intro) intro.hidden = false;
+      say('');
+    };
+    window.addEventListener('popstate', () => {
+      if (!pushed) return;
+      pushed = false;
+      if (!form.hidden) fold();
+    });
+    const reveal = (e) => {
+      form.hidden = false;
+      open.hidden = true;
+      done.hidden = true;
+      armGuard(e);
+      keepBack();
+    };
+    open.addEventListener('click', (e) => {
+      reveal(e);
+      const first = form.querySelector('input:checked, input');
+      if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
+    });
+    $('order-cancel').addEventListener('click', () => {
+      // Put away, never thrown away: opening it again shows what was typed.
+      fold();
+      if (open.scrollIntoView) open.scrollIntoView({ block: 'center' });
+    });
+    // For the suite: the tap guard's rule, and whether Back is being kept.
+    window.__orderForm = { swallows, armGuard, backKept: () => pushed };
+    const fields = () => ({
+      placeId: o.places.length ? picked('order-place') : '',
+      address: val('order-address'),
+      unit: val('order-unit'),
+      serviceId: picked('order-service') || '',
+      fromDay: val('order-from'),
+      toDay: val('order-to'),
+      access: o.access.length ? picked('order-access') : '',
+      tenantName: val('order-tenant-name'),
+      tenantPhone: val('order-tenant-phone'),
+      notes: $('order-notes') ? String($('order-notes').value || '').trim() : '',
+      name: val('order-name'),
+      phone: val('order-phone'),
+    });
+    const finish = (ordered, list) => {
+      const name = str(business && business.name) || 'We';
+      done.innerHTML = `<div class="odone"><strong>Order sent.</strong> ${esc(name)} will confirm a time with you.</div>
+        <button type="button" class="btn btn-line" id="order-again">Order another</button>`;
+      done.hidden = false;
+      form.hidden = true;
+      open.hidden = true;
+      if (intro) intro.hidden = true;
+      const box = $('client-orders');
+      const ul = $('client-orders-list');
+      const rows = ordersOf(list && list.length ? list : [ordered]);
+      if (box && ul && rows.length) { ul.innerHTML = orderRows(rows); box.hidden = false; }
+      const nothing = $('client-nothing');
+      if (nothing) nothing.remove();
+      $('order-again').addEventListener('click', (e) => {
+        for (const id of ['order-address', 'order-unit', 'order-from', 'order-to', 'order-tenant-name', 'order-tenant-phone', 'order-notes']) { const n = $(id); if (n) n.value = ''; }
+        // v240 review R3-1: where is picked again, so a quick second Send
+        // cannot repeat the same place (their name and phone are kept).
+        form.querySelectorAll('input[name="order-place"]').forEach((n) => { n.checked = false; });
+        // v240 verifier: how we get in is picked again too, with the
+        // tenant's details cleared above. Kept ticked with them cleared, a
+        // second Send was refused until retyped; kept with them filled in,
+        // the first tenant would go with a different address. Each place
+        // has its own way in, so it is asked again, as where is.
+        form.querySelectorAll('input[name="order-access"]').forEach((n) => { n.checked = false; });
+        syncWhere();
+        syncAccess();
+        if (intro) intro.hidden = false;
+        reveal(e);
+        say('');
+        const first = form.querySelector('input');
+        if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
+      });
+      done.scrollIntoView({ block: 'center' });
+    };
+    send.addEventListener('click', async () => {
+      if (sending) return;
+      const f = fields();
+      const problem = orderProblem(f, o.places);
+      if (problem) { say(problem); return; }
+      say('');
+      sending = true;
+      send.disabled = true;
+      send.textContent = 'Sending…';
+      try {
+        if (token === 'demo') {
+          await new Promise((r) => setTimeout(r, 400));
+          const place = f.placeId ? (o.places.find((p) => p.id === f.placeId) || {}).address : (f.unit ? `${f.unit}, ${f.address}` : f.address);
+          const svc = (o.services.find((s) => s.id === f.serviceId) || {}).name || '';
+          const mine = { address: place, service: svc, at: Date.now(), fromDay: f.fromDay, toDay: f.toDay, state: 'waiting', reason: '' };
+          const shown = (window.__demoOrders || []).slice();
+          shown.unshift(mine);
+          window.__demoOrders = shown;
+          key = newOrderKey();
+          finish(mine, shown);
+          return;
+        }
+        let res;
+        let data = null;
+        try {
+          res = await fetch(`${window.PORTAL_ENDPOINT}?c=${encodeURIComponent(token)}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ action: 'order', key, ...f }),
+          });
+          data = await res.json().catch(() => null);
+        } catch (e) {
+          say('Could not send. Check your connection, then tap Send order again. It will not be sent twice.');
+          return;
+        }
+        if (res.ok && data && data.ordered) {
+          key = newOrderKey();
+          finish(data.ordered, Array.isArray(data.orders) ? data.orders : null);
+          return;
+        }
+        // v240 review R1-3: an earlier send with this key was recorded (its
+        // answer was lost), and the form has changed since. That one is
+        // said, and the next Send is a new order.
+        if (res.status === 409 && data && data.error === 'key-used') {
+          key = newOrderKey();
+          const rows = ordersOf(data.orders);
+          const box = $('client-orders');
+          const ul = $('client-orders-list');
+          if (box && ul && rows.length) { ul.innerHTML = orderRows(rows); box.hidden = false; }
+        }
+        // Only our own words: the server's message, else a plain line.
+        const ours = data && typeof data.message === 'string' && data.message.trim() ? data.message.trim().slice(0, 300) : '';
+        say(ours || 'Could not send. Please try again shortly.');
+      } finally {
+        sending = false;
+        send.disabled = false;
+        send.textContent = 'Send order';
+      }
+    });
   }
 
   function renderClientDemo(params) {
@@ -435,7 +791,26 @@
       if (kind === 'q') q.set('kind', 'quote');
       return `?${q.toString()}`;
     };
+    // v240: an agent's sample (orders=1, from the app's demo when ordering
+    // is ticked on the sample agent's card): ordering on, the sample agent's
+    // three rentals, and two orders (one waiting, one booked), as in the
+    // app's demo. Sending one adds it here only.
+    const agent = params.get('orders') === '1';
+    const demoOrders = agent ? [
+      { address: 'Unit 3, 52 Lithgow Street, Campbelltown NSW 2560', service: 'Termite Inspection', at: now - 2 * 3600000, fromDay: ymd(now + 2 * day), toDay: ymd(now + 6 * day), state: 'waiting', reason: '' },
+      { address: '8 Kellicar Road, Campbelltown NSW 2560', service: 'Termite Inspection', at: now - 5 * day, fromDay: '', toDay: '', state: 'booked', reason: '' },
+    ] : [];
+    window.__demoOrders = demoOrders.slice();
     renderClient({
+      ordering: agent ? {
+        services: [{ id: 'termite-inspection', name: 'Termite Inspection' }, { id: 'specialist-timber-pest', name: 'Specialist Visual Timber Pest Inspection' }],
+        places: [
+          { id: 'demo-p1', address: '14 Waminda Avenue, Campbelltown NSW 2560' },
+          { id: 'demo-p2', address: '8 Kellicar Road, Campbelltown NSW 2560' },
+          { id: 'demo-p3', address: 'Unit 3, 52 Lithgow Street, Campbelltown NSW 2560' },
+        ],
+      } : null,
+      orders: demoOrders,
       business: { name, phone: '02 0000 0000', email: 'office@samplepest.example', colour },
       jobs: [
         { token: 'a'.repeat(64), service: 'Termite inspection', address: '9 Kendall Place, Glen Alpine NSW 2560', date: now - 20 * day, reportReady: true },

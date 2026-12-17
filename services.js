@@ -157,7 +157,24 @@
         ? Array.from(new Set(raw.ppe.filter((p) => typeof p === 'string' && options.has(p)))).slice(0, 12)
         : [],
       hidden: raw.hidden === true,
+      // v240: whether agents can order it from their client page, only when
+      // the owner has said (unset: its form decides, isOrderable below).
+      ...(raw.orderable === true || raw.orderable === false ? { orderable: raw.orderable } : {}),
     };
+  }
+
+  // v240: whether an agent can order this service from their client page
+  // (client-orders.js). The owner's tick when they set one; otherwise its
+  // timber pest inspections can be. The client-portal function decides by
+  // the same rule (_shared/client-orders.js isOrderable).
+  // v240 review R3-5: not the yearly renewal until the owner ticks it (it
+  // means nothing to an agent ordering an inspection).
+  const NOT_ORDERABLE_BY_DEFAULT = ['termite-renewal'];
+  const orderableByForm = (documentType, id) => documentType === 'timber_pest_inspection' && !NOT_ORDERABLE_BY_DEFAULT.includes(String(id || ''));
+  function isOrderable(s) {
+    if (!s) return false;
+    if (s.orderable === true || s.orderable === false) return s.orderable;
+    return orderableByForm(s.documentType, s.id);
   }
 
   function normalise(list) {
@@ -786,10 +803,23 @@
     hideRow.append(hide, document.createTextNode(' Hide from New Job (old jobs keep it)'));
     card.appendChild(hideRow);
 
+    // v240: agents can order it from their client page (client-orders.js).
+    const orderRow = el('label', 'business-toggle');
+    const orderable = el('input');
+    orderable.type = 'checkbox';
+    orderable.id = 'service-edit-orderable';
+    orderable.checked = isOrderable(s);
+    orderRow.append(orderable, document.createTextNode(' Agents can order this from their client page'));
+    card.appendChild(orderRow);
+    // Unset and untouched, it follows the form chosen.
+    let orderTouched = s.orderable === true || s.orderable === false;
+    orderable.addEventListener('change', () => { orderTouched = true; });
+    form.addEventListener('change', () => { if (!orderTouched) orderable.checked = orderableByForm(form.value, s.id); });
+
     // What the sheet held when it opened, to tell whether Cancel, Esc or Back
     // would throw anything away (v211 review, E7: they did, without a word).
     const picked = () => Array.from(ppeBox.querySelectorAll('input[type=checkbox]')).filter((c) => c.checked).map((c) => c.value);
-    const formNow = () => JSON.stringify([name.value, form.value, length.value, price.value.trim(), s.colour, remind.value, picked(), hide.checked]);
+    const formNow = () => JSON.stringify([name.value, form.value, length.value, price.value.trim(), s.colour, remind.value, picked(), hide.checked, orderable.checked]);
     const actions = el('div', 'row gap');
     const cancel = el('button', 'btn btn-secondary flex1', 'Cancel');
     cancel.type = 'button';
@@ -835,6 +865,7 @@
         remindMonths: remind.value ? Number(remind.value) : null,
         ppe: form.value === 'general_pest' ? picked() : [],
         hidden: hide.checked,
+        orderable: orderTouched ? orderable.checked : undefined,
       }, 0);
       panel.remove();
       done(changed);
@@ -855,7 +886,7 @@
     supported, stored: () => (stored() ? normalise(stored()) : null),
     canEdit, save, mergeLists, MAX_SAVED_BYTES,
     lastPicked, rememberPick, newJobChoices, renderPicker, openEditor,
-    ppeFor, remindMonthsFor, lengthLabel, priceLabel, summaryOf,
+    ppeFor, remindMonthsFor, lengthLabel, priceLabel, summaryOf, isOrderable, NOT_ORDERABLE_BY_DEFAULT,
   };
 
   // Starting prices are worked out once the app has its data, and again

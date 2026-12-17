@@ -5801,6 +5801,18 @@ body.desk .desk-actions .whats-new-btn { width: 44px; height: 44px; flex-shrink:
 .build-add-actions .btn { min-height: 44px; flex: 1 1 120px; }
 body.desk .build-add-card { width: min(560px, 92vw); }
 
+/* ---------- v240: orders agents send from their client page (client-orders.js) ---------- */
+.orders-card { border-left-color: var(--accent); }
+.orders-where { margin: 0; font-size: max(12px, 0.92rem); line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
+.orders-pending { font-weight: 600; }
+.orders-item-flash { outline: 3px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
+.client-page-link-orders { margin: 10px 0 4px; min-width: 0; }
+.client-page-link-orders .business-toggle { min-height: 44px; display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.client-page-link-orders .business-toggle input { flex: none; width: 22px; height: 22px; margin: 0; }
+.client-page-link-orders .business-hint { margin-top: 2px; }
+/* On a PC's Home the section draws the card's frame (as #home-requests). */
+body.desk #home-orders { margin: 0; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

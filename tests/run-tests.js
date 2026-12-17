@@ -1346,9 +1346,13 @@
     // The only table it writes a new row to.
     const inserts = (src.match(/from\('([a-z_]+)'\)[^;]*\.insert\(/g) || [])
       .map((s) => s.replace(/^from\('|'\)[\s\S]*$/g, ''));
-    // Two inserts since v120 (a quote and an inspection agreement), one table.
-    assertEqual(Array.from(new Set(inserts)).join(','), 'client_acceptances',
-      `an endpoint with no login should insert into exactly one table, found: ${inserts.join(',') || 'none'}`);
+    // Two inserts since v120 (a quote and an inspection agreement), one table;
+    // v240 adds one more: an agent's order (client_orders, migration 081),
+    // which is only ever something for the office to book or decline, never a
+    // report or a job.
+    assertEqual(Array.from(new Set(inserts)).sort().join(','), 'client_acceptances,client_orders',
+      `an endpoint with no login should insert into exactly these tables, found: ${inserts.join(',') || 'none'}`);
+    assertEqual(inserts.filter((t) => t === 'client_orders').length, 1, 'one insert of an order');
   });
 
   // ---------- Pipeline ----------
@@ -55921,7 +55925,7 @@
     assert(!/insert into|update public\./i.test(last.slice(last.lastIndexOf('-- check') >= 0 ? last.lastIndexOf('-- check') : last.lastIndexOf('select'))), 'the check changes nothing');
   });
 
-  test('(v232 client link) the client-portal function: ?c= alone is GET only and writes nothing but its counter; every read keyed on the link\'s own business and client; the standard refusal; ?t= and ?q= go on as before', async () => {
+  test('(v232 client link) the client-portal function: ?c= alone is GET (and v240 POST for an order) and its GET writes nothing but its counter; every read keyed on the link\'s own business and client; the standard refusal; ?t= and ?q= go on as before', async () => {
     const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
     assert(/from '\.\.\/_shared\/client-links\.js'/.test(fn), 'the same rules as the suite tests');
     const start = fn.indexOf('async function handleClientGet');
@@ -55942,10 +55946,11 @@
     assert(/if \(!CLIENT_TOKEN_RE\.test\(token\)\) return json\(REFUSAL, 404\);/.test(body), 'a made-up token: the standard refusal');
     assert(/if \(!linkUsable\(link, now\)\)/.test(body) && /\{ \.\.\.REFUSAL, business: who \}/.test(body), 'turned off or ended: the same refusal and who to call');
     assert(/missingTable\(error as Row\)\) return json\(REFUSAL, 404\)/.test(body), 'before 076: the refusal');
-    assert(/const view = clientView\(/.test(body) && /return json\(view\);/.test(body), 'only what clientView gives');
+    // v240: plus what the agent may order and their own orders (client-orders.js rules).
+    assert(/const view = clientView\(/.test(body) && /return json\(\{ \.\.\.view, ordering, orders \}\);/.test(body), 'only what clientView gives, and the ordering rules\' view');
     assert(/CLIENT_IN_CHUNK = 100/.test(fn) && /\.limit\(CLIENT_MAX_JOBS_READ\)/.test(body), 'bounded reads');
     const serve = fn.slice(end);
-    assert(/if \(p\.has\('c'\) && !p\.has\('t'\) && !p\.has\('q'\)\) \{\s*if \(req\.method === 'GET'\) return handleClientGet\(req\);\s*return json\(\{ error: 'bad-request', message: 'Not supported\.' \}, 405\);/.test(serve), '?c= alone: GET only');
+    assert(/if \(p\.has\('c'\) && !p\.has\('t'\) && !p\.has\('q'\)\) \{\s*if \(req\.method === 'GET'\) return handleClientGet\(req\);\s*if \(req\.method === 'POST'\) return handleClientOrder\(req\);\s*return json\(\{ error: 'bad-request', message: 'Not supported\.' \}, 405\);/.test(serve), '?c= alone: GET, and (v240) POST for an order only');
     assert(serve.indexOf("searchParams.has('q')") > serve.indexOf("p.has('c')"), 'the quote path after it, as before');
     assert(/if \(req\.method === 'POST'\) \{[\s\S]*handleAgree[\s\S]*handleAccept\(req\);[\s\S]*if \(req\.method === 'GET'\) return handleGet\(req\);/.test(serve), 'the ?t= path as before');
     // The shared rules file is a plain module the function and suite share.
@@ -60064,7 +60069,7 @@
       w237Tap(doc, doc.getElementById('whats-new-choose'), 'Choose what shows');
       await waitFor(() => doc.getElementById('whats-new-kind-paid'), 'the choices');
       const labels = Array.from(doc.querySelectorAll('#whats-new-kinds .whats-new-kind')).map((l) => l.textContent);
-      assertEqual(labels.join(' | '), 'Jobs booked by someone else | Invoices paid | Clients opening their report | Agreements and action plans signed | Quote answers | Job requests from your team', 'every kind, in words');
+      assertEqual(labels.join(' | '), 'Jobs booked by someone else | Invoices paid | Clients opening their report | Agreements and action plans signed | Quote answers | Job requests from your team | Orders from clients', 'every kind, in words (v240: and orders agents send from their client page)');
       const box = doc.getElementById('whats-new-kind-paid');
       assert(box.checked, 'on to start');
       w237Tap(doc, box.closest('label'), 'Invoices paid');
@@ -62566,6 +62571,1497 @@
       if (p) p.remove();
       await b239Tidy(win, made, [builder]);
       await atJobList(win, doc);
+    }
+  });
+
+  // =====================================================================
+  // v240: an agent orders an inspection from their client page (Tal's list,
+  // item 2.5). The agent's side is portal.html?c= and the client-portal
+  // function's POST (supabase/functions/_shared/client-orders.js); the
+  // office's side is client-orders.js (Home card, Book it, Decline).
+  // Nothing is sent to anyone: stand-ins for the server throughout.
+  // =====================================================================
+  async function o240Rules() {
+    return import(new URL('../supabase/functions/_shared/client-orders.js', location.href).href);
+  }
+  const o240Day = 86400000;
+  const o240Link = (over) => ({ id: 'cl_o240', org_id: 'org-o240', client_id: 'cli-o240', token: 'e'.repeat(64), expires_at: Date.now() + 300 * o240Day, revoked_at: null, ...(over || {}) });
+  const o240Key = (n) => String(n).padStart(32, 'a').replace(/[^a-f0-9]/g, 'b').slice(-32);
+  // A stand-in for the database behind takeOrder: one table, the unique
+  // (link, key) index, and what was asked.
+  function o240Store(rows) {
+    const all = rows || [];
+    const asked = [];
+    return {
+      rows: all, asked,
+      async findByKey(linkId, key) { asked.push('find'); return all.find((r) => r.link_id === linkId && r.request_key === key) || null; },
+      async countSince(linkId, since) { asked.push('count'); return all.filter((r) => r.link_id === linkId && r.created_at > since).length; },
+      async countWaiting(org, client) { return all.filter((r) => r.org_id === org && r.client_id === client && r.status === 'waiting').length; },
+      async insert(row) {
+        asked.push('insert');
+        if (all.some((r) => r.link_id === row.link_id && r.request_key === row.request_key)) return { duplicate: true };
+        all.push({ ...row });
+        return { ok: true };
+      },
+      async list(org, client) { return all.filter((r) => r.org_id === org && r.client_id === client).slice().sort((a, b) => b.created_at - a.created_at); },
+    };
+  }
+  // A stand-in for supabase-js over client_orders: select, update (with the
+  // "still waiting" guard), filters, order, limit. Other tables: no rows.
+  function o240Fake(rows, opts) {
+    const o = opts || {};
+    const calls = [];
+    return {
+      rows, calls, o,
+      from(table) {
+        const st = { op: 'select', payload: null, filters: [], lim: null, order: null, cols: '' };
+        const run = () => {
+          calls.push({ table, op: st.op, payload: st.payload, cols: st.cols, filters: st.filters.map((f) => f.what) });
+          if (o.offline) return { data: null, error: { message: 'TypeError: Failed to fetch' } };
+          // v240 review R1-1: a server refusal that is not a lost signal.
+          if (o.fail) return { data: null, error: { message: o.fail, code: 'PGRST301' } };
+          if (table !== 'client_orders') return { data: [], error: null };
+          if (o.missing) return { data: null, error: { code: '42P01', message: 'relation "public.client_orders" does not exist' } };
+          const hit = rows.filter((r) => st.filters.every((f) => f.test(r)));
+          if (st.op === 'update') {
+            hit.forEach((r) => Object.assign(r, JSON.parse(JSON.stringify(st.payload))));
+            return { data: hit.map((r) => ({ ...r })), error: null };
+          }
+          let out = hit.slice();
+          if (st.order) out.sort((a, b) => (st.order.asc ? 1 : -1) * ((a[st.order.col] || 0) - (b[st.order.col] || 0)));
+          if (st.lim != null) out = out.slice(0, st.lim);
+          return { data: out.map((r) => ({ ...r })), error: null };
+        };
+        const h = {
+          select: (c) => { st.cols = c; return proxy; },
+          update: (p) => { st.op = 'update'; st.payload = p; return proxy; },
+          eq: (c, v) => { st.filters.push({ what: `${c}=${v}`, test: (r) => r[c] === v }); return proxy; },
+          order: (c, x) => { st.order = { col: c, asc: !!(x && x.ascending) }; return proxy; },
+          limit: (n) => { st.lim = n; return proxy; },
+          // v240 review R1-5: o.hold, slow signal (answers once it settles).
+          then: (res, rej) => (o.hold || Promise.resolve()).then(() => run()).then(res, rej),
+        };
+        const proxy = new Proxy({}, { get: (t, k) => (k in h ? h[k] : (typeof k === 'string' ? () => proxy : undefined)) });
+        return proxy;
+      },
+    };
+  }
+  // A row as the function writes it (081), for the office's side.
+  function o240Row(over) {
+    return {
+      id: 'co_o240_1', org_id: 'org-o240', client_id: 'cli-o240', site_id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560', unit: '', new_address: false,
+      service_id: 'termite-inspection', service_name: 'Termite Inspection', from_day: '2026-11-04', to_day: '2026-11-06', access: 'tenant',
+      tenant_name: 'Priya Nair', tenant_phone: '0400 555 017', notes: 'Buyer settles soon.', ordered_by: 'Jordan Ellis', ordered_phone: '0412 555 240',
+      created_at: Date.now() - 3600000, status: 'waiting', booked_job_id: '', decline_reason: '', ...(over || {}),
+    };
+  }
+  // The sample agent, saved on this phone, with one saved place.
+  async function o240Agent(win, name) {
+    const made = await win.DB.addClient({ name: name || 'O240 Harbour Lane Test', phone: '02 4625 0240', email: 'office@o240.example', address: '1 Queen Street, Campbelltown NSW 2560' });
+    let c = { ...made, contactType: 'agent' };
+    c = win.Clients.addSite(c, { address: '14 Waminda Avenue, Campbelltown NSW 2560', label: 'Rental' }).client;
+    return win.DB.saveClient(c);
+  }
+  // This business's id while a test runs (the office keeps only its own).
+  function o240Org(win) {
+    const real = win.Org.get;
+    win.Org.get = () => ({ ...real(), id: 'org-o240' });
+    return () => { win.Org.get = real; };
+  }
+  function o240Tidy(win, doc) {
+    const O = win.ClientOrders;
+    O._useClient(null);
+    O._reset();
+    for (const id of ['client-orders-home']) { const n = doc.getElementById(id); if (n) n.remove(); }
+  }
+  const o240Shown = (win, el) => !!el && win.getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+
+  test('(v240 agent ordering) the rules: an order from a saved place and from a new address; every field checked and capped; markup kept as text; only this link\'s places and services; a double tap or retry makes one order; rate limits; switched off refuses', async () => {
+    const R = await o240Rules();
+    const now = Date.now();
+    const link = o240Link();
+    const client = { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560', label: 'SECRET LABEL', notes: 'SECRET NOTES' }, { id: '', address: 'no id' }] };
+    // What may be ordered.
+    assertEqual(R.orderingView({ link, on: false, client, services: null }), null, 'not switched on: nothing offered');
+    const ordering = R.orderingView({ link, on: true, client, services: null });
+    assertEqual(ordering.services.map((s) => s.id).join(','), 'termite-inspection,specialist-timber-pest', 'unset: the starting list\'s timber pest inspections (v240 review R3-5: not the yearly renewal)');
+    assertEqual(JSON.stringify(ordering.places), JSON.stringify([{ id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560' }]), 'their places: the id and address only, never the office\'s label or notes');
+    assertEqual(R.orderingView({ link, on: true, client: { ...client, org_id: 'org-other' }, services: null }).places.length, 0, 'another business\'s client: no places');
+    assertEqual(R.orderingView({ link, on: true, client: { ...client, id: 'cli-other' }, services: null }).places.length, 0, 'another client: no places');
+    const own = [{ id: 'gp', name: 'General Pest', documentType: 'general_pest' }, { id: 'pp', name: 'Pre-purchase', documentType: 'general_pest', orderable: true },
+      { id: 'ti', name: 'Timber pest', documentType: 'timber_pest_inspection' }, { id: 'no', name: 'Not this one', documentType: 'timber_pest_inspection', orderable: false },
+      { id: 'hid', name: 'Hidden', documentType: 'timber_pest_inspection', hidden: true }];
+    assertEqual(R.orderableServices(own).map((s) => s.id).join(','), 'pp,ti', 'the owner\'s tick wins; hidden ones never');
+    assertEqual(R.orderingView({ link, on: true, client, services: own.map((s) => ({ ...s, orderable: false })) }), null, 'nothing orderable: no card');
+    // The suite's list and the server's agree on the starting inspections.
+    const S = frame.contentWindow.Services;
+    const startingTimber = S.STARTING.filter((s) => (s.documentType || S.formOf(s)) === 'timber_pest_inspection' && !s.hidden && S.isOrderable(s)).map((s) => s.id);
+    assertEqual(R.STARTING_ORDERABLE.map((s) => s.id).join(','), startingTimber.join(','), 'the same starting inspections as services.js');
+    for (const s of R.STARTING_ORDERABLE) assertEqual(S.STARTING.find((x) => x.id === s.id).name, s.name, `${s.id}: the same name`);
+
+    // A saved place.
+    const base = { action: 'order', key: o240Key(1), placeId: 's1', serviceId: 'termite-inspection', name: 'Jordan Ellis', phone: '0412 555 240', access: 'keys' };
+    let c = R.checkOrder({ body: base, ordering, nowMs: now });
+    assert(c.order && c.order.siteId === 's1' && c.order.address === '14 Waminda Avenue, Campbelltown NSW 2560' && !c.order.newAddress, 'a saved place: its own address, from their record');
+    assertEqual(R.checkOrder({ body: { ...base, address: 'IGNORED 1 Other St' }, ordering, nowMs: now }).order.address, '14 Waminda Avenue, Campbelltown NSW 2560', 'a typed address never replaces a saved place');
+    assertEqual(R.checkOrder({ body: { ...base, placeId: 's-not-theirs' }, ordering, nowMs: now }).problem, 'need-place', 'a place not theirs: refused');
+    // A new address.
+    c = R.checkOrder({ body: { ...base, placeId: '', address: '  7 Fresh   Road,\u0007 Narellan NSW 2567 ', unit: 'Lot 4' }, ordering, nowMs: now });
+    assert(c.order && c.order.address === '7 Fresh Road, Narellan NSW 2567' && c.order.unit === 'Lot 4' && c.order.newAddress && !c.order.siteId, `a new address, tidied: ${JSON.stringify(c.order)}`);
+    assertEqual(R.checkOrder({ body: { ...base, placeId: '', address: '12' }, ordering, nowMs: now }).problem, 'need-address', 'no address: refused');
+    // Each field.
+    assertEqual(R.checkOrder({ body: { ...base, serviceId: 'general-pest-spray' }, ordering, nowMs: now }).problem, 'need-service', 'a service not offered: refused');
+    assertEqual(R.checkOrder({ body: { ...base, key: 'short' }, ordering, nowMs: now }).problem, 'bad-request', 'no proper key: refused');
+    assertEqual(R.checkOrder({ body: { ...base, action: 'other' }, ordering, nowMs: now }).problem, 'bad-request', 'not an order: refused');
+    assertEqual(R.checkOrder({ body: base, ordering: null, nowMs: now }).problem, 'off', 'switched off: refused');
+    assertEqual(R.checkOrder({ body: { ...base, name: 'J' }, ordering, nowMs: now }).problem, 'need-name', 'no name: refused');
+    assertEqual(R.checkOrder({ body: { ...base, phone: 'call me' }, ordering, nowMs: now }).problem, 'bad-phone', 'not a phone: refused');
+    assertEqual(R.checkOrder({ body: { ...base, access: 'tenant' }, ordering, nowMs: now }).problem, 'need-tenant-phone', 'a tenant with no phone: refused');
+    assertEqual(R.checkOrder({ body: { ...base, access: 'keys', tenantName: 'Not kept', tenantPhone: '0400 000 000' }, ordering, nowMs: now }).order.tenantName, '', 'a tenant only when the tenant lets us in');
+    assertEqual(R.checkOrder({ body: { ...base, access: 'drone' }, ordering, nowMs: now }).order.access, '', 'an access not on the list: none');
+    const day = (n) => { const d = new Date(now + n * o240Day); return d.toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' }); };
+    assertEqual(R.checkOrder({ body: { ...base, fromDay: day(-2) }, ordering, nowMs: now }).problem, 'bad-days', 'a day gone: refused');
+    assertEqual(R.checkOrder({ body: { ...base, fromDay: day(5), toDay: day(3) }, ordering, nowMs: now }).problem, 'bad-days', 'the second day before the first: refused');
+    assertEqual(R.checkOrder({ body: { ...base, fromDay: day(400) }, ordering, nowMs: now }).problem, 'bad-days', 'more than a year off: refused');
+    assertEqual(R.checkOrder({ body: { ...base, fromDay: '2026-13-45' }, ordering, nowMs: now }).problem, 'bad-days', 'not a day: refused');
+    assertEqual(R.checkOrder({ body: { ...base, fromDay: day(1), toDay: day(4) }, ordering, nowMs: now }).order.toDay, day(4), 'days ahead: kept');
+    // Caps, and markup kept as plain text (drawn as text on both sides).
+    const long = 'x'.repeat(5000);
+    const capped = R.checkOrder({ body: { ...base, placeId: '', address: `9 Long Road ${long}`, unit: long, name: `Jo ${long}`, notes: `a\n\n\n\nb ${long}`, phone: '' }, ordering, nowMs: now }).order;
+    assertEqual([capped.address.length, capped.unit.length, capped.name.length, capped.notes.length].join(','), `${R.LIMITS.address},${R.LIMITS.unit},${R.LIMITS.name},${R.LIMITS.notes}`, 'every field capped');
+    assert(/^a\n\nb /.test(capped.notes), 'notes keep line breaks, two at most');
+    const xss = R.checkOrder({ body: { ...base, name: '<img src=x onerror=alert(1)>', notes: '<script>alert(1)</script>' }, ordering, nowMs: now }).order;
+    assertEqual(xss.name, '<img src=x onerror=alert(1)>', 'markup is kept as the text typed (the pages draw it as text)');
+
+    // takeOrder: the one write, a double tap, a retry, the limits.
+    const store = o240Store();
+    let n = 0;
+    const newId = () => `co_t${++n}`;
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222' };
+    const first = await R.takeOrder({ link, body: base, ordering, biz, store, nowMs: now, newId });
+    assertEqual(first.status, 200, 'taken');
+    assert(first.body.ordered && first.body.ordered.state === 'waiting' && first.body.again === false, 'waiting');
+    const row = store.rows[0];
+    assertEqual([row.org_id, row.client_id, row.link_id].join('|'), 'org-o240|cli-o240|cl_o240', 'the business, client and link come from the link, never the request');
+    assertEqual(row.status, 'waiting', 'waiting, never booked');
+    const twice = await R.takeOrder({ link, body: { ...base, org_id: 'org-evil', client_id: 'cli-evil' }, ordering, biz, store, nowMs: now, newId });
+    assert(twice.status === 200 && twice.body.again === true, 'the same key again (a double tap, a retry): the order already made');
+    assertEqual(store.rows.length, 1, 'one order');
+    // Two taps that both got past the check: the index keeps one.
+    const racing = o240Store();
+    const realFind = racing.findByKey;
+    let firstLook = true;
+    racing.findByKey = async (...a) => { if (firstLook) { firstLook = false; return null; } return realFind(...a); };
+    racing.rows.push(R.orderRow({ link, order: R.checkOrder({ body: base, ordering, nowMs: now }).order, id: 'co_kept', nowMs: now }));
+    const raced = await R.takeOrder({ link, body: base, ordering, biz, store: racing, nowMs: now, newId });
+    assert(raced.status === 200 && raced.body.again === true && racing.rows.length === 1, 'a race: the one the database kept');
+    // Five an hour per link.
+    for (let i = 2; i <= 5; i++) assertEqual((await R.takeOrder({ link, body: { ...base, key: o240Key(i) }, ordering, biz, store, nowMs: now, newId })).status, 200, `order ${i}`);
+    const sixth = await R.takeOrder({ link, body: { ...base, key: o240Key(6) }, ordering, biz, store, nowMs: now, newId });
+    assertEqual(sixth.status, 429, 'a sixth in an hour: refused');
+    assert(/not sent\. Please call Arcadian Test Pest on 0400 111 222\./.test(sixth.body.message), `said plainly: ${sixth.body.message}`);
+    assertEqual(store.rows.length, 5, 'nothing written');
+    // Fifteen a day.
+    const dayStore = o240Store(Array.from({ length: 15 }, (_, i) => ({ id: `d${i}`, link_id: 'cl_o240', request_key: o240Key(100 + i), org_id: 'org-o240', client_id: 'cli-o240', created_at: now - 2 * 3600000, status: 'booked' })));
+    assertEqual((await R.takeOrder({ link, body: { ...base, key: o240Key(7) }, ordering, biz, store: dayStore, nowMs: now, newId })).status, 429, 'a sixteenth in a day: refused');
+    // Twenty waiting for one client.
+    const waitStore = o240Store(Array.from({ length: 20 }, (_, i) => ({ id: `w${i}`, link_id: `cl_old${i}`, request_key: o240Key(200 + i), org_id: 'org-o240', client_id: 'cli-o240', created_at: now - 9 * o240Day, status: 'waiting' })));
+    assertEqual((await R.takeOrder({ link, body: { ...base, key: o240Key(8) }, ordering, biz, store: waitStore, nowMs: now, newId })).status, 429, 'twenty waiting: refused');
+    // Switched off, and a problem, write nothing.
+    const off = o240Store();
+    const offAns = await R.takeOrder({ link, body: base, ordering: null, biz, store: off, nowMs: now, newId });
+    assert(offAns.status === 403 && /switched off\. Please call Arcadian Test Pest/.test(offAns.body.message), `off: ${offAns.body.message}`);
+    assertEqual((await R.takeOrder({ link, body: { ...base, name: '' }, ordering, biz, store: off, nowMs: now, newId })).status, 400, 'a problem: refused');
+    assertEqual(off.asked.filter((a) => a === 'insert').length, 0, 'nothing written');
+    // What the agent sees: their own orders, this business only, no office detail.
+    const seen = R.ordersView({ link, rows: [
+      { ...store.rows[0], status: 'declined', decline_reason: 'We do not <b>service</b> there', created_at: now - o240Day },
+      { ...store.rows[1], org_id: 'org-other' },
+      { ...store.rows[2], client_id: 'cli-other' },
+      { ...store.rows[3], status: 'booked', booked_job_id: 'job-secret', created_at: now - 400 * o240Day },
+    ], nowMs: now });
+    assertEqual(seen.length, 1, 'only this business and client; an old answered one drops off');
+    assertEqual(seen[0].reason, 'We do not <b>service</b> there', 'the reason, as text');
+    assert(!JSON.stringify(seen).includes('job-secret') && !('ordered_by' in seen[0]), 'never the job, never office detail');
+  });
+
+  test('(v240 agent ordering) migration 081: additive, safe twice; a switch per client page (off); client_orders written only by the function, read and answered by the owner only; one order per tap; ends with a read-only check', async () => {
+    const sql = await (await fetch('../supabase-migration-081-client-orders.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    assert(/alter table public\.client_links add column if not exists orders_on boolean not null default false;/.test(code), 'the switch, off for every link');
+    assert(/create table if not exists public\.client_orders/.test(code), 'the table, safe twice');
+    assert(!/drop table|drop column|truncate|delete from/i.test(code), 'nothing dropped or deleted');
+    assert(/org_id\s+uuid not null references public\.organisations\(id\) on delete cascade/.test(code) && /client_id\s+text not null references public\.clients\(id\)/.test(code), 'belongs to one business and one client');
+    assert(/create unique index if not exists client_orders_once on public\.client_orders\(link_id, request_key\);/.test(code), 'one order per tap');
+    assert(/check \(request_key ~ '\^\[a-f0-9\]\{32\}\$'\)/.test(code), 'the key\'s shape');
+    assert(/char_length\(address\) between 1 and 300/.test(code) && /char_length\(notes\) <= 500/.test(code) && /char_length\(decline_reason\) <= 300/.test(code), 'lengths capped in the database too');
+    assert(/status = 'booked' and booked_job_id <> ''/.test(code) && /status = 'declined' and decline_reason <> ''/.test(code), 'booked names its job; declined says why');
+    assert(/alter table public\.client_orders enable row level security;/.test(code), 'rules on');
+    const pols = [...code.matchAll(/create policy "[^"]+" on public\.client_orders\s+for (\w+) to authenticated\s+using \(org_id = public\.my_org_id\(\) and public\.is_admin\(\)\)/g)].map((m) => m[1]);
+    assertEqual(pols.sort().join(','), 'select,update', 'read and answered by the owner of that business only');
+    assert(!/for (insert|delete|all)/i.test(code), 'no rule lets the app add or delete');
+    const grants = [...code.matchAll(/^grant [^;]+on public\.client_orders[^;]*;/gm)].map((m) => m[0]);
+    assertEqual(grants.join(' | '), 'grant select, update on public.client_orders to authenticated; | grant select, insert on public.client_orders to service_role;', 'the grants');
+    const revoke = code.indexOf('revoke all on public.client_orders from public, anon, authenticated, service_role;');
+    assert(revoke > 0 && revoke < code.indexOf('grant select, update on public.client_orders'), 'every grant after revoke all');
+    assert(/raise exception 'Orders come only from a client''s own page\.'/.test(code), 'an app login cannot add one');
+    assert(/new\.address := old\.address;/.test(code) && /new\.org_id := old\.org_id;/.test(code) && /new\.notes := old\.notes;/.test(code), 'what the agent sent never changes');
+    assert(/This order was already answered\./.test(code), 'answered once');
+    assert(/before insert or update on public\.client_orders/.test(code), 'the keep rule runs on every write');
+    assert(/grant select \(id, org_id, sites\) on public\.clients to service_role;/.test(code) && /grant select \(id, services\) on public\.organisations to service_role;/.test(code), 'the function reads the places and services by column');
+    const last = code.trim();
+    const check = last.slice(last.lastIndexOf('\nselect'));
+    assert(/as rows_now;$/.test(last) && !/insert into|update public\.|delete from/i.test(check), 'a read-only check at the end');
+  });
+
+  test('(v240 agent ordering) the client-portal function: POST ?c= takes an order through the shared rules, keyed on the link (business, client, link); one insert and nothing else; switched off or ended refuses; the GET adds the ordering view and their orders; every column exists', async () => {
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/import \{\s*LIMITS as ORDER_LIMITS, orderingView, ordersView, takeOrder, bookedJobIds, markJobsGone,\s*\} from '\.\.\/_shared\/client-orders\.js';/.test(fn), 'the same rules the suite runs');
+    const start = fn.indexOf('async function orderingFor');
+    const end = fn.indexOf('async function handleClientGet');
+    assert(start > 0 && end > start, 'the order handlers');
+    const body = fn.slice(start, end);
+    assertEqual([...body.matchAll(/\.insert\(/g)].length, 1, 'one insert');
+    assert(!/\.update\(|\.delete\(|\.upsert\(|\.rpc\(/.test(body), 'nothing else written');
+    assert(/from\('client_orders'\)\.insert\(row\)/.test(body), 'into client_orders only');
+    assert(/if \(!CLIENT_TOKEN_RE\.test\(token\)\) return json\(REFUSAL, 404\);/.test(body), 'a made-up token: refused');
+    assert(/if \(!linkUsable\(link, now\)\) return json\(/.test(body), 'turned off or ended: refused');
+    assert(/raw\.length > ORDER_LIMITS\.body\) return json\([^;]+413\)/.test(body), 'a huge body is refused before it is read');
+    assert(/const org = String\(link\.org_id\);/.test(body) && /const clientId = String\(link\.client_id\);/.test(body), 'the business and client from the link');
+    assert(/\.eq\('link_id', linkId\)\.eq\('request_key', key\)\.eq\('org_id', org\)\.eq\('client_id', clientId\)/.test(body), 'a repeat is looked for on this link, business and client');
+    assert(/from\('client_links'\)\.select\('orders_on'\)\.eq\('id', link\.id\)/.test(body), 'the switch, on this link');
+    assert(/from\('clients'\)\s*\.select\('id, org_id, sites'\)\s*\.eq\('id', String\(link\.client_id\)\)\s*\.eq\('org_id', String\(link\.org_id\)\)/.test(body), 'their places: this client of this business');
+    assert(/from\('client_orders'\)\s*\.select\(ORDER_COLUMNS\)\s*\.eq\('org_id', String\(link\.org_id\)\)\s*\.eq\('client_id', String\(link\.client_id\)\)/.test(body), 'their orders: this business and client');
+    assert(!/searchParams\.get\('(?!c')/.test(body), 'nothing else from the address');
+    assert(!/console\.(log|error)\([^)]*(body|row|address|name|phone)\b(?!\.)/.test(body.replace(/\.message/g, '')), 'no order detail in the logs');
+    assert(!/select\('\*'\)/.test(body), 'named columns only');
+    // The GET: the ordering view and their orders, added to what it showed.
+    const get = fn.slice(end, fn.indexOf('Deno.serve('));
+    assert(/const ordering = await orderingFor\(link as Row\);/.test(get) && /const orders = await ordersFor\(link as Row, now\);/.test(get), 'the GET adds what may be ordered and their orders');
+    // Every column the order handlers read is made by the schema or a migration.
+    const files = V232C_SQL_FILES.concat(['supabase-migration-080-jobs-booked-by.sql', 'supabase-migration-081-client-orders.sql']);
+    const real = V232C_SQL_FILES.slice();
+    V232C_SQL_FILES.length = 0;
+    V232C_SQL_FILES.push(...files);
+    let cols;
+    try { cols = await v232cSchemaColumns(); } finally { V232C_SQL_FILES.length = 0; V232C_SQL_FILES.push(...real); }
+    const ORDER_COLUMNS = /const ORDER_COLUMNS = '([^']+)'/.exec(fn)[1].split(',').map((c) => c.trim());
+    for (const c of ORDER_COLUMNS) assert(cols.get('client_orders').has(c), `client_orders.${c} exists`);
+    for (const c of ['orders_on']) assert(cols.get('client_links').has(c), `client_links.${c} exists`);
+    for (const c of ['id', 'org_id', 'sites']) assert(cols.get('clients').has(c), `clients.${c} exists`);
+    assert(cols.get('organisations').has('services'), 'organisations.services exists');
+    // Every column the function writes too.
+    const R = await o240Rules();
+    const link = o240Link();
+    const ordering = R.orderingView({ link, on: true, client: null, services: null });
+    const written = R.orderRow({ link, order: R.checkOrder({ body: { action: 'order', key: o240Key(1), address: '1 Test Street', serviceId: 'termite-inspection', name: 'Jo Test' }, ordering, nowMs: Date.now() }).order, id: 'co_x', nowMs: Date.now() });
+    for (const c of Object.keys(written)) assert(cols.get('client_orders').has(c), `client_orders.${c} (written) exists`);
+    // And what the office reads.
+    const app = await (await fetch('../client-orders.js', { cache: 'reload' })).text();
+    const appCols = /const COLS = '([^']+)'/.exec(app)[1].split(',').map((c) => c.trim());
+    for (const c of appCols) assert(cols.get('client_orders').has(c), `client_orders.${c} (the office reads) exists`);
+  });
+
+  test('(v240 agent ordering) the agent\'s page by real taps at 375 px: Order an inspection, a saved place, send; a double tap sends once; a new address with the tenant; a failed send tried again makes one order; refusals said plainly; markup shown as text; off: no card', async () => {
+    const R = await o240Rules();
+    const link = o240Link();
+    const client = { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560' }, { id: 's2', address: '8 Kellicar Road <b>Campbelltown</b>' }] };
+    const ordering = R.orderingView({ link, on: true, client, services: null });
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222', email: 'office@arcadian.test', logo: '', colour: '#7a1fa2' };
+    const store = o240Store([{ ...o240Row({ id: 'co_old', link_id: 'cl_o240', request_key: o240Key(90), address: 'Old <img src=x onerror="parent.__o240Xss=1">', status: 'declined', decline_reason: 'We do not <i>service</i> that area', created_at: Date.now() - 2 * o240Day }) }]);
+    const posts = [];
+    let failNext = false;
+    let refuse = null;
+    let n = 0;
+    const page = () => ({ business: biz, jobs: [], quotes: [], visits: [], invoices: [], expiresAt: Date.now() + 300 * o240Day, ordering, orders: R.ordersView({ link, rows: store.rows, nowMs: Date.now() }) });
+    const handler = async (url, opts) => {
+      if ((opts.method || 'GET') !== 'POST') return { body: page() };
+      const body = JSON.parse(opts.body);
+      posts.push({ url, body });
+      if (refuse) return refuse;
+      const out = await R.takeOrder({ link, body, ordering, biz, store, nowMs: Date.now(), newId: () => `co_p${++n}` });
+      // The order reached the server but the answer was lost on the way back.
+      if (failNext) { failNext = false; throw new TypeError('Failed to fetch'); }
+      return { status: out.status, body: out.body };
+    };
+    let f = await v232cPortal(handler);
+    try {
+      const doc = f.contentDocument;
+      const win = f.contentWindow;
+      const $ = (id) => doc.getElementById(id);
+      await waitFor(() => $('client-order'), 'the order card');
+      // What was there: the declined order, its reason, all as text.
+      const list = $('client-orders-list');
+      assert(o240Shown(win, $('client-orders')), 'their orders are shown');
+      assert(/Not booked/.test(list.textContent) && /We do not <i>service<\/i> that area/.test(list.textContent), `declined, with the reason as typed: ${list.textContent}`);
+      assert(!list.querySelector('img, i, b') && !parent.__o240Xss && !window.__o240Xss, 'markup is shown as text, never run');
+      // Closed until asked.
+      assert(!o240Shown(win, $('order-form')), 'the form is folded away');
+      const open = $('order-open');
+      assert(open.getBoundingClientRect().height >= 44, 'Order an inspection: 44 px');
+      w237Tap(doc, open, 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
+      assert(!o240Shown(win, open), 'the button is put away');
+      // Their places, the first picked; the new address folded away.
+      const places = Array.from(doc.querySelectorAll('input[name="order-place"]'));
+      assertEqual(places.map((p) => p.value).join(','), 's1,s2,', 'their two places, then Another address');
+      assert(places[0].checked, 'the first is picked');
+      assert(/8 Kellicar Road <b>Campbelltown<\/b>/.test($('order-where').textContent) && !$('order-where').querySelector('b'), 'a place\'s markup is text');
+      assert(!o240Shown(win, $('order-new')), 'no address to type for a saved place');
+      for (const l of doc.querySelectorAll('#order-form .oradio')) assert(l.getBoundingClientRect().height >= 44, `"${l.textContent}" is a 44 px row`);
+      assertEqual($('order-address').maxLength, 200, 'the address is capped');
+      assertEqual($('order-notes').maxLength, 500, 'the notes are capped');
+      assertEqual($('order-name').maxLength, 80, 'the name is capped');
+      // Send with nothing picked: said, nothing sent.
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => o240Shown(win, $('order-err')), 'a problem is said');
+      assertEqual($('order-err').textContent, 'Pick what you would like done.', 'what is missing');
+      assertEqual(posts.length, 0, 'nothing sent');
+      // Pick the service (the radio itself), type a name, send twice quickly.
+      w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'Termite Inspection');
+      $('order-name').value = 'Jordan <b>Ellis</b>';
+      $('order-phone').value = '0412 555 240';
+      $('order-notes').value = 'Buyer settles in three weeks.';
+      const send = $('order-send');
+      w237Tap(doc, send, 'Send order');
+      send.click();
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent');
+      assertEqual(posts.length, 1, 'a double tap sends once');
+      assertEqual(store.rows.length, 2, 'one order made');
+      assert(/^https:\/\/stub\.invalid\/client-portal\?c=c{64}$/.test(posts[0].url), `to the page's own link: ${posts[0].url}`);
+      assertEqual(posts[0].body.placeId, 's1', 'the saved place, by its id');
+      assertEqual(store.rows[1].ordered_by, 'Jordan <b>Ellis</b>', 'the name kept as the text typed');
+      assertEqual($('order-done').querySelector('.odone').textContent.replace(/\s+/g, ' ').trim(), 'Order sent. Arcadian Test Pest will confirm a time with you.', 'what they are told');
+      assert(!o240Shown(win, $('order-form')), 'the form is put away');
+      await waitFor(() => /Waiting for a time/.test(list.textContent) && list.querySelectorAll('li').length === 2, 'their new order shows, waiting');
+      assertEqual(list.querySelector('li strong').textContent, '14 Waminda Avenue, Campbelltown NSW 2560', 'newest first');
+
+      // Order another: a new address, the tenant lets us in.
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form again');
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value=""]'), 'Another address');
+      await waitFor(() => o240Shown(win, $('order-new')), 'the address to type');
+      $('order-address').value = '7 Fresh Road, Narellan NSW 2567';
+      $('order-unit').value = 'Lot 4';
+      w237Tap(doc, doc.querySelector('input[name="order-access"][value="tenant"]'), 'The tenant will let you in');
+      await waitFor(() => o240Shown(win, $('order-tenant')), 'the tenant\'s details');
+      $('order-tenant-name').value = 'Priya Nair';
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /tenant's phone/.test($('order-err').textContent), 'the tenant\'s phone is asked for');
+      assertEqual(posts.length, 1, 'nothing sent');
+      $('order-tenant-phone').value = '0400 555 017';
+      // The first try reaches the server but the answer is lost.
+      failNext = true;
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /Could not send\. Check your connection, then tap Send order again\. It will not be sent twice\./.test($('order-err').textContent), 'no answer: said, and that it is safe to try again');
+      assertEqual($('order-send').textContent, 'Send order', 'the button is back');
+      w237Tap(doc, $('order-send'), 'Send order again');
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent the second time');
+      assertEqual(posts.length, 3, 'two tries');
+      assertEqual(posts[1].body.key, posts[2].body.key, 'the same key both times');
+      assert(posts[1].body.key !== posts[0].body.key, 'a new order has a new key');
+      assertEqual(store.rows.length, 3, 'one order made, not two');
+      const made = store.rows[2];
+      assert(made.new_address === true && made.address === '7 Fresh Road, Narellan NSW 2567' && made.unit === 'Lot 4' && made.site_id === '', 'a new address, as typed');
+      assertEqual([made.access, made.tenant_name, made.tenant_phone].join('|'), 'tenant|Priya Nair|0400 555 017', 'how to get in');
+      await waitFor(() => list.querySelector('li strong').textContent === 'Lot 4, 7 Fresh Road, Narellan NSW 2567', 'shown on their list');
+
+      // Refused by the server (switched off, link turned off): its words, as text.
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form again');
+      // Order another starts clean: where and (v240 verifier) how we get in are picked again.
+      assertEqual($('order-address').value + $('order-tenant-phone').value, '', 'what was typed is cleared');
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value="s1"]'), 'the first place');
+      w237Tap(doc, doc.querySelector('input[name="order-access"][value="keys"]'), 'keys');
+      refuse = { status: 404, body: { error: 'not-available', message: 'This link is no longer available. Ask us for a new one.' } };
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => $('order-err').textContent === 'This link is no longer available. Ask us for a new one.', 'turned off: said');
+      refuse = { status: 403, body: { error: 'off', message: '<b>Ordering</b> is switched off.' } };
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => $('order-err').textContent === '<b>Ordering</b> is switched off.', 'switched off: said, as text');
+      assert(!$('order-err').querySelector('b'), 'never drawn as markup');
+      assertEqual(store.rows.length, 3, 'nothing more made');
+      // Not now: put away, what was typed kept.
+      w237Tap(doc, $('order-cancel'), 'Not now');
+      await waitFor(() => !o240Shown(win, $('order-form')) && o240Shown(win, $('order-open')), 'put away');
+      w237Tap(doc, $('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'open again');
+      assertEqual($('order-notes').value, '', 'Order another started clean');
+      f.remove();
+
+      // Switched off (no ordering in the answer): no card, the rest as before.
+      f = await v232cPortal(async () => ({ body: { ...page(), ordering: null } }));
+      await waitFor(() => f.contentDocument.getElementById('client-orders'), 'the page');
+      assert(!f.contentDocument.getElementById('client-order'), 'no Order card');
+      assert(o240Shown(f.contentWindow, f.contentDocument.getElementById('client-orders')), 'their orders still show');
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v240 agent ordering) the agent\'s page fits 320 px at 125% text and a PC, every button and choice 44 px and on top; the demo (orders=1) shows one waiting and one booked, and sending adds one there only', async () => {
+    const R = await o240Rules();
+    const link = o240Link();
+    const ordering = R.orderingView({ link, on: true, client: { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: 'Unit 12, 140-146 Queen Street Northern Approach, Campbelltown North NSW 2560' }] }, services: null });
+    const page = { business: { name: 'A Very Long Pest Business Name Pty Ltd', phone: '0400 111 222', email: '', logo: '', colour: '' }, jobs: [], quotes: [], visits: [], invoices: [], expiresAt: Date.now() + 300 * o240Day, ordering, orders: [{ address: 'Unit 12, 140-146 Queen Street Northern Approach, Campbelltown North NSW 2560', service: 'Specialist Visual Timber Pest Inspection', at: Date.now(), fromDay: '', toDay: '', state: 'waiting', reason: '' }] };
+    let fetched = 0;
+    let f = await v232cPortal(async (url, opts) => { if ((opts.method || 'GET') === 'POST') fetched++; return { body: page }; });
+    try {
+      for (const width of [320, 1100]) {
+        f.style.width = `${width}px`;
+        const doc = f.contentDocument;
+        const win = f.contentWindow;
+        doc.documentElement.style.fontSize = width === 320 ? '125%' : '';
+        await waitFor(() => win.innerWidth === width, `${width} px`);
+        if (!o240Shown(win, doc.getElementById('order-form'))) w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
+        await waitFor(() => o240Shown(win, doc.getElementById('order-form')), 'the form');
+        w237Tap(doc, doc.querySelector('input[name="order-access"][value="tenant"]'), 'tenant');
+        await waitFor(() => o240Shown(win, doc.getElementById('order-tenant')), 'the tenant');
+        const card = doc.getElementById('client-order');
+        assert(card.scrollWidth <= card.clientWidth + 1, `${width}: the card fits (${card.scrollWidth} in ${card.clientWidth})`);
+        assert(doc.documentElement.scrollWidth <= win.innerWidth + 1, `${width}: no sideways scroll`);
+        for (const b of card.querySelectorAll('button')) {
+          if (!o240Shown(win, b)) continue;
+          assert(b.getBoundingClientRect().height >= 44, `${width}: "${b.textContent}" is 44 px`);
+          assert(b.scrollWidth <= b.clientWidth + 1, `${width}: "${b.textContent}" fits`);
+          w237OnTop(doc, b, `${width}: "${b.textContent}"`);
+        }
+        for (const l of card.querySelectorAll('.oradio')) {
+          assert(l.getBoundingClientRect().height >= 44, `${width}: "${l.textContent}" is 44 px`);
+          assert(l.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `${width}: "${l.textContent}" fits`);
+          w237OnTop(doc, l.querySelector('input'), `${width}: the choice "${l.textContent}"`);
+        }
+        for (const i of card.querySelectorAll('input.t, textarea.t')) {
+          if (!o240Shown(win, i)) continue;
+          assert(i.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `${width}: ${i.id} fits`);
+        }
+        const ol = doc.getElementById('client-orders');
+        assert(ol.scrollWidth <= ol.clientWidth + 1, `${width}: their orders fit`);
+      }
+      assertEqual(fetched, 0, 'nothing sent');
+      f.remove();
+
+      // The demo: the sample agent's page.
+      f = await v232cPortal(async () => { fetched++; return { body: page }; }, '?demo=1&kind=client&orders=1&n=Demo+Pest+Co');
+      const doc = f.contentDocument;
+      const win = f.contentWindow;
+      await waitFor(() => doc.getElementById('client-order'), 'the sample order card');
+      const rows = Array.from(doc.querySelectorAll('#client-orders-list li'));
+      assertEqual(rows.length, 2, 'two sample orders');
+      assert(/Waiting for a time/.test(rows[0].textContent) && /Booked/.test(rows[1].textContent), `one waiting, one booked: ${rows.map((r) => r.textContent.replace(/\s+/g, ' ')).join(' / ')}`);
+      w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, doc.getElementById('order-form')), 'the form');
+      assertEqual(doc.querySelectorAll('input[name="order-place"]').length, 4, 'the sample agent\'s three places and Another address');
+      w237Tap(doc, doc.querySelector('input[name="order-service"]'), 'a service');
+      doc.getElementById('order-name').value = 'Sample Agent';
+      w237Tap(doc, doc.getElementById('order-send'), 'Send order');
+      await waitFor(() => o240Shown(win, doc.getElementById('order-done')), 'sent (in the demo)');
+      assert(/Demo Pest Co will confirm a time with you/.test(doc.getElementById('order-done').textContent), 'what they are told');
+      await waitFor(() => doc.querySelectorAll('#client-orders-list li').length === 3, 'added to the sample list');
+      assertEqual(fetched, 0, 'the demo sends nothing');
+      f.remove();
+      // Without orders=1, the sample client page has no Order card.
+      f = await v232cPortal(async () => { fetched++; return { body: page }; }, '?demo=1&kind=client&n=Demo+Pest+Co');
+      await waitFor(() => f.contentDocument.querySelector('h1'), 'the sample page');
+      await wait(100);
+      assert(!f.contentDocument.getElementById('client-order'), 'no Order card for a client not switched on');
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v240 agent ordering) in the office by real taps at 375 px: the order shows on Home; Book it opens New Job filled in (a double tap opens it once); Cancel leaves it waiting; saved, the job is the agent\'s and the order is booked with that job; a new address is offered as their location', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    let agent = null;
+    const made = [];
+    try {
+      await frameViewport(win, 375);
+      await atJobList(win, doc);
+      agent = await o240Agent(win);
+      const rows = [
+        o240Row({ id: 'co_o240_saved', client_id: agent.id, created_at: win.Date.now() - 3600000 }),
+        o240Row({ id: 'co_o240_new', client_id: agent.id, site_id: '', address: '7 Fresh Road, Narellan NSW 2567', unit: 'Lot 4', new_address: true, access: 'keys', tenant_name: '', tenant_phone: '', notes: '', from_day: '', to_day: '', created_at: win.Date.now() - 60000 }),
+      ];
+      const fake = o240Fake(rows);
+      O._reset();
+      O._useClient(fake);
+      assert(await O.pull(), 'read');
+      assertEqual(O.waiting().length, 2, 'two waiting');
+      await win.renderJobListPublic();
+      await waitFor(() => doc.querySelectorAll('#client-orders-home .orders-item').length === 2, 'the Orders card on Home');
+      const card = doc.getElementById('client-orders-card');
+      assertEqual(card.querySelector('h2').textContent, 'Orders from clients (2)', 'headed, with how many');
+      const item = (id) => doc.querySelector(`#client-orders-home .orders-item[data-order="${id}"]`);
+      const saved = item('co_o240_saved');
+      assertEqual(saved.querySelector('.orders-what').textContent, `${agent.name}: Termite Inspection`, 'who and what');
+      assertEqual(saved.querySelector('.orders-access').textContent, 'The tenant will let you in: Priya Nair, 0400 555 017', 'how to get in');
+      assert(/Ordered by Jordan Ellis, 0412 555 240/.test(saved.querySelector('.orders-who').textContent), 'who ordered it');
+      assert(/\(a new address for them\)$/.test(item('co_o240_new').querySelector('.orders-where').textContent), 'a new address is said');
+      assertEqual(doc.querySelector('#client-orders-home .orders-item').dataset.order, 'co_o240_new', 'newest first');
+      const box = card.getBoundingClientRect();
+      for (const b of card.querySelectorAll('button')) {
+        assert(b.getBoundingClientRect().height >= 44, `"${b.textContent}" is 44 px`);
+        assert(b.getBoundingClientRect().right <= box.right + 1, `"${b.textContent}" fits`);
+      }
+      const count = async () => (await win.DB.getJobs()).length;
+      const startCount = await count();
+
+      // Book it, twice quickly: one New Job, filled in.
+      const book = saved.querySelector('.orders-book');
+      w237Tap(doc, book, 'Book it');
+      book.click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job opens, filled in');
+      assertEqual(doc.querySelectorAll('#job-form').length, 1, 'one form');
+      assertEqual(doc.getElementById('job-name').value, agent.name, 'for the agent');
+      assertEqual(doc.getElementById('job-phone').value, agent.phone, 'their phone');
+      assertEqual(doc.getElementById('job-email').value, agent.email, 'their email');
+      assertEqual(doc.getElementById('job-address').value, '14 Waminda Avenue, Campbelltown NSW 2560', 'at the place');
+      const notes = doc.getElementById('job-notes').value;
+      assert(/^Ordered on their client page by Jordan Ellis, 0412 555 240\.\nSuits .+ to .+\.\nThe tenant will let you in: Priya Nair, 0400 555 017\.\nTheir notes: Buyer settles soon\.$/.test(notes), `the notes: ${notes}`);
+      const chip = doc.querySelector('#job-type-picker .job-type-chip.active');
+      assert(chip && chip.dataset.serviceId === 'termite-inspection' && chip.getBoundingClientRect().height > 0, 'the service picked, and shown');
+      assert(/Booking an order from .+: Termite Inspection\. Pick a time; saving marks the order booked\./.test((doc.getElementById('job-form-order') || {}).textContent || ''), 'New Job says it is booking an order');
+      assertEqual(win.newJobOrderId(), 'co_o240_saved', 'New Job knows the order');
+      assertEqual(win.newJobClientId(), agent.id, 'and the agent');
+      // Cancel: nothing typed, no question; nothing made; still waiting.
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'Cancel closes it');
+      assertEqual(await count(), startCount, 'nothing made');
+      assertEqual(win.newJobOrderId(), null, 'New Job forgot the order');
+      assertEqual(rows[0].status, 'waiting', 'still waiting on the server');
+      await waitFor(() => item('co_o240_saved') && item('co_o240_saved').querySelector('.orders-book'), 'still on Home');
+
+      // Book it and save it.
+      w237Tap(doc, item('co_o240_saved').querySelector('.orders-book'), 'Book it again');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'the form again');
+      w237Tap(doc, doc.getElementById('job-form-save'), 'Create Job');
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job is made and opens');
+      await waitFor(async () => (await count()) === startCount + 1, 'one job made');
+      const job = (await win.DB.getJobs()).find((j) => j.clientId === agent.id && /Ordered on their client page/.test(j.notes || ''));
+      assert(job, 'the job is the agent\'s');
+      made.push(job);
+      assertEqual(job.serviceId, 'termite-inspection', 'its service');
+      assertEqual(job.scheduledAt, null, 'no time picked, so none is booked');
+      await waitFor(() => rows[0].status === 'booked', 'the order is marked booked');
+      assertEqual(rows[0].booked_job_id, job.id, 'with that job');
+      const upd = fake.calls.find((c) => c.op === 'update');
+      assert(upd && upd.filters.includes('id=co_o240_saved') && upd.filters.includes('status=waiting'), `only that order, only while still waiting: ${upd && upd.filters}`);
+      assertEqual(rows[1].status, 'waiting', 'the other is untouched');
+      await atJobList(win, doc);
+      await waitFor(() => !item('co_o240_saved') && item('co_o240_new'), 'the booked one leaves Home');
+
+      // The new address: New Job offers it as their location, ticked.
+      w237Tap(doc, item('co_o240_new').querySelector('.orders-book'), 'Book it (new address)');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-address').value, 'New Job');
+      assertEqual(doc.getElementById('job-address').value, 'Lot 4, 7 Fresh Road, Narellan NSW 2567', 'the unit and address');
+      assertEqual(doc.getElementById('job-notes').value, 'Ordered on their client page by Jordan Ellis, 0412 555 240.\nAny day suits.\nKeys: pick up from the agent\'s office.', 'the notes');
+      await waitFor(() => doc.getElementById('job-location-save'), 'offered as a location');
+      assert(doc.getElementById('job-location-save').checked, 'ticked');
+      assert(/Save as a location for/.test(doc.getElementById('job-location-save-row').textContent), 'said');
+      w237Tap(doc, doc.getElementById('job-form-save'), 'Create Job');
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'made');
+      const job2 = (await win.DB.getJobs()).find((j) => j.clientId === agent.id && /Fresh Road/.test(j.address || ''));
+      assert(job2, 'the second job');
+      made.push(job2);
+      await waitFor(() => rows[1].status === 'booked' && rows[1].booked_job_id === job2.id, 'booked with its job');
+      await waitFor(async () => win.Clients.hasLocation(await win.DB.getClient(agent.id), 'Lot 4, 7 Fresh Road, Narellan NSW 2567'), 'saved as a location for the agent');
+      await atJobList(win, doc);
+      await waitFor(() => !doc.getElementById('client-orders-home'), 'nothing waiting: no card');
+    } finally {
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      unOrg();
+      o240Tidy(win, doc);
+      for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      frame.style.width = '';
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v240 agent ordering) Decline asks for a reason (none: nothing changes), the agent sees it; a double tap asks once; answered on another device is said; no signal keeps the answer; another business\'s orders never kept; a technician and a subcontractor see none', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    const realPrompt = win.prompt;
+    const realSync = win.Sync;
+    const S = win.Subcontractor;
+    const realIsSub = S && S.isSub;
+    let agent = null;
+    try {
+      await frameViewport(win, 375);
+      await atJobList(win, doc);
+      agent = await o240Agent(win, 'O240 Decline Agent');
+      const rows = [
+        o240Row({ id: 'co_d1', client_id: agent.id }),
+        o240Row({ id: 'co_other_biz', org_id: 'org-someone-else', client_id: agent.id, address: '1 Not Ours Street, Sydney NSW 2000' }),
+      ];
+      const fake = o240Fake(rows);
+      O._reset();
+      O._useClient(fake);
+      await O.pull();
+      assertEqual(O.waiting().map((o) => o.id).join(','), 'co_d1', 'another business\'s order is never kept');
+      await win.renderJobListPublic();
+      await waitFor(() => doc.querySelector('#client-orders-home .orders-item[data-order="co_d1"]'), 'on Home');
+      const dec = () => doc.querySelector('#client-orders-home .orders-item[data-order="co_d1"] .orders-decline');
+      // No reason: nothing changes. A double tap asks once.
+      let asked = 0;
+      let askedWith = '';
+      win.prompt = (m) => { asked++; askedWith = m; return '   '; };
+      const said = await catchToasts(win, async () => {
+        w237Tap(doc, dec(), 'Decline');
+        dec().click();
+        await waitFor(() => asked >= 1, 'asked');
+        await wait(150);
+      });
+      assertEqual(asked, 1, 'a double tap asks once');
+      assert(/^Decline this order\?/.test(askedWith) && /will see this on their page, under the order for 14 Waminda Avenue/.test(askedWith), `the question: ${askedWith}`);
+      assert(said.some((t) => /Say why in a few words/.test(t)), `no reason: said (${said.join(' | ')})`);
+      assertEqual(rows[0].status, 'waiting', 'nothing changed');
+      // Cancel: nothing changes.
+      win.prompt = () => null;
+      w237Tap(doc, dec(), 'Decline');
+      await wait(150);
+      assertEqual(rows[0].status, 'waiting', 'Keep it: nothing changed');
+      // A reason: declined, the agent sees it.
+      win.prompt = () => 'We do not service <b>that</b> area';
+      const said2 = await catchToasts(win, async () => {
+        w237Tap(doc, dec(), 'Decline');
+        await waitFor(() => rows[0].status === 'declined', 'declined on the server');
+      });
+      assertEqual(rows[0].decline_reason, 'We do not service <b>that</b> area', 'the reason, as typed');
+      assert(said2.some((t) => t === `Declined. ${agent.name} will see your reason on their page.`), `said: ${said2.join(' | ')}`);
+      await waitFor(() => !doc.querySelector('#client-orders-home .orders-item[data-order="co_d1"]'), 'gone from Home');
+      const R = await o240Rules();
+      const seen = R.ordersView({ link: o240Link({ client_id: agent.id }), rows, nowMs: Date.now() });
+      assert(seen.length === 1 && seen[0].state === 'declined' && seen[0].reason === 'We do not service <b>that</b> area', 'the agent\'s page shows it, with the reason');
+
+      // Answered on another device first: said, and dropped.
+      rows.push(o240Row({ id: 'co_d2', client_id: agent.id }));
+      await O.pull();
+      rows[2].status = 'booked';
+      rows[2].booked_job_id = 'job-elsewhere';
+      win.prompt = () => 'Too far';
+      const said3 = await catchToasts(win, async () => {
+        await waitFor(() => doc.querySelector('#client-orders-home .orders-item[data-order="co_d2"] .orders-decline'), 'shown');
+        w237Tap(doc, doc.querySelector('#client-orders-home .orders-item[data-order="co_d2"] .orders-decline'), 'Decline');
+        await waitFor(() => !O.find('co_d2'), 'dropped');
+      });
+      assert(said3.some((t) => /already booked on another device/.test(t)), `said: ${said3.join(' | ')}`);
+      assertEqual(rows[2].status, 'booked', 'the other device\'s answer stands');
+
+      // No signal: kept here, sent at the next sync.
+      rows.push(o240Row({ id: 'co_d3', client_id: agent.id }));
+      await O.pull();
+      fake.o.offline = true;
+      win.prompt = () => 'No longer needed';
+      await waitFor(() => doc.querySelector('#client-orders-home .orders-item[data-order="co_d3"] .orders-decline'), 'shown');
+      w237Tap(doc, doc.querySelector('#client-orders-home .orders-item[data-order="co_d3"] .orders-decline'), 'Decline (no signal)');
+      await waitFor(() => /Declined\. Sending to their page when there is signal\./.test((doc.querySelector('#client-orders-home .orders-item[data-order="co_d3"] .orders-pending') || {}).textContent || ''), 'kept, and said');
+      assertEqual(rows[3].status, 'waiting', 'not sent yet');
+      fake.o.offline = false;
+      await O.sync();
+      assert(rows[3].status === 'declined' && rows[3].decline_reason === 'No longer needed', 'sent at the next sync');
+      await waitFor(() => !doc.querySelector('#client-orders-home .orders-item[data-order="co_d3"]'), 'and gone from Home');
+
+      // A technician and a subcontractor: no card, nothing read.
+      rows.push(o240Row({ id: 'co_d4', client_id: agent.id }));
+      await O.pull();
+      await waitFor(() => doc.querySelector('#client-orders-home .orders-item[data-order="co_d4"]'), 'the owner sees it');
+      win.Sync = v232cNotOwner(win);
+      assert(!O.isOwner(), 'a technician is not the owner');
+      assertEqual(O.waiting().length, 0, 'a technician: none');
+      const before = fake.calls.length;
+      assertEqual(await O.pull(), false, 'a technician reads nothing');
+      assertEqual(fake.calls.length, before, 'not even asked');
+      await win.renderJobListPublic();
+      await waitFor(() => !doc.getElementById('client-orders-home'), 'a technician: no card');
+      win.Sync = realSync;
+      if (S) S.isSub = () => true;
+      assertEqual(O.waiting().length, 0, 'a subcontractor: none');
+      await win.renderJobListPublic();
+      await waitFor(() => !doc.getElementById('client-orders-home'), 'a subcontractor: no card');
+      const W = win.WhatsNew;
+      assert(!W.kindsFor('tech', {}).includes('order') && !W.kindsFor('sub', {}).includes('order'), 'and not in What\'s new');
+      if (S) S.isSub = realIsSub;
+    } finally {
+      win.prompt = realPrompt;
+      if (realSync === undefined) delete win.Sync; else win.Sync = realSync;
+      if (S) S.isSub = realIsSub;
+      unOrg();
+      o240Tidy(win, doc);
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      frame.style.width = '';
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v240 agent ordering) on a PC the Orders card is first on Home, fits, and Book it opens New Job; What\'s new lists a waiting order and a tap goes to it; Back comes back', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    let agent = null;
+    try {
+      agent = await o240Agent(win, 'O240 Desk Agent');
+      const fake = o240Fake([o240Row({ id: 'co_pc1', client_id: agent.id, created_at: win.Date.now() - 120000 })]);
+      O._reset();
+      O._useClient(fake);
+      await O.pull();
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      await waitFor(() => doc.querySelector('.home-main > #home-orders-section .orders-item'), 'the owner\'s Home has the card');
+      const sec = doc.getElementById('home-orders-section');
+      assertEqual(doc.querySelector('.home-main').firstElementChild, sec, 'first on Home');
+      assertEqual(sec.querySelector('.home-section-title').textContent, 'Order from a client', 'headed');
+      const box = sec.getBoundingClientRect();
+      for (const n of sec.querySelectorAll('.orders-item, .orders-item *')) {
+        const r = n.getBoundingClientRect();
+        assert(r.left >= box.left - 1 && r.right <= box.right + 1, `${n.className || n.tagName} fits the card`);
+      }
+      assert(doc.documentElement.scrollWidth <= win.innerWidth, 'no sideways scroll');
+      const book = sec.querySelector('.orders-book');
+      assert(book.getBoundingClientRect().height >= 44, 'Book it: 44 px');
+      w237Tap(doc, book, 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job, filled in');
+      assertEqual(doc.getElementById('job-name').value, agent.name, 'for the agent');
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'closed');
+      assertEqual(fake.rows[0].status, 'waiting', 'still waiting');
+
+      // What's new: the order line, for the owner only.
+      const W = win.WhatsNew;
+      const now = win.Date.now();
+      const model = W.build({ now, role: 'admin', parts: {}, me: '', jobs: [], invoices: [], orders: O.waiting(), read: {}, done: {}, off: {}, since: 0 });
+      const line = model.items.find((i) => i.kind === 'order');
+      assert(line, 'an order line');
+      assertEqual(line.text, `Order from ${agent.name}: Termite Inspection (14 Waminda Avenue)`, 'who, what and where');
+      assertEqual(JSON.stringify(line.ref), JSON.stringify({ type: 'order', id: 'co_pc1' }), 'a tap goes to the order');
+      assert(!W.build({ now, role: 'tech', parts: {}, me: 'tech@x.test', jobs: [], invoices: [], orders: O.waiting(), read: {}, done: {}, off: {}, since: 0 }).items.some((i) => i.kind === 'order'), 'a technician: no order line');
+      assert(!W.build({ now, role: 'admin', parts: {}, me: '', jobs: [], invoices: [], orders: O.waiting(), read: {}, done: {}, off: { order: true }, since: 0 }).items.some((i) => i.kind === 'order'), 'switched off in the list\'s settings: none');
+      assert(W.KINDS.some((k) => k.key === 'order' && k.label === 'Orders from clients'), 'a kind of its own, to switch off');
+      // The tap: Home, the order in view.
+      await O.show('co_pc1');
+      await waitFor(() => navView(doc) === 'view-home', 'Home');
+      await waitFor(() => doc.querySelector('#home-orders-section .orders-item[data-order="co_pc1"]'), 'the order on Home');
+    } finally {
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      unOrg();
+      o240Tidy(win, doc);
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v240 agent ordering) the owner\'s switches: "Let them order inspections" on the client page card (off until ticked, the checkbox itself); each service\'s own tick; files registered; the demo seeds Harbour Lane\'s order and its sample page', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const client = await v232cClient(win, { name: 'O240 Switch Agent' });
+    const fake = v232cFake({ rows: [{ id: 'cl_o240s', client_id: client.id, token: v232cTok('5'), expires_at: Date.now() + 200 * v232cDay, revoked_at: null, created_at: Date.now() - 1000, view_count: 0, last_seen_at: null, shares: [], orders_on: false }] });
+    try {
+      win.supabaseClient = fake;
+      await frameViewport(win, 375);
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.getElementById('client-page-link-orders'), 'the switch on the card');
+      const tick = doc.getElementById('client-page-link-orders');
+      assert(!tick.checked, 'off until ticked');
+      assert(/Let them order inspections from this page/.test(tick.parentNode.textContent), 'said plainly');
+      assert(/Nothing is booked or sent until you book it\./.test(doc.querySelector('.client-page-link-orders-hint').textContent), 'what it does');
+      assert(tick.parentNode.getBoundingClientRect().height >= 44, 'a 44 px row');
+      const said = await catchToasts(win, async () => {
+        w237Tap(doc, tick, 'the tick');
+        await waitFor(() => fake.rows[0].orders_on === true, 'switched on, on the server');
+      });
+      assert(said.includes('Ordering is on. Their page now has "Order an inspection".'), `said: ${said.join(' | ')}`);
+      const upd = fake.calls.filter((c) => c.table === 'client_links' && c.op === 'update');
+      assertEqual(JSON.stringify(upd[upd.length - 1].payload), '{"orders_on":true}', 'only the switch');
+      await waitFor(() => doc.getElementById('client-page-link-orders') && doc.getElementById('client-page-link-orders').checked, 'shown ticked');
+      w237Tap(doc, doc.getElementById('client-page-link-orders'), 'untick');
+      await waitFor(() => fake.rows[0].orders_on === false, 'switched off');
+      // 320 px at 125% text: the switch fits.
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.getElementById('client-page-link-orders'), 'the switch');
+      const row = doc.querySelector('.client-page-link-orders');
+      assert(row.scrollWidth <= row.clientWidth + 1, 'fits at 320 px, 125% text');
+      w237OnTop(doc, doc.getElementById('client-page-link-orders'), 'the tick');
+      doc.documentElement.style.fontSize = '';
+      // A technician: no card at all (v232), so no switch.
+      const realSync = win.Sync;
+      win.Sync = v232cNotOwner(win);
+      let threw = '';
+      try { await win.ClientPageLink.setOrders(fake.rows[0], true); } catch (e) { threw = e.message; }
+      if (realSync === undefined) delete win.Sync; else win.Sync = realSync;
+      assert(/Only the owner/.test(threw) && fake.rows[0].orders_on === false, 'a technician cannot switch it on');
+    } finally {
+      doc.documentElement.style.fontSize = '';
+      v232cClose(doc);
+      delete win.supabaseClient;
+      frame.style.width = '';
+      win.showJobListView();
+      await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
+    }
+
+    // Each service's tick: unset follows the form; the owner's tick is kept.
+    const S = win.Services;
+    assert(S.isOrderable(S.get('termite-inspection')) && !S.isOrderable(S.get('general-pest-spray')), 'unset: the timber pest inspections');
+    assertEqual(S.normalise([{ id: 'x1', name: 'Pre-purchase', documentType: 'general_pest', orderable: true }])[0].orderable, true, 'a tick is kept');
+    assertEqual(S.normalise([{ id: 'x2', name: 'Inspection', documentType: 'timber_pest_inspection', orderable: false }])[0].orderable, false, 'an untick is kept');
+    assert(!('orderable' in S.normalise([{ id: 'x3', name: 'Plain', documentType: 'general_pest', orderable: 'yes' }])[0]), 'anything else is not kept');
+    const src = await (await fetch('../services.js', { cache: 'reload' })).text();
+    assert(/orderable\.id = 'service-edit-orderable';/.test(src) && /Agents can order this from their client page/.test(src), 'the tick on each service');
+
+    // Registered: loaded by the app and kept for offline.
+    const index = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(/<script src="client-orders\.js"><\/script>/.test(index), 'index.html loads it');
+    assert(/'\.\/client-orders\.js'/.test(sw), 'the offline copy has it');
+    assert(index.indexOf('client-orders.js') > index.indexOf('client-page-link.js'), 'after the client page link');
+    // The demo: Harbour Lane's waiting order, and its sample page switched on.
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    const at = demo.indexOf("// v227: Harbour Lane Property's office");
+    assert(at > 0 && demo.indexOf('window.ClientOrders.seedDemo(next)', at) > at, 'demo.js seeds the order after the sample agent\'s places');
+    const app = await (await fetch('../client-page-link.js', { cache: 'reload' })).text();
+    assert(/orders_on: client\.contactType === 'agent'/.test(app), 'the sample agent\'s page is switched on in the demo');
+    // seedDemo does nothing outside the demo, and replaces its own in it.
+    const O = win.ClientOrders;
+    O._reset();
+    O.seedDemo({ id: 'c-demo', name: 'Harbour Lane Property' });
+    assertEqual(O.all().length, 0, 'outside the demo: nothing');
+    const wasDemo = win.IS_DEMO;
+    try {
+      win.IS_DEMO = true;
+      O.seedDemo({ id: 'c-demo', name: 'Harbour Lane Property' });
+      O.seedDemo({ id: 'c-demo', name: 'Harbour Lane Property' });
+      const all = O.all();
+      assertEqual(all.length, 1, 'one, however often it starts');
+      assert(all[0].status === 'waiting' && all[0].clientId === 'c-demo' && /Lithgow Street/.test(all[0].address), 'the waiting order for the sample agent');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      O._reset();
+    }
+  });
+
+  // v240 review fixes (R1-1 to R3-5). Stand-ins for the server throughout;
+  // nothing is sent to anyone.
+  test('(v240 agent ordering, review fixes) the rules: the same key for another place or service is refused in words, never handed the earlier order; a burst sent at once is held to the limits by the database; a booked order whose job is gone reads as not booked; the yearly renewal is not offered until ticked', async () => {
+    const R = await o240Rules();
+    const now = Date.now();
+    const link = o240Link();
+    const client = { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: '10 First Street, Camden NSW 2570' }, { id: 's2', address: '20 Second Street, Narellan NSW 2567' }] };
+    const ordering = R.orderingView({ link, on: true, client, services: null });
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222' };
+    let n = 0;
+    const newId = () => `co_f${++n}`;
+    // R1-3 / R2-2: a send recorded but its answer lost, then the form changed.
+    const base = { action: 'order', key: o240Key(301), placeId: 's1', serviceId: 'termite-inspection', name: 'Jordan Ellis', access: 'keys' };
+    const store = o240Store();
+    assertEqual((await R.takeOrder({ link, body: base, ordering, biz, store, nowMs: now, newId })).status, 200, 'the first send is recorded');
+    const other = await R.takeOrder({ link, body: { ...base, placeId: 's2', notes: 'Second rental please' }, ordering, biz, store, nowMs: now, newId });
+    assertEqual(other.status, 409, 'the same key for another place: refused');
+    assertEqual(other.body.error, 'key-used', 'said why');
+    assertEqual(other.body.message, 'Your earlier order for 10 First Street, Camden NSW 2570 (Termite Inspection) was sent. To order this one too, tap Send order again.', 'in words, naming what was recorded');
+    assert(!other.body.ordered, 'never handed the earlier order as if it were this one');
+    assertEqual(other.body.orders.length, 1, 'their list, as it stands');
+    assertEqual(store.rows.length, 1, 'nothing more stored');
+    const svc = await R.takeOrder({ link, body: { ...base, serviceId: 'specialist-timber-pest' }, ordering, biz, store, nowMs: now, newId });
+    assertEqual(svc.status, 409, 'the same key for another service: refused');
+    const newPlace = await R.takeOrder({ link, body: { ...base, placeId: '', address: '9 Other Road, Narellan NSW 2567' }, ordering, biz, store, nowMs: now, newId });
+    assertEqual(newPlace.status, 409, 'the same key for a typed address: refused');
+    const notesOnly = await R.takeOrder({ link, body: { ...base, notes: 'Changed my notes' }, ordering, biz, store, nowMs: now, newId });
+    assert(notesOnly.status === 200 && notesOnly.body.again === true, 'the same place and service (a retry): the order already made');
+    assertEqual(store.rows.length, 1, 'still one order');
+    assert(R.sameOrder(store.rows[0], R.checkOrder({ body: base, ordering, nowMs: now }).order), 'sameOrder: the stored one');
+
+    // R2-1: many sent at once, each with its own key. The stand-in database
+    // pauses between steps (so every request counts before any inserts) and
+    // holds the limits in the insert itself, as 081's client_orders_keep does.
+    const pause = () => new Promise((r) => setTimeout(r, 5));
+    const burst = o240Store();
+    const plainInsert = burst.insert;
+    for (const k of ['findByKey', 'countSince', 'countWaiting', 'list']) {
+      const real = burst[k];
+      burst[k] = async (...a) => { await pause(); return real(...a); };
+    }
+    burst.insert = async (row) => {
+      await pause();
+      // From here to the push is one step (the database's lock).
+      if (burst.rows.some((r) => r.link_id === row.link_id && r.request_key === row.request_key)) return { duplicate: true };
+      const hour = burst.rows.filter((r) => r.link_id === row.link_id && r.created_at > row.created_at - 3600000).length;
+      const day = burst.rows.filter((r) => r.link_id === row.link_id && r.created_at > row.created_at - 86400000).length;
+      const waiting = burst.rows.filter((r) => r.org_id === row.org_id && r.client_id === row.client_id && r.status === 'waiting').length;
+      if (hour >= R.RATE.perHour || day >= R.RATE.perDay || waiting >= R.RATE.waiting) return { tooMany: true };
+      return plainInsert(row);
+    };
+    const all = await Promise.all(Array.from({ length: 60 }, (_, i) => R.takeOrder({ link, body: { ...base, key: o240Key(400 + i) }, ordering, biz, store: burst, nowMs: now, newId })));
+    assertEqual(burst.rows.length, R.RATE.perHour, `60 at once: ${burst.rows.length} stored, no more than the hour's limit`);
+    assertEqual(all.filter((a) => a.status === 200).length, R.RATE.perHour, 'five taken');
+    assert(all.filter((a) => a.status !== 200).every((a) => a.status === 429 && /not sent\. Please call Arcadian Test Pest on 0400 111 222\./.test(a.body.message)), 'the rest refused in words');
+    // The database holds them: 081's trigger and the function's reading of it.
+    const sql = (await (await fetch('../supabase-migration-081-client-orders.sql', { cache: 'reload' })).text()).replace(/--[^\n]*/g, '');
+    const trig = sql.slice(sql.indexOf('create or replace function public.client_orders_keep()'), sql.indexOf('$fn$;'));
+    const lockAt = trig.indexOf("perform pg_advisory_xact_lock(hashtext('client_orders:' || new.org_id::text || ':' || new.client_id));");
+    assert(lockAt > 0, 'a lock per client, held until the insert commits');
+    assert(trig.indexOf("raise exception 'Orders come only from a client''s own page.'") < lockAt, 'an app login is refused first');
+    const sameTap = trig.indexOf('where o.link_id = new.link_id and o.request_key = new.request_key');
+    assert(sameTap > lockAt, 'the same tap again is left to the unique index, looked for under the lock');
+    assert(/o\.link_id = new\.link_id and o\.created_at > now_ms - 3600000\) >= 5/.test(trig) && /o\.link_id = new\.link_id and o\.created_at > now_ms - 86400000\) >= 15/.test(trig)
+      && /o\.org_id = new\.org_id and o\.client_id = new\.client_id and o\.status = 'waiting'\) >= 20/.test(trig), 'the same limits as the function: 5 an hour, 15 a day, 20 waiting');
+    assert(trig.indexOf("raise exception 'too-many' using errcode = 'P0001';") > sameTap, 'refused as too-many');
+    assert(trig.indexOf("if tg_op = 'INSERT' then") < trig.indexOf("if caller not in ('authenticated', 'anon') then"), 'counted for the function\'s own inserts (before the early return)');
+    assertEqual([R.RATE.perHour, R.RATE.perDay, R.RATE.waiting].join(','), '5,15,20', 'the function\'s limits are the database\'s');
+    assert(/as limits_held_here,/.test(sql), 'the check at the end says so');
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/if \(String\(\(e as Row\)\.code\) === 'P0001' && \/too-many\/\.test\(String\(e\.message \|\| ''\)\)\) return \{ tooMany: true \};/.test(fn), 'the function says the database\'s refusal as too many');
+
+    // R1-4: a booked order whose job was since deleted.
+    const rows = [
+      o240Row({ id: 'co_b1', status: 'booked', booked_job_id: 'job-there', created_at: now - 3 * o240Day }),
+      o240Row({ id: 'co_b2', status: 'booked', booked_job_id: 'job-deleted', created_at: now - 2 * o240Day, address: '5 Gone Street, Camden NSW 2570' }),
+      o240Row({ id: 'co_b3', status: 'waiting', created_at: now - o240Day }),
+    ];
+    assertEqual(R.bookedJobIds(rows).join(','), 'job-there,job-deleted', 'the booked orders\' jobs are looked for');
+    const seen = R.ordersView({ link, rows: R.markJobsGone(rows, new Set(['job-there'])), nowMs: now });
+    const gone = seen.find((o) => /Gone Street/.test(o.address));
+    assert(gone.state === 'declined' && gone.reason === R.JOB_GONE_WORDS, `job gone: not booked, with words (${JSON.stringify(gone)})`);
+    assertEqual(R.JOB_GONE_WORDS, 'This booking was cancelled. Please call us if you still need it.', 'the words');
+    assertEqual(seen.filter((o) => o.state === 'booked').length, 1, 'the one whose job is there stays booked');
+    assertEqual(R.ordersView({ link, rows: R.markJobsGone(rows, null), nowMs: now }).filter((o) => o.state === 'booked').length, 2, 'could not look: nothing marked');
+    assert(!JSON.stringify(seen).includes('job-'), 'the job ids never leave');
+    assert(/async function withJobsChecked\(org: string, rows: Row\[\]\)/.test(fn) && /from\('jobs'\)\.select\('id'\)\.eq\('org_id', org\)\.in\('id', part\)/.test(fn), 'the function looks for them among this business\'s jobs only');
+    assert(/rows: await withJobsChecked\(String\(link\.org_id\), \(data \|\| \[\]\) as Row\[\]\)/.test(fn) && /return withJobsChecked\(org, \(data \|\| \[\]\) as Row\[\]\);/.test(fn), 'on the page and in the answer to an order');
+    const cols = /const ORDER_COLUMNS = '([^']+)'/.exec(fn)[1];
+    assert(/\bsite_id\b/.test(cols) && /\bservice_id\b/.test(cols) && /\bbooked_job_id\b/.test(cols), 'read: what a repeat is compared on, and the job');
+
+    // R3-5: the yearly renewal is not offered until the owner ticks it.
+    assertEqual(R.STARTING_ORDERABLE.map((s) => s.id).join(','), 'termite-inspection,specialist-timber-pest', 'the starting list: the two inspections');
+    assert(!R.isOrderable({ id: 'termite-renewal', documentType: 'timber_pest_inspection' }), 'the renewal: not by default');
+    assert(R.isOrderable({ id: 'termite-renewal', documentType: 'timber_pest_inspection', orderable: true }), 'ticked: offered');
+    const S = frame.contentWindow.Services;
+    assertEqual(S.NOT_ORDERABLE_BY_DEFAULT.join(','), R.NOT_ORDERABLE_BY_DEFAULT.join(','), 'the app says the same');
+    assert(!S.isOrderable(S.get('termite-renewal')) && S.isOrderable({ ...S.get('termite-renewal'), orderable: true }), 'the app: unticked until ticked');
+  });
+
+  test('(v240 agent ordering, review fixes) the agent\'s page: Back folds the form away with what was typed kept; a send whose answer was lost then changed to another rental is said and the next Send orders it; Order another asks where again; a double tap\'s second tap is dropped', async () => {
+    const R = await o240Rules();
+    const link = o240Link();
+    const client = { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560' }, { id: 's2', address: '8 Kellicar Road, Campbelltown NSW 2560' }] };
+    const ordering = R.orderingView({ link, on: true, client, services: null });
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222', email: '', logo: '', colour: '' };
+    const store = o240Store();
+    const posts = [];
+    let failNext = false;
+    let n = 0;
+    const page = () => ({ business: biz, jobs: [], quotes: [], visits: [], invoices: [], expiresAt: Date.now() + 300 * o240Day, ordering, orders: R.ordersView({ link, rows: store.rows, nowMs: Date.now() }) });
+    const f = await v232cPortal(async (url, opts) => {
+      if ((opts.method || 'GET') !== 'POST') return { body: page() };
+      const body = JSON.parse(opts.body);
+      posts.push(body);
+      const out = await R.takeOrder({ link, body, ordering, biz, store, nowMs: Date.now(), newId: () => `co_q${++n}` });
+      if (failNext) { failNext = false; throw new TypeError('Failed to fetch'); }
+      return { status: out.status, body: out.body };
+    });
+    const win = f.contentWindow;
+    const doc = f.contentDocument;
+    const $ = (id) => doc.getElementById(id);
+    try {
+      await waitFor(() => $('client-order'), 'the order card');
+      // R3-3: Back while the form is open folds it away, what was typed kept.
+      win.__orderBackTest = true;
+      w237Tap(doc, $('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
+      assert(win.__orderForm.backKept(), 'Back is kept for the form');
+      w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'Termite Inspection');
+      $('order-name').value = 'Jordan Ellis';
+      $('order-notes').value = 'Buyer wants it before Friday';
+      win.history.back();
+      await waitFor(() => !o240Shown(win, $('order-form')) && o240Shown(win, $('order-open')), 'Back folds the form away');
+      assertEqual($('order-notes').value, 'Buyer wants it before Friday', 'what was typed is kept');
+      assert(!win.__orderForm.backKept(), 'Back was taken');
+      assertEqual(posts.length, 0, 'nothing sent');
+      w237Tap(doc, $('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'open again');
+      assert(doc.querySelector('input[name="order-service"][value="termite-inspection"]').checked && $('order-name').value === 'Jordan Ellis', 'as it was left');
+
+      // R1-3: the first send is recorded but its answer is lost.
+      failNext = true;
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /Could not send\. Check your connection/.test($('order-err').textContent), 'no answer: said');
+      assertEqual(store.rows.length, 1, 'recorded on the server');
+      // The agent switches to the other rental and sends again.
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value="s2"]'), 'the second rental');
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /^Your earlier order for 14 Waminda Avenue, Campbelltown NSW 2560 \(Termite Inspection\) was sent\. To order this one too, tap Send order again\.$/.test($('order-err').textContent), 'what was recorded is said');
+      assert(!o240Shown(win, $('order-done')), 'never "Order sent" for this one');
+      assertEqual(store.rows.length, 1, 'nothing more stored');
+      await waitFor(() => o240Shown(win, $('client-orders')) && /14 Waminda Avenue/.test($('client-orders-list').textContent), 'the first order shows in their list');
+      w237Tap(doc, $('order-send'), 'Send order again');
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent');
+      assertEqual(store.rows.length, 2, 'the second rental is ordered too');
+      assertEqual(store.rows[1].site_id, 's2', 'for the second rental');
+      assertEqual(posts[1].key, posts[0].key, 'the same key, for the retry');
+      assert(posts[2].key !== posts[1].key, 'a new key once the earlier order was said');
+
+      // R3-1: Order another asks where again; a quick Send sends nothing.
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form again');
+      assertEqual(doc.querySelectorAll('input[name="order-place"]:checked').length, 0, 'no place picked');
+      assert(!o240Shown(win, $('order-new')), 'no address box until Another address');
+      assertEqual($('order-name').value, 'Jordan Ellis', 'their name is kept');
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => $('order-err').textContent === 'Pick where, or type the address.', 'asked where');
+      assertEqual(posts.length, 3, 'nothing sent');
+      assertEqual(store.rows.length, 2, 'no repeat order');
+
+      // R3-2: the second tap of a double tap, where the button was, is dropped.
+      const G = win.__orderForm;
+      const t0 = win.Date.now();
+      G.armGuard({ isTrusted: true, clientX: 120, clientY: 300 });
+      assert(G.swallows({ isTrusted: true, clientX: 124, clientY: 306 }, t0 + 110), 'a second tap 110 ms later on the same spot: dropped');
+      assert(!G.swallows({ isTrusted: true, clientX: 124, clientY: 520 }, t0 + 110), 'a tap somewhere else: acts');
+      assert(!G.swallows({ isTrusted: true, clientX: 124, clientY: 306 }, t0 + 700), 'a deliberate tap a moment later: acts');
+      assert(!G.swallows({ isTrusted: false, clientX: 124, clientY: 306 }, t0 + 110), 'a script\'s click: acts');
+      G.armGuard({ isTrusted: true });
+      assert(G.swallows({ isTrusted: true, clientX: 0, clientY: 0 }, win.Date.now() + 100), 'opened with no spot (a key): any tap just after is dropped');
+      // A script's click straight after opening still picks (the suite's own taps).
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value="s1"]'), 'the first place');
+      assert(doc.querySelector('input[name="order-place"][value="s1"]').checked, 'picked');
+
+      // Back is taken before the page goes (no stray history entry left).
+      if (win.__orderForm.backKept()) {
+        win.history.back();
+        await waitFor(() => !win.__orderForm.backKept(), 'Back taken');
+      }
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v240 agent ordering, review fixes) the office: an answer whose check fails is kept and noted, never lost; an order gone is said; no Decline while New Job is open for it; answered on another device meanwhile is said on saving, and saving never waits for the network; the notes box shows every line of the order', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    const realLog = win.ErrorLog;
+    let agent = null;
+    const made = [];
+    let release = null;
+    try {
+      await frameViewport(win, 768);
+      await atJobList(win, doc);
+      agent = await o240Agent(win, 'O240 Review Agent');
+      const rows = [o240Row({ id: 'co_r1', client_id: agent.id })];
+      const fake = o240Fake(rows);
+      O._reset();
+      O._useClient(fake);
+      assert(await O.pull(), 'read');
+      // R1-1: the send and its check both fail (a lapsed login).
+      const noted = [];
+      win.ErrorLog = { ...(realLog || {}), note: (e, where) => noted.push(`${where}: ${(e && e.message) || e}`) };
+      fake.o.fail = 'JWT expired';
+      const said = await catchToasts(win, async () => {
+        assert(O.bookedAs('co_r1', { id: 'job_r1' }), 'kept on this device');
+        await O.flush();
+      });
+      assertEqual(rows[0].status, 'waiting', 'not taken by the server');
+      const kept = O.find('co_r1');
+      assert(kept && kept.pending && kept.status === 'booked', `still kept on this device: ${JSON.stringify(kept)}`);
+      assert(noted.some((x) => /client orders: answer check: JWT expired/.test(x)), `noted: ${noted.join(' | ')}`);
+      assertEqual(said.length, 0, 'nothing said yet');
+      assertEqual(O.waiting().length, 0, 'never shown again with a Book it button');
+      fake.o.fail = null;
+      await O.sync();
+      assert(rows[0].status === 'booked' && rows[0].booked_job_id === 'job_r1', 'sent at the next sync');
+      assert(!O.find('co_r1'), 'and then let go');
+      // Gone from the server (deleted, or not this login's to see): said.
+      rows.push(o240Row({ id: 'co_r1b', client_id: agent.id }));
+      await O.pull();
+      rows.splice(1, 1);
+      const said2 = await catchToasts(win, async () => { O.bookedAs('co_r1b', { id: 'job_r1b' }); await O.flush(); });
+      assert(said2.some((t) => t === 'The order for 14 Waminda Avenue, Campbelltown NSW 2560 is no longer there. The job you saved for it is still in your list.'), `said: ${said2.join(' | ')}`);
+      assert(!O.find('co_r1b'), 'let go');
+      win.ErrorLog = realLog;
+
+      // R1-2 and R3-4: Book it on the tablet.
+      rows.push(o240Row({ id: 'co_r2', client_id: agent.id }));
+      await O.pull();
+      await win.renderJobListPublic();
+      const item = (id) => doc.querySelector(`#client-orders-home .orders-item[data-order="${id}"]`);
+      await waitFor(() => item('co_r2') && item('co_r2').querySelector('.orders-decline'), 'on Home, with Decline');
+      w237Tap(doc, item('co_r2').querySelector('.orders-book'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job, filled in');
+      const notes = doc.getElementById('job-notes');
+      assertEqual(notes.value.split('\n').length, 4, 'four lines: who, the days, how to get in, their notes');
+      assert(notes.rows > 2 && notes.rows <= 6, `grown to fit: ${notes.rows} rows`);
+      assert(notes.scrollHeight <= notes.clientHeight + 1, `every line shows (${notes.scrollHeight} in ${notes.clientHeight})`);
+      await waitFor(() => item('co_r2') && !item('co_r2').querySelector('.orders-decline'), 'no Decline while New Job is open for it');
+      assertEqual(item('co_r2').querySelector('.orders-open-note').textContent, 'New Job is open for this order.', 'said');
+      const said3 = await catchToasts(win, async () => { assertEqual(await O.decline('co_r2'), false, 'Decline refused'); });
+      assert(said3.includes('New Job is open for this order. Save it or cancel it first.'), `said: ${said3.join(' | ')}`);
+      // Another device books it meanwhile; a sync takes it off this device.
+      const r2 = rows[rows.length - 1];
+      r2.status = 'booked';
+      r2.booked_job_id = 'job_other';
+      await O.pull();
+      assert(!O.find('co_r2'), 'a sync took it off this device');
+      // Saving, on slow signal: the job opens at once; the order is said once the network answers.
+      fake.o.hold = new Promise((r) => { release = r; });
+      const said4 = await catchToasts(win, async (list) => {
+        w237Tap(doc, doc.getElementById('job-form-save'), 'Create Job');
+        await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens while the network is still slow');
+        assert(doc.getElementById('job-form').classList.contains('hidden'), 'New Job closed');
+        fake.o.hold = null;
+        release();
+        release = null;
+        await waitFor(() => list.some((t) => t === 'The order for 14 Waminda Avenue, Campbelltown NSW 2560 was already booked on another device. Check it has not been booked twice.'), 'said once the network answers');
+      });
+      assert(said4.length >= 1, 'said');
+      assertEqual(r2.booked_job_id, 'job_other', 'the other device\'s answer stands');
+      const job = (await win.DB.getJobs()).find((j) => j.clientId === agent.id && /Ordered on their client page/.test(j.notes || ''));
+      assert(job, 'the job is saved');
+      made.push(job);
+      assert(!O.find('co_r2'), 'let go');
+      // Declined elsewhere while New Job was open.
+      await atJobList(win, doc);
+      rows.push(o240Row({ id: 'co_r3', client_id: agent.id }));
+      await O.pull();
+      assert(await O.book('co_r3'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job');
+      const r3 = rows[rows.length - 1];
+      r3.status = 'declined';
+      r3.decline_reason = 'Too far';
+      await O.pull();
+      const said5 = await catchToasts(win, async () => { assert(O.bookedAs('co_r3', { id: 'job_r3' }), 'marked from the copy kept'); await O.flush(); });
+      assert(said5.includes('The order for 14 Waminda Avenue, Campbelltown NSW 2560 was already declined on another device. The job you saved for it is still in your list.'), `said: ${said5.join(' | ')}`);
+      assertEqual(r3.status, 'declined', 'unchanged');
+      win.closeNewJobFormQuietly();
+      assertEqual(doc.getElementById('job-notes').rows, 2, 'the notes box is back to 2 rows');
+    } finally {
+      if (release) release();
+      win.ErrorLog = realLog;
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      unOrg();
+      o240Tidy(win, doc);
+      for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      frame.style.width = '';
+      await atJobList(win, doc);
+    }
+  });
+
+  // v240 verifier fixes: five things found by real clicks once the review
+  // fixes were in. Stand-ins for the server throughout; nothing is sent.
+  test('(v240 agent ordering, verifier fixes) What\'s new on a phone: a tap on an order puts it in view, marked; the mark is still drawn after the card is drawn again (a sync, the job list), and goes a few seconds later', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    let agent = null;
+    try {
+      await frameViewport(win, 375);
+      await atJobList(win, doc);
+      agent = await o240Agent(win, 'O240 Flash Agent');
+      const fake = o240Fake([
+        o240Row({ id: 'co_vf0', client_id: agent.id, address: '3 Other Street, Campbelltown NSW 2560', created_at: win.Date.now() - 30000 }),
+        o240Row({ id: 'co_vf1', client_id: agent.id, created_at: win.Date.now() - 60000 }),
+      ]);
+      O._reset();
+      O._useClient(fake);
+      assert(await O.pull(), 'read');
+      const W = w237Fresh(win, '');
+      W._prime('');
+      await W.refresh();
+      const bell = doc.getElementById('whats-new-btn');
+      await waitFor(() => bell && !bell.classList.contains('hidden') && win.getComputedStyle(bell).display !== 'none', 'the bell');
+      w237Tap(doc, bell, 'the bell');
+      const line = () => Array.from(doc.querySelectorAll('#whats-new-list .whats-new-item[data-kind="order"]')).find((b) => /14 Waminda Avenue/.test(b.textContent));
+      await waitFor(line, 'the order line');
+      w237Tap(doc, line(), 'the order line');
+      const rows = () => Array.from(doc.querySelectorAll('[data-order="co_vf1"]')).filter((n) => n.getBoundingClientRect().height > 0);
+      const marked = (n) => { const cs = win.getComputedStyle(n); return cs.outlineStyle === 'solid' && parseFloat(cs.outlineWidth) >= 2; };
+      await waitFor(() => navView(doc) === 'view-joblist' && rows().length === 1 && marked(rows()[0]), 'the order, marked');
+      const other = Array.from(doc.querySelectorAll('[data-order="co_vf0"]'))[0];
+      assert(other && !marked(other), 'only that order is marked');
+      // Drawn again, twice: by a sync's news and by the job list.
+      const before = rows()[0];
+      doc.dispatchEvent(new win.CustomEvent('scope-client-orders'));
+      await win.renderJobListPublic();
+      await wait(400);
+      assert(rows().length === 1 && rows()[0] !== before, 'the card was drawn again');
+      const r = rows()[0];
+      assert(marked(r), 'still marked after the card is drawn again');
+      const box = r.getBoundingClientRect();
+      assert(box.top >= 0 && box.bottom <= win.innerHeight, `in view (${Math.round(box.top)} to ${Math.round(box.bottom)} of ${win.innerHeight})`);
+      await wait(900);
+      assert(marked(rows()[0]), 'still marked a second and a bit later');
+      await waitFor(() => rows().length === 1 && !marked(rows()[0]), 'the mark goes a few seconds later', 5000);
+      // Drawn again after that: no mark comes back.
+      doc.dispatchEvent(new win.CustomEvent('scope-client-orders'));
+      await wait(150);
+      assert(!marked(rows()[0]), 'and stays gone');
+      assertEqual(doc.querySelectorAll('.orders-item-flash').length, 0, 'nothing marked');
+    } finally {
+      const W = win.WhatsNew;
+      if (doc.getElementById('whats-new-panel') && doc.getElementById('whats-new-close')) doc.getElementById('whats-new-close').click();
+      if (W) { W._reset(''); }
+      unOrg();
+      o240Tidy(win, doc);
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      frame.style.width = '';
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v240 agent ordering, verifier fixes) one Orders card per layout: a PC draws it on Home only (no hidden copy in its job list); back at a phone\'s width it is in the job list once', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    let agent = null;
+    try {
+      await atJobList(win, doc);
+      agent = await o240Agent(win, 'O240 Once Agent');
+      const fake = o240Fake([o240Row({ id: 'co_vf2', client_id: agent.id })]);
+      O._reset();
+      O._useClient(fake);
+      assert(await O.pull(), 'read');
+      await win.renderJobListPublic();
+      await waitFor(() => doc.querySelector('#client-orders-home [data-book="co_vf2"]'), 'a phone: the card in the job list');
+      assertEqual(doc.querySelectorAll('[data-book="co_vf2"]').length, 1, 'a phone: one Book it');
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      await waitFor(() => doc.querySelector('#home-orders-section [data-book="co_vf2"]'), 'a PC: the card on Home');
+      await win.renderJobListPublic();
+      doc.dispatchEvent(new win.CustomEvent('scope-client-orders'));
+      await wait(150);
+      assertEqual(doc.querySelectorAll('[data-book="co_vf2"]').length, 1, 'a PC: one Book it, on Home');
+      assertEqual(doc.querySelectorAll('[data-decline="co_vf2"]').length, 1, 'a PC: one Decline');
+      assert(!doc.getElementById('client-orders-home'), 'no copy in the job list');
+      assertEqual(doc.querySelectorAll('[data-order="co_vf2"]').length, 1, 'the order drawn once');
+      // The PC's job list itself: no card there either (Home has it).
+      win.showJobListView();
+      await win.renderJobListPublic();
+      await wait(100);
+      assert(!doc.getElementById('client-orders-home'), 'the PC\'s job list: no card');
+      // A tap on Book it on Home still opens New Job.
+      await win.HomeUI.open();
+      await waitFor(() => doc.querySelector('#home-orders-section [data-book="co_vf2"]'), 'Home again');
+      w237Tap(doc, doc.querySelector('#home-orders-section [data-book="co_vf2"]'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job, filled in');
+      win.closeNewJobFormQuietly();
+      await deskOff(win, doc);
+      await waitFor(() => doc.querySelector('#client-orders-home [data-book="co_vf2"]'), 'a phone again: the card is back in the job list');
+      // A phone has no Home screen: what the PC drew there is not shown.
+      const drawn = () => Array.from(doc.querySelectorAll('[data-book="co_vf2"]')).filter((b) => b.getBoundingClientRect().height > 0);
+      assertEqual(drawn().length, 1, 'drawn once');
+      assert(drawn()[0].closest('#client-orders-home'), 'in the job list');
+    } finally {
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      unOrg();
+      o240Tidy(win, doc);
+      if (doc.body.classList.contains('desk')) await deskOff(win, doc);
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v240 agent ordering, verifier fixes) the notes box at 390 px grows to show an order with longer notes (no scrolling inside it), up to 12 rows; back to 2 rows on Cancel and when New Job opens for anything else', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    let agent = null;
+    const notes = () => doc.getElementById('job-notes');
+    const longNotes = 'Buyer settles in three weeks and needs the report before then. Side gate locked, ask the tenant for the key. Friendly dog in the yard.';
+    try {
+      await frameViewport(win, 390);
+      await atJobList(win, doc);
+      agent = await o240Agent(win, 'O240 Notes Agent');
+      const fake = o240Fake([
+        o240Row({ id: 'co_vf3', client_id: agent.id, notes: longNotes }),
+        o240Row({ id: 'co_vf4', client_id: agent.id, notes: 'x '.repeat(249).trim(), created_at: Date.now() - 7200000 }),
+      ]);
+      O._reset();
+      O._useClient(fake);
+      assert(await O.pull(), 'read');
+      await win.renderJobListPublic();
+      const book = (id) => doc.querySelector(`#client-orders-home [data-book="${id}"]`);
+      await waitFor(() => book('co_vf3'), 'the card');
+      w237Tap(doc, book('co_vf3'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && notes().value, 'New Job, filled in');
+      const n = notes();
+      assert(/Their notes: Buyer settles/.test(n.value), 'the order\'s notes');
+      assert(n.rows > 6 && n.rows <= 12, `grown past 6 rows: ${n.rows}`);
+      assert(n.scrollHeight <= n.clientHeight + 1, `every line shows (${n.scrollHeight} in ${n.clientHeight})`);
+      const box = n.getBoundingClientRect();
+      assert(box.right <= win.innerWidth && box.height >= n.scrollHeight - 1, 'drawn at its full height, inside the screen');
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'closed');
+      assertEqual(notes().rows, 2, 'Cancel: back to 2 rows');
+      // The longest notes an order can carry: 12 rows, then it scrolls.
+      await win.renderJobListPublic();
+      await waitFor(() => book('co_vf4'), 'the second order');
+      w237Tap(doc, book('co_vf4'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && /Their notes: x x/.test(notes().value), 'New Job for the second order');
+      assertEqual(notes().rows, 12, 'capped at 12 rows');
+      // New Job opened for anything else: 2 rows.
+      win.closeNewJobFormQuietly();
+      await atJobList(win, doc);
+      w237Tap(doc, doc.getElementById('new-job-btn'), 'New Job');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'a plain New Job');
+      assertEqual(notes().rows, 2, 'a plain New Job: 2 rows');
+      assertEqual(notes().value, '', 'and empty');
+    } finally {
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      unOrg();
+      o240Tidy(win, doc);
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      frame.style.width = '';
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v240 agent ordering, verifier fixes) the days that suit read the same on the agent\'s page and in the office: "Suits from", "Suits until", "Suits ... to ...", one day, and nothing (any day)', async () => {
+    const R = await o240Rules();
+    const link = o240Link();
+    const client = { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560' }] };
+    const ordering = R.orderingView({ link, on: true, client, services: null });
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222', email: '', logo: '', colour: '' };
+    const now = Date.now();
+    const cases = [
+      { id: 'co_d1', address: '1 From Street', from_day: '2026-12-19', to_day: '' },
+      { id: 'co_d2', address: '2 Until Street', from_day: '', to_day: '2026-12-23' },
+      { id: 'co_d3', address: '3 Both Street', from_day: '2026-12-19', to_day: '2026-12-23' },
+      { id: 'co_d4', address: '4 Same Street', from_day: '2026-12-19', to_day: '2026-12-19' },
+      { id: 'co_d5', address: '5 Any Street', from_day: '', to_day: '' },
+    ];
+    const rows = cases.map((c, i) => o240Row({ ...c, link_id: 'cl_o240', request_key: o240Key(700 + i), created_at: now - (i + 1) * 60000 }));
+    const page = () => ({ business: biz, jobs: [], quotes: [], visits: [], invoices: [], expiresAt: now + 300 * o240Day, ordering, orders: R.ordersView({ link, rows, nowMs: now }) });
+    const f = await v232cPortal(async () => ({ body: page() }));
+    const win = frame.contentWindow;
+    try {
+      const pdoc = f.contentDocument;
+      await waitFor(() => pdoc.querySelectorAll('#client-orders-list .corder').length === 5, 'their five orders');
+      const sub = (addr) => {
+        const li = Array.from(pdoc.querySelectorAll('#client-orders-list .corder')).find((n) => n.querySelector('strong').textContent === addr);
+        const s = li && li.querySelector('.csub');
+        return s ? s.textContent : '';
+      };
+      const fmt = (d) => new Date(`${d}T00:00:00`).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
+      const agentDays = (t) => (t.split(' · ').find((p) => /^Suits/.test(p)) || '');
+      assertEqual(agentDays(sub('1 From Street')), `Suits from ${fmt('2026-12-19')}`, 'the agent: from only');
+      assertEqual(agentDays(sub('2 Until Street')), `Suits until ${fmt('2026-12-23')}`, 'the agent: until only');
+      assertEqual(agentDays(sub('3 Both Street')), `Suits ${fmt('2026-12-19')} to ${fmt('2026-12-23')}`, 'the agent: both');
+      assertEqual(agentDays(sub('4 Same Street')), `Suits ${fmt('2026-12-19')}`, 'the agent: one day');
+      assertEqual(agentDays(sub('5 Any Street')), '', 'the agent: any day, nothing said');
+      assert(!/Suits:/.test(pdoc.getElementById('client-orders-list').textContent), 'never "Suits:"');
+      // The office: the same words, its own short dates.
+      const O = win.ClientOrders;
+      const day = (d) => new Date(`${d}T00:00:00`).toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' });
+      const office = cases.map((c) => O.daysWords(O.fromRow(o240Row(c))));
+      assertEqual(office[0], `Suits from ${day('2026-12-19')}`, 'the office: from only');
+      assertEqual(office[1], `Suits until ${day('2026-12-23')}`, 'the office: until only');
+      assertEqual(office[2], `Suits ${day('2026-12-19')} to ${day('2026-12-23')}`, 'the office: both');
+      assertEqual(office[3], `Suits ${day('2026-12-19')}`, 'the office: one day');
+      assertEqual(office[4], 'Any day suits', 'the office: any day');
+      // Word for word, dates aside.
+      const words = (t, dates) => dates.reduce((s, d) => s.split(d).join('DAY'), t);
+      for (let i = 0; i < 4; i++) {
+        const c = cases[i];
+        const ds = [c.from_day, c.to_day].filter(Boolean);
+        assertEqual(words(agentDays(sub(c.address)), ds.map(fmt)), words(office[i], ds.map(day)), `the same words: ${c.address}`);
+      }
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v240 agent ordering, verifier fixes) Order another at 375 px: how we get in is asked again with the tenant\'s details cleared (never a ticked tenant with no phone, never the last tenant for a new address); a quick Send says so and sends nothing', async () => {
+    const R = await o240Rules();
+    const link = o240Link();
+    const client = { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560' }, { id: 's2', address: '8 Kellicar Road, Campbelltown NSW 2560' }] };
+    const ordering = R.orderingView({ link, on: true, client, services: null });
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222', email: '', logo: '', colour: '' };
+    const store = o240Store();
+    const posts = [];
+    let n = 0;
+    const page = () => ({ business: biz, jobs: [], quotes: [], visits: [], invoices: [], expiresAt: Date.now() + 300 * o240Day, ordering, orders: R.ordersView({ link, rows: store.rows, nowMs: Date.now() }) });
+    const f = await v232cPortal(async (url, opts) => {
+      if ((opts.method || 'GET') !== 'POST') return { body: page() };
+      const body = JSON.parse(opts.body);
+      posts.push(body);
+      const out = await R.takeOrder({ link, body, ordering, biz, store, nowMs: Date.now(), newId: () => `co_vt${++n}` });
+      return { status: out.status, body: out.body };
+    });
+    const win = f.contentWindow;
+    const doc = f.contentDocument;
+    const $ = (id) => doc.getElementById(id);
+    const radio = (name, value) => doc.querySelector(`input[name="${name}"][value="${value}"]`);
+    const type = (id, v) => { const el = $(id); el.focus(); el.value = v; el.dispatchEvent(new win.Event('input', { bubbles: true })); };
+    try {
+      await waitFor(() => $('client-order'), 'the order card');
+      w237Tap(doc, $('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
+      w237Tap(doc, radio('order-place', 's1'), 'the first rental');
+      w237Tap(doc, radio('order-service', 'termite-inspection'), 'Termite Inspection');
+      w237Tap(doc, radio('order-access', 'tenant'), 'The tenant will let you in');
+      await waitFor(() => o240Shown(win, $('order-tenant')), 'the tenant\'s details show');
+      type('order-tenant-name', 'Priya Nair');
+      type('order-tenant-phone', '0400 555 017');
+      type('order-name', 'Jordan Ellis');
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent');
+      assertEqual(store.rows.length, 1, 'one order');
+      assert(store.rows[0].access === 'tenant' && store.rows[0].tenant_phone === '0400 555 017', 'with the tenant');
+
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form again');
+      assertEqual(doc.querySelectorAll('input[name="order-access"]:checked').length, 0, 'how we get in: nothing picked');
+      assert(!o240Shown(win, $('order-tenant')), 'no tenant boxes until The tenant is picked');
+      assert($('order-tenant-name').value === '' && $('order-tenant-phone').value === '', 'the tenant\'s details cleared');
+      assertEqual($('order-name').value, 'Jordan Ellis', 'their own name kept');
+      for (const a of doc.querySelectorAll('input[name="order-access"]')) {
+        const r = a.getBoundingClientRect();
+        const lab = a.closest('label').getBoundingClientRect();
+        assert(r.width > 0 && lab.height >= 44 && lab.right <= win.innerWidth, `${a.value}: drawn, 44 px, on screen`);
+      }
+      w237Tap(doc, radio('order-place', 's2'), 'the second rental');
+      w237Tap(doc, $('order-send'), 'a quick Send');
+      await waitFor(() => $('order-err').textContent === 'Pick how we get in.', 'asked how we get in');
+      assert(o240Shown(win, $('order-err')), 'said on screen');
+      assertEqual(posts.length, 1, 'nothing sent');
+      // The tenant again: empty boxes, a new tenant asked for.
+      w237Tap(doc, radio('order-access', 'tenant'), 'The tenant will let you in');
+      await waitFor(() => o240Shown(win, $('order-tenant')), 'the tenant\'s boxes, empty');
+      assertEqual($('order-tenant-phone').value, '', 'no earlier tenant');
+      assertEqual($('order-err').textContent, '', 'the message goes once picked');
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /tenant's phone number/.test($('order-err').textContent), 'asked for this tenant\'s phone');
+      assertEqual(posts.length, 1, 'still nothing sent');
+      // Vacant instead: sent, with no tenant.
+      w237Tap(doc, radio('order-access', 'vacant'), 'Vacant');
+      await waitFor(() => !o240Shown(win, $('order-tenant')), 'the tenant\'s boxes go');
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent');
+      assertEqual(store.rows.length, 2, 'the second order');
+      const second = store.rows[1];
+      assert(second.site_id === 's2' && second.access === 'vacant' && !second.tenant_name && !second.tenant_phone, `for the second rental, vacant, no tenant: ${JSON.stringify({ site: second.site_id, access: second.access, tn: second.tenant_name, tp: second.tenant_phone })}`);
+      // A first order on a fresh page still starts with a way in picked.
+      const g = await (await fetch('../portal.html', { cache: 'reload' })).text();
+      assert(/radio\('order-access', a\.key, a\.label, i === 0\)/.test(g), 'a new form starts with the first way in picked');
+    } finally {
+      if (win.__orderForm && win.__orderForm.backKept()) { win.history.back(); await wait(100); }
+      f.remove();
+      delete window.__v232cStub;
     }
   });
 

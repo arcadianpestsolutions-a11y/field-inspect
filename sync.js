@@ -4466,6 +4466,14 @@
         try { await window.JobRequests.sync(); } catch (e) { console.warn('[sync] job requests did not sync:', e.message || e); }
       }
 
+      // v240: inspections agents ordered from their client page
+      // (client-orders.js), the owner's only. After the jobs, so a job booked
+      // from an order with no signal is on the server before the order is
+      // marked booked with it. Never fails or holds up the rest.
+      if (!asSub && window.ClientOrders && typeof window.ClientOrders.sync === 'function') {
+        try { await window.ClientOrders.sync(); } catch (e) { console.warn('[sync] client orders did not sync:', e.message || e); }
+      }
+
       // v223: photos whose upload failed before are sent now the records are
       // in step, so the push carries this phone's latest copy.
       await retryPendingUploads(asSub);

@@ -73,6 +73,12 @@ import {
 import {
   clientView, jobInvoice, jobNextVisit, linkUsable, TOKEN_RE as CLIENT_TOKEN_RE,
 } from '../_shared/client-links.js';
+// v240: an agent orders an inspection from their client page (migration
+// 081). The rules, and the whole of taking an order, are there (the suite
+// runs them); this file only reads and writes.
+import {
+  LIMITS as ORDER_LIMITS, orderingView, ordersView, takeOrder, bookedJobIds, markJobsGone,
+} from '../_shared/client-orders.js';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -709,6 +715,156 @@ const chunks = <T>(list: T[], size: number) => {
   return out;
 };
 
+// ---------------------------------------------------------------------------
+// v240: AN AGENT ORDERS AN INSPECTION (migration 081), POST portal.html?c=.
+//
+// Only for a link that works and that the owner switched ordering on for
+// (client_links.orders_on). Every read and the one write are keyed on THAT
+// LINK's business and client, never on anything in the request: a saved
+// location is taken by its id from the client's own record, a service only
+// from the business's orderable list (orderingView). takeOrder()
+// (_shared/client-orders.js) checks and caps every field, hands back the
+// order already made for a key it has seen (a double tap or a retry), and
+// refuses more than 5 orders an hour or 15 a day per link, or 20 waiting
+// per client.
+//
+// THE ONE THING IT WRITES: one row in client_orders (insert only; 081 grants
+// this role nothing else on it). It never makes a job, picks a time or sends
+// anything: the office books the order as a normal job, or declines it.
+// Nothing about the order is logged: only the database's own error message.
+// The limits are held by the database too, in the same step as the insert
+// (081 client_orders_keep, 'too-many'), so a burst sent at once cannot pass
+// (v240 review R2-1). A booked order whose job was since deleted reads as
+// not booked (v240 review R1-4; withJobsChecked).
+// ---------------------------------------------------------------------------
+const ORDER_COLUMNS = 'id, org_id, client_id, link_id, request_key, site_id, address, unit, service_id, service_name, from_day, to_day, created_at, status, booked_job_id, decline_reason';
+
+// Booked orders whose job is no longer there (deleted in the office) are
+// marked, so the agent is not told "Booked" for a visit that will not come.
+// Only this business's jobs are looked at, by id; the ids never leave. A
+// read that fails marks nothing.
+async function withJobsChecked(org: string, rows: Row[]) {
+  const ids = bookedJobIds(rows);
+  if (!ids.length) return rows;
+  const found = new Set<string>();
+  for (const part of chunks(ids, CLIENT_IN_CHUNK)) {
+    const { data, error } = await admin.from('jobs').select('id').eq('org_id', org).in('id', part);
+    if (error) { console.error('[client-portal] order jobs read failed', error.message); return rows; }
+    for (const j of (data || []) as Row[]) found.add(String(j.id));
+  }
+  return markJobsGone(rows, found) as Row[];
+}
+
+// The owner's switch and what may be ordered, or null (off, or before 081).
+async function orderingFor(link: Row) {
+  try {
+    const { data: sw, error: swError } = await admin.from('client_links').select('orders_on').eq('id', link.id).maybeSingle();
+    if (swError || !sw || sw.orders_on !== true) return null;
+    const { data: client, error: clientError } = await admin.from('clients')
+      .select('id, org_id, sites')
+      .eq('id', String(link.client_id))
+      .eq('org_id', String(link.org_id))
+      .maybeSingle();
+    if (clientError) console.error('[client-portal] client places read failed', clientError.message);
+    const { data: org, error: orgError } = await admin.from('organisations')
+      .select('services')
+      .eq('id', String(link.org_id))
+      .maybeSingle();
+    if (orgError) { console.error('[client-portal] services read failed', orgError.message); return null; }
+    return orderingView({ link, on: true, client: clientError ? null : client, services: org ? org.services : null });
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function ordersFor(link: Row, now: number) {
+  const { data, error } = await admin.from('client_orders')
+    .select(ORDER_COLUMNS)
+    .eq('org_id', String(link.org_id))
+    .eq('client_id', String(link.client_id))
+    .order('created_at', { ascending: false })
+    .limit(40);
+  if (error) {
+    if (!missingTable(error as Row)) console.error('[client-portal] client orders read failed', error.message);
+    return [];
+  }
+  return ordersView({ link, rows: await withJobsChecked(String(link.org_id), (data || []) as Row[]), nowMs: now });
+}
+
+async function handleClientOrder(req: Request) {
+  const token = (new URL(req.url).searchParams.get('c') || '').trim();
+  if (!CLIENT_TOKEN_RE.test(token)) return json(REFUSAL, 404);
+  const { data: link, error } = await admin.from('client_links').select(CLIENT_LINK_COLUMNS).eq('token', token).maybeSingle();
+  if (error) {
+    if (missingTable(error as Row)) return json(REFUSAL, 404);
+    console.error('[client-portal] client link read failed', error.message);
+    return json({ error: 'unavailable', message: 'Something went wrong. Try again shortly.' }, 500);
+  }
+  if (!link) return json(REFUSAL, 404);
+  const now = Date.now();
+  const b = await loadBusiness(admin, String(link.org_id), BUSINESS_ENV).catch(() => null);
+  const biz = { name: b ? b.name : '', phone: b ? (b.phone || '') : '' };
+  // Turned off or ended: the standard refusal, with who to call.
+  if (!linkUsable(link, now)) return json(b && b.fromRecord ? { ...REFUSAL, business: biz } : REFUSAL, 404);
+
+  // Read as text first, so a huge body is refused before it is parsed.
+  let body: Row = {};
+  try {
+    const raw = await req.text();
+    if (raw.length > ORDER_LIMITS.body) return json({ error: 'bad-request', message: 'That was too long to send. Please shorten the notes.' }, 413);
+    body = JSON.parse(raw) as Row;
+  } catch {
+    return json({ error: 'bad-request', message: 'Could not read that. Please try again.' }, 400);
+  }
+
+  const ordering = await orderingFor(link as Row);
+  const org = String(link.org_id);
+  const clientId = String(link.client_id);
+  const store = {
+    async findByKey(linkId: string, key: string) {
+      const { data } = await admin.from('client_orders').select(ORDER_COLUMNS)
+        .eq('link_id', linkId).eq('request_key', key).eq('org_id', org).eq('client_id', clientId).maybeSingle();
+      return data || null;
+    },
+    async countSince(linkId: string, since: number) {
+      const { count, error: e } = await admin.from('client_orders').select('id', { count: 'exact', head: true })
+        .eq('link_id', linkId).gt('created_at', since);
+      if (e) throw new Error(e.message);
+      return count || 0;
+    },
+    async countWaiting(orgId: string, cId: string) {
+      const { count, error: e } = await admin.from('client_orders').select('id', { count: 'exact', head: true })
+        .eq('org_id', orgId).eq('client_id', cId).eq('status', 'waiting');
+      if (e) throw new Error(e.message);
+      return count || 0;
+    },
+    async insert(row: Row) {
+      const { error: e } = await admin.from('client_orders').insert(row);
+      if (!e) return { ok: true };
+      if (String((e as Row).code) === '23505') return { duplicate: true };
+      // 081's own count, under its lock (a burst sent at once).
+      if (String((e as Row).code) === 'P0001' && /too-many/.test(String(e.message || ''))) return { tooMany: true };
+      console.error('[client-portal] could not record an order', e.message);
+      return { error: true };
+    },
+    async list(orgId: string, cId: string) {
+      const { data } = await admin.from('client_orders').select(ORDER_COLUMNS)
+        .eq('org_id', orgId).eq('client_id', cId).order('created_at', { ascending: false }).limit(40);
+      return withJobsChecked(org, (data || []) as Row[]);
+    },
+  };
+  try {
+    const out = await takeOrder({
+      link, body, ordering, biz, store, nowMs: now,
+      newId: () => `co_${crypto.randomUUID().replace(/-/g, '')}`,
+    });
+    return json(out.body, out.status);
+  } catch (e) {
+    console.error('[client-portal] order failed', (e as Error).message || 'unknown');
+    return json({ error: 'busy', message: 'Something went wrong. Please try again shortly.' }, 500);
+  }
+}
+
 async function handleClientGet(req: Request) {
   const token = (new URL(req.url).searchParams.get('c') || '').trim();
   if (!CLIENT_TOKEN_RE.test(token)) return json(REFUSAL, 404);
@@ -832,23 +988,30 @@ async function handleClientGet(req: Request) {
   const view = clientView({ link, business: biz, jobs: jobs || [], access, reports, quotes, agreements, invoices, nowMs: now });
   if (!view) return json(REFUSAL, 404);
 
+  // v240: ordering (only when the owner switched it on for this link) and
+  // this client's own orders. Neither ever stops the page.
+  const ordering = await orderingFor(link as Row);
+  const orders = await ordersFor(link as Row, now);
+
   // Best effort, as ?t= does: a counter that fails never stops the page.
   admin.from('client_links')
     .update({ last_seen_at: now, view_count: (Number(link.view_count) || 0) + 1 })
     .eq('id', link.id)
     .then(() => {}, (e: unknown) => console.warn('[client-portal] could not stamp client link view', e));
 
-  return json(view);
+  return json({ ...view, ordering, orders });
 }
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
-  // v232: ?c= alone is one client's link: read-only, GET only. A request
-  // carrying ?t= or ?q= goes on exactly as before.
+  // v232: ?c= alone is one client's link. A request carrying ?t= or ?q= goes
+  // on exactly as before. v240: POST is an order (handleClientOrder), the
+  // only write on this path besides its counter.
   {
     const p = new URL(req.url).searchParams;
     if (p.has('c') && !p.has('t') && !p.has('q')) {
       if (req.method === 'GET') return handleClientGet(req);
+      if (req.method === 'POST') return handleClientOrder(req);
       return json({ error: 'bad-request', message: 'Not supported.' }, 405);
     }
   }
