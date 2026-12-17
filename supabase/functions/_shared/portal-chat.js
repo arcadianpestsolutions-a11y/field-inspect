@@ -105,7 +105,10 @@ export function factsFor(ctx) {
   if (v.completedAt) out.push(`The visit was completed on ${day(v.completedAt)}.`);
   else if (v.scheduledAt) out.push(`The visit is booked for ${day(v.scheduledAt)}${typeof v.scheduledAt === 'number' ? ` at ${new Date(v.scheduledAt).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit', timeZone: 'Australia/Sydney' })}` : ''}.`);
   else if (v.date) out.push(`Visit date: ${day(v.date)}.`);
-  else out.push('No visit date is booked yet.');
+  // v236 review (U1): no time here is not "nothing booked". A time the client
+  // has not been told is kept from the assistant (jobNextVisit), so it must
+  // not deny a booking: it offers to have the team confirm the time.
+  else out.push('This page does not show a visit time. If they ask when the visit is, do not say whether one is booked: offer to have the team confirm it with them (request_follow_up).');
   if (v.nextDueAt) out.push(`The next inspection or service is due around ${day(v.nextDueAt)}.`);
   if (c.report && c.report.finalizedAt) {
     out.push(`Their ${DOCS[c.report.documentType] || 'report'} is finished and can be downloaded from the top of this page.`);

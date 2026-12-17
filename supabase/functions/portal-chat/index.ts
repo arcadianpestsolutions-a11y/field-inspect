@@ -36,6 +36,9 @@ import {
 // same code decides both, so the assistant never talks about an invoice the
 // page does not show. Its total is the app's (invoicing.js computeTotals).
 import { jobInvoice } from '../_shared/client-links.js';
+// v236: and the page's "Next appointment" (jobNextVisit), so the assistant
+// never gives the client a booked time they have not been told.
+import { jobNextVisit } from '../_shared/client-links.js';
 // The columns client-portal reads for it (CLIENT_INVOICE_COLUMNS there): line
 // items only to total them, the addresses only to check them, sent_changes
 // only for when each change was made. None of those reaches the model.
@@ -100,9 +103,11 @@ async function gate(req: Request): Promise<Gate> {
   // Named columns, never *. org_id and client_id are read to file rows in the
   // right business and never go back out. client_email (v218, G03) only
   // tells which invoices are this client's, and never goes out either.
+  // v236: status, the length and the three "told" stamps likewise, only for
+  // jobNextVisit() (the page's "Next appointment").
   const { data: job } = await admin
     .from('jobs')
-    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id, client_email')
+    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id, client_email, status, scheduled_duration_mins, confirmation_sent_for_at, day_before_sent_for_at, client_told_for_at:follow_up->clientToldForAt')
     .eq('id', access.job_id)
     .maybeSingle();
   if (!job) return { fail: json(REFUSAL, 404), ...empty };
@@ -163,6 +168,18 @@ async function contextFor(g: Gate) {
   const inv = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: Date.now() });
   const invoice = inv ? { number: inv.number, totalCents: inv.totalCents, paid: inv.paid, dueDate: inv.dueDate } : null;
 
+  // v236: the booked time only once the client has been told it, the page's
+  // rule (client-portal's ?t= path). A read that fails proves nothing.
+  const { data: agreedRows, error: agreedError } = await admin
+    .from('client_acceptances')
+    .select('job_id, org_id, kind, superseded_at, agreed_for:presented->scheduledAt')
+    .eq('job_id', job.id)
+    .eq('org_id', job.org_id)
+    .eq('kind', 'agreement')
+    .is('superseded_at', null);
+  if (agreedError) console.warn('[portal-chat] agreements', agreedError.message);
+  const nextVisitAt = jobNextVisit({ job, agreements: agreedError ? [] : (agreedRows || []), nowMs: Date.now() });
+
   let quote = null;
   if (access.acceptance_requested_at && report && report.finalized_at) {
     const q = quoteFrom(report.sections);
@@ -190,7 +207,7 @@ async function contextFor(g: Gate) {
       date: job.inspection_date || null,
       completedAt: job.inspection_ended_at || null,
       nextDueAt: job.next_due_at || null,
-      scheduledAt: job.scheduled_at || null,
+      scheduledAt: nextVisitAt,
     },
     report: report && report.finalized_at ? { documentType: report.document_type, finalizedAt: report.finalized_at } : null,
     invoice,

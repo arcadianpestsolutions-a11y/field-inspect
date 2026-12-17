@@ -71,7 +71,7 @@ import {
 // computeTotals: GST per line, none on a GST-free line, half a cent away from
 // zero).
 import {
-  clientView, jobInvoice, linkUsable, TOKEN_RE as CLIENT_TOKEN_RE,
+  clientView, jobInvoice, jobNextVisit, linkUsable, TOKEN_RE as CLIENT_TOKEN_RE,
 } from '../_shared/client-links.js';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
@@ -215,7 +215,11 @@ async function gate(req: Request): Promise<Gate> {
     //
     // client_email likewise (v218, G03): read only to tell which invoices
     // are billed to this client, and never returned.
-    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id, client_email')
+    //
+    // v236: status, the length and the three "told" stamps (the client
+    // page's, CLIENT_JOB_COLUMNS) only so jobNextVisit() can decide whether
+    // "Next appointment" shows. None of them is returned.
+    .select('id, name, address, job_type, preferred_document_type, inspection_date, inspection_ended_at, next_due_at, scheduled_at, org_id, client_email, status, scheduled_duration_mins, confirmation_sent_for_at, day_before_sent_for_at, client_told_for_at:follow_up->clientToldForAt')
     .eq('id', access.job_id)
     .maybeSingle();
 
@@ -277,6 +281,21 @@ async function handleGet(req: Request) {
   if (invoiceError) console.error('[client-portal] could not read invoices:', invoiceError.message);
   const invoice = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: now });
 
+  // v236 (Tal, 17 Dec 2026: "yes do it"): "Next appointment" only once the
+  // client has been told that time, as on their own page (?c=). The client's
+  // live acceptances of this job's inspection agreement, and the start each
+  // was for, are one of the proofs. One that cannot be read proves nothing:
+  // the line waits for another proof, and the page still loads.
+  const { data: agreedRows, error: agreedError } = await admin
+    .from('client_acceptances')
+    .select(CLIENT_AGREEMENT_COLUMNS)
+    .eq('job_id', access.job_id)
+    .eq('org_id', job.org_id)
+    .eq('kind', 'agreement')
+    .is('superseded_at', null);
+  if (agreedError) console.error('[client-portal] could not read agreements:', agreedError.message);
+  const nextVisitAt = jobNextVisit({ job, agreements: agreedError ? [] : (agreedRows || []), nowMs: now });
+
   // Only built when the link was issued asking for acceptance. A link sent
   // purely so somebody can read their report does not put a contract in front
   // of them.
@@ -297,11 +316,14 @@ async function handleGet(req: Request) {
   // the job is an inspection that starts with one. Once the report is
   // finalized the inspection has happened and there is nothing to agree to in
   // advance, so the card goes.
+  // v236 review (C1/U2): its "Booked for" line follows the same rule as
+  // "Next appointment": a booked time the client has not been told stays off
+  // the card too.
   let agreement = null;
   if (access.agreement_requested_at && agreementApplies(job, report)) {
     const sections = report ? (report.sections as Row) : null;
     agreement = {
-      ...agreementFrom({ sections, address: job.address, scheduledAt: job.scheduled_at }),
+      ...agreementFrom({ sections, address: job.address, scheduledAt: nextVisitAt }),
       accepted: await liveAcceptanceFor(access.job_id, 'agreement'),
       signedOnSite: agreementSignedOnSite(sections),
     };
@@ -332,7 +354,8 @@ async function handleGet(req: Request) {
       date: job.inspection_date || null,
       completedAt: job.inspection_ended_at || null,
       nextDueAt: job.next_due_at || null,
-      scheduledAt: job.scheduled_at || null,
+      // v236: only a time the client has been told (jobNextVisit above).
+      scheduledAt: nextVisitAt,
     },
     report: report && report.finalized_at
       ? { documentType: report.document_type || null, finalizedAt: report.finalized_at, url: reportUrl, urlMinutes: SIGNED_URL_MINUTES }
@@ -392,7 +415,14 @@ async function handleAgree(req: Request, body: Row) {
     signature,
     accepted_at: now,
     // Word for word what the page showed, with its version. Never a lookup.
-    presented: agreementFrom({ sections, address: job.address, scheduledAt: job.scheduled_at }),
+    // v236 review (C3/U3): the booked time only if the client has already
+    // been told it, worked out again now as the page would show it
+    // (jobNextVisit; no live acceptance exists here, or this insert is
+    // refused as a second one). So signing never makes an untold time, or
+    // one moved while the page was open, count as told. (If the booking was
+    // moved AND the client told the new time while the page was open, this
+    // records the new, told time: v236 review F3.)
+    presented: agreementFrom({ sections, address: job.address, scheduledAt: jobNextVisit({ job, agreements: [], nowMs: now }) }),
     ip: callerIp(req),
     user_agent: (req.headers.get('user-agent') || '').slice(0, 400),
     org_id: job.org_id,
@@ -763,9 +793,12 @@ async function handleClientGet(req: Request) {
   // v234: the inspection agreements accepted for the visits still to come,
   // of this business. One that cannot be read tells nothing (the visit
   // waits for another proof); it never stops the page.
+  // v236 review (F1): and for any job not finished yet, whose booked start
+  // may stand in for its date in the Reports list (sharedJobs), so a time
+  // told only by the agreement still dates it once the visit has started.
   const agreements: Row[] = [];
   const comingIds = (jobs || [])
-    .filter((j: Row) => String(j.status || 'new') === 'new' && Number(j.scheduled_at) > now - 86400000)
+    .filter((j: Row) => (String(j.status || 'new') === 'new' && Number(j.scheduled_at) > now - 86400000) || (j.scheduled_at != null && !j.inspection_ended_at))
     .map((j: Row) => String(j.id));
   for (const part of chunks(comingIds, CLIENT_IN_CHUNK)) {
     const { data, error: agreeError } = await admin.from('client_acceptances')

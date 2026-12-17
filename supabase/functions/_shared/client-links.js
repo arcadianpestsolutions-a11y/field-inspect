@@ -108,7 +108,7 @@ export function serviceLabel(job) {
 }
 
 // Jobs already shared: a live per-job link for a job of this client.
-export function sharedJobs({ link, jobs, access, reports, nowMs }) {
+export function sharedJobs({ link, jobs, access, reports, agreements, nowMs }) {
   const mine = new Map();
   for (const j of Array.isArray(jobs) ? jobs : []) {
     if (ofThisClient(j, link) && str(j.id)) mine.set(str(j.id), j);
@@ -136,7 +136,11 @@ export function sharedJobs({ link, jobs, access, reports, nowMs }) {
   const out = [];
   for (const [jobId, a] of best) {
     const j = mine.get(jobId);
-    const date = num(j.inspection_ended_at) || (isDay(j.inspection_date) ? str(j.inspection_date) : null) || num(j.scheduled_at) || null;
+    // v236 review (C2): the booked start stands in for the date only once
+    // the client has been told it, as in "Coming up". A moved booking does
+    // not show its new day here first.
+    const told = toldOfVisit(j, agreedStarts(link, agreements));
+    const date = num(j.inspection_ended_at) || (isDay(j.inspection_date) ? str(j.inspection_date) : null) || (told ? num(j.scheduled_at) : null) || null;
     out.push({
       token: str(a.token),
       service: serviceLabel(j),
@@ -237,6 +241,32 @@ export function upcomingVisits({ link, jobs, agreements, nowMs }) {
   const places = new Set(shown.map((v) => v.address.toLowerCase().replace(/\s+/g, ' ')).filter(Boolean));
   if (places.size < 2) for (const v of shown) v.address = '';
   return shown;
+}
+
+// v236 (Tal, 17 Dec 2026: "yes do it"): the per-job link's (?t=) "Next
+// appointment" (and its agreement card's "Booked for", and what its assistant
+// is told), by the client page's rule above, less the 400-day list limit (one
+// job's own page, not a list): the booked start, only while
+// the job is booked and not started, not yet over, and the client has been
+// told about it FOR THAT TIME (toldOfVisit). Otherwise null, and the page
+// shows no line. Before v236 it showed the booked time whenever there was
+// one: a time nobody had told the client, a time since moved, or a visit
+// already done. `agreements` are the job's live acceptances of the inspection
+// agreement (agreed_for = the start each was for); only this job's, of this
+// job's business, count.
+export function jobNextVisit({ job, agreements, nowMs }) {
+  if (!job || typeof job !== 'object') return null;
+  if (str(job.status || 'new') !== 'new') return null;
+  const start = num(job.scheduled_at);
+  if (start === null) return null;
+  const now = num(nowMs);
+  if (now === null) return null;
+  const mins = num(job.scheduled_duration_mins);
+  const len = mins !== null && mins > 0 && mins <= 24 * 60 ? mins : DEFAULT_VISIT_MINS;
+  if (start + len * 60000 <= now) return null;
+  const mine = (Array.isArray(agreements) ? agreements : []).filter((a) => a && typeof a === 'object' && str(a.job_id) === str(job.id));
+  const agreed = agreedStarts({ org_id: job.org_id }, mine);
+  return toldOfVisit(job, agreed) ? start : null;
 }
 
 // v234: an invoice's total exactly as the app works it out (invoicing.js
@@ -390,7 +420,7 @@ export function clientView({ link, business, jobs, access, reports, quotes, agre
   if (now === null || !linkUsable(link, now)) return null;
   return {
     business: businessView(business),
-    jobs: sharedJobs({ link, jobs, access, reports, nowMs: now }),
+    jobs: sharedJobs({ link, jobs, access, reports, agreements, nowMs: now }),
     quotes: sharedQuotes({ link, quotes, nowMs: now }),
     visits: upcomingVisits({ link, jobs, agreements, nowMs: now }),
     invoices: sentInvoices({ link, jobs, invoices, nowMs: now }),

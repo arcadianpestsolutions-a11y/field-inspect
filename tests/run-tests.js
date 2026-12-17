@@ -59579,6 +59579,121 @@
     }
   });
 
+  // ---------- v236: the per-job link's "Next appointment" only once the client was told ----------
+  // Tal, 17 Dec 2026: "yes do it" (hide it until they've been told, like the client page does).
+  test('(v236 job link) "Next appointment" on the per-job link (?t=) by the client page\'s rule: shown only for a booked, not-yet-over visit the client was told about at that time (booking confirmation, day-before reminder, the office\'s "Client has been told", or the agreement accepted for that start); a time never told, moved since, done, started or over: none', async () => {
+    const R = await v232cRules();
+    assertEqual(typeof R.jobNextVisit, 'function', 'one shared rule for the job link');
+    const now = Date.now();
+    const DAY = v232cDay;
+    const start = now + 3 * DAY;
+    const job = (over) => ({ id: 'j1', org_id: 'org-A', status: 'new', scheduled_at: start, scheduled_duration_mins: 90,
+      confirmation_sent_for_at: null, day_before_sent_for_at: null, client_told_for_at: null, ...over });
+    const one = (over, agreements) => R.jobNextVisit({ job: job(over), agreements: agreements || [], nowMs: now });
+    assertEqual(one({}), null, 'booked but nobody told the client: no line (before v236 it showed)');
+    assertEqual(one({ confirmation_sent_for_at: start }), start, 'booking confirmation sent for this time: shown');
+    assertEqual(one({ day_before_sent_for_at: start }), start, 'day-before reminder for this time: shown');
+    assertEqual(one({ client_told_for_at: start }), start, 'the office\'s "Client has been told" for this time: shown');
+    assertEqual(one({ client_told_for_at: String(start) }), start, 'a stamp read back as text still counts');
+    const agreed = (over) => [{ job_id: 'j1', org_id: 'org-A', kind: 'agreement', superseded_at: null, agreed_for: start, ...over }];
+    assertEqual(one({}, agreed()), start, 'the client accepted the agreement for this time: shown');
+    assertEqual(one({}, agreed({ agreed_for: start - DAY })), null, 'the agreement was for an earlier time: none');
+    assertEqual(one({}, agreed({ superseded_at: now })), null, 'a withdrawn acceptance proves nothing');
+    assertEqual(one({}, agreed({ job_id: 'j2' })), null, 'another job\'s acceptance proves nothing');
+    assertEqual(one({}, agreed({ org_id: 'org-B' })), null, 'another business\'s acceptance proves nothing');
+    assertEqual(one({}, agreed({ kind: 'quote' })), null, 'a quote acceptance is not an agreement');
+    // Moved since the client was told.
+    assertEqual(one({ confirmation_sent_for_at: start - DAY }), null, 'confirmation for the old time, booking moved: none until told the new time');
+    assertEqual(one({ day_before_sent_for_at: start - DAY, client_told_for_at: start - 2 * DAY }), null, 'every proof for an older time: none');
+    // Not a visit still to come.
+    assertEqual(one({ confirmation_sent_for_at: start, status: 'in_progress' }), null, 'started: none');
+    assertEqual(one({ confirmation_sent_for_at: start, status: 'done' }), null, 'done: none');
+    const past = now - 3 * 3600000;
+    assertEqual(one({ scheduled_at: past, confirmation_sent_for_at: past }), null, 'over (90 minutes, three hours ago): none');
+    const soon = now - 30 * 60000;
+    assertEqual(one({ scheduled_at: soon, confirmation_sent_for_at: soon }), soon, 'started half an hour ago on the diary, 90 minutes long, not over: still shown');
+    assertEqual(one({ scheduled_at: soon, confirmation_sent_for_at: soon, scheduled_duration_mins: null }), soon, 'no length set: an hour, as on the client page');
+    assertEqual(one({ scheduled_at: null, confirmation_sent_for_at: start }), null, 'no booked time: none');
+    assertEqual(one({ status: null, confirmation_sent_for_at: start }), start, 'no status reads as booked, as on the client page');
+    assertEqual(R.jobNextVisit({ job: null, agreements: [], nowMs: now }), null, 'no job: none');
+    assertEqual(R.jobNextVisit({ job: job({ confirmation_sent_for_at: start }), agreements: null, nowMs: now }), start, 'no acceptance list: the stamps still count');
+    // The same answer as the client page for the same job.
+    const link = { org_id: 'org-A', client_id: 'c1' };
+    for (const over of [{}, { confirmation_sent_for_at: start }, { client_told_for_at: start - DAY }, { status: 'done', confirmation_sent_for_at: start }]) {
+      const j = { ...job(over), client_id: 'c1', address: '1 Bill St' };
+      const page = R.upcomingVisits({ link, jobs: [j], agreements: [], nowMs: now });
+      const viaJob = R.jobNextVisit({ job: j, agreements: [], nowMs: now });
+      assertEqual(viaJob, page.length ? page[0].startAt : null, `the job link and the client page agree: ${JSON.stringify(over)}`);
+    }
+  });
+
+  test('(v236 review) the client page\'s Reports list dates a booked job by its start only once the client was told it (C2); the assistant never says nothing is booked when it is only not told (U1), and is not told a job\'s status (v236 review F2)', async () => {
+    const R = await v232cRules();
+    const now = Date.now();
+    const DAY = v232cDay;
+    const start = now + 2 * DAY;
+    const link = { token: v232cTok('a'), org_id: 'org-A', client_id: 'c1', expires_at: now + 90 * DAY, revoked_at: null };
+    const job = (over) => ({ id: 'j1', org_id: 'org-A', client_id: 'c1', status: 'new', address: '1 Bill St', job_type: 'termite', scheduled_at: start, scheduled_duration_mins: 60,
+      inspection_date: null, inspection_ended_at: null, confirmation_sent_for_at: null, day_before_sent_for_at: null, client_told_for_at: null, ...over });
+    const access = [{ job_id: 'j1', org_id: 'org-A', token: v232cTok('b'), expires_at: now + 90 * DAY, revoked_at: null, view_count: 1, created_at: now - DAY }];
+    const dateOf = (over, agreements) => R.sharedJobs({ link, jobs: [job(over)], access, reports: [], agreements: agreements || [], nowMs: now })[0].date;
+    assertEqual(dateOf({}), null, 'not told: the job is listed with no date (before, the untold new day showed)');
+    assertEqual(dateOf({ confirmation_sent_for_at: start }), start, 'told: its booked start');
+    assertEqual(dateOf({ confirmation_sent_for_at: start - DAY }), null, 'moved since: no date until told again');
+    assertEqual(dateOf({}, [{ job_id: 'j1', org_id: 'org-A', kind: 'agreement', superseded_at: null, agreed_for: start }]), start, 'agreement for this start: its start');
+    assertEqual(dateOf({ inspection_ended_at: now - DAY, status: 'completed' }), now - DAY, 'a finished job: when it finished, as before');
+    assertEqual(dateOf({ inspection_date: '2026-11-02' }), '2026-11-02', 'an inspection day set: that day, as before');
+    const view = R.clientView({ link, business: {}, jobs: [job({})], access, reports: [], quotes: [], agreements: [], invoices: [], nowMs: now });
+    assertEqual(view.jobs[0].date, null, 'the page gets the same from clientView');
+    // The assistant.
+    const C = await import(new URL('../supabase/functions/_shared/portal-chat.js', location.href).href);
+    const facts = (visit) => C.factsFor({ visit: { jobType: 'termite', ...visit } }).join(' ');
+    assert(!/No visit date is booked/.test(facts({})), 'no "nothing is booked" when it may only be untold');
+    assert(/does not show a visit time/.test(facts({})) && /request_follow_up/.test(facts({})), `it offers to have the team confirm the time: ${facts({})}`);
+    assert(/booked for/.test(facts({ scheduledAt: start })), 'a told time is still given');
+    assert(/completed on/.test(facts({ completedAt: now - DAY })), 'a finished visit still says finished');
+    assert(!/started/.test(facts({ started: true })), 'no "started" fact: the page never shows one, and a status can be stale (F2)');
+    const chat = await (await fetch('../supabase/functions/portal-chat/index.ts', { cache: 'reload' })).text();
+    assert(!/started:/.test(chat.slice(chat.indexOf('async function contextFor('), chat.indexOf('async function callModel('))), 'the assistant is not handed the job\'s status');
+    // F1: the client page reads agreements for every unfinished booked job, not only the ones to come.
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/\|\| \(j\.scheduled_at != null && !j\.inspection_ended_at\)\)/.test(fn), '?c= reads agreements for unfinished booked jobs too');
+  });
+
+  test('(v236 job link) client-portal\'s ?t= path and its assistant hand out only the time jobNextVisit() allows, read the client page\'s "told" columns and this job\'s agreements (this business, live), and every column exists; the page draws no "Next appointment" without one', async () => {
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    const chat = await (await fetch('../supabase/functions/portal-chat/index.ts', { cache: 'reload' })).text();
+    const get = fn.slice(fn.indexOf('async function handleGet('), fn.indexOf('function agreementApplies('));
+    assert(/import \{\s*clientView, jobInvoice, jobNextVisit, linkUsable,/.test(fn), '?t= imports the rule');
+    assert(/from\('client_acceptances'\)\s*\.select\(CLIENT_AGREEMENT_COLUMNS\)\s*\.eq\('job_id', access\.job_id\)\s*\.eq\('org_id', job\.org_id\)\s*\.eq\('kind', 'agreement'\)\s*\.is\('superseded_at', null\);/.test(get), '?t=: this job\'s live agreements, of its business');
+    assert(/const nextVisitAt = jobNextVisit\(\{ job, agreements: agreedError \? \[\] : \(agreedRows \|\| \[\]\), nowMs: now \}\);/.test(get), '?t=: the rule decides; a failed read proves nothing');
+    assert(/scheduledAt: nextVisitAt,/.test(get) && !/scheduledAt: job\.scheduled_at \|\| null/.test(get), '?t=: only what the rule allows goes out');
+    // v236 review (C1/U2, C3/U3): the agreement card's "Booked for" follows the same rule, and signing records only what the card showed.
+    assert(/agreementFrom\(\{ sections, address: job\.address, scheduledAt: nextVisitAt \}\)/.test(get), 'the agreement card names the time only once the client was told it');
+    const agree = fn.slice(fn.indexOf('async function handleAgree('), fn.indexOf('async function handleAgree(') + 6000);
+    assert(/presented: agreementFrom\(\{ sections, address: job\.address, scheduledAt: jobNextVisit\(\{ job, agreements: \[\], nowMs: now \}\) \}\)/.test(agree), 'signing records the time as the card shows it, never an untold one');
+    assert(!/scheduledAt: job\.scheduled_at/.test(fn), 'no path hands a token holder the raw booked time');
+    const gate = fn.slice(fn.indexOf('async function gate('), fn.indexOf('async function handleGet('));
+    const jobCols = /\.select\('(id, name, address[^']*)'\)\s*\.eq\('id', access\.job_id\)/.exec(gate)[1].split(',').map((c) => c.trim());
+    for (const c of ['id', 'org_id', 'status', 'scheduled_at', 'scheduled_duration_mins', 'confirmation_sent_for_at', 'day_before_sent_for_at', 'client_told_for_at:follow_up->clientToldForAt']) assert(jobCols.includes(c), `?t= reads the job's ${c}`);
+    // The assistant: the same rule, the same reads.
+    assert(/import \{ jobNextVisit \} from '\.\.\/_shared\/client-links\.js';/.test(chat), 'the assistant imports the rule');
+    const chatCols = /from\('jobs'\)\s*\.select\('([^']+)'\)/.exec(chat)[1].split(',').map((c) => c.trim());
+    for (const c of jobCols) assert(chatCols.includes(c), `the assistant reads the job's ${c} too`);
+    const agreeCols = /const CLIENT_AGREEMENT_COLUMNS = '([^']+)'/.exec(fn)[1];
+    assert(chat.includes(`.select('${agreeCols}')`), 'the assistant reads the agreements the same way');
+    assert(/\.eq\('job_id', job\.id\)\s*\.eq\('org_id', job\.org_id\)\s*\.eq\('kind', 'agreement'\)\s*\.is\('superseded_at', null\);/.test(chat), 'its job\'s live agreements, of its business');
+    assert(/scheduledAt: nextVisitAt,/.test(chat) && !/scheduledAt: job\.scheduled_at \|\| null/.test(chat), 'the model is given only what the rule allows');
+    // Every column read exists (the v232 lesson).
+    const cols = await v232cSchemaColumns();
+    const strip = (c) => c.replace(/^\w+:/, '').replace(/->.*$/, '').toLowerCase();
+    for (const c of jobCols) assert(cols.get('jobs').has(strip(c)), `jobs.${strip(c)} exists`);
+    for (const c of agreeCols.split(',').map((x) => x.trim())) assert(cols.get('client_acceptances').has(strip(c)), `client_acceptances.${strip(c)} exists`);
+    // The page: no time, no line.
+    const page = await (await fetch('../portal.html', { cache: 'reload' })).text();
+    assert(/if \(d\.visit\.scheduledAt\) \{\s*visitRows\.push\(`<div class="row"><dt>Next appointment<\/dt>/.test(page), 'the page draws the line only when it is sent a time');
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler
