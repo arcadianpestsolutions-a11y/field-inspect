@@ -1041,8 +1041,63 @@
       const blob = await samplePhotoBlob(zone, caption, hue);
       const capture = await DB.addCapture({ jobId, zone, type: 'photo', photoBlob: blob });
       offset += 4 * 60 * 1000;
-      await DB.updateCapture(capture.id, { createdAt: startedAt + offset });
+      // v238 review (R3-238-5): the front photo is marked as one, as a real
+      // inspection marks it, so going back into the inspection (the photo
+      // coach's Retake, say) does not ask for the front photo again.
+      await DB.updateCapture(capture.id, zone === 'Front Elevation'
+        ? { createdAt: startedAt + offset, isFrontElevation: true }
+        : { createdAt: startedAt + offset });
     }
+  }
+
+  // v238: the photo coach on the report waiting to be signed. One sample
+  // photo taken with a shaky hand (blurred all over, with a large SAMPLE
+  // that still reads), checked by the coach itself as any photo is, and
+  // left unanswered: the report shows "A photo to look at" with Retake.
+  // A box blur three times over is close to a camera's blur, and is the
+  // same on every browser (a canvas `filter` is not on older iPhones).
+  function blurCanvas(canvas, r, passes) {
+    const w = canvas.width;
+    const h = canvas.height;
+    const x = canvas.getContext('2d');
+    const img = x.getImageData(0, 0, w, h);
+    const d = img.data;
+    const tmp = new Uint8ClampedArray(d.length);
+    const run = (src, dst, len, stride, count, step) => {
+      for (let line = 0; line < count; line++) {
+        const base = line * step;
+        for (let ch = 0; ch < 3; ch++) {
+          let acc = 0;
+          for (let i = -r; i <= r; i++) acc += src[base + Math.min(len - 1, Math.max(0, i)) * stride + ch];
+          for (let i = 0; i < len; i++) {
+            dst[base + i * stride + ch] = acc / (2 * r + 1);
+            acc += src[base + Math.min(len - 1, i + r + 1) * stride + ch] - src[base + Math.max(0, i - r) * stride + ch];
+          }
+        }
+        for (let i = 0; i < len; i++) dst[base + i * stride + 3] = 255;
+      }
+    };
+    for (let p = 0; p < passes; p++) { run(d, tmp, w, 4, h, w * 4); run(tmp, d, h, w * 4, w, 4); }
+    x.putImageData(img, 0, 0);
+    return canvas;
+  }
+  async function seedCoachSample(jobId, startedAt) {
+    if (!window.PhotoCoach) return;
+    try {
+      const soft = samplePhotoCanvas('Subfloor', 'Bearer near the east wall', 30);
+      const x = soft.getContext('2d');
+      x.font = 'bold 72px system-ui, sans-serif';
+      x.textAlign = 'center';
+      x.fillStyle = 'rgba(255,255,255,0.6)';
+      x.fillText('SAMPLE', soft.width / 2, soft.height / 2 - 20);
+      blurCanvas(soft, 4, 3);
+      const blob = await canvasToBlob(soft);
+      const res = await window.PhotoCoach.check(blob);
+      if (!res) return; // the coach does not think it blurry: nothing to show
+      const capture = await DB.addCapture({ jobId, zone: 'Subfloor', type: 'photo', photoBlob: blob });
+      await DB.updateCapture(capture.id, { createdAt: startedAt + 30 * 60 * 1000 });
+      window.PhotoCoach.note(jobId, capture.id, res.why);
+    } catch (e) { /* the demo goes on without it */ }
   }
 
   // ---------- invoices ----------
@@ -1306,6 +1361,7 @@
       if (spec.status && !spec.unbooked) {
         await seedCaptures(job.id, spec.jobType, atLocal(spec.dayOffset, spec.hour));
       }
+      if (spec.key === 'whitmore') await seedCoachSample(job.id, atLocal(spec.dayOffset, spec.hour));
 
       if (spec.invoice) await seedInvoice(job, spec, numbers.get(spec));
     }

@@ -5704,6 +5704,53 @@ body.desk .rt-card, body.desk .rt-preview-card { width: min(820px, 92vw); }
 .whats-new-kind input { width: 22px; height: 22px; flex: none; margin: 0; }
 body.desk .desk-actions .whats-new-btn { width: 44px; height: 44px; flex-shrink: 0; }
 
+/* ===================== The photo coach (v238, photo-coach.js, app.js, report.js) =====================
+   One line under a photo that looks blurry, too dark or washed out: Retake or
+   Keep it. Advice, so amber and small, never a block. */
+.photo-coach {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; box-sizing: border-box;
+  margin: 8px 0 0; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--warning); border-left-width: 4px; background: var(--card); color: var(--text);
+}
+.photo-coach-text { margin: 0; font-size: 0.9rem; line-height: 1.35; overflow-wrap: anywhere; }
+.photo-coach-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.photo-coach-actions .btn { flex: 1 1 120px; min-height: 44px; min-width: 0; margin: 0; white-space: normal; }
+/* On the inspection screen: above Take photo, on its black. */
+#inspection-modal > .photo-coach {
+  flex: none; margin: 0 12px; max-width: 560px; align-self: stretch;
+  background: rgb(15, 23, 42); color: #f1f5f9; border-color: #f59e0b;
+}
+@media (min-width: 584px) { #inspection-modal > .photo-coach { align-self: center; width: calc(100% - 24px); } }
+.photo-field-tile.photo-coach-flagged { box-shadow: inset 0 0 0 3px var(--warning); }
+.photo-field-tile.photo-coach-flagged img { opacity: 0.9; }
+.photo-coach-slot:empty { display: none; }
+/* Before signing: the photos it flagged that nobody answered. */
+.photo-coach-card { display: flex; flex-direction: column; gap: 8px; border-left: 4px solid var(--warning); min-width: 0; }
+.photo-coach-card-title { margin: 0; font-size: 1.02rem; overflow-wrap: anywhere; }
+.photo-coach-card-hint { margin: 0; font-size: 0.86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.photo-coach-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.photo-coach-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.photo-coach-look {
+  flex: 1 1 180px; display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 52px; box-sizing: border-box;
+  padding: 4px 10px 4px 4px; text-align: left; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg); color: var(--text); font: inherit; cursor: pointer;
+}
+.photo-coach-look img { flex: none; width: 44px; height: 44px; object-fit: cover; border-radius: 8px; }
+.photo-coach-look-words { flex: 1 1 auto; min-width: 0; font-size: 0.9rem; overflow-wrap: anywhere; }
+.photo-coach-item > .photo-coach-retake { flex: 0 0 auto; min-height: 44px; min-width: 88px; margin: 0; }
+.photo-coach-allfine { min-height: 44px; }
+.photo-coach-settings { margin-top: 4px; }
+/* v238 review: an answered line keeps its place for a moment (a double tap
+   lands on it, not on what was under it), centred and quiet. */
+.photo-coach.photo-coach-done { justify-content: center; border-left-width: 1px; opacity: 0.85; }
+/* The photo in a report's photo box the line is about, when there are several. */
+.photo-field-tile.photo-coach-current { box-shadow: inset 0 0 0 4px var(--warning), 0 0 0 2px var(--warning); }
+/* "The house" screen: the coach's word on the front photo, beside its Retake. */
+.house-coach {
+  margin: 0; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--warning); border-left-width: 4px;
+  font-size: 0.9rem; line-height: 1.35; overflow-wrap: anywhere;
+}
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

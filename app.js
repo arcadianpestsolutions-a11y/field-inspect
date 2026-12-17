@@ -415,9 +415,23 @@
   // report signed on another phone. Refused: nothing changes here and the
   // caller says so. Resolves 'deleted' | 'refused'.
   const PHOTO_DELETE_WAIT_MS = 8000;
-  async function deletePhotoFromJob(jobId, captureId, inReport, reason) {
+  // A job's photos changed (deleted, put back by Undo, replaced): said once
+  // for whatever lists them outside the gallery, such as the photo coach's
+  // "Photos to look at" card on the report (v238 review R3-238-4).
+  function capturesChanged(jobId) {
+    try { document.dispatchEvent(new CustomEvent('scope:captures-changed', { detail: { jobId: jobId || null } })); } catch (e) { /* old browser */ }
+  }
+
+  // `replaceWith` { id, blob } (v238 review R1-2): a photo coach Retake. In
+  // an unsigned report the new photo takes the old one's place, in the same
+  // spot of every field it is in, rather than leaving the field short until
+  // the next Finish files it again.
+  async function deletePhotoFromJob(jobId, captureId, inReport, reason, replaceWith) {
     const fromReport = async () => {
-      if (inReport && window.ReportUI && window.ReportUI.removeCaptureFromReport) await window.ReportUI.removeCaptureFromReport(jobId, captureId, reason);
+      if (!inReport || !window.ReportUI) return;
+      if (replaceWith && window.ReportUI.swapCaptureInReport
+        && await window.ReportUI.swapCaptureInReport(jobId, captureId, replaceWith).catch(() => 0)) return;
+      if (window.ReportUI.removeCaptureFromReport) await window.ReportUI.removeCaptureFromReport(jobId, captureId, reason);
     };
     if (isAdminUser() && !isSubUser()) {
       await fromReport();
@@ -4031,7 +4045,7 @@
         }
         if (refused) sayPhotoServerRefused(refused).catch(() => {});
       },
-      refresh: async () => { if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
+      refresh: async () => { capturesChanged(jobAtDelete); if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
     });
   });
 
@@ -4445,6 +4459,7 @@
     if (lastPhotoUrl) { URL.revokeObjectURL(lastPhotoUrl); lastPhotoUrl = null; }
     if (!inspectionLastPhoto) return;
     if (!blob) {
+      hideCoach();
       inspectionLastPhoto.removeAttribute('src');
       inspectionLastPhoto.classList.add('hidden');
       if (inspectionStageHint) inspectionStageHint.classList.remove('hidden');
@@ -4493,6 +4508,9 @@
     if (!files.length || !shot.jobId) return; // the camera was closed without a shot
     let refused = 0;
     let frontDone = false;
+    // v238: a Retake from the photo coach. Only the first photo that lands
+    // replaces the one it was tapped on.
+    let replaces = shot.replaces || null;
     for (let i = 0; i < files.length; i++) {
       // Made a sensible size (photo-prep.js); the original is kept if that fails.
       // A file that is not a photo Scope can read (an empty file, a PDF, a
@@ -4503,10 +4521,14 @@
         : { blob: window.PhotoPrep ? await window.PhotoPrep.prepare(files[i]) : files[i], readable: true };
       if (!checked.readable) { refused += 1; continue; }
       // From the gallery, several at once: only the first can be the cover.
-      const isFront = shot.isFront && !frontDone && (frontPhotoPending || frontRetake);
+      // A photo coach Retake of the front photo carries its own mark (the
+      // shot's `replaces`): it never leaves the screen waiting for a cover,
+      // so a camera closed without a shot changes nothing (v238 review R1-1).
+      const isFront = shot.isFront && !frontDone && (frontPhotoPending || frontRetake || !!shot.replaces);
       if (shot.isFront) frontDone = true;
       const zone = isFront ? 'Front Elevation' : (shot.isFront ? inspectionZoneInput.value.trim() : shot.zone);
-      await saveInspectionPhoto(checked.blob, { jobId: shot.jobId, isFront, zone });
+      await saveInspectionPhoto(checked.blob, { jobId: shot.jobId, isFront, zone, replaces });
+      replaces = null;
     }
     if (refused) {
       toast(refused === files.length
@@ -4519,8 +4541,16 @@
   if (inspectionCameraInput) inspectionCameraInput.addEventListener('change', () => takeFiles(inspectionCameraInput));
   if (inspectionGalleryInput) inspectionGalleryInput.addEventListener('change', () => takeFiles(inspectionGalleryInput));
 
-  async function saveInspectionPhoto(blob, { jobId, isFront, zone }) {
+  // v238: every photo saved here is then looked at by the photo coach
+  // (photo-coach.js), and a Retake replaces the photo it was tapped on.
+  async function saveInspectionPhoto(blob, opts) {
+    const capture = await saveInspectionPhotoNow(blob, opts);
+    if (capture) await coachAfterSave(blob, capture, opts);
+  }
+
+  async function saveInspectionPhotoNow(blob, { jobId, isFront, zone, replaces }) {
     let capture;
+    hideCoach();
     try {
       capture = await DB.addCapture({ jobId, zone, type: 'photo', photoBlob: blob });
     } catch (err) {
@@ -4529,10 +4559,11 @@
       // front photo can simply be taken again.
       if (window.ErrorLog) window.ErrorLog.note(err, 'camera: save photo');
       toast(DB.describeSaveFailure(err, 'That photo'));
-      return;
+      return null;
     }
     shutterFeedback();
     showLastPhoto(blob);
+    lastPhotoCaptureId = capture.id;
     frontRetake = false;
 
     if (!isFront) {
@@ -4540,9 +4571,12 @@
         inspectionChecklistDone.add(zone);
         renderInspectionChecklist();
       }
-      if (photoWalk) photoWalk.photoSaved(blob, capture.id);
+      // A retake of a photo already filed under an item is filed the same
+      // way (by its zone): the walk is not asked "What's in this photo?".
+      const filedRetake = !!replaces && !!zone && inspectionChecklistItems.some((item) => item.label === zone);
+      if (photoWalk && !filedRetake) photoWalk.photoSaved(blob, capture.id);
       toast('Photo saved');
-      return;
+      return capture;
     }
 
     showFrontPhotoPrompt(false);
@@ -4575,8 +4609,143 @@
     else toast('Front photo saved. Now work through the property.');
     // Reading it is best-effort and must not hold up the walkthrough.
     draftPropertyFromFrontPhoto(jobId, blob);
-    if (house) showHouseScreen(jobId, blob, nextName);
+    if (house) showHouseScreen(jobId, blob, nextName, capture.id);
+    return capture;
   }
+
+  // ---------- The photo coach (v238, photo-coach.js) ----------
+  // Tal's to-do list 2.7: "this photo is blurry / too dark" before you
+  // leave. The photo just saved is looked at on the phone; only one that
+  // looks blurry, too dark or washed out gets a line above the buttons:
+  // Retake or Keep it. It advises: nothing waits for an answer, and the
+  // next photo taken simply takes the line away (the photo is listed again
+  // before signing, report.js). Retake opens the camera for the same spot;
+  // the photo it was tapped on is replaced only once the new one has
+  // landed, by the same delete a person makes (deletePhotoFromJob, with
+  // its rules), so a camera closed without a shot changes nothing.
+  let lastPhotoCaptureId = null;
+  let coachShowing = null; // { jobId, captureId, el }
+
+  function hideCoach() {
+    if (coachShowing && coachShowing.el) coachShowing.el.remove();
+    coachShowing = null;
+    // And one just answered, still holding its place: the screen has moved on.
+    if (inspectionModal) inspectionModal.querySelectorAll('.photo-coach.photo-coach-done').forEach((n) => n.remove());
+  }
+
+  function coachLabel(capture) {
+    if (!capture) return '';
+    if (capture.isFrontElevation) return 'Front photo';
+    const z = String(capture.zone || '').trim();
+    return z.length > 40 ? z.slice(0, 39) + '…' : z;
+  }
+
+  function showCoach({ jobId, captureId, why, label, isFront, zone }) {
+    hideCoach();
+    if (!window.PhotoCoach || !inspectionModal || inspectionActiveJobId !== jobId) return;
+    const controls = inspectionStillBtn ? inspectionStillBtn.parentNode : null;
+    if (!controls || controls.parentNode !== inspectionModal) return;
+    const el = window.PhotoCoach.strip({
+      why, label, id: captureId,
+      onRetake: () => coachRetake({ jobId, captureId, isFront, zone }),
+      onKeep: () => {
+        window.PhotoCoach.answer(jobId, captureId, 'kept');
+        coachShowing = null;
+      },
+    });
+    el.id = 'photo-coach-strip';
+    // A line just answered, still holding its place (photo-coach.js), goes now.
+    inspectionModal.querySelectorAll('.photo-coach').forEach((n) => n.remove());
+    inspectionModal.insertBefore(el, controls);
+    coachShowing = { jobId, captureId, el };
+  }
+
+  // Straight from the tap: the camera has to be opened inside it.
+  function coachRetake({ jobId, captureId, isFront, zone }) {
+    coachShowing = null;
+    if (inspectionActiveJobId !== jobId || !inspectionCameraInput) return;
+    // Nothing shared is set here (v238 review R1-1): the shot itself says it
+    // is the front photo, so closing the camera leaves the next photo as it was.
+    const shot = { jobId, isFront: !!isFront, zone: isFront ? 'Front Elevation' : (zone || ''), replaces: captureId };
+    pendingShot = shot;
+    inspectionCameraInput.click();
+    // Filed under an item since it was taken ("What's in this photo?"):
+    // the new one goes where the old one is now.
+    if (!isFront) {
+      DB.getCaptures(jobId).then((list) => {
+        const old = list.find((c) => c.id === captureId);
+        if (old && old.zone) shot.zone = old.zone;
+      }).catch(() => {});
+    }
+  }
+
+  async function coachAfterSave(blob, capture, { jobId, isFront, zone, replaces }) {
+    if (replaces && replaces !== capture.id) {
+      // Not awaited: a technician's delete can wait on the server, and the
+      // new photo is looked at now.
+      replaceRetaken(jobId, replaces, { id: capture.id, blob }).catch((err) => { if (window.ErrorLog) window.ErrorLog.note(err, 'photo coach: replace'); });
+    }
+    // The front photo's "The house" screen is up over it (v238 review
+    // R3-238-3): the words go on that screen, beside its own Retake, and no
+    // line follows once Looks right is tapped.
+    const house = houseCoach && houseCoach.captureId === capture.id ? houseCoach : null;
+    if (!window.PhotoCoach) { if (house) house.resolve(null); return; }
+    let res = null;
+    try { res = await window.PhotoCoach.check(blob); } catch (e) { res = null; }
+    // Which photo was looked at last (read by the tests).
+    if (inspectionModal) inspectionModal.dataset.coachLooked = capture.id;
+    if (res) window.PhotoCoach.note(jobId, capture.id, res.why);
+    if (house) { house.resolve(res ? res.why : null); return; }
+    if (!res) return;
+    // A newer photo has landed meanwhile, or the screen was closed.
+    if (inspectionActiveJobId !== jobId || lastPhotoCaptureId !== capture.id) return;
+    showCoach({ jobId, captureId: capture.id, why: res.why, label: isFront ? 'Front photo' : coachLabel({ zone }), isFront, zone });
+  }
+
+  // The person tapped Retake and the new photo is in: the first one goes,
+  // by the same rules as Delete. Signed or not theirs: both stay, said so.
+  // `fresh` { id, blob }: the new photo, which takes the first one's place
+  // in the report (v238 review R1-2).
+  async function replaceRetaken(jobId, oldId, fresh) {
+    const rule = await photoDeleteRule(jobId);
+    if (!rule.ok) {
+      if (window.PhotoCoach) window.PhotoCoach.answer(jobId, oldId, 'kept');
+      toast('New photo saved. The first one stays on the job: ' + photoDeleteRefusalText(rule, 1, false).text);
+      return;
+    }
+    let inReport = null;
+    try {
+      if (window.ReportUI && window.ReportUI.whereCaptureIsInReport) inReport = await window.ReportUI.whereCaptureIsInReport(jobId, oldId);
+    } catch (e) { inReport = null; }
+    if (inReport && (inReport.signed || inReport.submitted)) {
+      if (window.PhotoCoach) window.PhotoCoach.answer(jobId, oldId, 'kept');
+      toast('New photo saved. The first one is in the signed report, so it stays.');
+      return;
+    }
+    const r = await deletePhotoFromJob(jobId, oldId, !!inReport, '', fresh || null);
+    if (window.PhotoCoach) window.PhotoCoach.forget(jobId, oldId);
+    capturesChanged(jobId);
+    if (r !== 'refused' && photoWalk && photoWalk.photoGone && inspectionActiveJobId === jobId) photoWalk.photoGone(oldId);
+    toast(r === 'refused'
+      ? 'New photo saved. The first one could not be removed, so both are on the job.'
+      : 'Retaken: the new photo replaces the first one.');
+  }
+
+  // From the report (report.js, "Photos to look at"): the photo, large.
+  window.photoCoachShowPhoto = (captureId) => openDetail(captureId);
+  // ...and Retake: back on the inspection screen with that photo and its
+  // line, so the camera opens from a tap there.
+  window.photoCoachRetakeFrom = async (jobId, captureId) => {
+    if (!jobId || !captureId || typeof window.resumeInspection !== 'function') return false;
+    const capture = (await DB.getCaptures(jobId).catch(() => [])).find((c) => c.id === captureId);
+    if (!capture) return false;
+    if (!await window.resumeInspection(jobId) || inspectionActiveJobId !== jobId) return false;
+    showLastPhoto(capture.photoBlob || null);
+    lastPhotoCaptureId = captureId;
+    const why = (window.PhotoCoach && window.PhotoCoach.flagged(jobId, captureId)) || 'blurry';
+    showCoach({ jobId, captureId, why, label: coachLabel(capture), isFront: !!capture.isFrontElevation, zone: capture.zone || '' });
+    return true;
+  };
 
   // ---------- The house (v229, Option A) ----------
   // Tal, 15 Dec 2026: "go with option A". The front photo's screen goes on
@@ -4591,19 +4760,34 @@
     if (!photoWalk || !window.ReportUI || !window.ReportUI.openHouseScreen || inspectionActiveJobId !== jobId) return false;
     return inspectionChecklistItems.some((item) => Number(item.checklistSet) >= 2);
   }
-  async function showHouseScreen(jobId, blob, nextName) {
+  // v238 review (R3-238-3): the photo coach's words about the front photo
+  // are said on this screen, under the photo and beside its Retake, which
+  // then replaces the photo as the coach's own Retake does.
+  let houseCoach = null; // { captureId, resolve(why | null) }
+  async function showHouseScreen(jobId, blob, nextName, captureId) {
     let result = 'none';
+    let resolveWhy = () => {};
+    const coachWhy = new Promise((resolve) => { resolveWhy = resolve; });
+    const mine = captureId ? { captureId, resolve: resolveWhy } : null;
+    houseCoach = mine;
+    if (!mine) resolveWhy(null);
     try {
-      result = await window.ReportUI.openHouseScreen(jobId, { container: inspectionModal, photoBlob: blob });
+      result = await window.ReportUI.openHouseScreen(jobId, { container: inspectionModal, photoBlob: blob, coachWhy });
     } catch (err) {
       console.warn('[inspection] the house details did not open:', err.message || err);
       return;
+    } finally {
+      if (houseCoach === mine) houseCoach = null;
+      resolveWhy(null);
     }
     if (inspectionActiveJobId !== jobId) return;
     if (result === 'retake') {
       // The next photo replaces the cover, and the house screen comes back with it.
       showFrontPhotoPrompt(true);
       pendingShot = shotForNow();
+      // Flagged by the coach: the new photo replaces this one (as Retake on
+      // the coach's line does), rather than leaving a blurry spare on the job.
+      if (captureId && window.PhotoCoach && window.PhotoCoach.flagged(jobId, captureId)) pendingShot.replaces = captureId;
       if (inspectionCameraInput) inspectionCameraInput.click();
     } else if (result === 'done') {
       toast('House details saved. Next: ' + (nextName || 'the walk') + '.');
@@ -4841,6 +5025,8 @@
     clearInterval(inspectionTimerInterval);
     inspectionActiveJobId = null;
     pendingShot = null;
+    hideCoach();
+    lastPhotoCaptureId = null;
     showLastPhoto(null);
     endPhotoWalk();
     hide(inspectionModal);
@@ -5221,6 +5407,13 @@
       aiLearningSection = window.Parts.aiLearningSection();
       card.appendChild(aiLearningSection.node);
     }
+    // v238: the photo coach (photo-coach.js), on unless the owner switches
+    // it off. Kept in the parts list as 'photoCoach' (no new column).
+    let coachSection = null;
+    if ((current.partsSupported || window.IS_DEMO) && window.PhotoCoach && isAdminUser() && !isSubUser()) {
+      coachSection = window.PhotoCoach.settingsSection();
+      card.appendChild(coachSection.node);
+    }
 
     // Square (v209 part B, square.js): copy issued invoices into Square. The
     // owner's alone: the switch, whether the keys are in, and the webhook
@@ -5351,6 +5544,7 @@
         changes.referralCreditCents = Math.round(dollars * 100);
       }
       if (partsSection) changes.partsOff = partsSection.value();
+      if (coachSection) changes.partsOff = window.PhotoCoach.partsOffWith(partsSection ? changes.partsOff : current.partsOff, coachSection.value());
       if (aiLearningSection) changes.aiLearningOff = !aiLearningSection.value();
       if (squareSection && current.squareSupported) changes.squareOn = squareSection.value();
       if (remindersSection && current.remindersSupported) changes.remindersOn = remindersSection.value();
@@ -5746,7 +5940,7 @@
         if (!still.ok) { sayPhotoDeleteRefused(still, 1, true).catch(() => {}); return; }
         if (await deletePhotoFromJob(jobAtDelete, captureId, !!inReport, reason) === 'refused') sayPhotoServerRefused(1).catch(() => {});
       },
-      refresh: async () => { if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
+      refresh: async () => { capturesChanged(jobAtDelete); if (currentJobId && currentJobId === jobAtDelete) await renderGallery(); },
     });
   });
 

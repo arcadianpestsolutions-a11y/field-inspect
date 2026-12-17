@@ -1366,6 +1366,14 @@
         }
         render();
       },
+      // v238: a photo replaced by a Retake (the photo coach) is no longer
+      // one of those "What's in this photo?" is about.
+      photoGone(captureId) {
+        if (!loose || !loose.ids.includes(captureId)) return;
+        loose.ids = loose.ids.filter((x) => x !== captureId);
+        if (!loose.ids.length) { loose = null; picking = false; }
+        render();
+      },
       // The zone box changed (a chip, or typing). A checklist label jumps the
       // walk to that step; anything else leaves the walk where it is.
       zoneChanged(label) {

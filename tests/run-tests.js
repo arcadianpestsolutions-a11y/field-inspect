@@ -60655,6 +60655,1030 @@
     assert(/^Booked /.test(W.whenWords(b.items[0], now)), W.whenWords(b.items[0], now));
   });
 
+  // =====================================================================
+  // v238: the photo coach (photo-coach.js; Tal's to-do list 2.7: "this
+  // photo is blurry / too dark / not the subfloor you said" before you
+  // leave). On the phone, advice only: Retake or Keep it.
+  // =====================================================================
+
+  // A subfloor or roof void as a phone sees it: timbers with grain across a
+  // darker space, piers, sensor noise. 'sharp'; 'blurry' (a shake: blurred
+  // by 0.6% of its width); 'soft' (0.15%, a little soft, which is fine);
+  // 'dark' (no flash); 'washed' (burnt out); 'flash' (a roof void lit by a
+  // flash: black behind, the near timbers bright and sharp).
+  function v238Scene(win, kind, w = 1600, h = 1200) {
+    const c = win.document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d');
+    let seed = 238;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+    const flash = kind === 'flash';
+    g.fillStyle = flash ? '#060606' : '#4a3f35';
+    g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 7; i++) {
+      const y = (i + 0.5) * h / 7 - h / 28;
+      const near = !flash || i >= 3; // a flash lights what is close
+      g.fillStyle = flash ? (near ? `rgb(${190 - (6 - i) * 8}, ${150 - (6 - i) * 6}, ${105 - (6 - i) * 5})` : '#121010') : '#b08a5f';
+      g.fillRect(0, y, w, h / 14);
+      g.strokeStyle = flash && !near ? 'rgba(30,25,20,0.8)' : 'rgba(70,45,25,0.8)';
+      g.lineWidth = 2;
+      for (let k = 0; k < 14; k++) {
+        const gy = y + rnd() * h / 14;
+        g.beginPath(); g.moveTo(0, gy); g.bezierCurveTo(w / 3, gy + 6 * rnd(), 2 * w / 3, gy - 6 * rnd(), w, gy + 3); g.stroke();
+      }
+    }
+    for (let i = 0; i < 5; i++) {
+      g.fillStyle = flash ? '#0d0d0d' : '#8c8c88';
+      g.fillRect((i + 0.5) * w / 5 - w / 40, 0, w / 20, h);
+    }
+    const img = g.getImageData(0, 0, w, h);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) { const n = (rnd() - 0.5) * 14; d[i] += n; d[i + 1] += n; d[i + 2] += n; }
+    g.putImageData(img, 0, 0);
+    if (kind === 'sharp' || kind === 'flash') return c;
+    const out = win.document.createElement('canvas');
+    out.width = w; out.height = h;
+    const o = out.getContext('2d');
+    o.filter = { blurry: `blur(${Math.round(w * 0.006)}px)`, soft: `blur(${Math.round(w * 0.0015)}px)`, dark: 'brightness(0.12)', washed: 'brightness(4)' }[kind] || 'none';
+    o.drawImage(c, 0, 0);
+    return out;
+  }
+  async function v238Photo(win, kind) {
+    const blob = await new Promise((r) => v238Scene(win, kind).toBlob(r, 'image/jpeg', 0.85));
+    return new win.File([blob], `IMG_${kind}.jpg`, { type: 'image/jpeg' });
+  }
+  // The file comes back from the camera app through the input (no tap on
+  // Take photo: the tap that opened the camera was Retake's).
+  function v238Land(win, input, files) {
+    const dt = new win.DataTransfer();
+    for (const f of files) dt.items.add(f);
+    input.files = dt.files;
+    input.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+  // Drawn where it is, and the top thing there.
+  function v238OnTop(doc, el, what) {
+    const r = el.getBoundingClientRect();
+    assert(r.width > 0 && r.height > 0, `${what} is drawn`);
+    const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    assert(hit === el || el.contains(hit), `${what} is on top where it is drawn (found ${hit && (hit.id || hit.className)})`);
+    assert(r.height >= 43.5, `${what} is a 44 px target (${r.height.toFixed(1)})`);
+  }
+  // The line still to answer (an answered one holds its place a moment, v238 review R3-238-1).
+  const v238Strip = (doc) => doc.querySelector('#photo-coach-strip:not(.photo-coach-done)');
+
+  test('(v238 photo coach) on the phone: a sharp photo passes, a blurred one is blurry, an unlit one too dark, a burnt-out one washed out, a little soft passes, and a dark roof void lit by a flash passes', async () => {
+    const win = frame.contentWindow;
+    const PC = win.PhotoCoach;
+    assert(PC, 'the photo coach is loaded');
+    const want = { sharp: null, blurry: 'blurry', dark: 'dark', washed: 'bright', soft: null, flash: null };
+    const realFetch = win.fetch;
+    let fetched = 0;
+    win.fetch = (...a) => { fetched++; return realFetch.apply(win, a); };
+    try {
+      for (const [kind, verdict] of Object.entries(want)) {
+        const t0 = performance.now();
+        const m = await PC.measure(await v238Photo(win, kind));
+        const ms = performance.now() - t0;
+        assert(m, `${kind}: the photo was read`);
+        assertEqual(PC.judge(m), verdict, `${kind} (${JSON.stringify(m)})`);
+        assert(m.w <= 640 && m.h <= 640, `${kind}: looked at on a small copy (${m.w} x ${m.h})`);
+        assert(ms < 2000, `${kind}: quick (${ms.toFixed(0)} ms)`);
+      }
+      const flash = await PC.measure(await v238Photo(win, 'flash'));
+      assert(flash.p50 < 25 && flash.mean < 60, `the roof void really is dark-ish (mean ${flash.mean}, half under ${flash.p50})`);
+      assertEqual(fetched, 0, 'nothing was fetched: it is worked out on the phone');
+      assertEqual(await PC.measure(new win.Blob(['not a photo'], { type: 'image/jpeg' })), null, 'a file that is not a photo is not judged');
+      assertEqual(PC.judge(null), null, 'nor nothing');
+      // check(): off in the suite unless a test turns it on; then it says why.
+      assertEqual(await PC.check(await v238Photo(win, 'blurry')), null, 'off in the suite by default');
+      win.PHOTO_COACH_IN_TEST = true;
+      const res = await PC.check(await v238Photo(win, 'blurry'));
+      assert(res && res.why === 'blurry', 'on: blurry');
+      assertEqual(await PC.check(await v238Photo(win, 'sharp')), null, 'and nothing to say about a sharp one');
+      assertEqual(PC.words('blurry'), 'looks blurry', 'in plain words');
+      assertEqual(PC.words('dark'), 'looks too dark', 'dark');
+      assertEqual(PC.words('bright'), 'looks washed out', 'washed out');
+    } finally {
+      win.fetch = realFetch;
+      win.PHOTO_COACH_IN_TEST = false;
+    }
+  });
+
+  test('(v238 photo coach) the inspection screen at 375 px, offline: a blurry photo gets one line above Take photo; Retake (tapped twice) opens the camera once and the new photo replaces it; Keep it keeps it; the next photo takes the line away; fits 320 px at 125% text', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Walk House', address: '38 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const cam = doc.getElementById('inspection-camera-input');
+    const toastEl = doc.getElementById('toast');
+    const realFetch = win.fetch;
+    const away = [];
+    const realCheckShot = win.AI && win.AI.checkShot;
+    let asked = 0;
+    const looked = () => modal.dataset.coachLooked;
+    const caps = () => win.DB.getCaptures(job.id);
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await frameViewport(win, 375);
+      Object.defineProperty(win.navigator, 'onLine', { configurable: true, get: () => false });
+      win.fetch = (u, o) => { const url = String((u && u.url) || u); if (!url.startsWith(win.location.origin) && !url.startsWith('blob:') && !url.startsWith('data:')) away.push(url); return realFetch.call(win, u, o); };
+      if (win.AI) win.AI.checkShot = async () => { asked++; return null; };
+
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc, { files: [await v238Photo(win, 'sharp')] });
+      const front = (await caps()).find((c) => c.isFrontElevation);
+      await waitFor(() => front && looked() === front.id, 'the front photo was looked at');
+      assert(!v238Strip(doc), 'a sharp front photo: nothing said');
+
+      // A blurry one.
+      await snap(win, doc, { files: [await v238Photo(win, 'blurry')] });
+      await waitFor(() => v238Strip(doc), 'a blurry photo gets the line');
+      const strip = v238Strip(doc);
+      const oldId = strip.dataset.coachFor;
+      assertEqual(strip.dataset.coach, 'blurry', 'it says why');
+      assert(/his photo looks blurry\./.test(strip.textContent) && /Retake replaces it/.test(strip.textContent), `in plain words: ${strip.textContent}`);
+      assertEqual(PC.flagged(job.id, oldId), 'blurry', 'noted on this phone');
+      const retake = strip.querySelector('[data-coach-action="retake"]');
+      const keep = strip.querySelector('[data-coach-action="keep"]');
+      v238OnTop(doc, retake, 'Retake');
+      v238OnTop(doc, keep, 'Keep it');
+      v238OnTop(doc, doc.getElementById('inspection-still-btn'), 'Take photo, under it');
+      const sr = strip.getBoundingClientRect();
+      assert(sr.bottom <= doc.getElementById('inspection-still-btn').getBoundingClientRect().top + 1, 'the line sits above the buttons');
+      assert(sr.right <= win.innerWidth + 1 && strip.scrollWidth <= strip.clientWidth + 1, 'and fits the screen');
+      assertEqual(win.getComputedStyle(modal).display !== 'none' && !modal.classList.contains('hidden'), true, 'the inspection carries on under it');
+
+      // Retake, tapped twice: the camera once, the line gone at once.
+      let opened = 0;
+      cam.click = () => { opened++; };
+      retake.click();
+      retake.click();
+      assertEqual(opened, 1, 'the camera opened once');
+      assert(!v238Strip(doc), 'the line went with the first tap');
+      assert((await caps()).some((c) => c.id === oldId), 'nothing is deleted before a new photo is in');
+      const oldZone = (await caps()).find((c) => c.id === oldId).zone;
+      toastEl.textContent = '';
+      v238Land(win, cam, [await v238Photo(win, 'sharp')]);
+      await waitFor(async () => !(await caps()).some((c) => c.id === oldId), 'the new photo replaces the blurry one');
+      await waitFor(() => /Retaken: the new photo replaces the first one/.test(toastEl.textContent), `and says so: ${toastEl.textContent}`);
+      const fresh = (await caps()).filter((c) => !c.isFrontElevation);
+      assertEqual(fresh.length, 1, 'one photo of that spot, not two');
+      assertEqual(fresh[0].zone, oldZone, 'filed where the first one was');
+      await waitFor(() => !/these \d+ photos/.test(doc.getElementById('inspection-walk').textContent), 'What\'s in this photo? is about the new photo only, not the one it replaced');
+      await waitFor(() => looked() === fresh[0].id, 'the new one was looked at');
+      assert(!v238Strip(doc), 'and it is sharp: nothing said');
+      assertEqual(PC.flagged(job.id, oldId), null, 'the replaced one is forgotten');
+
+      // Keep it, tapped twice.
+      await snap(win, doc, { files: [await v238Photo(win, 'blurry')] });
+      await waitFor(() => v238Strip(doc), 'another blurry one');
+      const keptId = v238Strip(doc).dataset.coachFor;
+      const keep2 = v238Strip(doc).querySelector('[data-coach-action="keep"]');
+      keep2.click();
+      keep2.click();
+      assert(!v238Strip(doc), 'Keep it takes the line away');
+      assert((await caps()).some((c) => c.id === keptId), 'and the photo stays');
+      assert(!PC.open(job.id).some((x) => x.id === keptId), 'a photo kept is not asked about again');
+
+      // Too dark, then the next photo: the line goes, the photo is listed for later.
+      await snap(win, doc, { files: [await v238Photo(win, 'dark')] });
+      await waitFor(() => v238Strip(doc) && v238Strip(doc).dataset.coach === 'dark', 'an unlit photo: too dark');
+      const darkId = v238Strip(doc).dataset.coachFor;
+      assert(/looks too dark/.test(v238Strip(doc).textContent), 'in words');
+
+      // 320 px at 125% text.
+      doc.documentElement.style.fontSize = '125%';
+      await frameViewport(win, 320);
+      const s320 = v238Strip(doc);
+      assert(s320.scrollWidth <= s320.clientWidth + 1 && s320.getBoundingClientRect().right <= win.innerWidth + 1, `the line fits 320 px at 125% text (${s320.scrollWidth} in ${s320.clientWidth})`);
+      for (const b of s320.querySelectorAll('button')) {
+        v238OnTop(doc, b, `"${b.textContent}" at 320 px`);
+        assert(b.scrollWidth <= b.clientWidth + 1 && b.getBoundingClientRect().right <= s320.getBoundingClientRect().right + 1, `"${b.textContent}" fits its line`);
+      }
+      v238OnTop(doc, doc.getElementById('inspection-still-btn'), 'Take photo at 320 px');
+      doc.documentElement.style.fontSize = '';
+      await frameViewport(win, 375);
+
+      await snap(win, doc, { files: [await v238Photo(win, 'flash')] });
+      await waitFor(async () => { const all = await caps(); return all.length && looked() === all.sort((a, b) => b.createdAt - a.createdAt)[0].id; }, 'the flash photo was looked at');
+      assert(!v238Strip(doc), 'a dark roof void lit by the flash: nothing said, and the dark one\'s line is gone');
+      assert(PC.open(job.id).some((x) => x.id === darkId && x.why === 'dark'), 'the dark one is kept to ask about before signing');
+      assertEqual(away.length, 0, `nothing was sent anywhere: ${away.join(' ')}`);
+      assertEqual(asked, 0, 'and the AI was not asked');
+    } finally {
+      delete cam.click;
+      win.fetch = realFetch;
+      if (win.AI) win.AI.checkShot = realCheckShot;
+      delete win.navigator.onLine;
+      doc.documentElement.style.fontSize = '';
+      win.PHOTO_COACH_IN_TEST = false;
+      frame.style.width = '';
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 photo coach) before you leave: Check and sign lists the photo nobody answered, above Sign, a tap shows it large; it never stops signing; signed, it is gone; the PDF is the same with or without it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Sign House', address: '39 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const walk = doc.getElementById('inspection-walk');
+    const view = () => doc.getElementById('view-check-sign');
+    const shown = () => !!view() && !view().classList.contains('hidden');
+    const realInspector = win.Org.inspector;
+    const realRead = win.AI && win.AI.analyzeInspectionPhotos;
+    const stored = () => win.DB.getReport(job.id);
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await frameViewport(win, 375);
+      win.Org.inspector = () => ({ inspectorName: 'A. Smith', inspectorLicence: 'TECH-987' });
+      if (win.AI) win.AI.analyzeInspectionPhotos = async () => ({ draftFields: {}, fieldReasons: {}, frameNotes: [] });
+      assert(win.FinishStep.Signature.save(C229_SIG), 'a signature is kept on this phone');
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const r0 = await stored();
+      r0.sections.agreement = { ...(r0.sections.agreement || {}), agreementStatus: 'No client agreement' };
+      r0.sections.clientDetails = { ...r0.sections.clientDetails, weather: 'Fine', inspectionClassification: 'Regular inspection (recommended at least every 12 months)' };
+      r0.sections.property = { ...(r0.sections.property || {}), structureType: 'Detached house', structureHeight: 'Single Storey', wallConstruction: 'Brick Veneer',
+        roofConstruction: 'Timber Truss — Cement Tile', furnishingStatus: 'At the time of the inspection the property was fully furnished',
+        occupancyStatus: 'At the time of inspection the property was occupied' };
+      await win.DB.saveReport(r0);
+      win.hideAllAppViews();
+
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc, { files: [await v238Photo(win, 'sharp')] });
+      await waitFor(() => !modal.classList.contains('front-pending') && walk.querySelector('.walk-check[data-item="meterBox"]'), 'the outside list is up');
+      // A blurry photo, and the technician walks on without answering.
+      await snap(win, doc, { files: [await v238Photo(win, 'blurry')] });
+      await waitFor(() => v238Strip(doc), 'the line is shown');
+      const flaggedId = v238Strip(doc).dataset.coachFor;
+      await waitFor(() => walk.querySelector('[data-action="pick-general"]'), 'What\'s in this photo?');
+      walk.querySelector('[data-action="pick-general"]').click();
+      await waitFor(() => walk.querySelector('.walk-check[data-item="meterBox"]'), 'back on the list');
+      walk.querySelector('.walk-check[data-item="meterBox"] [data-result="issue"]').click();
+      walk.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => /Is there a subfloor\?/.test(walk.textContent), 'the subfloor question');
+      walk.querySelector('[data-answer="no"]').click();
+      await waitFor(() => /Is there a roof void\?/.test(walk.textContent), 'the roof void question', 4000);
+      await wait(600);
+      walk.querySelector('[data-answer="yes"]').click();
+      await waitFor(() => walk.querySelector('.walk-check[data-item="roofTimbers"]'), 'the roof void list', 4000);
+      walk.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => /Inside: tick each one/.test(walk.textContent), 'the inside', 4000);
+      walk.querySelector('[data-action="all-ok"]').click();
+      await waitFor(() => walk.querySelector('[data-action="save-notes"]'), 'what blocked the view inside');
+      walk.querySelector('[data-action="save-notes"]').click();
+      await waitFor(() => modal.classList.contains('hidden') && shown(), 'the walk ends on Check and sign', 10000);
+
+      // The card, above Sign.
+      await waitFor(() => doc.getElementById('cs-photo-coach'), 'Check and sign lists the photo');
+      const card = doc.getElementById('cs-photo-coach');
+      const sign = doc.getElementById('cs-sign');
+      assert(card.compareDocumentPosition(sign) & win.Node.DOCUMENT_POSITION_FOLLOWING, 'above Sign');
+      assertEqual(card.querySelector('.photo-coach-card-title').textContent, 'A photo to look at', 'its title');
+      assert(/nothing here stops you signing/.test(card.textContent), 'it says it is advice');
+      assert(!card.querySelector('.cs-missing') && !card.classList.contains('cs-missing'), 'nothing in it is red');
+      assert(!/photo/i.test(doc.getElementById('cs-lead').textContent), `and the count of things to answer leaves it out: ${doc.getElementById('cs-lead').textContent}`);
+      const item = card.querySelector(`[data-coach-photo="${flaggedId}"]`);
+      assert(item && /looks blurry/.test(item.textContent), `the photo, and why: ${card.textContent}`);
+      const look = item.querySelector('.photo-coach-look');
+      card.scrollIntoView({ block: 'center' });
+      v238OnTop(doc, look, 'The photo');
+      v238OnTop(doc, item.querySelector('.photo-coach-retake'), 'Retake');
+      assert(look.querySelector('img') && look.querySelector('img').src.startsWith('blob:'), 'with the photo itself');
+      look.click();
+      await waitFor(() => !doc.getElementById('detail-modal').classList.contains('hidden') && doc.getElementById('detail-photo').getAttribute('src'), 'a tap shows it large');
+      doc.getElementById('detail-close').click();
+      await waitFor(() => doc.getElementById('detail-modal').classList.contains('hidden'), 'and it closes back to Check and sign');
+      assert(shown(), 'still on Check and sign');
+
+      // Everything else answered, and signed with the card still there.
+      await waitFor(() => view().querySelector('[data-row="none-found"]'), 'None found');
+      doc.getElementById('cs-none-found').click();
+      await waitFor(async () => (await stored()).sections.findings.liveTermitesFound === 'No', 'None found records it');
+      const tap = async (field, value) => {
+        const chip = view().querySelector(`[data-field="${field}"] .quick-pick[data-value="${CSS.escape(value)}"]`);
+        assert(chip, `a chip ${value} for ${field}`);
+        chip.click();
+        await waitFor(async () => { const r = await stored(); return Object.values(r.sections).some((s) => s && s[field] === value); }, `${field} saved as ${value}`);
+        await waitFor(() => { const c = view().querySelector(`[data-field="${field}"] .quick-pick[data-value="${CSS.escape(value)}"]`); return c && c.getAttribute('aria-pressed') === 'true'; }, `${field} drawn as chosen`);
+      };
+      await tap('treatmentRecommended', 'No');
+      await tap('managementSystemStatus', 'Adequate — no further works proposed');
+      await tap('highRiskAreas', 'No');
+      await tap('invasiveRecommended', 'No');
+      await tap('susceptibility', 'LOW');
+      await tap('reinspectionInterval', '12 months');
+      for (let guard = 0; guard < 12; guard++) {
+        const row = view().querySelector('.cs-also');
+        if (!row) break;
+        const chips = Array.from(row.querySelectorAll('.quick-pick'));
+        const pick = chips.find((c) => c.dataset.value === 'No') || chips[0];
+        const key = row.dataset.also;
+        pick.click();
+        await waitFor(() => !view().querySelector(`.cs-also[data-also="${CSS.escape(key)}"]`), `${key} answered`);
+      }
+      await waitFor(() => !view().querySelector('.cs-missing'), 'nothing red is left');
+      await waitFor(() => doc.getElementById('cs-photo-coach'), 'the photo card is still there (it was never answered)');
+      doc.getElementById('cs-tick').click();
+      doc.getElementById('cs-sign-btn').click();
+      await waitFor(async () => !!(await stored()).finalizedAt, 'signed, with the photo card on the page', 8000);
+      await waitFor(() => !shown() && !doc.getElementById('view-report').classList.contains('hidden'), 'back on the report, signed');
+      await wait(300);
+      assert(!doc.getElementById('report-photo-coach'), 'a signed report shows no photo card');
+      assert(!doc.getElementById('cs-photo-coach') || !doc.getElementById('cs-photo-coach').getClientRects().length, 'and Check and sign is not on screen with it');
+      assert(PC.open(job.id).some((x) => x.id === flaggedId), 'the photo itself was not touched');
+
+      // The PDF: the same with or without what the coach noted.
+      const rep = await stored();
+      const jobNow = await win.DB.getJob(job.id);
+      const norm = (h) => String(h).replace(/blob:[^"')\s]+/g, 'blob:');
+      const withNote = norm(win.ReportPrint.buildBodyHtml(jobNow, rep, []));
+      PC.forget(job.id, flaggedId);
+      const without = norm(win.ReportPrint.buildBodyHtml(jobNow, rep, []));
+      assertEqual(withNote, without, 'the PDF is the same whatever the coach said');
+      assert(!/blurry|too dark|washed out|photo coach|to look at/i.test(withNote), 'and says nothing about it');
+      assert(!/blurry|too dark|photoCoach|photo coach/i.test(JSON.stringify(rep.sections)), 'nothing of it is in the report');
+    } finally {
+      win.Org.inspector = realInspector;
+      if (win.AI) win.AI.analyzeInspectionPhotos = realRead;
+      win.FinishStep.Signature.clear();
+      win.PHOTO_COACH_IN_TEST = false;
+      frame.style.width = '';
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await wait(800); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 photo coach) the report screen (no Check and sign) lists it too, fits 320 px at 125% text; It\'s fine clears it; Retake opens the inspection on that photo with its line', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Report House', address: '40 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const toastEl = doc.getElementById('toast');
+    const cardEl = () => doc.getElementById('report-photo-coach');
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const blob = await v238Photo(win, 'dark');
+      const cap = await win.DB.addCapture({ jobId: job.id, zone: 'Subfloor', type: 'photo', photoBlob: blob });
+      PC.note(job.id, cap.id, 'dark');
+      PC.note(job.id, 'gone-photo', 'blurry');
+      assert(!win.ReportUI.checkSignApplies(await win.DB.getReport(job.id)), 'a report with no Check and sign');
+
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => cardEl(), 'the report screen lists the photo');
+      const card = cardEl();
+      assertEqual(card.querySelectorAll('.photo-coach-item').length, 1, 'only photos still on the job');
+      assert(!PC.open(job.id).some((x) => x.id === 'gone-photo'), 'one deleted since is forgotten');
+      assert(/Subfloor: looks too dark/.test(card.textContent), `where, and why: ${card.textContent}`);
+      const progress = doc.getElementById('report-progress');
+      assert(progress.compareDocumentPosition(card) & win.Node.DOCUMENT_POSITION_FOLLOWING, 'under the report\'s progress');
+      assert(card.scrollWidth <= card.clientWidth + 1, `fits 320 px at 125% text (${card.scrollWidth} in ${card.clientWidth})`);
+      card.scrollIntoView({ block: 'center' });
+      for (const b of card.querySelectorAll('button')) {
+        v238OnTop(doc, b, `"${b.textContent}"`);
+        assert(b.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `"${b.textContent}" fits the card`);
+      }
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+
+      // It's fine: gone, and not back.
+      toastEl.textContent = '';
+      card.querySelector('.photo-coach-allfine').click();
+      await waitFor(() => !cardEl(), 'It\'s fine clears it');
+      await waitFor(() => /stay as they are/.test(toastEl.textContent), 'and says so');
+      assertEqual(PC.open(job.id).length, 0, 'answered');
+      await win.ReportUI.openReview(job.id);
+      await wait(400);
+      assert(!cardEl(), 'not shown again');
+
+      // Retake from the report: the inspection, on that photo, with its line.
+      PC.note(job.id, cap.id, 'dark');
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => cardEl() && cardEl().querySelector('.photo-coach-retake'), 'listed again once noted again');
+      const rb = cardEl().querySelector('.photo-coach-retake');
+      rb.click();
+      rb.click();
+      await waitFor(() => !modal.classList.contains('hidden') && v238Strip(doc), 'the inspection opens with the line', 10000);
+      assertEqual(v238Strip(doc).dataset.coachFor, cap.id, 'about that photo');
+      assertEqual(v238Strip(doc).dataset.coach, 'dark', 'and why');
+      assert(doc.getElementById('inspection-last-photo').getAttribute('src'), 'the photo is shown');
+      assertEqual(doc.querySelectorAll('#photo-coach-strip').length, 1, 'one line, for a double tap');
+      v238Strip(doc).querySelector('[data-coach-action="keep"]').click();
+      assert(!v238Strip(doc), 'Keep it');
+      assertEqual(PC.open(job.id).length, 0, 'answered');
+    } finally {
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      win.PHOTO_COACH_IN_TEST = false;
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 photo coach) a report\'s photo box: a blurry photo gets the line under it, Retake (tapped twice) replaces that photo in its place, Keep it clears the mark; nothing of it is saved', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'Coach Box House', jobType: 'termite', address: '41 Coach St' });
+    const realConfirm = win.confirm;
+    win.confirm = () => true;
+    let camera = null;
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await frameViewport(win, 375);
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'About the Property Inspected');
+      const row = () => doc.querySelector('#view-report-section [data-field-row="propertyPhotos"]');
+      await waitFor(() => sectionEditorUp(doc) && row(), 'the photo box is up');
+      camera = row().querySelector('input[type="file"][capture]');
+      const gallery = row().querySelector('input[type="file"][multiple]');
+      const tiles = () => Array.from(row().querySelectorAll('.photo-field-tile'));
+      const line = () => row().querySelector('.photo-coach:not(.photo-coach-done)');
+      v238Land(win, camera, [await v238Photo(win, 'blurry')]);
+      await waitFor(() => line(), 'a blurry photo gets the line');
+      assertEqual(line().dataset.coach, 'blurry', 'why');
+      assert(tiles()[0].classList.contains('photo-coach-flagged'), 'and the photo is marked');
+      assert(tiles()[0].compareDocumentPosition(line()) & win.Node.DOCUMENT_POSITION_FOLLOWING, 'the line is under the photos');
+      const firstSrc = tiles()[0].querySelector('img').src;
+      line().scrollIntoView({ block: 'center' });
+      const retake = line().querySelector('[data-coach-action="retake"]');
+      v238OnTop(doc, retake, 'Retake');
+      v238OnTop(doc, line().querySelector('[data-coach-action="keep"]'), 'Keep it');
+      let opened = 0;
+      camera.click = () => { opened++; };
+      retake.click();
+      retake.click();
+      assertEqual(opened, 1, 'the camera opened once');
+      assert(!line(), 'the line went');
+      assertEqual(tiles().length, 1, 'the photo stays until a new one is in');
+      v238Land(win, camera, [await v238Photo(win, 'sharp')]);
+      await waitFor(() => tiles().length === 1 && tiles()[0].querySelector('img').src !== firstSrc, 'the new photo takes its place');
+      await wait(300);
+      assert(!tiles()[0].classList.contains('photo-coach-flagged') && !line(), 'sharp: no mark, no line');
+
+      v238Land(win, gallery, [await v238Photo(win, 'dark')]);
+      await waitFor(() => line() && line().dataset.coach === 'dark', 'a dark one from the gallery too');
+      assertEqual(tiles().length, 2, 'added after the first');
+      const k = line().querySelector('[data-coach-action="keep"]');
+      k.click();
+      k.click();
+      await waitFor(() => !line() && !tiles().some((t) => t.classList.contains('photo-coach-flagged')), 'Keep it clears the line and the mark');
+      assertEqual(tiles().length, 2, 'both photos kept');
+      doc.getElementById('section-save-btn').click();
+      await waitFor(async () => { const r = await win.DB.getReport(job.id); return r && Array.isArray(r.sections.property.propertyPhotos) && r.sections.property.propertyPhotos.length === 2; }, 'saved with both photos');
+      const saved = (await win.DB.getReport(job.id)).sections.property.propertyPhotos;
+      assert(saved.every((p) => Object.keys(p).every((key) => !/coach|why|blur/i.test(key))), `nothing of the coach is saved: ${saved.map((p) => Object.keys(p).join('+')).join(', ')}`);
+    } finally {
+      if (camera) delete camera.click;
+      win.confirm = realConfirm;
+      win.PHOTO_COACH_IN_TEST = false;
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 photo coach) Settings: the owner\'s switch, on by default, kept in the parts list as photoCoach (no new column); off, no line and no list', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { name: 'Coach Co Pty Ltd', tradingName: 'Coach Co', abn: '', licenceNumber: '', phone: '', email: '', address: '', website: '', partsSupported: true, partsOff: ['figures', 'some-newer-part'] };
+    let saved = null;
+    const job = await win.DB.addJob({ name: 'Coach Switch House', jobType: 'termite', address: '42 Coach St' });
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (changes) => { saved = changes; return changes; };
+      assert(PC.isOn(), 'on by default');
+      await win.openBusinessDetails();
+      const box = doc.getElementById('photo-coach-on');
+      assert(box && box.checked, 'Settings has the switch, ticked');
+      assert(/blurry or too dark/.test(box.closest('label').textContent) && /never stops anyone finishing or signing/.test(box.closest('label').textContent), 'saying what it does');
+      assert(box.closest('label').getBoundingClientRect().height >= 43.5, 'a 44 px target');
+      box.click();
+      Array.from(doc.getElementById('business-panel').querySelectorAll('button')).find((b) => b.textContent === 'Save').click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.partsOff.join(), 'some-newer-part,figures,photoCoach', 'off: added to the parts list, the rest kept');
+      await waitFor(() => !doc.getElementById('business-panel'), 'Settings closes');
+
+      profile.partsOff = saved.partsOff;
+      assert(!PC.isOn(), 'off');
+      assertEqual(await PC.check(await v238Photo(win, 'blurry')), null, 'off: nothing is said about a blurry photo');
+      const cap = await win.DB.addCapture({ jobId: job.id, zone: 'Roof Void', type: 'photo', photoBlob: await v238Photo(win, 'blurry') });
+      PC.note(job.id, cap.id, 'blurry');
+      assertEqual(await PC.card(job.id, {}), null, 'and no list before signing');
+
+      saved = null;
+      await win.openBusinessDetails();
+      assert(!doc.getElementById('photo-coach-on').checked, 'shown off');
+      doc.getElementById('photo-coach-on').click();
+      Array.from(doc.getElementById('business-panel').querySelectorAll('button')).find((b) => b.textContent === 'Save').click();
+      await waitFor(() => saved, 'saved again');
+      assertEqual(saved.partsOff.join(), 'some-newer-part,figures', 'on again: taken off the list');
+      profile.partsOff = saved.partsOff;
+      const back = PC.isOn() ? await PC.card(job.id, {}) : null;
+      assert(back, 'and the list is back');
+      PC.dropCard(back);
+      assertEqual(win.Parts.PARTS.some((p) => p.id === 'photoCoach'), false, 'not one of "What you use" (a new business starts with those off; this starts on)');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+      win.PHOTO_COACH_IN_TEST = false;
+      win.Parts.apply();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 photo coach) registered, offline, before what uses it; no database change; the AI is not asked', async () => {
+    const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    const src = await (await fetch('../photo-coach.js', { cache: 'reload' })).text();
+    assert(idx.includes('<script src="photo-coach.js"></script>'), 'index.html loads it');
+    for (const later of ['report.js', 'demo.js', 'app.js']) assert(idx.indexOf('"photo-coach.js"') < idx.indexOf(`"${later}"`), `before ${later}`);
+    assert(sw.includes("'./photo-coach.js'"), 'it is in the offline shell');
+    assert(!/fetch\(|functions\.invoke|supabase|XMLHttpRequest|sendBeacon/.test(src), 'it sends nothing anywhere');
+    const head = await fetch('../supabase-migration-081-photo-coach.sql', { cache: 'reload' });
+    assert(!head.ok, 'no migration');
+  });
+
+  // ---------- v238 review: the photo coach's fixes (R1, R3) ----------
+  // Each is something a reviewer saw happen on the v238 build: a closed
+  // camera that left the next walk photo taken as the cover, a Retake that
+  // took a photo out of the report until Finish, a shake the check missed,
+  // a double tap that marked an area OK, the house screen hiding the line,
+  // a deleted photo left on the card, an orange edge with nothing to answer,
+  // two rows that read the same, the demo asking for a front photo.
+  // A camera shake: the scene smeared sideways by `frac` of its width.
+  function v238Shake(win, src, frac, down) {
+    const out = win.document.createElement('canvas');
+    out.width = src.width; out.height = src.height;
+    const o = out.getContext('2d');
+    const n = Math.max(2, Math.round(src.width * frac));
+    for (let i = 0; i < n; i++) { o.globalAlpha = 1 / (i + 1); o.drawImage(src, down ? 0 : i - n / 2, down ? i - n / 2 : 0); }
+    o.globalAlpha = 1;
+    return out;
+  }
+  // Sensor noise (a dim subfloor at high ISO), sigma in 0-255 steps.
+  function v238Noise(win, src, sigma) {
+    const g = src.getContext('2d');
+    const img = g.getImageData(0, 0, src.width, src.height);
+    const d = img.data;
+    let seed = 99;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+    for (let i = 0; i < d.length; i += 4) { let s = 0; for (let k = 0; k < 4; k++) s += rnd(); const v = (s - 2) * 1.73 * sigma; d[i] += v; d[i + 1] += v; d[i + 2] += v; }
+    g.putImageData(img, 0, 0);
+    return src;
+  }
+  function v238Blur(win, src, px) {
+    const out = win.document.createElement('canvas');
+    out.width = src.width; out.height = src.height;
+    const o = out.getContext('2d');
+    o.filter = `blur(${px}px)`;
+    o.drawImage(src, 0, 0);
+    return out;
+  }
+  // A roof void lit by a torch: black, with one lit patch of sharp timbers.
+  function v238Torch(win, w = 1600, h = 1200) {
+    const sharp = v238Scene(win, 'sharp', w, h);
+    const c = win.document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d');
+    g.fillStyle = '#030303';
+    g.fillRect(0, 0, w, h);
+    g.save();
+    g.beginPath();
+    g.ellipse(w * 0.55, h * 0.6, w * 0.12, h * 0.1, 0, 0, Math.PI * 2);
+    g.clip();
+    g.filter = 'brightness(1.15)';
+    g.drawImage(sharp, 0, 0);
+    g.restore();
+    return c;
+  }
+  async function v238File(win, canvas, name) {
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
+    return new win.File([blob], name || 'IMG_x.jpg', { type: 'image/jpeg' });
+  }
+  // What a finger lands on at the middle of `el` (as drawn now).
+  function v238Spot(el) {
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, h: r.height };
+  }
+
+  test('(v238 review R1-3, R3-238-2) the check on the phone: a camera shake (either way) and a noisy blurred photo are blurry; a noisy sharp one passes; a roof void lit by a torch passes; a dim photo is still too dark', async () => {
+    const win = frame.contentWindow;
+    const PC = win.PhotoCoach;
+    const judge = async (canvas) => { const m = await PC.measure(await v238File(win, canvas)); return { v: PC.judge(m), m }; };
+    const sharp = await judge(v238Scene(win, 'sharp'));
+    assertEqual(sharp.v, null, `sharp passes (${JSON.stringify(sharp.m)})`);
+    // The scene's timbers run across it, so an up-and-down shake smears them;
+    // a sideways one smears the piers (few edges, so it takes a bigger one).
+    for (const [frac, down] of [[0.008, true], [0.015, true], [0.025, false]]) {
+      const r = await judge(v238Shake(win, v238Scene(win, 'sharp'), frac, down));
+      assertEqual(r.v, 'blurry', `a ${down ? 'up-and-down' : 'sideways'} shake of ${frac * 100}% of the width is blurry (${JSON.stringify(r.m)})`);
+    }
+    const noisySharp = await judge(v238Noise(win, v238Scene(win, 'sharp'), 10));
+    assertEqual(noisySharp.v, null, `a sharp photo with sensor noise passes (${JSON.stringify(noisySharp.m)})`);
+    const noisyBlur = await judge(v238Noise(win, v238Blur(win, v238Scene(win, 'sharp'), 6), 6));
+    assertEqual(noisyBlur.v, 'blurry', `a blurred photo with sensor noise is still blurry (${JSON.stringify(noisyBlur.m)})`);
+    const torch = await judge(v238Torch(win));
+    assert(torch.m.p50 < 10 && torch.m.p95 < 60, `the torch shot is mostly black (half under ${torch.m.p50}, 95% under ${torch.m.p95})`);
+    assertEqual(torch.v, null, `lit by a torch, the timbers clear: not too dark (${JSON.stringify(torch.m)})`);
+    const dim = v238Blur(win, v238Scene(win, 'sharp'), 0);
+    const dc = win.document.createElement('canvas');
+    dc.width = dim.width; dc.height = dim.height;
+    const dg = dc.getContext('2d');
+    dg.filter = 'brightness(0.3)';
+    dg.drawImage(dim, 0, 0);
+    assertEqual((await judge(dc)).v, 'dark', 'a photo at a third of its light is too dark');
+    assertEqual((await judge(v238Scene(win, 'dark'))).v, 'dark', 'an unlit one too');
+  });
+
+  test('(v238 review R1-1) Retake on the front photo, camera closed without a shot: the next photo is a walk photo (the picker asks), not a new cover', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Front House', address: '43 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const walk = doc.getElementById('inspection-walk');
+    const cam = doc.getElementById('inspection-camera-input');
+    const caps = () => win.DB.getCaptures(job.id);
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await frameViewport(win, 375);
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc, { files: [await v238Photo(win, 'dark')] });
+      await waitFor(() => v238Strip(doc) && v238Strip(doc).dataset.coach === 'dark', 'a dark front photo gets the line');
+      const front = (await caps()).find((c) => c.isFrontElevation);
+      assert(front && v238Strip(doc).dataset.coachFor === front.id, 'about the front photo');
+      await waitFor(() => !modal.classList.contains('front-pending') && walk.querySelector('.walk-check[data-item="meterBox"]'), 'the outside list is up');
+      let opened = 0;
+      cam.click = () => { opened++; };
+      v238Strip(doc).querySelector('[data-coach-action="retake"]').click();
+      assertEqual(opened, 1, 'the camera opened');
+      // ...and was closed with no photo. The next photo, from Take photo, with no item open:
+      await wait(PC.HOLD_MS + 100);
+      delete cam.click;
+      await snap(win, doc, { files: [await v238Photo(win, 'sharp')] });
+      const second = (await caps()).find((c) => c.id !== front.id);
+      assert(second, 'the second photo is saved');
+      assert(!second.isFrontElevation && second.zone !== 'Front Elevation', `it is not taken as the front photo (zone "${second.zone}")`);
+      assertEqual((await caps()).filter((c) => c.isFrontElevation).length, 1, 'one front photo on the job');
+      assert(await win.ReportUI.whereCaptureIsInReport(job.id, front.id), 'the cover is still the front photo');
+      assertEqual(await win.ReportUI.whereCaptureIsInReport(job.id, second.id), null, 'and the walk photo is not put in the cover');
+      await waitFor(() => walk.querySelector('[data-action="pick-general"]'), 'What\'s in this photo? asks about it');
+      assert((await caps()).some((c) => c.id === front.id), 'and the front photo was not replaced');
+    } finally {
+      delete cam.click;
+      win.PHOTO_COACH_IN_TEST = false;
+      frame.style.width = '';
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 review R1-2) Retake from "A photo to look at": the new photo takes the old one\'s place in the report at once, in the same spot, and stays there after Leave for now', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Swap House', address: '44 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const cam = doc.getElementById('inspection-camera-input');
+    const toastEl = doc.getElementById('toast');
+    const cardEl = () => doc.getElementById('report-photo-coach');
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const frontCap = await win.DB.addCapture({ jobId: job.id, zone: 'Front Elevation', type: 'photo', photoBlob: await v238Photo(win, 'sharp') });
+      await win.DB.updateCapture(frontCap.id, { isFrontElevation: true });
+      const a = await win.DB.addCapture({ jobId: job.id, zone: 'Subfloor Entry', type: 'photo', photoBlob: await v238Photo(win, 'sharp') });
+      const b = await win.DB.addCapture({ jobId: job.id, zone: 'Subfloor Entry', type: 'photo', photoBlob: await v238Photo(win, 'dark') });
+      await win.ReportUI.attachChecklistPhotos(job.id);
+      const where = await win.ReportUI.whereCaptureIsInReport(job.id, b.id);
+      assert(where && where.places.length, 'the dark photo is filed in the report');
+      const { sectionId, fieldId } = where.places[0];
+      const ids = async () => ((await win.DB.getReport(job.id)).sections[sectionId][fieldId] || []).map((p) => p.captureId);
+      const before = await ids();
+      const at = before.indexOf(b.id);
+      assert(at !== -1 && before.includes(a.id), `both are in ${sectionId}.${fieldId}`);
+      PC.note(job.id, b.id, 'dark');
+
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => cardEl() && cardEl().querySelector(`[data-coach-photo="${b.id}"] .photo-coach-retake`), 'the card lists it');
+      cardEl().querySelector(`[data-coach-photo="${b.id}"] .photo-coach-retake`).click();
+      await waitFor(() => !modal.classList.contains('hidden') && v238Strip(doc) && v238Strip(doc).dataset.coachFor === b.id, 'the inspection opens on that photo with its line', 10000);
+      let opened = 0;
+      cam.click = () => { opened++; };
+      v238Strip(doc).querySelector('[data-coach-action="retake"]').click();
+      assertEqual(opened, 1, 'the camera opened');
+      toastEl.textContent = '';
+      v238Land(win, cam, [await v238Photo(win, 'sharp')]);
+      await waitFor(() => /Retaken: the new photo replaces the first one/.test(toastEl.textContent), `retaken: ${toastEl.textContent}`);
+      const fresh = (await win.DB.getCaptures(job.id)).find((c) => ![frontCap.id, a.id, b.id].includes(c.id));
+      assert(fresh, 'the new photo is on the job');
+      await waitFor(async () => { const now = await ids(); return now.length === before.length && now[at] === fresh.id; }, 'at once, the new photo is in the report where the old one was');
+      const now = await ids();
+      assert(!now.includes(b.id), 'the old one is out');
+      assertEqual(now.indexOf(a.id), before.indexOf(a.id), 'the other photo has not moved');
+      const rep = await win.DB.getReport(job.id);
+      assert(rep.auditLog.some((e) => e.event === 'field-changed' && e.fieldId === fieldId && e.reason === 'Photo retaken.'), 'the history says the photo was retaken');
+
+      // Leave for now, with no Finish: still there.
+      delete cam.click;
+      const answer = expectQuestion(win, doc, 'Leave for now', true);
+      doc.getElementById('inspection-leave-btn').click();
+      await answer();
+      await waitFor(() => modal.classList.contains('hidden'), 'left for now');
+      await wait(300);
+      const after = await ids();
+      assertEqual(after[at], fresh.id, 'after Leave for now the report still holds the new photo');
+      assertEqual(after.length, before.length, 'and the field is not a photo short');
+    } finally {
+      delete cam.click;
+      win.PHOTO_COACH_IN_TEST = false;
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 review R3-238-1) a double tap on Keep it or Retake on the walk lands on the line, never on the walk under it: no area is marked OK', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Double House', address: '45 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const walk = doc.getElementById('inspection-walk');
+    const cam = doc.getElementById('inspection-camera-input');
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await frameViewport(win, 375);
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc, { files: [await v238Photo(win, 'sharp')] });
+      await waitFor(() => !modal.classList.contains('front-pending') && walk.querySelector('.walk-check[data-item="meterBox"]'), 'the outside list is up');
+      walk.querySelector('.walk-check[data-item="meterBox"] [data-result="issue"]').click();
+      await wait(200);
+      for (const action of ['keep', 'retake']) {
+        await snap(win, doc, { files: [await v238Photo(win, 'blurry')] });
+        await waitFor(() => v238Strip(doc), `a blurry photo gets the line (${action})`);
+        await wait(300);
+        const strip = v238Strip(doc);
+        const btn = strip.querySelector(`[data-coach-action="${action}"]`);
+        const spot = v238Spot(btn);
+        const tall = strip.getBoundingClientRect().height;
+        const walkBefore = walk.textContent;
+        const stepBefore = walk.querySelector('.walk-check[data-item="meterBox"]') ? 'outside' : 'moved';
+        let opened = 0;
+        cam.click = () => { opened++; };
+        btn.click();
+        // The second tap of the double tap, where the finger still is.
+        const hit = doc.elementFromPoint(spot.x, spot.y);
+        assert(hit && strip.contains(hit), `the second tap lands on the answered line, not under it (found ${hit && (hit.dataset.action || hit.className || hit.tagName)})`);
+        assert(Math.abs(strip.getBoundingClientRect().height - tall) <= 1, 'the line keeps its height for a moment');
+        assert(/Kept\.|Opening the camera/.test(strip.textContent), `and says what happened: ${strip.textContent}`);
+        hit.click();
+        await wait(250);
+        assertEqual(walk.textContent, walkBefore, `the walk is as it was after a double tap on ${action}`);
+        assertEqual(walk.querySelector('.walk-check[data-item="meterBox"]') ? 'outside' : 'moved', stepBefore, 'still on the same step');
+        assert(!/marked OK/.test(walk.textContent), 'nothing marked OK');
+        assertEqual(opened, action === 'retake' ? 1 : 0, 'the camera opened once for Retake, never for Keep it');
+        await waitFor(() => !modal.querySelector('.photo-coach'), 'then the line goes', PC.HOLD_MS + 2000);
+        delete cam.click;
+      }
+    } finally {
+      delete cam.click;
+      win.PHOTO_COACH_IN_TEST = false;
+      frame.style.width = '';
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 review R3-238-3) a blurry front photo is said on "The house" screen beside its Retake, which replaces it; nothing is said again after Looks right', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach House Screen', address: '46 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const cam = doc.getElementById('inspection-camera-input');
+    const screen = () => doc.getElementById('house-screen');
+    const said = () => doc.getElementById('house-coach');
+    const caps = () => win.DB.getCaptures(job.id);
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      win.HOUSE_SCREEN_IN_TEST = true;
+      await frameViewport(win, 375);
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc, { files: [await v238Photo(win, 'blurry')] });
+      await waitFor(() => screen() && said(), 'The house shows what the coach said');
+      const first = (await caps()).find((c) => c.isFrontElevation);
+      assert(/This photo looks blurry\. Retake replaces it\./.test(said().textContent), `in plain words: ${said().textContent}`);
+      const retake = screen().querySelector('[data-action="house-retake"]');
+      assert(said().getBoundingClientRect().top < screen().querySelector('.house-row').getBoundingClientRect().top, 'under the photo, above the house details');
+      const sp = v238Spot(said());
+      assert(said().contains(doc.elementFromPoint(sp.x, sp.y)), 'and drawn on top, where it can be read');
+      assert(!v238Strip(doc), 'no line hidden under the screen');
+      // Retake on The house: the camera, and the new photo replaces the blurry one.
+      let opened = 0;
+      cam.click = () => { opened++; };
+      retake.click();
+      await waitFor(() => !screen() && modal.classList.contains('front-pending'), 'Retake goes back to the front photo');
+      assertEqual(opened, 1, 'the camera opened');
+      v238Land(win, cam, [await v238Photo(win, 'sharp')]);
+      await waitFor(() => screen(), 'The house again, with the new photo');
+      await waitFor(async () => !(await caps()).some((c) => c.id === first.id), 'the blurry front photo is replaced');
+      assertEqual((await caps()).filter((c) => c.isFrontElevation).length, 1, 'one front photo');
+      await wait(300);
+      assert(!said(), 'the sharp one: nothing said');
+      delete cam.click;
+      // Looks right: on into the walk, and no line after it.
+      for (const row of screen().querySelectorAll('.house-row')) {
+        if (!row.querySelector('.quick-pick[aria-pressed="true"]')) {
+          const chip = row.querySelector('.quick-pick:not(.house-other)');
+          if (chip) { chip.click(); await wait(50); }
+        }
+      }
+      doc.getElementById('house-ok-btn').click();
+      await waitFor(() => !screen(), 'Looks right closes it');
+      await wait(400);
+      assert(!v238Strip(doc), 'no line after Looks right');
+    } finally {
+      delete cam.click;
+      win.PHOTO_COACH_IN_TEST = false;
+      win.HOUSE_SCREEN_IN_TEST = false;
+      frame.style.width = '';
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('(v238 review R3-238-3b) a blurry front photo kept with Looks right: no line follows, and it waits on the card before signing', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach House Kept', address: '47 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const screen = () => doc.getElementById('house-screen');
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      win.HOUSE_SCREEN_IN_TEST = true;
+      await frameViewport(win, 375);
+      await openInspection(win, doc, job, { guided: true });
+      await snap(win, doc, { files: [await v238Photo(win, 'blurry')] });
+      await waitFor(() => screen() && doc.getElementById('house-coach'), 'said on The house');
+      const front = (await win.DB.getCaptures(job.id)).find((c) => c.isFrontElevation);
+      for (const row of screen().querySelectorAll('.house-row')) {
+        if (!row.querySelector('.quick-pick[aria-pressed="true"]')) {
+          const chip = row.querySelector('.quick-pick:not(.house-other)');
+          if (chip) { chip.click(); await wait(50); }
+        }
+      }
+      doc.getElementById('house-ok-btn').click();
+      await waitFor(() => !screen(), 'Looks right closes it');
+      await wait(500);
+      assert(!v238Strip(doc), 'the screen is not asked about again');
+      assert(PC.open(job.id).some((x) => x.id === front.id && x.why === 'blurry'), 'the photo is kept to list before signing');
+    } finally {
+      win.PHOTO_COACH_IN_TEST = false;
+      win.HOUSE_SCREEN_IN_TEST = false;
+      frame.style.width = '';
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 review R3-238-4, R3-238-7) the card: two "Photo" rows are told apart; a photo deleted from the viewer leaves the card; one deleted elsewhere is said, not blamed on the photo screen', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Card House', address: '48 Coach St', jobType: 'termite' });
+    const toastEl = doc.getElementById('toast');
+    const cardEl = () => doc.getElementById('report-photo-coach');
+    const rows = () => Array.from((cardEl() || doc.createElement('div')).querySelectorAll('.photo-coach-item'));
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const t0 = new Date(2026, 11, 17, 10, 42).getTime();
+      const made = [];
+      for (let i = 0; i < 3; i++) {
+        const c = await win.DB.addCapture({ jobId: job.id, zone: '', type: 'photo', photoBlob: await v238Photo(win, 'blurry') });
+        await win.DB.updateCapture(c.id, { createdAt: t0 + (i < 2 ? i * 5 * 60000 : 5 * 60000 + 20000) });
+        PC.note(job.id, c.id, 'blurry');
+        made.push(c);
+      }
+      // As a person gets there: the job, then its report.
+      await win.showJobViewById(job.id);
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => rows().length === 3, 'three photos to look at');
+      const words = rows().map((li) => li.querySelector('.photo-coach-look-words').textContent);
+      assertEqual(new Set(words).size, 3, `every row reads differently: ${words.join(' | ')}`);
+      assert(words.every((w) => /^Photo, \d{1,2}:\d{2}/.test(w)), `each with the time it was taken: ${words.join(' | ')}`);
+      assert(/\(\d\)/.test(words[1]) && /\(\d\)/.test(words[2]), `two taken the same minute are numbered: ${words.join(' | ')}`);
+
+      // Deleted from the viewer the card opens: gone from the card.
+      const firstRow = rows().find((li) => li.dataset.coachPhoto === made[0].id);
+      firstRow.querySelector('.photo-coach-look').click();
+      await waitFor(() => !doc.getElementById('detail-modal').classList.contains('hidden'), 'the photo, large');
+      const answer = expectQuestion(win, doc, 'Delete', true);
+      doc.getElementById('detail-delete').click();
+      await answer();
+      await waitFor(() => doc.getElementById('detail-modal').classList.contains('hidden'), 'the viewer closes');
+      await waitFor(async () => !(await win.DB.getCaptures(job.id)).some((c) => c.id === made[0].id), 'deleted');
+      await waitFor(() => rows().length === 2 && !rows().some((li) => li.dataset.coachPhoto === made[0].id), 'and taken off the card');
+      assertEqual(cardEl().querySelector('.photo-coach-card-title').textContent, '2 photos to look at', 'the count follows');
+
+      // Deleted some other way while the card is up: a tap says so.
+      await win.DB.deleteCapture(made[1].id);
+      toastEl.textContent = '';
+      const stale = rows().find((li) => li.dataset.coachPhoto === made[1].id);
+      assert(stale, 'still listed until something is tapped');
+      stale.querySelector('.photo-coach-retake').click();
+      await waitFor(() => /That photo was deleted/.test(toastEl.textContent), `said plainly: ${toastEl.textContent}`);
+      assert(!/did not open/.test(toastEl.textContent), 'not blamed on the photo screen');
+      await waitFor(() => rows().length === 1, 'and the row goes');
+      assert(walkModal(doc).classList.contains('hidden'), 'nothing else opened');
+
+      // "It's fine", tapped twice: the second tap lands on the card, which
+      // holds its place a moment, not on what was under it (R3-238-1).
+      const fine = cardEl().querySelector('.photo-coach-allfine');
+      fine.scrollIntoView({ block: 'center' });
+      const spot = v238Spot(fine);
+      const card = cardEl();
+      fine.click();
+      const hit = doc.elementFromPoint(spot.x, spot.y);
+      assert(hit && card.contains(hit), `the second tap lands on the answered card (found ${hit && (hit.id || hit.className || hit.tagName)})`);
+      await waitFor(() => !cardEl(), 'then the card goes', PC.HOLD_MS + 2000);
+      assertEqual(PC.open(job.id).length, 0, 'answered');
+    } finally {
+      win.PHOTO_COACH_IN_TEST = false;
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 review R3-238-6) a report\'s photo box with two flagged photos: the line says which, that photo is marked, and after Keep it the line moves to the other; no mark is left with nothing to answer', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'Coach Two Box House', jobType: 'termite', address: '49 Coach St' });
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await frameViewport(win, 375);
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, 'About the Property Inspected');
+      const row = () => doc.querySelector('#view-report-section [data-field-row="propertyPhotos"]');
+      await waitFor(() => sectionEditorUp(doc) && row(), 'the photo box is up');
+      const camera = row().querySelector('input[type="file"][capture]');
+      const tiles = () => Array.from(row().querySelectorAll('.photo-field-tile'));
+      const line = () => row().querySelector('.photo-coach:not(.photo-coach-done)');
+      v238Land(win, camera, [await v238Photo(win, 'blurry')]);
+      await waitFor(() => line(), 'the first blurry photo gets the line');
+      v238Land(win, camera, [await v238Photo(win, 'dark')]);
+      await waitFor(() => tiles().length === 2 && tiles()[1].classList.contains('photo-coach-flagged') && line() && line().dataset.coach === 'dark', 'the second, too dark, takes the line');
+      assert(/^Photo 2: this photo looks too dark\./.test(line().textContent), `it says which photo: ${line().textContent}`);
+      assert(tiles()[1].classList.contains('photo-coach-current') && !tiles()[0].classList.contains('photo-coach-current'), 'and that photo is marked');
+      line().querySelector('[data-coach-action="keep"]').click();
+      await waitFor(() => line() && line().dataset.coach === 'blurry', 'the line moves on to the first photo', PC.HOLD_MS + 3000);
+      assert(/^Photo 1: this photo looks blurry\./.test(line().textContent), `about photo 1: ${line().textContent}`);
+      assert(tiles()[0].classList.contains('photo-coach-current'), 'which is marked now');
+      assert(!tiles()[1].classList.contains('photo-coach-flagged'), 'the kept one has no mark');
+      line().querySelector('[data-coach-action="keep"]').click();
+      await waitFor(() => !row().querySelector('.photo-coach') && !tiles().some((t) => t.classList.contains('photo-coach-flagged') || t.classList.contains('photo-coach-current')), 'both answered: no line, no marks', PC.HOLD_MS + 3000);
+      assertEqual(tiles().length, 2, 'both photos kept');
+    } finally {
+      win.PHOTO_COACH_IN_TEST = false;
+      frame.style.width = '';
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v238 review R3-238-5, R3-238-8) the demo marks its sample front photos as the front photo (Retake from the card does not ask for one); the wording says the flags stay on the phone', async () => {
+    const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+    const seed = demo.slice(demo.indexOf('async function seedCaptures'), demo.indexOf('function blurCanvas'));
+    assert(/zone === 'Front Elevation'[\s\S]*isFrontElevation: true/.test(seed), 'seedCaptures marks the Front Elevation sample as the front photo');
+    const win = frame.contentWindow;
+    const s = win.PhotoCoach.settingsSection();
+    assert(/stays on the phone that took the photo, so the office does not see it/.test(s.node.textContent), `Settings says the office does not see it: ${s.node.textContent}`);
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

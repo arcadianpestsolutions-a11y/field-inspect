@@ -2182,6 +2182,48 @@
       }
       return places.length;
     },
+    // v238 review (R1-2): a photo coach Retake. In an unsigned report the new
+    // photo `fresh` { id, blob } takes the old one's place, at the same spot
+    // in every field the old one is in, in one save with a history line per
+    // field. Resolves the number of places changed (0: not in the report,
+    // or signed, and nothing was changed).
+    async swapCaptureInReport(jobId, oldId, fresh) {
+      if (!jobId || !oldId || !fresh || !fresh.id || !fresh.blob) return 0;
+      const report = await DB.getReport(jobId).catch(() => null);
+      if (!report || !report.sections || report.finalizedAt) return 0;
+      const job = await DB.getJob(jobId).catch(() => null);
+      const places = capturePlacesIn(job, report, oldId);
+      for (const p of places) {
+        const values = { ...(report.sections[p.sectionId] || {}) };
+        const before = Array.isArray(values[p.fieldId]) ? values[p.fieldId] : [];
+        const has = (x, id) => x && typeof x === 'object' && x.captureId === id;
+        // Already there (the cover, say, set when it was taken): the old one only goes.
+        const already = before.some((x) => has(x, fresh.id));
+        let put = false;
+        const after = [];
+        for (const x of before) {
+          if (!has(x, oldId)) { after.push(x); continue; }
+          if (already || put) continue;
+          after.push({ ...x, id: DB.uid(), captureId: fresh.id, blob: fresh.blob });
+          put = true;
+        }
+        values[p.fieldId] = after;
+        report.sections[p.sectionId] = values;
+        appendAudit(report, {
+          event: 'field-changed', sectionId: p.sectionId, sectionTitle: p.sectionTitle,
+          fieldId: p.fieldId, label: p.label,
+          from: photoCount(before.length), to: photoCount(after.length),
+          reason: 'Photo retaken.', via: 'photo retaken',
+        });
+      }
+      if (!places.length) return 0;
+      await DB.saveReport(report);
+      if (currentJobId === jobId && currentReport && currentReport.jobId === jobId) {
+        currentReport = report;
+        if (viewReport && !viewReport.classList.contains('hidden')) renderSectionList();
+      }
+      return places.length;
+    },
     // v219 review: exactly where a photo sits in the report, kept before a
     // technician's or subcontractor's delete, so a delete the server refuses
     // later can put it back: [{ sectionId, fieldId, index, item }].
@@ -4376,6 +4418,8 @@
     renderReportProgress(doneCount, displayNumber, firstOpen);
     // v231: under it, the Standard check.
     renderStandardCard();
+    // v238: and the photos the photo coach flagged, if any.
+    renderCoachCard('report');
     renderSectionsToggle(doneCount, displayNumber);
     renderCarriedNote();
     renderWalkTodo();
@@ -6855,6 +6899,8 @@
         onGo: (where) => standardAskOne(where),
       }));
     }
+    // v238: the photos the photo coach flagged (drawn above Sign once found).
+    renderCoachCard('check-sign');
 
     // ---- 3. Sign ----
     const signCard = csEl('section', 'card cs-card');
@@ -7220,6 +7266,70 @@
     if (old) old.replaceWith(card); else progress.parentNode.insertBefore(card, progress.nextSibling);
   }
 
+  // ---------- Photos to look at (v238, photo-coach.js) ----------
+  // Before signing: the photos the photo coach flagged on this job that
+  // nobody answered, each a tap to look at (the photo, large) or Retake (the
+  // inspection screen with that photo and its Retake line). Advice only:
+  // signing never waits for it, a signed report never shows it, and nothing
+  // of it is in the report or its PDF. On Check and sign (above Sign), and
+  // on the report screen for a report that has no Check and sign.
+  const coachCardSeq = { report: 0, 'check-sign': 0 };
+  async function renderCoachCard(where) {
+    const seq = ++coachCardSeq[where];
+    const id = where === 'check-sign' ? 'cs-photo-coach' : 'report-photo-coach';
+    const PC = window.PhotoCoach;
+    const drop = () => { if (PC) PC.dropCard(document.getElementById(id)); else { const o = document.getElementById(id); if (o) o.remove(); } };
+    const jobId = currentJobId;
+    const report = currentReport;
+    if (!PC || !jobId || !report || report.finalizedAt || (where === 'report' && checkSignApplies(report))) { drop(); return; }
+    // v238 review (R3-238-4): a photo deleted since the card was drawn (from
+    // the viewer this card opens, say) is taken off it, and said so, rather
+    // than a tap that does nothing or blames the photo screen.
+    const gone = async (captureId) => {
+      const caps = await DB.getCaptures(jobId).catch(() => null);
+      const there = caps && caps.some((c) => c.id === captureId)
+        && !(window.UndoDelete && window.UndoDelete.hides && window.UndoDelete.hides('capture', captureId));
+      if (there || !caps) return false;
+      toast('That photo was deleted.');
+      renderCoachCard(where);
+      return true;
+    };
+    const node = await PC.card(jobId, {
+      id,
+      onLook: async (captureId) => {
+        if (await gone(captureId)) return;
+        if (window.photoCoachShowPhoto) window.photoCoachShowPhoto(captureId);
+      },
+      onRetake: window.photoCoachRetakeFrom ? async (captureId) => {
+        if (await gone(captureId)) return;
+        const ok = await window.photoCoachRetakeFrom(jobId, captureId).catch(() => false);
+        if (!ok) toast('The photo screen did not open. Open the job and take the photo again from there.');
+      } : null,
+      onDone: () => toast('Thanks. Those photos stay as they are.'),
+    }).catch(() => null);
+    // A newer draw, another job, or the report signed meanwhile.
+    if (seq !== coachCardSeq[where] || currentJobId !== jobId || !currentReport || currentReport.finalizedAt) { if (node) PC.dropCard(node); return; }
+    drop();
+    if (!node) return;
+    if (where === 'check-sign') {
+      const sign = document.getElementById('cs-sign');
+      if (!sign || !sign.parentNode) { PC.dropCard(node); return; }
+      sign.parentNode.insertBefore(node, sign);
+      return;
+    }
+    const after = document.getElementById('report-standard') || document.getElementById('report-progress');
+    if (!after || !after.parentNode) { PC.dropCard(node); return; }
+    after.parentNode.insertBefore(node, after.nextSibling);
+  }
+  // A photo deleted, put back or replaced (app.js): a card on screen for that
+  // job is drawn again, so it never lists a photo that has gone.
+  document.addEventListener('scope:captures-changed', (e) => {
+    const jobId = e && e.detail && e.detail.jobId;
+    if (jobId && jobId !== currentJobId) return;
+    if (document.getElementById('cs-photo-coach')) renderCoachCard('check-sign');
+    if (document.getElementById('report-photo-coach')) renderCoachCard('report');
+  });
+
   // ---------- The house (v229, Option A) ----------
   // Straight after the front photo, on the same screen as it: the building's
   // details as rows of chips (type, storeys, walls, floor, roof, furnished,
@@ -7278,6 +7388,7 @@
     screen.setAttribute('aria-labelledby', 'house-title');
     host.appendChild(screen);
     let photoUrl = '';
+    let coachWhy = null; // v238 review: what the photo coach said about this photo
     if (o.photoBlob) { try { photoUrl = URL.createObjectURL(o.photoBlob); } catch (e) { photoUrl = ''; } }
 
     return new Promise((resolve) => {
@@ -7321,6 +7432,15 @@
         retake.dataset.houseKey = 'retake';
         photoRow.appendChild(retake);
         inner.appendChild(photoRow);
+        // v238 review (R3-238-3): the photo coach's word on this photo, here
+        // beside Retake rather than in a line hidden under this screen.
+        if (coachWhy && window.PhotoCoach) {
+          const say = csEl('p', 'house-coach', `This photo ${window.PhotoCoach.words(coachWhy)}. Retake replaces it.`);
+          say.id = 'house-coach';
+          say.setAttribute('role', 'status');
+          say.dataset.coach = coachWhy;
+          inner.appendChild(say);
+        }
         // Where the chosen answers came from, said once.
         const from = [];
         if (carried && rows.some((r) => source[key(r)] === 'carried' && !touched.has(key(r)))) {
@@ -7375,6 +7495,15 @@
           if (again) again.focus({ preventScroll: true });
         }
       };
+
+      // The photo coach's look at the photo (app.js) comes as the screen opens.
+      if (o.coachWhy && typeof o.coachWhy.then === 'function') {
+        o.coachWhy.then((why) => {
+          if (!why || !houseScreen || houseScreen.screen !== screen) return;
+          coachWhy = why;
+          draw();
+        }, () => {});
+      }
 
       // The AI's read of the photo, and the weather lookup, arrive after the
       // screen is up: an answer nobody has chosen yet takes them as they come.
@@ -8753,12 +8882,58 @@
     grid.className = 'photo-field-grid';
 
     const photos = pendingSectionValues[field.id] || [];
+    // v238, the photo coach (photo-coach.js): a photo added here that looks
+    // blurry, too dark or washed out gets a line under the photos, Retake
+    // or Keep it. Kept for this box only, never in the report. Retake
+    // replaces that photo once the new one is in; closing the camera
+    // without a shot changes nothing.
+    const coachFlags = new Map(); // photo id -> why, until answered
+    let coachFor = null;          // the photo the line is about
+    let coachReplaces = null;     // the photo the next camera shot replaces
+    const coachSlot = document.createElement('div');
+    coachSlot.className = 'photo-coach-slot';
+
+    // v238 review (R3-238-6): the line says which photo it is about when the
+    // box has more than one (that tile is marked too), and once it is
+    // answered it moves on to the next flagged photo here, so none is left
+    // with an orange edge and nothing to answer. The next line waits until
+    // the answered one has gone (photo-coach.js HOLD_MS), so a double tap
+    // does not answer it too (R3-238-1).
+    let coachRestUntil = 0;
+    function coachTarget() {
+      const p = coachFor && photos.find((x) => x.id === coachFor && coachFlags.has(x.id));
+      if (p) return p;
+      for (let i = photos.length - 1; i >= 0; i--) if (coachFlags.has(photos[i].id)) return photos[i];
+      return null;
+    }
+    function coachRest() {
+      const hold = (window.PhotoCoach && window.PhotoCoach.HOLD_MS) || 700;
+      coachRestUntil = Date.now() + hold;
+      setTimeout(() => { if (wrap.isConnected) redrawGrid(); }, hold + 30);
+    }
+    function drawCoach() {
+      // A line just answered keeps its place until it goes by itself.
+      Array.from(coachSlot.children).forEach((n) => { if (!n.classList.contains('photo-coach-done')) n.remove(); });
+      const p = Date.now() < coachRestUntil ? null : coachTarget();
+      if (!p || !window.PhotoCoach) return;
+      coachFor = p.id;
+      coachSlot.innerHTML = '';
+      const at = photos.indexOf(p);
+      coachSlot.appendChild(window.PhotoCoach.strip({
+        why: coachFlags.get(p.id), id: p.id,
+        label: photos.length > 1 ? `Photo ${at + 1}` : '',
+        onRetake: () => { coachReplaces = p.id; coachFor = null; coachRest(); cameraInput.click(); },
+        onKeep: () => { coachFlags.delete(p.id); coachFor = null; coachRest(); redrawGrid(); },
+      }));
+    }
 
     function redrawGrid() {
       grid.innerHTML = '';
+      const about = Date.now() < coachRestUntil ? null : coachTarget();
       photos.forEach((p, idx) => {
         const tile = document.createElement('div');
-        tile.className = 'photo-field-tile';
+        tile.className = 'photo-field-tile' + (coachFlags.has(p.id) ? ' photo-coach-flagged' : '')
+          + (about && about.id === p.id && photos.length > 1 ? ' photo-coach-current' : '');
         const url = trackUrl(URL.createObjectURL(p.blob));
         const img = document.createElement('img');
         img.src = url;
@@ -8775,6 +8950,7 @@
         tile.appendChild(del);
         grid.appendChild(tile);
       });
+      drawCoach();
       // v198: the "a photo is required" line goes once there is one, and
       // comes back if it is removed. It used to stay beside the photo, so it
       // read as though the photo had not taken.
@@ -8796,8 +8972,10 @@
     // store, sync and have the AI read. That takes a moment, so the section
     // these are for is noted first and they are only added if it is still
     // the one open.
-    async function addFiles(list) {
+    async function addFiles(list, fromCamera) {
       const files = Array.from(list || []).filter(Boolean);
+      const replaces = fromCamera ? coachReplaces : null;
+      coachReplaces = null;
       if (!files.length) return;
       const sectionValues = pendingSectionValues;
       const prepared = [];
@@ -8820,9 +8998,29 @@
       }
       if (refused && window.PhotoPrep && window.PhotoPrep.refusedMessage) toast(window.PhotoPrep.refusedMessage(refused, files.length));
       if (!prepared.length) return;
-      for (const blob of prepared) photos.push({ id: DB.uid(), blob });
+      const added = prepared.map((blob) => ({ id: DB.uid(), blob }));
+      const at = replaces ? photos.findIndex((x) => x.id === replaces) : -1;
+      if (at !== -1) {
+        // The person tapped Retake: the new photo takes the old one's place.
+        photos.splice(at, 1, added[0]);
+        coachFlags.delete(replaces);
+        for (const p of added.slice(1)) photos.push(p);
+      } else {
+        for (const p of added) photos.push(p);
+      }
       pendingSectionValues[field.id] = photos;
       redrawGrid();
+      // The coach looks at each new photo on the phone (nothing is sent).
+      if (window.PhotoCoach) {
+        for (const p of added) {
+          window.PhotoCoach.check(p.blob).then((res) => {
+            if (!res || sectionValues !== pendingSectionValues || !photos.includes(p)) return;
+            coachFlags.set(p.id, res.why);
+            coachFor = p.id;
+            redrawGrid();
+          }, () => {});
+        }
+      }
       // Nothing is sent anywhere here, deliberately. See the note on the
       // AI button below: analysis happens once, when the technician says so.
     }
@@ -8836,7 +9034,7 @@
     // the photo library on the one device nobody tested.
     cameraInput.setAttribute('capture', 'environment');
     cameraInput.className = 'hidden';
-    cameraInput.addEventListener('change', () => { addFiles(cameraInput.files); cameraInput.value = ''; });
+    cameraInput.addEventListener('change', () => { addFiles(cameraInput.files, true); cameraInput.value = ''; });
 
     const importInput = document.createElement('input');
     importInput.type = 'file';
@@ -8855,7 +9053,7 @@
     addBtn.type = 'button';
     addBtn.className = 'btn btn-outline flex1';
     addBtn.textContent = '📷 Take Photo';
-    addBtn.addEventListener('click', () => cameraInput.click());
+    addBtn.addEventListener('click', () => { coachReplaces = null; cameraInput.click(); });
 
     const importBtn = document.createElement('button');
     importBtn.type = 'button';
@@ -8866,6 +9064,7 @@
     buttonRow.append(addBtn, importBtn);
 
     wrap.appendChild(grid);
+    wrap.appendChild(coachSlot);
     wrap.appendChild(buttonRow);
     wrap.appendChild(cameraInput);
     wrap.appendChild(importInput);
