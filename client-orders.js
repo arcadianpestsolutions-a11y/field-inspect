@@ -39,7 +39,14 @@
 // DEPENDS   DB (clients), Org (business id), Sync (who is signed in),
 //           Subcontractor, Common (toast, askPrompt), Dialog (tap guard),
 //           app.js openNewJobForOrder.
-// TESTS     tests/run-tests.js - "(v240 agent ordering ...)".
+// v241      A time the agent picked (Settings > Online booking, migration
+//           082) shows on the order ("Asked for Tue 23 Dec, 9am"); Book it
+//           fills New Job's day and time with it, with who was free then on
+//           "Who is doing it?", and says so if something has been booked
+//           over it or it has been blocked out since (takenWhy). It is a
+//           request: nothing is held, and saving still asks about a clash.
+// TESTS     tests/run-tests.js - "(v240 agent ordering ...)", "(v241 online
+//           booking ...)".
 // ---------------------------------------------------------------------------
 (() => {
   'use strict';
@@ -47,7 +54,10 @@
   if (window.ClientOrders) return;
 
   const TABLE = 'client_orders';
-  const COLS = 'id, org_id, client_id, site_id, address, unit, new_address, service_id, service_name, from_day, to_day, access, tenant_name, tenant_phone, notes, ordered_by, ordered_phone, created_at, status, booked_job_id, decline_reason';
+  const COLS = 'id, org_id, client_id, site_id, address, unit, new_address, service_id, service_name, from_day, to_day, access, tenant_name, tenant_phone, notes, ordered_by, ordered_phone, created_at, status, booked_job_id, decline_reason, requested_at, requested_tech';
+  // v241: before migration 082 the two time columns are not there; the
+  // orders are read without them (and have no time asked for).
+  const COLS_BEFORE_082 = COLS.replace(', requested_at, requested_tech', '');
   const MAX_REASON = 300;
   const KEY_BASE = 'scope.client-orders.v1' + (window.IS_TEST ? ':test' : (window.IS_DEMO ? ':demo' : ''));
   // How the agent said we get in, in the office's words.
@@ -125,6 +135,9 @@
       status: ['waiting', 'booked', 'declined'].includes(r.status) ? r.status : 'waiting',
       bookedJobId: s(r.booked_job_id, 80),
       declineReason: s(r.decline_reason, MAX_REASON),
+      // v241: the time they asked for (null: none), and who was free then.
+      requestedAt: Number(r.requested_at) > 0 ? Number(r.requested_at) : null,
+      requestedTech: lower(s(r.requested_tech, 320)),
     };
   }
 
@@ -142,6 +155,16 @@
     if (o.toDay) return `Suits until ${dayWords(o.toDay)}`;
     return 'Any day suits';
   }
+  // v241: "Tue 23 Dec, 9am" / "Tue 23 Dec, 1:30pm", on this device's clock.
+  function whenWords(ms) {
+    const d = new Date(Number(ms));
+    if (!ms || Number.isNaN(d.getTime())) return '';
+    const day = d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', '');
+    const h = d.getHours() % 12 === 0 ? 12 : d.getHours() % 12;
+    return `${day}, ${h}${d.getMinutes() ? `:${String(d.getMinutes()).padStart(2, '0')}` : ''}${d.getHours() < 12 ? 'am' : 'pm'}`;
+  }
+  // The order's "when": the time they asked for, else the days that suit.
+  const whenOf = (o) => (o.requestedAt ? `Asked for ${whenWords(o.requestedAt)}` : daysWords(o));
   function accessWords(o) {
     const base = ACCESS_WORDS[o.access] || '';
     if (o.access !== 'tenant') return base;
@@ -164,7 +187,8 @@
   // and the agent's notes. New Job keeps 1000 characters.
   function notesFor(o) {
     const who = [o.orderedBy, o.orderedPhone].filter(Boolean).join(', ');
-    const lines = [`Ordered on their client page${who ? ` by ${who}` : ''}.`, `${daysWords(o)}.`];
+    const lines = [`Ordered on their client page${who ? ` by ${who}` : ''}.`,
+      o.requestedAt ? `They asked for ${whenWords(o.requestedAt)} (a request: confirm it with them).` : `${daysWords(o)}.`];
     const acc = accessWords(o);
     if (acc) lines.push(`${acc}.`);
     if (o.notes) lines.push(`Their notes: ${o.notes}`);
@@ -199,6 +223,11 @@
     let res;
     try {
       res = await c.from(TABLE).select(COLS).eq('status', 'waiting').order('created_at', { ascending: false }).limit(200);
+      // v241: a server without 082 yet: read as before.
+      const e0 = res && res.error;
+      if (e0 && (String(e0.code) === '42703' || /requested_(at|tech)/.test(String(e0.message || '')))) {
+        res = await c.from(TABLE).select(COLS_BEFORE_082).eq('status', 'waiting').order('created_at', { ascending: false }).limit(200);
+      }
     } catch (e) { return false; }
     const { data, error } = res || {};
     if (error) {
@@ -404,6 +433,45 @@
     return true;
   }
 
+  // ---------- v241: is the time asked for still free? ----------
+  // '' (free, or no time asked for), 'past', 'booked' (a job now overlaps it,
+  // for whoever was free then when the business has a team) or 'blocked'
+  // (blocked out since). Book it says so on New Job; saving still asks about
+  // a clash as for any booking.
+  async function takenWhy(o) {
+    if (!o || !o.requestedAt) return '';
+    const start = Number(o.requestedAt);
+    if (start <= Date.now()) return 'past';
+    const S = window.Services && o.serviceId ? window.Services.get(o.serviceId) : null;
+    const len = S && Number(S.lengthMins) > 0 ? Number(S.lengthMins) : 60;
+    const end = start + len * 60000;
+    let jobs = [];
+    try { jobs = window.DB && window.DB.getJobs ? await window.DB.getJobs() : []; } catch (e) { jobs = []; }
+    const T = window.Team;
+    const team = !!(T && T.isTeamMode && T.isTeamMode(jobs));
+    const who = lower(o.requestedTech);
+    const hit = jobs.some((j) => {
+      if (!j || !j.scheduledAt) return false;
+      const jEnd = j.scheduledAt + (j.scheduledDurationMins || 60) * 60000;
+      if (!(j.scheduledAt < end && jEnd > start)) return false;
+      return !team || !who || !lower(j.assignedTo) || lower(j.assignedTo) === who;
+    });
+    if (hit) return 'booked';
+    const U = window.Unavailability;
+    if (U && U.conflictsFor) {
+      try {
+        const person = who || (U.currentEmail ? U.currentEmail() : '');
+        if (U.conflictsFor(person, start, end).length) return 'blocked';
+      } catch (e) { /* not known: said as free */ }
+    }
+    return '';
+  }
+  const TAKEN_WORDS = {
+    past: 'That time has already gone: pick another.',
+    booked: 'Something has been booked at that time since they asked: pick another.',
+    blocked: 'That time has been blocked out since they asked: pick another.',
+  };
+
   // ---------- drawing ----------
   function el(tag, props, children) {
     const node = document.createElement(tag);
@@ -450,7 +518,7 @@
     const li = el('li', { class: `requests-item orders-item${flashing(o.id) ? ' orders-item-flash' : ''}`, 'data-order': o.id });
     li.appendChild(el('p', { class: 'requests-what orders-what', text: `${clientNameOf(o)}: ${o.serviceName || 'an inspection'}` }));
     li.appendChild(el('p', { class: 'orders-where', text: `${placeOf(o)}${o.newAddress ? ' (a new address for them)' : ''}` }));
-    li.appendChild(el('p', { class: 'requests-now orders-when', text: daysWords(o) }));
+    li.appendChild(el('p', { class: 'requests-now orders-when', text: whenOf(o) }));
     const acc = accessWords(o);
     if (acc) li.appendChild(el('p', { class: 'requests-now orders-access', text: acc }));
     if (o.notes) li.appendChild(el('p', { class: 'requests-note orders-note', text: `“${o.notes}”` }));
@@ -545,6 +613,40 @@
   // A PC turned into a phone's width, or back: the job list's card follows.
   document.addEventListener('scope-desk', () => renderHome());
 
+  // ---------- v241: Settings > Online booking ----------
+  // The owner's switch (organisations.order_times_on, migration 082), off
+  // until ticked. Saved with the rest of Settings (app.js): value() goes
+  // into Org.save. Before the server has the column it is shown, not ticked
+  // and not changeable, with why.
+  function timesSettingsSection() {
+    const o = window.Org && window.Org.get ? (window.Org.get() || {}) : {};
+    const supported = !!window.IS_DEMO || o.orderTimesSupported === true;
+    const node = el('div', { class: 'online-booking-settings', id: 'business-online-booking' });
+    node.appendChild(el('h3', { class: 'business-subhead', text: 'Online booking' }));
+    // v241 review R3-241-8: what is really offered (the public hours until
+    // working hours are set; never within a day), shorter. R1-3: the times
+    // are Sydney's.
+    const WH = window.WorkingHours;
+    const hoursSet = !!(WH && WH.isSet && WH.isSet());
+    node.appendChild(el('p', { class: 'business-hint', id: 'business-order-times-hint', text:
+      'A client you let order from their client page can also pick a time: a few free times in the next three weeks, '
+      + 'worked out from your diary, working hours and blocked-out time, with a drive allowed either side of each job. '
+      + (hoursSet ? '' : 'Until you set your working hours, that is Mon\u2013Fri 8am\u20135pm and Sat 8am\u201312pm. ')
+      + 'Never within a day, never on a public holiday. Times are Sydney time. They see only the times, never your other jobs. '
+      + 'A time they pick is a request: it is not held, and nothing is booked until you book the order. '
+      + 'Off until you tick it.' }));
+    const label = el('label', { class: 'business-toggle' });
+    const box = el('input', { type: 'checkbox', id: 'business-order-times' });
+    box.checked = supported && o.orderTimesOn === true;
+    box.disabled = !supported;
+    label.append(box, document.createTextNode(' Let clients pick a time when they order'));
+    node.appendChild(label);
+    if (!supported) {
+      node.appendChild(el('p', { class: 'business-hint', id: 'business-order-times-later', text: 'This can be switched on once Scope\u2019s server has its next update.' }));
+    }
+    return { node, value: () => box.checked === true, supported };
+  }
+
   // ---------- the demo ----------
   // The sample agent's two orders: one waiting (a rental with no job yet),
   // and one already booked (shown on their page only; the office keeps only
@@ -552,12 +654,27 @@
   function seedDemo(agent) {
     if (!window.IS_DEMO || !agent || !agent.id) return;
     const now = Date.now();
-    const day = (n) => { const d = new Date(now + n * 86400000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+    // 1:30pm four days out (the next weekday that is not a holiday): free in
+    // the demo diary (v241 review R3-241-6: 9am sat in the sample Pemberton
+    // job, so Book it opened on "Something has been booked"). The sample
+    // agent's page (portal.html askedSample) asks for the same.
+    const asked = (() => {
+      const A = window.Availability;
+      const d = new Date(now + 4 * 86400000);
+      const key = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+      const holiday = (x) => !!(A && A.nswHolidays && A.nswHolidays(x.getFullYear()).includes(key(x)));
+      for (let i = 0; i < 16 && (d.getDay() === 0 || d.getDay() === 6 || holiday(d)); i++) d.setDate(d.getDate() + 1);
+      d.setHours(13, 30, 0, 0);
+      return d.getTime();
+    })();
     const rest = list().filter((o) => !/^co_demo_/.test(o.id));
     rest.unshift({
       id: 'co_demo_0001', orgId: '', clientId: agent.id, clientName: agent.name || 'Harbour Lane Property', siteId: '',
       address: '52 Lithgow Street, Campbelltown NSW 2560', unit: 'Unit 3', newAddress: false,
-      serviceId: 'termite-inspection', serviceName: 'Termite Inspection', fromDay: day(2), toDay: day(6),
+      // v241: with a time asked for, as the sample agent's page shows it
+      // (the business has time-picking on in the demo).
+      serviceId: 'termite-inspection', serviceName: 'Termite Inspection', fromDay: '', toDay: '',
+      requestedAt: asked, requestedTech: '',
       access: 'tenant', tenantName: 'Priya Nair', tenantPhone: '0400 555 017', notes: 'Buyer settles in three weeks. Report to us and the buyer\'s solicitor, please.',
       orderedBy: 'Jordan Ellis', orderedPhone: '0412 555 240', createdAt: now - 2 * 3600000, status: 'waiting', bookedJobId: '', declineReason: '',
     });
@@ -568,6 +685,7 @@
   window.ClientOrders = {
     TABLE, ACCESS_WORDS, sync, pull, flush, all, waiting, find, book, bookedAs, decline,
     card, renderHome, show, notesFor, accessWords, daysWords, isOwner, seedDemo,
+    whenWords, whenOf, takenWhy, TAKEN_WORDS, timesSettingsSection,
     missing: () => missing,
     _useClient: (c) => { testClient = c || null; },
     _reset: () => { try { localStorage.removeItem(keyNow()); } catch (e) { /* nothing kept */ } missing = false; opened = null; flash = null; emit(); },

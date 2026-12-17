@@ -40,6 +40,14 @@
 //   7. A booked order whose job is gone (deleted in the office) reads as
 //      not booked, with words to call (v240 review R1-4): the function marks
 //      such a row job_gone.
+//   8. v241 (migration 082, _shared/client-booking.js): where the owner has
+//      switched time-picking on, the agent may pick one of the free times
+//      offered (`at`). It is a request: kept on the order (requested_at, and
+//      who was free then, requested_tech, for the office only), never a
+//      booking and never held. takeOrder checks it again through `times`
+//      and refuses a time no longer free (or made up) in words, with the
+//      times as they are now. With a time, the preferred days are not kept
+//      (the time says the day).
 // NOTHING IS SPREAD FROM A ROW. What the page is told is written out below.
 
 import { sydneyDay } from './quote-portal.js';
@@ -54,6 +62,9 @@ export const MAX_PLACES = 100;
 export const MAX_SHOWN = 20;
 // Days ahead a preferred day may be.
 export const MAX_DAYS_AHEAD = 365;
+// v241: how far ahead a requested time may be (client-booking.js offers
+// three weeks; a little room for a page left open).
+export const MAX_TIME_AHEAD_DAYS = 40;
 // A decided order stays on the agent's page this long.
 const SHOWN_DAYS = 180;
 const DAY = 86400000;
@@ -173,7 +184,8 @@ export function phoneOk(p) {
 
 // The order as typed, checked: { order } or { problem }. Problems: bad-request,
 // need-place, need-address, need-service, bad-days, need-name, bad-phone,
-// need-tenant-phone.
+// need-tenant-phone, bad-time (v241: a requested time that is not a time
+// on the minute within the next MAX_TIME_AHEAD_DAYS days).
 export function checkOrder({ body, ordering, nowMs }) {
   const b = body && typeof body === 'object' ? body : null;
   if (!b || str(b.action) !== 'order' || !KEY_RE.test(str(b.key))) return { problem: 'bad-request' };
@@ -210,6 +222,14 @@ export function checkOrder({ body, ordering, nowMs }) {
   if (name.length < 2) return { problem: 'need-name' };
   const phone = line(b.phone, LIMITS.phone);
   if (!phoneOk(phone) || !phoneOk(tenantPhone)) return { problem: 'bad-phone' };
+  // v241: a requested time, or none.
+  let requestedAt = null;
+  if (b.at != null && b.at !== '') {
+    const at = typeof b.at === 'number' ? b.at : NaN;
+    const now = num(nowMs) || Date.now();
+    if (!Number.isSafeInteger(at) || at % 60000 !== 0 || at <= now || at > now + MAX_TIME_AHEAD_DAYS * DAY) return { problem: 'bad-time' };
+    requestedAt = at;
+  }
   return {
     order: {
       key: str(b.key),
@@ -219,8 +239,9 @@ export function checkOrder({ body, ordering, nowMs }) {
       newAddress: !siteId,
       serviceId: service.id,
       serviceName: service.name,
-      fromDay,
-      toDay,
+      fromDay: requestedAt ? '' : fromDay,
+      toDay: requestedAt ? '' : toDay,
+      requestedAt,
       access,
       tenantName,
       tenantPhone,
@@ -232,7 +253,9 @@ export function checkOrder({ body, ordering, nowMs }) {
 }
 
 // The row the function writes for a checked order. Every column named.
-export function orderRow({ link, order, id, nowMs }) {
+// v241: `person` is who was free at the requested time (client-booking.js
+// checkTime), for the office only.
+export function orderRow({ link, order, id, nowMs, person }) {
   return {
     id,
     org_id: str(link.org_id),
@@ -255,6 +278,8 @@ export function orderRow({ link, order, id, nowMs }) {
     ordered_phone: order.phone,
     created_at: num(nowMs),
     status: 'waiting',
+    requested_at: order.requestedAt || null,
+    requested_tech: order.requestedAt ? line(person, 320).toLowerCase() : '',
   };
 }
 
@@ -279,6 +304,8 @@ export function orderView(r) {
     at: num(r.created_at),
     fromDay: isDay(str(r.from_day)) ? str(r.from_day) : '',
     toDay: isDay(str(r.to_day)) ? str(r.to_day) : '',
+    // v241: the time they asked for, if any (never who in the office).
+    requestedAt: num(r.requested_at) > 0 ? num(r.requested_at) : null,
     state,
     reason: gone ? JOB_GONE_WORDS : (state === 'declined' ? lines(r.decline_reason, LIMITS.reason) : ''),
   };
@@ -303,11 +330,12 @@ export function markJobsGone(rows, found) {
 }
 
 // Whether a stored order is the one now asked for (same place, same
-// service), for a key seen before.
+// service, v241: same requested time or none), for a key seen before.
 export function sameOrder(row, order) {
   if (!row || !order) return false;
   return str(row.site_id) === order.siteId && line(row.address, 300) === order.address
-    && line(row.unit, LIMITS.unit) === order.unit && str(row.service_id) === order.serviceId;
+    && line(row.unit, LIMITS.unit) === order.unit && str(row.service_id) === order.serviceId
+    && (num(row.requested_at) || null) === (order.requestedAt || null);
 }
 
 // This client's orders, of this link's business and client only, newest
@@ -344,6 +372,11 @@ export function refusalWords(problem, biz) {
     case 'bad-phone': return 'Check the phone number: digits only, like 0412 345 678.';
     case 'need-tenant-phone': return 'Add the tenant\'s phone number, so we can arrange a time with them.';
     case 'too-many': return `That is a lot of orders in a short time, so this one was not sent. ${call}`;
+    case 'bad-time': return 'That time could not be read. Pick one of the times shown, or send it without a time.';
+    case 'time-gone': return 'Sorry, that time has just gone. Pick another, or send it without a time and we will call you.';
+    case 'times-off': return 'Picking a time here is switched off now. Send it without a time and we will call you to arrange one.';
+    // v241 review R1-2: the diary could not be read just now (not switched off).
+    case 'times-unchecked': return 'The times could not be checked just now. Try again in a minute, or send it without a time and we will call you.';
     case 'busy': return 'Something went wrong. Please try again shortly.';
     default: return 'Could not read that. Please try again.';
   }
@@ -356,9 +389,17 @@ export function refusalWords(problem, biz) {
 //   store.countWaiting(orgId, clientId) -> number
 //   store.insert(row)                 -> { ok } | { duplicate } | { tooMany } | { error }
 //   store.list(orgId, clientId)       -> rows (newest first)
+// v241: and, where time-picking is on, `times`:
+//   times.check(at, serviceId)        -> { ok, person } | { ok: false, times }
+//                                        | { off: true } (switched off)
+//                                        | { unreadable: true } (the diary
+//                                          could not be read just now)
+// (client-booking.js checkTime against the diary as it is now; `times` the
+// times to offer now, client-booking.js timesView). No `times`: a requested
+// time is refused ('times-off').
 // Returns { status, body }. The link must already have been read by its token
 // and found usable (linkUsable); `ordering` is orderingView() for it.
-export async function takeOrder({ link, body, ordering, biz, store, nowMs, newId }) {
+export async function takeOrder({ link, body, ordering, biz, store, nowMs, newId, times }) {
   const now = num(nowMs) || Date.now();
   const say = (status, problem) => ({ status, body: { error: problem, message: refusalWords(problem, biz) } });
   if (!ordering) return say(403, 'off');
@@ -393,7 +434,23 @@ export async function takeOrder({ link, body, ordering, biz, store, nowMs, newId
   if (await store.countSince(str(link.id), now - 3600000) >= RATE.perHour) return say(429, 'too-many');
   if (await store.countSince(str(link.id), now - DAY) >= RATE.perDay) return say(429, 'too-many');
   if (await store.countWaiting(str(link.org_id), str(link.client_id)) >= RATE.waiting) return say(429, 'too-many');
-  const row = orderRow({ link, order, id: newId(), nowMs: now });
+  // v241: a requested time must still be free, checked against the diary
+  // as it is now. Not free (or made up): said, with the times now free.
+  let person = '';
+  if (order.requestedAt) {
+    if (!times || typeof times.check !== 'function') return { status: 409, body: { error: 'times-off', message: refusalWords('times-off', biz), times: null } };
+    const got = await times.check(order.requestedAt, order.serviceId);
+    // Switched off since the page was opened.
+    if (got && got.off === true) return { status: 409, body: { error: 'times-off', message: refusalWords('times-off', biz), times: null } };
+    // v241 review R1-2: the diary could not be read just now. Said as that,
+    // never as switched off; the page keeps its times.
+    if (got && got.unreadable === true) return { status: 409, body: { error: 'times-unchecked', message: refusalWords('times-unchecked', biz) } };
+    if (!got || got.ok !== true) {
+      return { status: 409, body: { error: 'time-gone', message: refusalWords('time-gone', biz), times: got && got.times && typeof got.times === 'object' ? got.times : null } };
+    }
+    person = str(got.person);
+  }
+  const row = orderRow({ link, order, id: newId(), nowMs: now, person });
   const put = await store.insert(row);
   // The database's own count, under its lock: a burst sent at once.
   if (put && put.tooMany) return say(429, 'too-many');

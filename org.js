@@ -81,6 +81,11 @@
     // from their own phone. reviewsSupported: whether the server has the
     // columns, as above.
     reviewsSupported: false, reviewLink: '', reviewRequestsOn: false,
+    // v241 (migration 082): clients ordering from their client page may pick
+    // one of the business's free times (a request the office confirms). Off
+    // until the owner turns it on in Settings > Online booking.
+    // orderTimesSupported: whether the server has the column, as above.
+    orderTimesSupported: false, orderTimesOn: false,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
@@ -131,6 +136,9 @@
     hoursSupported: true,
     // v228: and review requests (off until switched on, as for a business).
     reviewsSupported: true,
+    // v241: the sample business offers times to pick, so the sample agent's
+    // page shows them (a real business starts with this off).
+    orderTimesSupported: true, orderTimesOn: true,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -467,6 +475,9 @@
             reviewsSupported: Object.prototype.hasOwnProperty.call(orgRow, 'review_link'),
             reviewLink: typeof orgRow.review_link === 'string' ? orgRow.review_link : '',
             reviewRequestsOn: orgRow.review_requests_on === true,
+            // v241 (migration 082): times to pick with an order, off until on.
+            orderTimesSupported: Object.prototype.hasOwnProperty.call(orgRow, 'order_times_on'),
+            orderTimesOn: orgRow.order_times_on === true,
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -642,6 +653,11 @@
         // v228 review (R1-4): "Https://" (a phone's auto-capitals) is sent
         // as "https://", so the rest of Settings is never refused for it.
         row.review_link = String(changes.reviewLink || '').trim().replace(/^https:\/\//i, 'https://').slice(0, 500) || null;
+      }
+      // v241 (migration 082): times to pick with an order, only from
+      // Settings and only to a database that has the column.
+      if (org.orderTimesSupported && 'orderTimesOn' in changes) {
+        row.order_times_on = changes.orderTimesOn === true;
       }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');

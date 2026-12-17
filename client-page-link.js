@@ -93,6 +93,8 @@
     const q = new URLSearchParams({ demo: '1', kind: 'client' });
     if (off) q.set('off', '1');
     if (orders && !off) q.set('orders', '1');
+    // v241: and times to pick, when Settings > Online booking is on.
+    if (orders && !off && o && o.orderTimesOn === true) q.set('times', '1');
     if (name) q.set('n', name);
     if (/^#[0-9a-f]{6}$/i.test(String((o && o.brandColour) || ''))) q.set('c', o.brandColour);
     return `${base()}portal.html?${q.toString()}`;
@@ -389,7 +391,12 @@
       return;
     }
 
-    const url = row.demo ? demoUrl(false, row.orders_on === true) : urlFor(row.token);
+    // The demo's sample link is made again at each tap (v241 review
+    // R3-241-2: Settings > Online booking changed while this client was
+    // open, and the sample went on without, or with, the times).
+    const urlNow = () => (row.demo ? demoUrl(false, row.orders_on === true) : urlFor(row.token));
+    const url = urlNow();
+    const fresh = () => { const u = urlNow(); if (box.value !== u) box.value = u; return u; };
     hint.textContent = openedLine(row);
     const box = make$('input', 'client-page-link-url');
     box.id = 'client-page-link-url';
@@ -409,7 +416,7 @@
     copy.addEventListener('click', async () => {
       try {
         if (window.IS_TEST) throw new Error('no clipboard in the suite');
-        await navigator.clipboard.writeText(url);
+        await navigator.clipboard.writeText(fresh());
         toast('Link copied');
       } catch (e) {
         box.select();
@@ -432,7 +439,7 @@
           name,
           mobile: who.mobile,
           email: who.email,
-          text: words(client, url, row.orders_on === true),
+          text: words(client, fresh(), row.orders_on === true),
           subject: biz ? `Your reports and quotes from ${biz}` : 'Your reports and quotes',
           how: who.mobile || who.email
             ? `Your ${who.mobile ? 'Messages' : 'email'} app opens with this filled in. Nothing is sent until you press send there.`
@@ -479,8 +486,9 @@
     if (row.demo) {
       const sample = button('See the sample page', 'btn-secondary', 'client-page-link-sample');
       sample.addEventListener('click', () => {
-        if (window.IS_TEST) { window.__clientPageLinkOpened = url; return; }
-        const w = window.open(url, '_blank');
+        const u = fresh();
+        if (window.IS_TEST) { window.__clientPageLinkOpened = u; return; }
+        const w = window.open(u, '_blank');
         if (w) { try { w.opener = null; } catch (e) { /* only a nicety */ } } else toast('Allow pop-ups to open the sample, or copy the link.');
       });
       actions.appendChild(sample);

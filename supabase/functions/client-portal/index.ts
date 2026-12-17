@@ -79,6 +79,13 @@ import {
 import {
   LIMITS as ORDER_LIMITS, orderingView, ordersView, takeOrder, bookedJobIds, markJobsGone,
 } from '../_shared/client-orders.js';
+// v241: where the owner switched it on, the agent may pick one of the
+// business's free times with an order (migration 082). Worked out there
+// (availability.js 'strict', the suite runs it); this file only reads the
+// diary for the link's own business and hands back start times.
+import {
+  blocksFrom, hoursOf, jobsFrom, readPaged, readWindowOf, timesChecker, timesView, TIMES as BOOKING,
+} from '../_shared/client-booking.js';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -716,6 +723,165 @@ const chunks = <T>(list: T[], size: number) => {
 };
 
 // ---------------------------------------------------------------------------
+// v241: FREE TIMES WITH AN ORDER (migration 082), on the ?c= path.
+//
+// Only when the link has ordering switched on (081 orders_on) AND the
+// business's owner switched time-picking on (082 organisations
+// .order_times_on, off by default). The diary is read for THAT LINK's
+// business only, and only when and who: a job's start, length and who it is
+// given to; blocked-out time; who is on the team; the hours and services.
+// Nothing about any job, client or person leaves: timesView() hands back
+// start times per service and nothing else.
+//
+// A diary that cannot be read whole (an error, or more rows than are read)
+// offers NO times rather than times that might clash. Every read is paged
+// (v241 review R1-1: the server hands back at most 1000 rows a request, so a
+// single read cut a busy diary short without saying so, and times were
+// offered over real jobs). The GET's answer is kept for TIMES_KEEP_MS per
+// link in this copy of the function, so opening the page again and again
+// reads the diary at most twice a minute per link.
+//
+// The order's check (POST, timesChecker in client-booking.js) takes only a
+// time this link was shown, refusing any other from the answer kept, with
+// no read (v241 review R2-241-1/2: otherwise the order told free from busy
+// for every half hour, and each refusal read the whole diary). A time that
+// was shown is checked against the diary read fresh, at most
+// FRESH_CHECKS_PER_MIN times a minute per link.
+// ---------------------------------------------------------------------------
+const TIMES_KEEP_MS = 30000;
+const FRESH_CHECKS_PER_MIN = 6;
+const timesKept = new Map<string, { at: number; state: Row }>();
+const freshChecks = new Map<string, number[]>();
+// A read already under way for a link: a burst of requests sent at once
+// shares it rather than each reading the diary.
+const timesReading = new Map<string, Promise<Row>>();
+
+// { off: true } (switched off, or before 082), { unreadable: true }, or
+// { services, diary }.
+async function diaryFor(link: Row, now: number): Promise<Row> {
+  const org = String(link.org_id);
+  const { data: biz, error: bizError } = await admin.from('organisations')
+    .select('order_times_on, working_hours, services')
+    .eq('id', org)
+    .maybeSingle();
+  if (bizError) {
+    // Before 082 (no such column): off.
+    if (columnMissing(bizError as Row, 'order_times_on')) return { off: true };
+    console.error('[client-portal] business read failed', bizError.message);
+    return { unreadable: true };
+  }
+  if (!biz || biz.order_times_on !== true) return { off: true };
+  const w = readWindowOf(now);
+  // The bookings the times are worked out around, every one, a page at a
+  // time in a fixed order.
+  const { rows: jobs, error: jobsError, tooMany: jobsTooMany } = await readPaged((from: number, to: number) => admin.from('jobs')
+    .select('id, scheduled_at, scheduled_duration_mins, assigned_to')
+    .eq('org_id', org)
+    .gte('scheduled_at', w.jobsFrom)
+    .lt('scheduled_at', w.jobsTo)
+    .order('id')
+    .range(from, to), BOOKING.maxJobsRead);
+  if (jobsError) { console.error('[client-portal] diary read failed', jobsError.message); return { unreadable: true }; }
+  if (jobsTooMany || !Array.isArray(jobs)) return { unreadable: true };
+  const { rows: blocks, error: blocksError, tooMany: blocksTooMany } = await readPaged((from: number, to: number) => admin.from('unavailability')
+    .select('id, person_email, starts_at, ends_at, repeat_weekly, deleted_at')
+    .eq('org_id', org)
+    .is('deleted_at', null)
+    .or(`repeat_weekly.eq.true,ends_at.gt.${Math.floor(w.blocksFrom)}`)
+    .order('id')
+    .range(from, to), BOOKING.maxBlocksRead);
+  if (blocksError) { console.error('[client-portal] blocked-out read failed', blocksError.message); return { unreadable: true }; }
+  if (blocksTooMany || !Array.isArray(blocks)) return { unreadable: true };
+  // Who jobs were given to in the weeks before: who only. Not read, or only
+  // in part: fewer people doing jobs, which only ever offers fewer times.
+  const { rows: recent, error: recentError } = await readPaged((from: number, to: number) => admin.from('jobs')
+    .select('assigned_to')
+    .eq('org_id', org)
+    .gte('scheduled_at', w.recentFrom)
+    .lt('scheduled_at', w.jobsFrom)
+    .neq('assigned_to', '')
+    .order('id')
+    .range(from, to), BOOKING.maxRecentRead);
+  if (recentError) console.error('[client-portal] team jobs read failed', recentError.message);
+  // Who is on the team. Not read: one diary of every job, the strictest.
+  const { data: team, error: teamError } = await admin.from('user_roles')
+    .select('email')
+    .eq('org_id', org)
+    .limit(BOOKING.maxPeople * 4);
+  if (teamError) console.error('[client-portal] team read failed', teamError.message);
+  return {
+    services: biz.services ?? null,
+    diary: {
+      jobs: jobsFrom(jobs),
+      blocks: blocksFrom(blocks, w.blocksFrom, w.blocksTo),
+      team: teamError ? [] : ((team || []) as Row[]).map((r) => String(r.email || '')),
+      recent: recentError ? [] : ((recent || []) as Row[]).map((r) => String(r.assigned_to || '')),
+      hours: hoursOf(biz.working_hours),
+    },
+  };
+}
+
+// The times for this link, read now: { off } | { unreadable } |
+// { times, read }. Kept (without the diary) for the next TIMES_KEEP_MS.
+async function timesNow(link: Row, ordering: Row, now: number): Promise<Row> {
+  let state: Row;
+  try {
+    const d = await diaryFor(link, now);
+    state = d.diary
+      ? { times: timesView({ diary: d.diary, services: ordering.services, allServices: d.services, nowMs: now }), read: d }
+      : (d.off === true ? { off: true } : { unreadable: true });
+  } catch (e) {
+    console.error('[client-portal] free times failed', (e as Error).message || 'unknown');
+    state = { unreadable: true };
+  }
+  if (timesKept.size > 500) timesKept.clear();
+  timesKept.set(String(link.id), { at: now, state: state.times ? { times: state.times } : state });
+  return state;
+}
+
+// What this link was last shown, kept TIMES_KEEP_MS, else read now (once,
+// however many ask at the same moment).
+async function timesShown(link: Row, ordering: Row, now: number): Promise<Row> {
+  const key = String(link.id);
+  const kept = timesKept.get(key);
+  if (kept && now - kept.at >= 0 && now - kept.at < TIMES_KEEP_MS) return kept.state;
+  const reading = timesReading.get(key);
+  if (reading) return reading;
+  const read = timesNow(link, ordering, now).finally(() => timesReading.delete(key));
+  timesReading.set(key, read);
+  return read;
+}
+
+// { [serviceId]: [start, ...] } for this link, or null (none offered).
+async function timesFor(link: Row, ordering: Row | null, now: number) {
+  if (!ordering) return null;
+  const s = await timesShown(link, ordering, now);
+  return s && s.times ? s.times : null;
+}
+
+// At most FRESH_CHECKS_PER_MIN fresh reads a minute for one link's orders.
+function freshCheckAllowed(link: Row, now: number) {
+  const key = String(link.id);
+  const recent = (freshChecks.get(key) || []).filter((t) => now - t >= 0 && now - t < 60000);
+  if (recent.length >= FRESH_CHECKS_PER_MIN) { freshChecks.set(key, recent); return false; }
+  recent.push(now);
+  if (freshChecks.size > 500) freshChecks.clear();
+  freshChecks.set(key, recent);
+  return true;
+}
+
+// The order's check of a picked time (timesChecker, client-booking.js).
+function timesCheckFor(link: Row, ordering: Row | null, now: number) {
+  if (!ordering) return undefined;
+  return timesChecker({
+    nowMs: now,
+    shown: () => timesShown(link, ordering, now),
+    fresh: () => timesNow(link, ordering, now),
+    allow: () => freshCheckAllowed(link, now),
+  });
+}
+
+// ---------------------------------------------------------------------------
 // v240: AN AGENT ORDERS AN INSPECTION (migration 081), POST portal.html?c=.
 //
 // Only for a link that works and that the owner switched ordering on for
@@ -729,15 +895,17 @@ const chunks = <T>(list: T[], size: number) => {
 // per client.
 //
 // THE ONE THING IT WRITES: one row in client_orders (insert only; 081 grants
-// this role nothing else on it). It never makes a job, picks a time or sends
-// anything: the office books the order as a normal job, or declines it.
+// this role nothing else on it). It never makes a job, holds a time or sends
+// anything: the office books the order as a normal job, or declines it. (v241:
+// a time the agent picked is kept on the order as a request, checked free.)
 // Nothing about the order is logged: only the database's own error message.
 // The limits are held by the database too, in the same step as the insert
 // (081 client_orders_keep, 'too-many'), so a burst sent at once cannot pass
 // (v240 review R2-1). A booked order whose job was since deleted reads as
 // not booked (v240 review R1-4; withJobsChecked).
 // ---------------------------------------------------------------------------
-const ORDER_COLUMNS = 'id, org_id, client_id, link_id, request_key, site_id, address, unit, service_id, service_name, from_day, to_day, created_at, status, booked_job_id, decline_reason';
+// v241: and the time they asked for (082), never who was free then.
+const ORDER_COLUMNS = 'id, org_id, client_id, link_id, request_key, site_id, address, unit, service_id, service_name, from_day, to_day, created_at, status, booked_job_id, decline_reason, requested_at';
 
 // Booked orders whose job is no longer there (deleted in the office) are
 // marked, so the agent is not told "Booked" for a visit that will not come.
@@ -857,6 +1025,8 @@ async function handleClientOrder(req: Request) {
     const out = await takeOrder({
       link, body, ordering, biz, store, nowMs: now,
       newId: () => `co_${crypto.randomUUID().replace(/-/g, '')}`,
+      // v241: a picked time, checked again (diaryFor above).
+      times: timesCheckFor(link as Row, ordering, now),
     });
     return json(out.body, out.status);
   } catch (e) {
@@ -992,6 +1162,9 @@ async function handleClientGet(req: Request) {
   // this client's own orders. Neither ever stops the page.
   const ordering = await orderingFor(link as Row);
   const orders = await ordersFor(link as Row, now);
+  // v241: the free times to pick from, when the owner offers them. Start
+  // times only (timesFor above).
+  const times = await timesFor(link as Row, ordering, now);
 
   // Best effort, as ?t= does: a counter that fails never stops the page.
   admin.from('client_links')
@@ -999,7 +1172,7 @@ async function handleClientGet(req: Request) {
     .eq('id', link.id)
     .then(() => {}, (e: unknown) => console.warn('[client-portal] could not stamp client link view', e));
 
-  return json({ ...view, ordering, orders });
+  return json({ ...view, ordering, orders, times });
 }
 
 Deno.serve(async (req) => {

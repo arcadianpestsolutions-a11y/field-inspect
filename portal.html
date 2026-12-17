@@ -180,6 +180,13 @@
   .corder .csub { display: block; color: var(--dim); font-size: .86rem; }
   .corder .oreason { display: block; font-size: .88rem; white-space: pre-wrap; }
   .cstate.no { color: var(--dim); }
+  /* v241: pick a time (optional) with an order. */
+  .oday { margin: 12px 0 0; font-size: .86rem; font-weight: 600; color: var(--ink); }
+  .otimes { display: grid; grid-template-columns: 1fr 1fr; column-gap: 12px; }
+  .otimes .oradio { border-bottom: 1px solid var(--line); }
+  .oany { border-bottom: 1px solid var(--line); }
+  .otimes-note { margin: 8px 0 0; }
+  .corder .oreq { color: var(--ink); }
   @media (max-width: 360px) { .ohalf { grid-template-columns: 1fr; } }
   #wrap [hidden] { display: none !important; }
   textarea.chat-in {
@@ -357,7 +364,9 @@
 
     // v240: ordering, when the business switched it on for this page, and
     // the orders already sent. Drawn as text; wired after the page is drawn.
-    const ordering = orderingOf(d.ordering);
+    // v241: and the free times to pick from, when the business offers them.
+    const ordering = orderingOf(d.ordering, d.times);
+    orderBizName = str(d.business && d.business.name);
     if (ordering) parts.push(orderCard(ordering));
     const orders = ordersOf(d.orders);
     parts.push(`<div class="card" id="client-orders"${orders.length ? '' : ' hidden'}><h2>Your orders</h2><ul class="clist" id="client-orders-list">${orderRows(orders)}</ul></div>`);
@@ -443,7 +452,7 @@
       const note = document.createElement('div');
       note.className = 'msg demo-note';
       note.id = 'portal-demo-note';
-      note.textContent = 'Demo: this is a sample of the one page a client opens from their client link. The client, jobs, invoices and prices are made up, and nothing here is sent or saved.';
+      note.textContent = `Demo: this is a sample of the one page a client opens from their client link. The client, jobs, invoices${ordering && ordering.times ? ', prices and times to pick' : ' and prices'} are made up, and nothing here is sent or saved.`;
       wrap.insertBefore(note, wrap.firstChild);
     }
   }
@@ -466,14 +475,32 @@
     { key: 'vacant', label: 'It is vacant (keys from our office)' },
   ];
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
-  function orderingOf(o) {
+  // v241: the business's name, for "Requested: ... <Business> will confirm."
+  let orderBizName = '';
+  function orderingOf(o, times) {
     if (!o || typeof o !== 'object' || !Array.isArray(o.services)) return null;
     const services = o.services.filter((s) => s && str(s.id) && str(s.name)).slice(0, 10);
     if (!services.length) return null;
     const places = (Array.isArray(o.places) ? o.places : []).filter((p) => p && str(p.id) && str(p.address)).slice(0, 100);
     const access = (Array.isArray(o.access) ? o.access : ACCESS_DEFAULT).filter((a) => a && /^(keys|tenant|vacant)$/.test(String(a.key)) && str(a.label));
-    return { services, places, access: access.length ? access : ACCESS_DEFAULT };
+    return { services, places, access: access.length ? access : ACCESS_DEFAULT, times: timesOf(times, services) };
   }
+  // v241: the free times the server offered, per service: start times only,
+  // still to come, at most 12 each. null when the business offers none.
+  function timesOf(t, services) {
+    if (!t || typeof t !== 'object' || Array.isArray(t)) return null;
+    const now = Date.now();
+    const out = {};
+    for (const s of services) {
+      const list = Array.isArray(t[s.id]) ? t[s.id] : [];
+      out[s.id] = [...new Set(list.filter((x) => typeof x === 'number' && Number.isSafeInteger(x) && x > now))].sort((a, b) => a - b).slice(0, 12);
+    }
+    return out;
+  }
+  // "Tue 23 Dec" and "9am" / "1:30pm", on the business's clock (Sydney).
+  const slotDay = (ms) => inSydney(ms, { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', '');
+  const slotTime = (ms) => inSydney(ms, { hour: 'numeric', minute: '2-digit', hour12: true }).replace(':00', '').replace(/\s+/g, '').replace(/([ap])\.?m\.?$/i, (m, a) => `${a.toLowerCase()}m`);
+  const slotWords = (ms) => `${slotDay(ms)}, ${slotTime(ms)}`;
   function ordersOf(list) {
     return (Array.isArray(list) ? list : []).filter((o) => o && str(o.address)).slice(0, 20);
   }
@@ -494,8 +521,11 @@
       const days = orderDaysWords(o);
       const sub = [str(o.service), o.at ? `Sent ${fmtDate(Number(o.at))}` : '', days].filter(Boolean).join(' · ');
       const why = o.state === 'declined' && str(o.reason) ? `<span class="oreason">${esc(str(o.reason))}</span>` : '';
-      return `<li class="corder"><strong>${esc(str(o.address))}</strong>${sub ? `<span class="csub">${esc(sub)}</span>` : ''}
-        <span class="cstate${st[1] ? ' ' + st[1] : ''}">${esc(st[0])}</span>${why}</li>`;
+      // v241: the time they asked for, while it waits for the business.
+      const asked = o.state === 'waiting' && typeof o.requestedAt === 'number' && o.requestedAt > 0
+        ? `<span class="csub oreq">Requested: ${esc(slotWords(o.requestedAt))}. ${esc(orderBizName || 'We')} will confirm.</span>` : '';
+      return `<li class="corder"><strong>${esc(str(o.address))}</strong>${sub ? `<span class="csub">${esc(sub)}</span>` : ''}${asked}
+        <span class="cstate${st[1] ? ' ' + st[1] : ''}">${esc(asked ? 'Waiting to be confirmed' : st[0])}</span>${why}</li>`;
     }).join('');
   }
   function sydneyToday() {
@@ -504,6 +534,65 @@
       const g = (t) => (p.find((x) => x.type === t) || {}).value || '';
       return `${g('year')}-${g('month')}-${g('day')}`;
     } catch (e) { return new Date().toISOString().slice(0, 10); }
+  }
+  // v241 (the demo's sample times): the Sydney day of `ms`, and that day at
+  // h:min on Sydney's clock, whatever clock this device keeps.
+  function sydneyDay(ms) {
+    const p = new Intl.DateTimeFormat('en-US', { timeZone: TZ, year: 'numeric', month: 'numeric', day: 'numeric', weekday: 'short' }).formatToParts(new Date(ms));
+    const g = (t) => (p.find((x) => x.type === t) || {}).value || '';
+    return { y: Number(g('year')), m: Number(g('month')), d: Number(g('day')), dow: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(g('weekday')) };
+  }
+  // v241 review (R3-241-3): the NSW public holidays of a year, so the demo's
+  // sample times skip them as the server's real ones do. A copy of
+  // availability.js nswHolidays (this page loads nothing else); the suite
+  // holds the two together.
+  function nswHolidays(year) {
+    const y = Math.floor(Number(year));
+    if (!Number.isFinite(y)) return [];
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const at = (m, d) => new Date(Date.UTC(y, m - 1, d));
+    const key = (m, d) => { const t = at(m, d); return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`; };
+    const dow = (m, d) => at(m, d).getUTCDay();
+    const out = new Set(['01-01', '01-26', '04-25', '12-25', '12-26'].map((md) => `${y}-${md}`));
+    for (const d of [1, 26]) {
+      if (dow(1, d) === 6) out.add(key(1, d + 2));
+      if (dow(1, d) === 0) out.add(key(1, d + 1));
+    }
+    let owed = [25, 26].filter((d) => dow(12, d) === 0 || dow(12, d) === 6).length;
+    for (let d = 27; owed > 0; d++) {
+      if (dow(12, d) !== 0 && dow(12, d) !== 6) { out.add(key(12, d)); owed--; }
+    }
+    const a = y % 19;
+    const b = Math.floor(y / 100);
+    const c = y % 100;
+    const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+    const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - (c % 4)) % 7;
+    const mm = Math.floor((a + 11 * h + 22 * l) / 451);
+    const em = Math.floor((h + l - 7 * mm + 114) / 31);
+    const ed = ((h + l - 7 * mm + 114) % 31) + 1;
+    for (const off of [-2, -1, 0, 1]) out.add(key(em, ed + off));
+    const firstMonday = (m) => 1 + ((8 - dow(m, 1)) % 7);
+    out.add(key(6, firstMonday(6) + 7));
+    out.add(key(10, firstMonday(10)));
+    return [...out].sort();
+  }
+  // Is the Sydney day of `ms` a public holiday?
+  function sydneyHoliday(ms) {
+    const p = sydneyDay(ms);
+    return nswHolidays(p.y).includes(`${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`);
+  }
+  // For the suite: the copy above, to hold against availability.js.
+  window.__portalHolidays = nswHolidays;
+  function sydneyAt(ms, h, min) {
+    const day = sydneyDay(ms);
+    const want = Date.UTC(day.y, day.m - 1, day.d, h, min || 0);
+    let at = want;
+    for (let i = 0; i < 2; i++) {
+      const p = new Intl.DateTimeFormat('en-US', { timeZone: TZ, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(new Date(at));
+      const g = (t) => Number((p.find((x) => x.type === t) || {}).value || 0);
+      at += want - Date.UTC(g('year'), g('month') - 1, g('day'), g('hour'), g('minute'));
+    }
+    return at;
   }
   function orderCard(o) {
     const radio = (name, value, label, checked) => `<label class="oradio"><input type="radio" name="${name}" value="${esc(value)}"${checked ? ' checked' : ''}><span>${esc(label)}</span></label>`;
@@ -524,7 +613,8 @@
           <input class="t" id="order-unit" type="text" maxlength="40">
         </div>
         <fieldset class="ofs" id="order-what"><legend>What would you like done?</legend>${o.services.map((s, i) => radio('order-service', s.id, s.name, o.services.length === 1 && i === 0)).join('')}</fieldset>
-        <div class="ohalf">
+        ${o.times ? '<fieldset class="ofs" id="order-when" hidden><legend>Pick a time (optional)</legend><div id="order-times"></div></fieldset>' : ''}
+        <div class="ohalf" id="order-days">
           <div><label class="f" for="order-from">Suits from (optional)</label><input class="t" id="order-from" type="date" min="${esc(today)}"></div>
           <div><label class="f" for="order-to">Until (optional)</label><input class="t" id="order-to" type="date" min="${esc(today)}"></div>
         </div>
@@ -567,7 +657,7 @@
     // starts so, as Where?).
     if (f.access === null) return 'Pick how we get in.';
     const today = sydneyToday();
-    if ((f.fromDay && f.fromDay < today) || (f.toDay && f.toDay < (f.fromDay || today))) return 'Check the days: from today on, and the second day not before the first.';
+    if (!f.at && ((f.fromDay && f.fromDay < today) || (f.toDay && f.toDay < (f.fromDay || today)))) return 'Check the days: from today on, and the second day not before the first.';
     if (f.access === 'tenant' && !f.tenantPhone) return 'Add the tenant\'s phone number, so we can arrange a time with them.';
     if (f.name.length < 2) return 'Type your name, so we know who to talk to.';
     const phoneOk = (p) => !p || (/^[0-9 +()\-]+$/.test(p) && p.replace(/\D/g, '').length >= 8 && p.replace(/\D/g, '').length <= 15);
@@ -591,9 +681,56 @@
     const picked = (name) => { const n = form.querySelector(`input[name="${name}"]:checked`); return n ? n.value : null; };
     const syncWhere = () => { const nw = $('order-new'); if (nw && o.places.length) nw.hidden = picked('order-place') !== ''; };
     const syncAccess = () => { const t = $('order-tenant'); if (t) t.hidden = picked('order-access') !== 'tenant'; };
-    form.addEventListener('change', () => { syncWhere(); syncAccess(); say(''); });
+    // v241: Pick a time (optional), for the service picked: "Any time that
+    // suits" first (picked), then the free times the server offered, by day.
+    // A picked time puts the days that suit away (the time says the day).
+    const pickedTime = () => { const v = picked('order-time'); return v ? Number(v) : null; };
+    const syncDays = () => { const d = $('order-days'); if (d) d.hidden = !!pickedTime(); };
+    // `keep`: keep the time picked if it is still offered (v241 review
+    // R3-241-4: a service changed, and the same time is offered for it);
+    // one that is not is said. `note`: a line said above the times (R3-241-7:
+    // the time has just gone, said where the new times are).
+    const drawTimes = (keep, note) => {
+      const box = $('order-when');
+      const host = $('order-times');
+      if (!box || !host) return;
+      const svc = picked('order-service');
+      if (!o.times || !svc) { box.hidden = true; host.innerHTML = ''; syncDays(); return; }
+      const list = Array.isArray(o.times[svc]) ? o.times[svc] : [];
+      const was = keep ? pickedTime() : null;
+      const radio = (value, label, checked, cls) => `<label class="oradio${cls ? ` ${cls}` : ''}"><input type="radio" name="order-time" value="${esc(value)}"${checked ? ' checked' : ''}><span>${esc(label)}</span></label>`;
+      const keepIt = was && list.includes(was);
+      const parts = [];
+      if (note) parts.push(`<p class="err otimes-said" id="order-times-said">${esc(note)}</p>`);
+      else if (was && !keepIt) parts.push('<p class="err otimes-said" id="order-times-said">The time you picked is not free for this one. Pick another, or leave it as any time.</p>');
+      parts.push(radio('', 'Any time that suits (we will call you)', !keepIt, 'oany'));
+      if (!list.length) {
+        parts.push('<p class="note otimes-note" id="order-times-none">No free times to pick online in the next three weeks. Send it without a time and we will call you.</p>');
+      } else {
+        let day = '';
+        let row = [];
+        const flush = () => { if (row.length) parts.push(`<div class="otimes">${row.join('')}</div>`); row = []; };
+        for (const t of list) {
+          const d = slotDay(t);
+          if (d !== day) { flush(); day = d; parts.push(`<p class="oday">${esc(d)}</p>`); }
+          row.push(radio(String(t), slotTime(t), keepIt && t === was, ''));
+        }
+        flush();
+        parts.push(`<p class="note otimes-note">A time you pick is a request. ${esc(str(business && business.name) || 'We')} will confirm it with you.</p>`);
+      }
+      host.innerHTML = parts.join('');
+      box.hidden = false;
+      syncDays();
+    };
+    form.addEventListener('change', (e) => {
+      if (e && e.target && e.target.name === 'order-service') drawTimes(true);
+      // A time picked: what was said above the times is done with.
+      if (e && e.target && e.target.name === 'order-time') { const n = $('order-times-said'); if (n) n.remove(); }
+      syncWhere(); syncAccess(); syncDays(); say('');
+    });
     syncWhere();
     syncAccess();
+    drawTimes(false);
 
     // v240 review R3-2: the form opens where the button was, so the second
     // tap of a double tap would land on a place and quietly pick it. A real
@@ -621,10 +758,27 @@
     // One history entry, made the first time the form opens and kept while
     // the page is open; Back takes it.
     let pushed = false;
+    // v241 review R3-241-9: sent, the form's entry is taken back (finish);
+    // until that Back lands, a new entry waits for it.
+    let backPending = false;
+    let pushAfterBack = false;
     const canHistory = () => { try { return window.top === window || window.__orderBackTest === true; } catch (e) { return false; } };
     const keepBack = () => {
       if (pushed || !canHistory()) return;
+      if (backPending) { pushAfterBack = true; return; }
       try { history.pushState({ scopeOrderForm: 1 }, ''); pushed = true; } catch (e) { /* Back leaves the page */ }
+    };
+    const backLanded = () => {
+      if (!backPending) return;
+      backPending = false;
+      if (pushAfterBack) { pushAfterBack = false; keepBack(); }
+    };
+    const takeBack = () => {
+      if (!pushed) return;
+      pushed = false;
+      backPending = true;
+      try { history.back(); } catch (e) { backPending = false; return; }
+      setTimeout(backLanded, 1500);
     };
     const fold = () => {
       form.hidden = true;
@@ -633,6 +787,7 @@
       say('');
     };
     window.addEventListener('popstate', () => {
+      if (backPending) { backLanded(); return; }
       if (!pushed) return;
       pushed = false;
       if (!form.hidden) fold();
@@ -655,14 +810,16 @@
       if (open.scrollIntoView) open.scrollIntoView({ block: 'center' });
     });
     // For the suite: the tap guard's rule, and whether Back is being kept.
-    window.__orderForm = { swallows, armGuard, backKept: () => pushed };
+    window.__orderForm = { swallows, armGuard, backKept: () => pushed, backWaiting: () => backPending };
     const fields = () => ({
       placeId: o.places.length ? picked('order-place') : '',
       address: val('order-address'),
       unit: val('order-unit'),
       serviceId: picked('order-service') || '',
-      fromDay: val('order-from'),
-      toDay: val('order-to'),
+      // v241: a time picked, else the days that suit.
+      at: o.times ? pickedTime() : null,
+      fromDay: o.times && pickedTime() ? '' : val('order-from'),
+      toDay: o.times && pickedTime() ? '' : val('order-to'),
       access: o.access.length ? picked('order-access') : '',
       tenantName: val('order-tenant-name'),
       tenantPhone: val('order-tenant-phone'),
@@ -672,7 +829,18 @@
     });
     const finish = (ordered, list) => {
       const name = str(business && business.name) || 'We';
-      done.innerHTML = `<div class="odone"><strong>Order sent.</strong> ${esc(name)} will confirm a time with you.</div>
+      // v241 review R3-241-5: the time just asked for is not offered again
+      // on this page (one person cannot be at two places at once).
+      const askedAt = ordered && typeof ordered.requestedAt === 'number' ? ordered.requestedAt : null;
+      if (askedAt && o.times) { for (const k of Object.keys(o.times)) if (Array.isArray(o.times[k])) o.times[k] = o.times[k].filter((x) => x !== askedAt); }
+      // v241 review R3-241-9: the form is put away, so Back's entry for it
+      // goes too, and the phone's next Back leaves the page.
+      takeBack();
+      // v241: with the time they asked for.
+      const asked = ordered && typeof ordered.requestedAt === 'number' && ordered.requestedAt > 0
+        ? ` You asked for ${esc(slotWords(ordered.requestedAt))}. ${esc(name)} will confirm the time with you.`
+        : ` ${esc(name)} will confirm a time with you.`;
+      done.innerHTML = `<div class="odone"><strong>Order sent.</strong>${asked}</div>
         <button type="button" class="btn btn-line" id="order-again">Order another</button>`;
       done.hidden = false;
       form.hidden = true;
@@ -697,6 +865,8 @@
         form.querySelectorAll('input[name="order-access"]').forEach((n) => { n.checked = false; });
         syncWhere();
         syncAccess();
+        // v241: and Any time again.
+        drawTimes(false);
         if (intro) intro.hidden = false;
         reveal(e);
         say('');
@@ -719,7 +889,7 @@
           await new Promise((r) => setTimeout(r, 400));
           const place = f.placeId ? (o.places.find((p) => p.id === f.placeId) || {}).address : (f.unit ? `${f.unit}, ${f.address}` : f.address);
           const svc = (o.services.find((s) => s.id === f.serviceId) || {}).name || '';
-          const mine = { address: place, service: svc, at: Date.now(), fromDay: f.fromDay, toDay: f.toDay, state: 'waiting', reason: '' };
+          const mine = { address: place, service: svc, at: Date.now(), fromDay: f.fromDay, toDay: f.toDay, requestedAt: f.at || null, state: 'waiting', reason: '' };
           const shown = (window.__demoOrders || []).slice();
           shown.unshift(mine);
           window.__demoOrders = shown;
@@ -748,6 +918,20 @@
         // v240 review R1-3: an earlier send with this key was recorded (its
         // answer was lost), and the form has changed since. That one is
         // said, and the next Send is a new order.
+        // v241: the time picked has gone (or picking is switched off): the
+        // times as they are now, and Any time picked again.
+        // v241 review R3-241-7: said above the times drawn again, and they
+        // are brought into view (they were far above Send). R1-2: times
+        // that could not be checked just now are said, and kept.
+        const said = data && typeof data.message === 'string' ? data.message.trim().slice(0, 300) : '';
+        if (res.status === 409 && data && (data.error === 'time-gone' || data.error === 'times-off')) {
+          o.times = data.error === 'times-off' ? null : timesOf(data.times, o.services);
+          if (!o.times) { const box = $('order-when'); if (box) box.hidden = true; }
+          drawTimes(false, data.error === 'time-gone' ? said : '');
+          const box = $('order-when');
+          const into = box && !box.hidden ? box : $('order-days');
+          if (into && into.scrollIntoView) into.scrollIntoView({ block: 'start' });
+        }
         if (res.status === 409 && data && data.error === 'key-used') {
           key = newOrderKey();
           const rows = ordersOf(data.orders);
@@ -796,8 +980,31 @@
     // three rentals, and two orders (one waiting, one booked), as in the
     // app's demo. Sending one adds it here only.
     const agent = params.get('orders') === '1';
+    // v241: times=1 (the app's demo, with Settings > Online booking ticked):
+    // the sample agent may pick a time. Sample times, like the rest of this
+    // page: weekday mornings and afternoons from the day after tomorrow,
+    // Saturday mornings, never Sunday, one morning taken, at most eight. The
+    // real ones are worked out by the server from the business's diary.
+    const offerTimes = agent && params.get('times') === '1';
+    const sampleTimes = [];
+    if (offerTimes) {
+      for (let i = 2; i < 30 && sampleTimes.length < 8; i++) {
+        const dow = sydneyDay(now + i * day).dow;
+        if (dow === 0 || sydneyHoliday(now + i * day)) continue;
+        if (i !== 3) sampleTimes.push(sydneyAt(now + i * day, 8, 0));
+        if (dow !== 6 && sampleTimes.length < 8) sampleTimes.push(sydneyAt(now + i * day, 12, 30));
+      }
+    }
+    // The waiting sample asked for 1:30pm four days out (the next weekday
+    // that is not a holiday), as the app's demo order (client-orders.js
+    // seedDemo): a time its demo diary has free (v241 review R3-241-6).
+    const askedSample = offerTimes ? (() => {
+      let i = 4;
+      while (i < 20 && ([0, 6].includes(sydneyDay(now + i * day).dow) || sydneyHoliday(now + i * day))) i++;
+      return sydneyAt(now + i * day, 13, 30);
+    })() : null;
     const demoOrders = agent ? [
-      { address: 'Unit 3, 52 Lithgow Street, Campbelltown NSW 2560', service: 'Termite Inspection', at: now - 2 * 3600000, fromDay: ymd(now + 2 * day), toDay: ymd(now + 6 * day), state: 'waiting', reason: '' },
+      { address: 'Unit 3, 52 Lithgow Street, Campbelltown NSW 2560', service: 'Termite Inspection', at: now - 2 * 3600000, fromDay: askedSample ? '' : ymd(now + 2 * day), toDay: askedSample ? '' : ymd(now + 6 * day), requestedAt: askedSample, state: 'waiting', reason: '' },
       { address: '8 Kellicar Road, Campbelltown NSW 2560', service: 'Termite Inspection', at: now - 5 * day, fromDay: '', toDay: '', state: 'booked', reason: '' },
     ] : [];
     window.__demoOrders = demoOrders.slice();
@@ -811,6 +1018,7 @@
         ],
       } : null,
       orders: demoOrders,
+      times: offerTimes ? { 'termite-inspection': sampleTimes.slice(), 'specialist-timber-pest': sampleTimes.slice() } : null,
       business: { name, phone: '02 0000 0000', email: 'office@samplepest.example', colour },
       jobs: [
         { token: 'a'.repeat(64), service: 'Termite inspection', address: '9 Kendall Place, Glen Alpine NSW 2560', date: now - 20 * day, reportReady: true },

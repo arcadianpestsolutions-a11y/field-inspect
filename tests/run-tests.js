@@ -55947,7 +55947,8 @@
     assert(/if \(!linkUsable\(link, now\)\)/.test(body) && /\{ \.\.\.REFUSAL, business: who \}/.test(body), 'turned off or ended: the same refusal and who to call');
     assert(/missingTable\(error as Row\)\) return json\(REFUSAL, 404\)/.test(body), 'before 076: the refusal');
     // v240: plus what the agent may order and their own orders (client-orders.js rules).
-    assert(/const view = clientView\(/.test(body) && /return json\(\{ \.\.\.view, ordering, orders \}\);/.test(body), 'only what clientView gives, and the ordering rules\' view');
+    // v241: and the free times to pick (start times only, client-booking.js).
+    assert(/const view = clientView\(/.test(body) && /return json\(\{ \.\.\.view, ordering, orders, times \}\);/.test(body), 'only what clientView gives, the ordering rules\' view and (v241) the free times');
     assert(/CLIENT_IN_CHUNK = 100/.test(fn) && /\.limit\(CLIENT_MAX_JOBS_READ\)/.test(body), 'bounded reads');
     const serve = fn.slice(end);
     assert(/if \(p\.has\('c'\) && !p\.has\('t'\) && !p\.has\('q'\)\) \{\s*if \(req\.method === 'GET'\) return handleClientGet\(req\);\s*if \(req\.method === 'POST'\) return handleClientOrder\(req\);\s*return json\(\{ error: 'bad-request', message: 'Not supported\.' \}, 405\);/.test(serve), '?c= alone: GET, and (v240) POST for an order only');
@@ -62839,7 +62840,8 @@
     const get = fn.slice(end, fn.indexOf('Deno.serve('));
     assert(/const ordering = await orderingFor\(link as Row\);/.test(get) && /const orders = await ordersFor\(link as Row, now\);/.test(get), 'the GET adds what may be ordered and their orders');
     // Every column the order handlers read is made by the schema or a migration.
-    const files = V232C_SQL_FILES.concat(['supabase-migration-080-jobs-booked-by.sql', 'supabase-migration-081-client-orders.sql']);
+    // v241: and 082 (the time asked for).
+    const files = V232C_SQL_FILES.concat(['supabase-migration-080-jobs-booked-by.sql', 'supabase-migration-081-client-orders.sql', 'supabase-migration-082-order-times.sql']);
     const real = V232C_SQL_FILES.slice();
     V232C_SQL_FILES.length = 0;
     V232C_SQL_FILES.push(...files);
@@ -64062,6 +64064,1280 @@
       if (win.__orderForm && win.__orderForm.backKept()) { win.history.back(); await wait(100); }
       f.remove();
       delete window.__v232cStub;
+    }
+  });
+
+  // =====================================================================
+  // v241: online booking. Tal's list, item 2.3: "Online booking for
+  // clients: pick a free slot from the real diary (with drive time), office
+  // confirms". Built on the v240 order: where the owner has switched it on
+  // (Settings > Online booking, migration 082), the agent's "Order an
+  // inspection" offers a few free times worked out by the client-portal
+  // function (_shared/client-booking.js, availability.js 'strict'). A
+  // picked time is a request on the order; the office books it.
+  // =====================================================================
+  async function ob241Booking() {
+    return import(new URL('../supabase/functions/_shared/client-booking.js', location.href).href);
+  }
+  const ob241Cal = () => globalThis.Availability.zoneCalendar('Australia/Sydney');
+  // A Sydney wall time: (2027, 2, 1, 10) is Mon 1 Mar 2027, 10am.
+  const ob241At = (y, m, d, h, min) => ob241Cal().at(y, m, d, Math.round(h * 60) + (min || 0));
+  const ob241Parts = (ms) => ob241Cal().parts(ms);
+  const ob241Mins = (ms) => { const p = ob241Parts(ms); return p.h * 60 + p.min; };
+  const ob241Day = (ms) => { const p = ob241Parts(ms); return `${p.y}-${p.m + 1}-${p.d}`; };
+  // The same words the page draws ("Tue 23 Dec", "9am"), on Sydney's clock.
+  const ob241SlotDay = (ms) => new Date(ms).toLocaleString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Australia/Sydney' }).replace(',', '');
+  const ob241SlotTime = (ms) => new Date(ms).toLocaleString('en-AU', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Australia/Sydney' })
+    .replace(':00', '').replace(/\s+/g, '').replace(/([ap])\.?m\.?$/i, (m, a) => `${a.toLowerCase()}m`);
+  const ob241Hours = { v: 1, days: { 0: null, 1: [7.5, 15], 2: [7.5, 15], 3: [7.5, 15], 4: [7.5, 15], 5: [7.5, 13], 6: null } };
+
+  test('(v241 online booking) the times: from tomorrow and a day out, inside the business\'s hours (or the public ones), never over a job and with a drive either side, never in blocked-out time (one-off or every week, across the clocks changing), never on a full day or a fixed public holiday, the service\'s own length; a team offers a time when anyone doing jobs is free; a short choice; numbers only go out', async () => {
+    const B = await ob241Booking();
+    const A = globalThis.Availability;
+    // The function's copy of availability.js is this one, letter for letter.
+    const root = await (await fetch('../availability.js', { cache: 'reload' })).text();
+    const copy = await (await fetch('../supabase/functions/_shared/availability.js', { cache: 'reload' })).text();
+    assert(root === copy, 'supabase/functions/_shared/availability.js is a copy of availability.js');
+    assert(typeof frame.contentWindow.Availability.zoneCalendar === 'function', 'the app loads the same file');
+    // The clock the times are read on is Sydney's, whatever the machine keeps.
+    const NOW = ob241At(2027, 2, 1, 10);
+    assertEqual(ob241Parts(NOW).dow, 1, 'Mon 1 Mar 2027');
+    assertEqual(new Date(NOW).toISOString(), '2027-02-28T23:00:00.000Z', '10am in Sydney (summer time) is 11pm UTC the day before');
+    const empty = { jobs: [], blocks: [], team: [], hours: null };
+
+    // (a) An empty diary, the public hours (never chosen): from tomorrow,
+    // a day out, Mon-Fri 8-5, Sat 8-12, never Sunday.
+    let all = B.freeTimes({ diary: empty, durationMins: 60, nowMs: NOW });
+    assert(all.length > 50, `plenty of times: ${all.length}`);
+    assertEqual(all[0].at, ob241At(2027, 2, 2, 10), 'the first is tomorrow at this time (a day out), never today');
+    const { from, to } = B.windowOf(NOW);
+    assertEqual(from, ob241At(2027, 2, 2, 0), 'from tomorrow');
+    assertEqual(to, ob241At(2027, 2, 23, 0), 'three weeks');
+    for (const s of all) {
+      const p = ob241Parts(s.at);
+      assert(s.at >= NOW + 86400000 && s.at < to, `${new Date(s.at).toISOString()}: inside the window`);
+      assert(p.dow !== 0, 'never a Sunday');
+      const end = ob241Mins(s.at) + 60;
+      assert(ob241Mins(s.at) >= 8 * 60 && end <= (p.dow === 6 ? 12 : 17) * 60, `${ob241SlotDay(s.at)} ${ob241SlotTime(s.at)}: inside the public hours`);
+      assertEqual(ob241Mins(s.at) % 30, 0, 'on the half hour');
+      assertEqual(s.person, '', 'one diary: nobody named');
+    }
+
+    // (b) The business's own hours: 7:30 to 3, Friday to 1, no weekends.
+    const hours = B.hoursOf(ob241Hours);
+    assertEqual(JSON.stringify(hours), JSON.stringify({ 0: null, 1: [7.5, 15], 2: [7.5, 15], 3: [7.5, 15], 4: [7.5, 15], 5: [7.5, 13], 6: null }), 'read as working-hours.js keeps them');
+    assertEqual(B.hoursOf(null), null, 'never chosen: the public hours');
+    assertEqual(B.hoursOf({ v: 1, days: { 1: [9, 8] } }), null, 'nothing sensible: the public hours');
+    all = B.freeTimes({ diary: { ...empty, hours }, durationMins: 60, nowMs: NOW });
+    for (const s of all) {
+      const p = ob241Parts(s.at);
+      assert(p.dow >= 1 && p.dow <= 5, 'Monday to Friday only');
+      assert(ob241Mins(s.at) >= 450 && ob241Mins(s.at) + 60 <= (p.dow === 5 ? 13 : 15) * 60, `${ob241SlotDay(s.at)} ${ob241SlotTime(s.at)}: inside their hours`);
+    }
+    assert(all.some((s) => s.at === ob241At(2027, 2, 3, 7.5)), 'Wednesday opens at 7:30');
+
+    // (c) A job Wed 3 Mar 9-11: nothing over it, and a drive (assumed: the
+    // place has no map position) either side.
+    const job = (id, d, h, mins, person) => ({ id, scheduled_at: ob241At(2027, 2, d, h), scheduled_duration_mins: mins, assigned_to: person || '' });
+    let diary = { ...empty, hours, jobs: B.jobsFrom([job('j-wed', 3, 9, 120)]) };
+    let wed = B.freeTimes({ diary, durationMins: 60, nowMs: NOW }).filter((s) => ob241Day(s.at) === '2027-3-3').map((s) => ob241Mins(s.at));
+    assert(wed.includes(450), '7:30 to 8:30, then 20 minutes\' drive: free');
+    assert(!wed.includes(480), '8 to 9 leaves no drive before the 9am job: not offered');
+    for (const m of [510, 540, 570, 600, 630]) assert(!wed.includes(m), `${m / 60}h: over the job, not offered`);
+    assert(!wed.includes(660), '11am leaves no drive after the job: not offered');
+    assert(wed.includes(690), '11:30: free');
+    // The service's own length: a 150-minute inspection that day.
+    wed = B.freeTimes({ diary, durationMins: 150, nowMs: NOW }).filter((s) => ob241Day(s.at) === '2027-3-3').map((s) => ob241Mins(s.at));
+    assertEqual(wed.join(','), '690,720,750', 'a 2.5-hour inspection: 11:30, 12 or 12:30, ending by 3');
+
+    // (d) Blocked out: the whole business Thursday 12-3, and every Friday.
+    const blockRows = [
+      { person_email: '', starts_at: ob241At(2027, 2, 4, 12), ends_at: ob241At(2027, 2, 4, 15), repeat_weekly: false, deleted_at: null },
+      { person_email: '', starts_at: ob241At(2027, 1, 5, 0), ends_at: ob241At(2027, 1, 6, 0), repeat_weekly: true, deleted_at: null },
+      { person_email: '', starts_at: ob241At(2027, 2, 2, 0), ends_at: ob241At(2027, 2, 3, 0), repeat_weekly: false, deleted_at: ob241At(2027, 1, 1, 0) },
+    ];
+    diary = { ...empty, hours, blocks: B.blocksFrom(blockRows, from - 86400000, to + 86400000) };
+    all = B.freeTimes({ diary, durationMins: 60, nowMs: NOW });
+    assert(!all.some((s) => ob241Day(s.at) === '2027-3-4' && ob241Mins(s.at) + 60 > 720), 'Thursday: nothing running into the afternoon blocked out');
+    assert(all.some((s) => ob241Day(s.at) === '2027-3-4' && ob241Mins(s.at) === 660), 'Thursday 11 to 12: free (a block is not a drive)');
+    assert(!all.some((s) => ob241Parts(s.at).dow === 5), 'every Friday blocked out: none offered');
+    assert(all.some((s) => ob241Day(s.at) === '2027-3-2'), 'a block that was taken away blocks nothing');
+
+    // (e) A full day: six jobs on Monday 8 Mar.
+    const six = [0, 1, 2, 3, 4, 5].map((i) => job(`j-full-${i}`, 8, 12 + i * 0.5, 15));
+    all = B.freeTimes({ diary: { ...empty, hours, jobs: B.jobsFrom(six) }, durationMins: 60, nowMs: NOW });
+    assert(!all.some((s) => ob241Day(s.at) === '2027-3-8'), 'six jobs that day: the day is full, even its free morning');
+    assert(all.some((s) => ob241Day(s.at) === '2027-3-9'), 'the next day is not');
+
+    // (f) The service's length: the business's own, else the starting list's.
+    assertEqual(B.lengthFor(null, 'termite-inspection'), 120, 'starting list: 2 hours');
+    assertEqual(B.lengthFor(null, 'specialist-timber-pest'), 150, 'starting list: 2.5 hours');
+    assertEqual(B.lengthFor([{ id: 'own', lengthMins: 95 }], 'own'), 90, 'their own, in quarter hours');
+    assertEqual(B.lengthFor([{ id: 'own' }], 'own'), 60, 'none set: an hour');
+    assertEqual(B.lengthFor([{ id: 'own', lengthMins: 5000 }], 'own'), 720, 'at most 12 hours');
+    const S = frame.contentWindow.Services;
+    for (const [id, mins] of Object.entries(B.STARTING_LENGTHS)) assertEqual(S.STARTING.find((x) => x.id === id).lengthMins, mins, `${id}: the same length as services.js`);
+
+    // (g) A team: Alex and Sam do jobs, the office person does none. A time
+    // is offered when either is free; a job nobody has counts against both.
+    const team = ['alex@ob241.test', 'sam@ob241.test', 'office@ob241.test'];
+    const teamJobs = B.jobsFrom([
+      job('j-alex-tue', 2, 7.5, 450, 'Alex@ob241.test'),
+      { id: 'j-sam-old', scheduled_at: ob241At(2027, 1, 20, 9), scheduled_duration_mins: 60, assigned_to: 'sam@ob241.test' },
+      job('j-nobody-tue', 2, 10, 60, ''),
+    ]);
+    assertEqual(B.peopleOf({ team, jobs: teamJobs }).join(','), 'alex@ob241.test,sam@ob241.test', 'the two who do jobs, not the office');
+    diary = { ...empty, hours, team, jobs: teamJobs };
+    let tue = B.freeTimes({ diary, durationMins: 60, nowMs: NOW }).filter((s) => ob241Day(s.at) === '2027-3-2');
+    assert(tue.length && tue.every((s) => s.person === 'sam@ob241.test'), 'Tuesday: Alex is booked all day, so Sam');
+    assert(!tue.some((s) => ob241Mins(s.at) < 690), 'not over the job nobody has yet (10 to 11, and its drive)');
+    assertEqual(tue[0].at, ob241At(2027, 2, 2, 11.5), 'Sam from 11:30');
+    assertEqual(JSON.stringify(B.checkTime({ at: ob241At(2027, 2, 2, 11.5), serviceId: 'own', diary, allServices: [{ id: 'own', lengthMins: 60 }], nowMs: NOW })), JSON.stringify({ ok: true, person: 'sam@ob241.test' }), 'checked again: free, for Sam');
+    // Sam blocked out on Tuesday: nobody is free that day.
+    diary = { ...diary, blocks: B.blocksFrom([{ person_email: 'sam@ob241.test', starts_at: ob241At(2027, 2, 2, 0), ends_at: ob241At(2027, 2, 3, 0) }], from, to) };
+    tue = B.freeTimes({ diary, durationMins: 60, nowMs: NOW }).filter((s) => ob241Day(s.at) === '2027-3-2');
+    assertEqual(tue.length, 0, 'Alex booked and Sam away: nothing on Tuesday');
+    assert(B.freeTimes({ diary, durationMins: 60, nowMs: NOW }).some((s) => ob241Day(s.at) === '2027-3-3' && s.person === 'alex@ob241.test'), 'Wednesday: Alex (first by email) is free');
+    // Only one person doing jobs: one diary, every job, nobody named.
+    const solo = B.freeTimes({ diary: { ...empty, hours, team, jobs: B.jobsFrom([job('j-alex-wed', 3, 9, 120, 'alex@ob241.test'), job('j-nobody-wed', 3, 12, 60, '')]) }, durationMins: 60, nowMs: NOW });
+    const soloWed = solo.filter((s) => ob241Day(s.at) === '2027-3-3').map((s) => ob241Mins(s.at));
+    assert(!soloWed.includes(720) && !soloWed.includes(540), 'one diary: every job counts');
+    assert(solo.every((s) => s.person === ''), 'nobody named');
+
+    // (h) Fixed public holidays: never Christmas, Boxing Day or New Year's Day.
+    const XMAS = ob241At(2027, 11, 20, 10);
+    const hol = B.freeTimes({ diary: empty, durationMins: 60, nowMs: XMAS });
+    assert(hol.some((s) => ob241Day(s.at) === '2027-12-24'), 'Christmas Eve is a day like any other');
+    for (const d of ['2027-12-25', '2027-12-26', '2028-1-1']) assert(!hol.some((s) => ob241Day(s.at) === d), `${d}: not offered`);
+
+    // (i) Across the clocks going forward (Sun 3 Oct 2027): a block every
+    // Tuesday 9-10 stays 9-10 on Sydney's clock.
+    const SPRING = ob241At(2027, 8, 27, 10);
+    const weekly = [{ person_email: '', starts_at: ob241At(2027, 8, 7, 9), ends_at: ob241At(2027, 8, 7, 10), repeat_weekly: true }];
+    const w = B.windowOf(SPRING);
+    const occ = B.blocksFrom(weekly, w.from, w.to);
+    assert(occ.some((o) => o.from === ob241At(2027, 9, 5, 9) && o.to === ob241At(2027, 9, 5, 10)), 'Tue 5 Oct (summer time): still 9 to 10');
+    assert(occ.some((o) => o.from === ob241At(2027, 8, 28, 9)), 'Tue 28 Sep (before): 9 to 10');
+    const oct5 = B.freeTimes({ diary: { ...empty, blocks: occ }, durationMins: 60, nowMs: SPRING }).filter((s) => ob241Day(s.at) === '2027-10-5').map((s) => ob241Mins(s.at));
+    assert(oct5.includes(480) && !oct5.includes(540) && !oct5.includes(510) && oct5.includes(600), `Tue 5 Oct: 8 and 10, never 8:30 or 9 (${oct5.join(',')})`);
+
+    // (j) A short choice: each day's first morning time and first afternoon
+    // time, at most eight.
+    all = B.freeTimes({ diary: { ...empty, hours, jobs: B.jobsFrom([job('j-wed', 3, 9, 120)]) }, durationMins: 60, nowMs: NOW });
+    const picked = B.pickTimes(all);
+    assertEqual(picked.length, 8, 'eight');
+    const byDay = new Map();
+    for (const t of picked) byDay.set(ob241Day(t), (byDay.get(ob241Day(t)) || []).concat(t));
+    for (const [day, list] of byDay) {
+      assert(list.length <= 2, `${day}: at most two`);
+      const firsts = all.filter((s) => ob241Day(s.at) === day);
+      assertEqual(list[0], firsts[0].at, `${day}: the day's first free time`);
+      if (list.length === 2) {
+        assert(ob241Mins(list[0]) < 720 && ob241Mins(list[1]) >= 720, `${day}: a morning and an afternoon`);
+        assertEqual(list[1], firsts.find((s) => ob241Mins(s.at) >= 720).at, `${day}: the first afternoon time`);
+      }
+    }
+    assertEqual(picked.join(','), picked.slice().sort((a, b) => a - b).join(','), 'earliest first');
+    assertEqual(ob241Mins(picked.find((t) => ob241Day(t) === '2027-3-3')), 450, 'Wednesday: 7:30, before the job');
+
+    // (k) What goes out: start times per service, and nothing else.
+    const secret = { ...empty, hours, team, jobs: B.jobsFrom([job('job-SECRET-1', 3, 9, 120, 'alex@ob241.test'), { id: 'job-SECRET-2', scheduled_at: ob241At(2027, 1, 22, 9), scheduled_duration_mins: 60, assigned_to: 'sam@ob241.test' }]) };
+    const view = B.timesView({ diary: secret, services: [{ id: 'termite-inspection', name: 'Termite Inspection' }, { id: 'specialist-timber-pest', name: 'Specialist' }], allServices: null, nowMs: NOW });
+    const out = JSON.stringify(view);
+    assert(/^\{"termite-inspection":\[[0-9,]+\],"specialist-timber-pest":\[[0-9,]+\]\}$/.test(out), `numbers only: ${out.slice(0, 120)}`);
+    assert(!/SECRET|@|alex|sam/i.test(out), 'no job, no person');
+    assert(view['termite-inspection'].length <= B.TIMES.max, 'a short list');
+  });
+
+  test('(v241 online booking) the order: a picked time is checked again (still free: kept, with who was free for the office only; taken meanwhile or made up: refused with the times now; switched off: refused); a bad time refused; a time replaces the days; the same key with another time is not the same order; a double tap makes one', async () => {
+    const R = await o240Rules();
+    const B = await ob241Booking();
+    const NOW = ob241At(2027, 2, 1, 10);
+    const link = o240Link();
+    const ordering = R.orderingView({ link, on: true, client: null, services: null });
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222' };
+    const base = (n, over) => ({ action: 'order', key: o240Key(n), address: '1 Test Street, Camden NSW 2570', serviceId: 'termite-inspection', name: 'Jo Test', ...(over || {}) });
+    // Bad times: said, never sent on.
+    const free = B.freeTimes({ diary: { jobs: [], blocks: [], team: [], hours: null }, durationMins: 120, nowMs: NOW });
+    const t1 = free[0].at;
+    for (const [at, why] of [['tomorrow', 'not a number'], [t1 + 0.5, 'not whole'], [t1 + 30000, 'not on the minute'], [NOW - 3600000 - (NOW % 60000), 'in the past'], [NOW - (NOW % 60000) + 41 * 86400000, 'too far ahead'], [{ at: t1 }, 'an object']]) {
+      assertEqual(R.checkOrder({ body: base(1, { at }), ordering, nowMs: NOW }).problem, 'bad-time', `refused: ${why}`);
+    }
+    assertEqual(R.refusalWords('bad-time', biz), 'That time could not be read. Pick one of the times shown, or send it without a time.', 'in words');
+    assertEqual(R.checkOrder({ body: base(1, { at: null }), ordering, nowMs: NOW }).order.requestedAt, null, 'no time: none');
+    const withTime = R.checkOrder({ body: base(1, { at: t1, fromDay: '2027-03-04', toDay: '2027-03-09' }), ordering, nowMs: NOW }).order;
+    assertEqual(withTime.requestedAt, t1, 'the time');
+    assertEqual(withTime.fromDay + withTime.toDay, '', 'a time says the day: the days are not kept with it');
+
+    // The diary the function would read, and its check (as the function's).
+    const diary = { jobs: [], blocks: [], team: ['alex@ob241.test', 'sam@ob241.test'], hours: null };
+    diary.jobs = B.jobsFrom([
+      { id: 'a-old', scheduled_at: ob241At(2027, 1, 20, 9), scheduled_duration_mins: 60, assigned_to: 'alex@ob241.test' },
+      { id: 's-old', scheduled_at: ob241At(2027, 1, 21, 9), scheduled_duration_mins: 60, assigned_to: 'sam@ob241.test' },
+    ]);
+    let off = false;
+    const checks = [];
+    const times = {
+      async check(at, serviceId) {
+        checks.push(at);
+        if (off) return { off: true };
+        const got = B.checkTime({ at, serviceId, diary, allServices: null, nowMs: NOW });
+        if (got.ok) return got;
+        return { ok: false, times: B.timesView({ diary, services: ordering.services, allServices: null, nowMs: NOW }) };
+      },
+    };
+    const store = o240Store();
+    let n = 0;
+    const take = (body, t) => R.takeOrder({ link, body, ordering, biz, store, nowMs: NOW, newId: () => `co_t${++n}`, times: t === undefined ? times : t });
+    const offered = B.timesView({ diary, services: ordering.services, allServices: null, nowMs: NOW })['termite-inspection'];
+    const pick = offered[0];
+    let out = await take(base(10, { at: pick, fromDay: '2027-03-05' }));
+    assertEqual(out.status, 200, 'taken');
+    assertEqual(store.rows.length, 1, 'one order');
+    assertEqual(store.rows[0].requested_at, pick, 'with the time asked for');
+    assertEqual(store.rows[0].requested_tech, 'alex@ob241.test', 'and who was free then (first by email), for the office');
+    assertEqual(store.rows[0].from_day, '', 'the days are not kept with a time');
+    assertEqual(out.body.ordered.requestedAt, pick, 'the agent sees their time');
+    assert(!/requested_tech|alex|sam|@ob241/.test(JSON.stringify(out.body)), 'never who');
+    // A double tap or a retry: the same order, checked once more at most.
+    out = await take(base(10, { at: pick, fromDay: '2027-03-05' }));
+    assert(out.status === 200 && out.body.again === true && store.rows.length === 1, 'the same key and time: the order already made');
+    // The same key, another time (the form changed after a lost answer).
+    out = await take(base(10, { at: offered[1] }));
+    assertEqual(out.status, 409, 'the same key with another time is refused');
+    assertEqual(out.body.error, 'key-used', 'said as the earlier order');
+    assertEqual(store.rows.length, 1, 'nothing more made');
+
+    // Taken meanwhile: a job is booked over the second time before it is sent.
+    const second = offered[1];
+    diary.jobs = diary.jobs.concat(B.jobsFrom([{ id: 'meanwhile', scheduled_at: second, scheduled_duration_mins: 60, assigned_to: '' }]));
+    out = await take(base(11, { at: second }));
+    assertEqual(out.status, 409, 'refused');
+    assertEqual(out.body.error, 'time-gone', 'the time has gone');
+    assertEqual(out.body.message, 'Sorry, that time has just gone. Pick another, or send it without a time and we will call you.', 'in words');
+    assert(out.body.times && Array.isArray(out.body.times['termite-inspection']) && !out.body.times['termite-inspection'].includes(second), 'with the times free now, that one not among them');
+    assert(!/meanwhile|@/.test(JSON.stringify(out.body)), 'nothing about the job that took it');
+    assertEqual(store.rows.length, 1, 'nothing made');
+    // Made up: 3am, or a minute past a free time.
+    for (const at of [ob241At(2027, 2, 9, 3), pick + 60000 * 7]) {
+      out = await take(base(12, { at }));
+      assertEqual(out.body.error, 'time-gone', `a made-up time is refused (${new Date(at).toISOString()})`);
+    }
+    // Switched off since the page was opened, or never offered.
+    off = true;
+    out = await take(base(13, { at: offered[2] }));
+    assert(out.status === 409 && out.body.error === 'times-off' && out.body.times === null, 'switched off meanwhile: said');
+    assertEqual(out.body.message, 'Picking a time here is switched off now. Send it without a time and we will call you to arrange one.', 'in words');
+    off = false;
+    out = await take(base(14, { at: offered[2] }), null);
+    assert(out.status === 409 && out.body.error === 'times-off', 'no times offered at all: refused');
+    assertEqual(store.rows.length, 1, 'nothing made');
+    // Without a time, no check at all, exactly as v240.
+    const before = checks.length;
+    out = await take(base(15, { fromDay: '2027-03-05' }), null);
+    assert(out.status === 200 && store.rows[1].requested_at === null && store.rows[1].requested_tech === '' && store.rows[1].from_day === '2027-03-05', 'an order without a time, as before');
+    assertEqual(checks.length, before, 'not checked');
+    // What the agent's page lists: their time, never who.
+    const listed = R.ordersView({ link, rows: store.rows, nowMs: NOW });
+    assertEqual(listed.map((o) => o.requestedAt).filter(Boolean).join(','), String(pick), 'their list: the one time asked for');
+    assertEqual(listed.length, 2, 'both orders');
+    assert(!/requested_tech|@ob241/.test(JSON.stringify(listed)), 'never who');
+  });
+
+  test('(v241 online booking) migration 082: additive and safe twice; the owner\'s switch off for every business; the time and who kept by the keep rule, everything 081 kept still kept and nothing else changed; the function reads by column; a read-only check at the end', async () => {
+    const sql = await (await fetch('../supabase-migration-082-order-times.sql', { cache: 'reload' })).text();
+    const old = await (await fetch('../supabase-migration-081-client-orders.sql', { cache: 'reload' })).text();
+    const code = sql.replace(/--[^\n]*/g, '');
+    assert(/alter table public\.organisations add column if not exists order_times_on boolean not null default false;/.test(code), 'the switch, off for every business');
+    assert(/alter table public\.client_orders add column if not exists requested_at bigint;/.test(code), 'the time (none for every order there now)');
+    assert(/alter table public\.client_orders add column if not exists requested_tech text not null default '';/.test(code), 'who was free then');
+    assert(!/drop table|drop column|truncate|delete from|create table/i.test(code), 'nothing dropped, deleted or made beside');
+    assert(/char_length\(requested_tech\) <= 320/.test(code) && /requested_at is null or requested_at > 0/.test(code), 'checked in the database too');
+    for (const m of code.matchAll(/add constraint (\w+)/g)) {
+      assert(code.indexOf(`conname = '${m[1]}'`) >= 0 && code.indexOf(`conname = '${m[1]}'`) < m.index, `${m[1]} only if not there`);
+    }
+    // The keep rule: 081's, line for line, plus the two kept.
+    const fnOf = (s) => {
+      const t = s.replace(/--[^\n]*/g, '');
+      const a = t.indexOf('create or replace function public.client_orders_keep()');
+      const b = t.indexOf('$fn$;', a);
+      return t.slice(a, b).split('\n').map((l) => l.trim()).filter(Boolean);
+    };
+    const was = fnOf(old);
+    const now = fnOf(sql);
+    assert(was.length > 40, 'read 081\'s');
+    const added = now.filter((l) => !was.includes(l));
+    assertEqual(added.join(' | '), 'new.requested_at := old.requested_at; | new.requested_tech := old.requested_tech;', 'only the two new fields kept');
+    assertEqual(was.filter((l) => !now.includes(l)).length, 0, 'nothing of 081\'s taken out');
+    assert(now.indexOf('new.requested_at := old.requested_at;') < now.indexOf("if new.status = 'booked' then"), 'kept before the answer is taken');
+    assert(/revoke all on function public\.client_orders_keep\(\) from public, anon, authenticated;/.test(code), 'it still cannot be called');
+    assert(/drop trigger if exists client_orders_keep on public\.client_orders;\s*create trigger client_orders_keep\s+before insert or update on public\.client_orders/.test(code), 'the trigger');
+    // Grants, by column, nothing taken away.
+    assert(!/revoke [^;]+ on public\.(organisations|jobs|unavailability|user_roles|client_orders)/i.test(code), 'no grant taken away');
+    assert(/grant select \(order_times_on\), update \(order_times_on\) on public\.organisations to authenticated;/.test(code), 'the owner changes the switch (042\'s rule: the admin only)');
+    assert(/grant select \(order_times_on, working_hours, services\) on public\.organisations to service_role;/.test(code), 'the function reads the switch, hours and services');
+    assert(/grant select \(id, org_id, scheduled_at, scheduled_duration_mins, assigned_to\) on public\.jobs to service_role;/.test(code), 'the diary: when and who only');
+    assert(/grant select \(id, org_id, person_email, starts_at, ends_at, repeat_weekly, deleted_at\) on public\.unavailability to service_role;/.test(code), 'blocked-out time (and its id, to read it a page at a time: v241 review R1-1)');
+    assert(/grant select \(email, org_id\) on public\.user_roles to service_role;/.test(code), 'who is on the team');
+    assert(!/grant [^;]*\b(insert|update|delete)\b[^;]* to service_role/i.test(code), 'the function is given nothing more to write');
+    const last = code.trim();
+    const check = last.slice(last.lastIndexOf('\nselect'));
+    assert(/as orders_with_time;$/.test(last) && !/insert into|update public\.|delete from/i.test(check), 'a read-only check at the end');
+  });
+
+  test('(v241 online booking) the client-portal function: the GET adds start times only when ordering and the owner\'s switch are on; the diary is read for the link\'s own business, when and who only; too big or not read: no times; the POST checks a picked time again; nothing more written; every column exists', async () => {
+    const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
+    assert(/import \{\s*blocksFrom, hoursOf, jobsFrom, readPaged, readWindowOf, timesChecker, timesView, TIMES as BOOKING,\s*\} from '\.\.\/_shared\/client-booking\.js';/.test(fn), 'the same rules the suite runs');
+    const a = fn.indexOf('async function diaryFor');
+    const b = fn.indexOf('// v240: AN AGENT ORDERS AN INSPECTION');
+    assert(a > 0 && b > a, 'the times code');
+    const body = fn.slice(a, b);
+    // (A read under way is forgotten from this copy's own memory with
+    // timesReading.delete: not the database.)
+    assert(!/\.insert\(|\.update\(|\.delete\(|\.upsert\(|\.rpc\(/.test(body.replace(/timesReading\.delete\(key\)/g, '')), 'reads only');
+    assert(!/searchParams/.test(body), 'nothing from the request');
+    assert(!/select\('\*'\)/.test(body), 'named columns only');
+    assert(/const org = String\(link\.org_id\);/.test(body), 'the business from the link');
+    assert(/from\('organisations'\)\s*\.select\('order_times_on, working_hours, services'\)\s*\.eq\('id', org\)/.test(body), 'the switch, hours and services of that business');
+    // v241 review R1-2: off (or before 082) is told apart from a diary that
+    // could not be read.
+    assert(/if \(columnMissing\(bizError as Row, 'order_times_on'\)\) return \{ off: true \};/.test(body) && /if \(!biz \|\| biz\.order_times_on !== true\) return \{ off: true \};/.test(body), 'off (or before 082): no times, said as off');
+    assert(/business read failed', bizError\.message\);\s*return \{ unreadable: true \};/.test(body), 'the business not read: unreadable, not off');
+    // v241 review R1-1: every read a page at a time, in a fixed order, to a ceiling.
+    assert(/readPaged\(\(from: number, to: number\) => admin\.from\('jobs'\)\s*\.select\('id, scheduled_at, scheduled_duration_mins, assigned_to'\)\s*\.eq\('org_id', org\)\s*\.gte\('scheduled_at', w\.jobsFrom\)\s*\.lt\('scheduled_at', w\.jobsTo\)\s*\.order\('id'\)\s*\.range\(from, to\), BOOKING\.maxJobsRead\);/.test(body), 'its bookings: when and who only, paged by id');
+    assert(/readPaged\(\(from: number, to: number\) => admin\.from\('unavailability'\)\s*\.select\('id, person_email, starts_at, ends_at, repeat_weekly, deleted_at'\)\s*\.eq\('org_id', org\)\s*\.is\('deleted_at', null\)[\s\S]{0,120}\.order\('id'\)\s*\.range\(from, to\), BOOKING\.maxBlocksRead\);/.test(body), 'its blocked-out time, paged by id');
+    assert(/readPaged\(\(from: number, to: number\) => admin\.from\('jobs'\)\s*\.select\('assigned_to'\)\s*\.eq\('org_id', org\)\s*\.gte\('scheduled_at', w\.recentFrom\)\s*\.lt\('scheduled_at', w\.jobsFrom\)\s*\.neq\('assigned_to', ''\)\s*\.order\('id'\)\s*\.range\(from, to\), BOOKING\.maxRecentRead\);/.test(body), 'who did jobs before: who only, read apart');
+    assert(!/\.limit\(BOOKING\.max(Jobs|Blocks)Read\)/.test(body), 'no single read that the server would cut short');
+    assert(/from\('user_roles'\)\s*\.select\('email'\)\s*\.eq\('org_id', org\)/.test(body), 'its team');
+    assert(/if \(jobsTooMany \|\| !Array\.isArray\(jobs\)\) return \{ unreadable: true \};/.test(body) && /if \(blocksTooMany \|\| !Array\.isArray\(blocks\)\) return \{ unreadable: true \};/.test(body), 'too much to read whole: no times');
+    assert(/if \(jobsError\) \{[^\n]*return \{ unreadable: true \}; \}/.test(body) && /if \(blocksError\) \{[^\n]*return \{ unreadable: true \}; \}/.test(body), 'not read: no times');
+    for (const m of body.matchAll(/console\.(?:log|error|warn|info)\(([^;]*)\);/g)) {
+      const rest = m[1].replace(/'[^']*'/g, '').replace(/\s+/g, '');
+      assert(/^,(\w+Error\.message|\(easError\)\.message\|\|)$/.test(rest), `only a fixed line and the error's own words are logged: ${m[0]}`);
+    }
+    assert(/timesView\(\{ diary: d\.diary, services: ordering\.services, allServices: d\.services, nowMs: now \}\)/.test(body), 'start times per orderable service');
+    assert(/if \(!ordering\) return null;/.test(body), 'ordering off for the link: no times');
+    assert(/const TIMES_KEEP_MS = 30000;/.test(fn) && /const key = String\(link\.id\);\s*const kept = timesKept\.get\(key\);/.test(body), 'the page\'s answer is kept half a minute per link');
+    // v241 review R2-241-1/2: the order's check takes only a time shown,
+    // from the answer kept; a shown one against the diary read fresh, a few
+    // times a minute per link; a burst shares one read.
+    assert(/return timesChecker\(\{\s*nowMs: now,\s*shown: \(\) => timesShown\(link, ordering, now\),\s*fresh: \(\) => timesNow\(link, ordering, now\),\s*allow: \(\) => freshCheckAllowed\(link, now\),\s*\}\);/.test(body), 'the order\'s check: shown times only, then the diary as it is now');
+    assert(/const FRESH_CHECKS_PER_MIN = 6;/.test(fn) && /if \(recent\.length >= FRESH_CHECKS_PER_MIN\)/.test(body), 'fresh reads per link are limited');
+    assert(/const reading = timesReading\.get\(key\);\s*if \(reading\) return reading;/.test(body), 'reads at the same moment are shared');
+    assert(/state: state\.times \? \{ times: state\.times \} : state/.test(body), 'the diary itself is never kept');
+    // Wired in: the GET's answer and the order.
+    const get = fn.slice(fn.indexOf('async function handleClientGet'), fn.indexOf('Deno.serve('));
+    assert(/const times = await timesFor\(link as Row, ordering, now\);/.test(get) && /return json\(\{ \.\.\.view, ordering, orders, times \}\);/.test(get), 'the GET adds the times');
+    const post = fn.slice(fn.indexOf('async function handleClientOrder'), fn.indexOf('async function handleClientGet'));
+    assert(/times: timesCheckFor\(link as Row, ordering, now\),/.test(post), 'the order checks a picked time');
+    assert(/const ORDER_COLUMNS = '[^']*requested_at'/.test(fn) && !/const ORDER_COLUMNS = '[^']*requested_tech/.test(fn), 'their orders: the time, never who');
+    // Every column read or written is made by the schema or a migration.
+    const files = V232C_SQL_FILES.concat(['supabase-migration-080-jobs-booked-by.sql', 'supabase-migration-081-client-orders.sql', 'supabase-migration-082-order-times.sql']);
+    const real = V232C_SQL_FILES.slice();
+    V232C_SQL_FILES.length = 0;
+    V232C_SQL_FILES.push(...files);
+    let cols;
+    try { cols = await v232cSchemaColumns(); } finally { V232C_SQL_FILES.length = 0; V232C_SQL_FILES.push(...real); }
+    for (const c of ['order_times_on', 'working_hours', 'services']) assert(cols.get('organisations').has(c), `organisations.${c} exists`);
+    for (const c of ['id', 'org_id', 'scheduled_at', 'scheduled_duration_mins', 'assigned_to']) assert(cols.get('jobs').has(c), `jobs.${c} exists`);
+    for (const c of ['id', 'org_id', 'person_email', 'starts_at', 'ends_at', 'repeat_weekly', 'deleted_at']) assert(cols.get('unavailability').has(c), `unavailability.${c} exists`);
+    for (const c of ['email', 'org_id']) assert(cols.get('user_roles').has(c), `user_roles.${c} exists`);
+    for (const c of ['requested_at', 'requested_tech']) assert(cols.get('client_orders').has(c), `client_orders.${c} exists`);
+    // The office reads them too, and falls back without them before 082.
+    const app = await (await fetch('../client-orders.js', { cache: 'reload' })).text();
+    assert(/COLS_BEFORE_082 = COLS\.replace\(', requested_at, requested_tech', ''\)/.test(app) && /String\(e0\.code\) === '42703'/.test(app), 'the office reads its orders before 082 as before');
+  });
+
+  // The real time. This page runs on the suite's fixed clock (test-clock.js),
+  // but the client page in its frame does not: the times the stand-in server
+  // offers, and its checks, go by the clock the page goes by.
+  const ob241Real = () => Math.round(performance.timeOrigin + performance.now());
+  // The agent's page with ordering, times and the shared rules behind it.
+  async function ob241Page(opts) {
+    const R = await o240Rules();
+    const B = await ob241Booking();
+    const o = opts || {};
+    const link = o240Link();
+    const client = { id: 'cli-o240', org_id: 'org-o240', sites: [{ id: 's1', address: '14 Waminda Avenue, Campbelltown NSW 2560' }] };
+    const ordering = R.orderingView({ link, on: true, client, services: null });
+    const biz = { name: o.bizName || 'Arcadian Test Pest', phone: '0400 111 222', email: '', logo: '', colour: '' };
+    const diary = { jobs: (o.jobs || []).slice(), blocks: [], team: [], hours: null };
+    const st = { R, B, link, ordering, biz, diary, store: o240Store(), posts: [], on: o.on !== false, unreadable: false, n: 0 };
+    st.times = () => (st.on ? B.timesView({ diary, services: ordering.services, allServices: null, nowMs: ob241Real() }) : null);
+    // The function's check (v241 review: client-booking.js timesChecker, as
+    // client-portal wires it): what this link was shown, then the diary.
+    const state = () => (!st.on ? { off: true } : (st.unreadable ? { unreadable: true } : { times: st.times(), read: { diary, services: null } }));
+    const check = {
+      async check(at, serviceId) {
+        return B.timesChecker({ shown: async () => state(), fresh: async () => state(), nowMs: ob241Real() }).check(at, serviceId);
+      },
+    };
+    const page = () => ({ business: biz, jobs: [], quotes: [], visits: [], invoices: [], expiresAt: ob241Real() + 300 * o240Day, ordering, orders: R.ordersView({ link, rows: st.store.rows, nowMs: ob241Real() }), times: st.times() });
+    st.frame = await v232cPortal(async (url, req) => {
+      if ((req.method || 'GET') !== 'POST') return { body: page() };
+      const body = JSON.parse(req.body);
+      st.posts.push(body);
+      const out = await R.takeOrder({ link: { ...link, expires_at: ob241Real() + 300 * o240Day }, body, ordering, biz, store: st.store, nowMs: ob241Real(), newId: () => `co_ob${++st.n}`, times: check });
+      return { status: out.status, body: out.body };
+    }, o.query);
+    return st;
+  }
+
+  test('(v241 online booking) the agent\'s page by real taps at 375 px: Pick a time shows the free times by day once a service is picked, Any time first; a time puts the days away; sent, they are told the time and their list says "Requested: ..."; a double tap sends once; taken meanwhile: said, the times drawn again, sent without a time; Back keeps the time picked; switched off: no times', async () => {
+    const st = await ob241Page();
+    const f = st.frame;
+    const doc = f.contentDocument;
+    const win = f.contentWindow;
+    const $ = (id) => doc.getElementById(id);
+    const radio = (v) => doc.querySelector(`input[name="order-time"][value="${v}"]`);
+    try {
+      await waitFor(() => $('client-order'), 'the order card');
+      win.__orderBackTest = true;
+      w237Tap(doc, $('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
+      assert(!o240Shown(win, $('order-when')), 'no times until a service is picked');
+      w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'Termite Inspection');
+      await waitFor(() => o240Shown(win, $('order-when')), 'Pick a time shows');
+      assertEqual($('order-when').querySelector('legend').textContent, 'Pick a time (optional)', 'headed, optional');
+      const offered = st.times()['termite-inspection'];
+      assert(offered.length >= 4 && offered.length <= 8, `a short list: ${offered.length}`);
+      const any = radio('');
+      assert(any && any.checked, 'Any time first, and picked');
+      assertEqual(any.closest('label').textContent, 'Any time that suits (we will call you)', 'said plainly');
+      const shown = Array.from(doc.querySelectorAll('input[name="order-time"]')).map((i) => i.value).filter(Boolean).map(Number);
+      assertEqual(shown.join(','), offered.join(','), 'every time offered, earliest first');
+      const days = Array.from(doc.querySelectorAll('#order-times .oday')).map((d) => d.textContent);
+      assertEqual(days.join('|'), [...new Set(offered.map(ob241SlotDay))].join('|'), 'grouped by day');
+      for (const t of offered) {
+        const r = radio(t);
+        assertEqual(r.closest('label').textContent, ob241SlotTime(t), `${ob241SlotDay(t)}: "${ob241SlotTime(t)}"`);
+        assert(r.closest('label').getBoundingClientRect().height >= 44, 'a 44 px choice');
+      }
+      assert(/A time you pick is a request\. Arcadian Test Pest will confirm it with you\./.test($('order-when').textContent), 'a request, said');
+      assert(o240Shown(win, $('order-days')), 'the days that suit, while any time suits');
+      // A time: the days are put away. The radio itself is tapped.
+      const pick = offered[1];
+      w237Tap(doc, radio(pick), ob241SlotTime(pick));
+      await waitFor(() => !o240Shown(win, $('order-days')), 'a time puts the days away');
+      // Back keeps it (v240 R3-3).
+      win.history.back();
+      await waitFor(() => !o240Shown(win, $('order-form')), 'Back folds the form');
+      w237Tap(doc, $('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'open again');
+      assert(radio(pick).checked && !o240Shown(win, $('order-days')), 'the time still picked');
+      $('order-name').value = 'Jordan Ellis';
+      // Sent, with a double tap.
+      const send = $('order-send');
+      w237Tap(doc, send, 'Send order');
+      send.click();
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent');
+      assertEqual(st.posts.length, 1, 'a double tap sends once');
+      assertEqual(st.posts[0].at, pick, 'the time picked goes with the order');
+      assertEqual(st.posts[0].fromDay + st.posts[0].toDay, '', 'and no days');
+      assertEqual(st.store.rows.length, 1, 'one order');
+      assertEqual(st.store.rows[0].requested_at, pick, 'kept on the order');
+      const told = $('order-done').querySelector('.odone').textContent.replace(/\s+/g, ' ').trim();
+      assertEqual(told, `Order sent. You asked for ${ob241SlotDay(pick)}, ${ob241SlotTime(pick)}. Arcadian Test Pest will confirm the time with you.`, 'told the time, and that it will be confirmed');
+      await waitFor(() => $('client-orders-list').querySelector('.oreq'), 'their list');
+      assertEqual($('client-orders-list').querySelector('.oreq').textContent, `Requested: ${ob241SlotDay(pick)}, ${ob241SlotTime(pick)}. Arcadian Test Pest will confirm.`, 'their list says the time asked for');
+      assert(/Waiting to be confirmed/.test($('client-orders-list').textContent) && !/Waiting for a time/.test($('client-orders-list').textContent), 'still waiting, to be confirmed (not "waiting for a time" after asking for one)');
+
+      // Order another: Any time again; a time taken meanwhile.
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form again');
+      assert(radio('') && radio('').checked, 'Any time again');
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value="s1"]'), 'the place');
+      w237Tap(doc, doc.querySelector('input[name="order-access"][value="keys"]'), 'keys');
+      const gone = offered[2];
+      w237Tap(doc, radio(gone), ob241SlotTime(gone));
+      st.diary.jobs.push({ id: 'meanwhile', scheduledAt: gone, scheduledDurationMins: 60, person: '' });
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /that time has just gone/.test($('order-err').textContent), 'said');
+      assertEqual($('order-err').textContent, 'Sorry, that time has just gone. Pick another, or send it without a time and we will call you.', 'in plain words');
+      assertEqual(st.store.rows.length, 1, 'nothing made');
+      await waitFor(() => !radio(gone), 'the times drawn again, without it');
+      assert(radio('').checked && o240Shown(win, $('order-days')), 'Any time picked again, the days back');
+      // Sent without a time.
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent without a time');
+      assertEqual(st.posts[st.posts.length - 1].at, null, 'no time');
+      assertEqual($('order-done').querySelector('.odone').textContent.replace(/\s+/g, ' ').trim(), 'Order sent. Arcadian Test Pest will confirm a time with you.', 'as before');
+      assertEqual(st.store.rows.length, 2, 'the second order');
+      assertEqual(st.store.rows[1].requested_at, null, 'with no time');
+
+      // Switched off since the page opened: said; the times go.
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form again');
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value="s1"]'), 'the place');
+      w237Tap(doc, doc.querySelector('input[name="order-access"][value="keys"]'), 'keys');
+      w237Tap(doc, radio(offered[3]), 'a time');
+      st.on = false;
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /switched off now/.test($('order-err').textContent), 'said');
+      await waitFor(() => !o240Shown(win, $('order-when')) && o240Shown(win, $('order-days')), 'no times; the days back');
+      assertEqual(st.store.rows.length, 2, 'nothing made');
+    } finally {
+      if (win.__orderForm && win.__orderForm.backKept()) { win.history.back(); await wait(100); }
+      f.remove();
+      delete window.__v232cStub;
+    }
+    // Off from the start: no Pick a time at all.
+    const off = await ob241Page({ on: false });
+    try {
+      const d2 = off.frame.contentDocument;
+      await waitFor(() => d2.getElementById('client-order'), 'the order card');
+      w237Tap(d2, d2.getElementById('order-open'), 'Order an inspection');
+      w237Tap(d2, d2.querySelector('input[name="order-service"]'), 'a service');
+      await wait(100);
+      assert(!d2.getElementById('order-when'), 'switched off: no times');
+      assert(o240Shown(off.frame.contentWindow, d2.getElementById('order-days')), 'the days that suit, as v240');
+    } finally {
+      off.frame.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v241 online booking) Pick a time fits 320 px at 125% text and a PC, every time a 44 px choice on top, no sideways scroll; a service with no free times says so; the demo (times=1) offers sample times and its waiting order shows the time asked for', async () => {
+    const st = await ob241Page({ bizName: 'A Very Long Pest Business Name Pty Ltd' });
+    const f = st.frame;
+    try {
+      for (const width of [320, 1100]) {
+        f.style.width = `${width}px`;
+        const doc = f.contentDocument;
+        const win = f.contentWindow;
+        doc.documentElement.style.fontSize = width === 320 ? '125%' : '';
+        await waitFor(() => win.innerWidth === width, `${width} px`);
+        if (!o240Shown(win, doc.getElementById('order-form'))) w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
+        await waitFor(() => o240Shown(win, doc.getElementById('order-form')), 'the form');
+        const svc = doc.querySelector('input[name="order-service"][value="specialist-timber-pest"]');
+        if (!svc.checked) w237Tap(doc, svc, 'the longer inspection');
+        await waitFor(() => o240Shown(win, doc.getElementById('order-when')), 'the times');
+        const card = doc.getElementById('client-order');
+        assert(card.scrollWidth <= card.clientWidth + 1, `${width}: the card fits`);
+        assert(doc.documentElement.scrollWidth <= win.innerWidth + 1, `${width}: no sideways scroll`);
+        const labels = card.querySelectorAll('#order-when .oradio');
+        assert(labels.length >= 3, 'times drawn');
+        for (const l of labels) {
+          assert(l.getBoundingClientRect().height >= 44, `${width}: "${l.textContent}" is 44 px`);
+          assert(l.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `${width}: "${l.textContent}" fits`);
+          assert(l.scrollWidth <= l.clientWidth + 1, `${width}: "${l.textContent}" is not cut off`);
+          w237OnTop(doc, l.querySelector('input'), `${width}: the choice "${l.textContent}"`);
+        }
+        for (const p of card.querySelectorAll('#order-when .oday, #order-when .note')) assert(p.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `${width}: "${p.textContent}" fits`);
+      }
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+    // A diary with nothing free: said, and the order still goes without a time.
+    const full = await (async () => {
+      const R = await o240Rules();
+      const link = o240Link();
+      const ordering = R.orderingView({ link, on: true, client: null, services: null });
+      return v232cPortal(async () => ({ body: { business: { name: 'Busy Pest', phone: '', email: '', logo: '', colour: '' }, jobs: [], quotes: [], visits: [], invoices: [], expiresAt: ob241Real() + 300 * o240Day, ordering, orders: [], times: { 'termite-inspection': [], 'specialist-timber-pest': [] } } }));
+    })();
+    try {
+      const doc = full.contentDocument;
+      const win = full.contentWindow;
+      await waitFor(() => doc.getElementById('client-order'), 'the order card');
+      w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
+      w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'a service');
+      await waitFor(() => o240Shown(win, doc.getElementById('order-when')), 'Pick a time');
+      assertEqual(doc.getElementById('order-times-none').textContent, 'No free times to pick online in the next three weeks. Send it without a time and we will call you.', 'none free: said');
+      assert(doc.querySelector('input[name="order-time"][value=""]').checked, 'Any time picked');
+    } finally {
+      full.remove();
+      delete window.__v232cStub;
+    }
+    // The demo: the sample agent's page with times (the app's demo with Online booking on).
+    let fetched = 0;
+    const demo = await v232cPortal(async () => { fetched++; return { body: {} }; }, '?demo=1&kind=client&orders=1&times=1&n=Demo+Pest+Co');
+    try {
+      const doc = demo.contentDocument;
+      const win = demo.contentWindow;
+      await waitFor(() => doc.getElementById('client-order'), 'the sample order card');
+      const waitingRow = Array.from(doc.querySelectorAll('#client-orders-list li')).find((li) => /Waiting to be confirmed/.test(li.textContent));
+      assert(waitingRow && /^Requested: \w{3} \d{1,2} \w{3}, 1:30pm\. Demo Pest Co will confirm\.$/.test(waitingRow.querySelector('.oreq').textContent), `the waiting sample asked for a time (1:30pm, as the app's demo order: v241 review R3-241-6): ${waitingRow && waitingRow.textContent}`);
+      assert(/times to pick are made up/.test(doc.getElementById('portal-demo-note').textContent), 'the note says the times are a sample');
+      w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
+      w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'a service');
+      await waitFor(() => o240Shown(win, doc.getElementById('order-when')), 'sample times');
+      const times = Array.from(doc.querySelectorAll('input[name="order-time"]')).map((i) => i.value).filter(Boolean).map(Number);
+      assert(times.length === 8 && times.every((t) => t > ob241Real() + 86400000), `eight sample times from the day after tomorrow: ${times.length}`);
+      assert(times.every((t) => ob241Parts(t).dow !== 0), 'never a Sunday (on Sydney\'s clock)');
+      assert(times.every((t) => [480, 750].includes(ob241Mins(t))), 'at 8am or 12:30pm on Sydney\'s clock, whatever this machine keeps');
+      const pick = times[0];
+      w237Tap(doc, doc.querySelector(`input[name="order-time"][value="${pick}"]`), 'a sample time');
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value="demo-p1"]'), 'a place');
+      doc.getElementById('order-name').value = 'Sample Agent';
+      w237Tap(doc, doc.getElementById('order-send'), 'Send order');
+      await waitFor(() => o240Shown(win, doc.getElementById('order-done')), 'sent (in the demo)');
+      assert(/You asked for .+\. Demo Pest Co will confirm the time with you\./.test(doc.getElementById('order-done').textContent), 'told the time');
+      await waitFor(() => doc.querySelectorAll('#client-orders-list .oreq').length === 2, 'added to the sample list, with its time');
+      assertEqual(fetched, 0, 'the demo sends nothing');
+    } finally {
+      demo.remove();
+      delete window.__v232cStub;
+    }
+    // Without times=1 the sample has no Pick a time.
+    const plain = await v232cPortal(async () => ({ body: {} }), '?demo=1&kind=client&orders=1&n=Demo+Pest+Co');
+    try {
+      const doc = plain.contentDocument;
+      await waitFor(() => doc.getElementById('client-order'), 'the sample order card');
+      assert(!doc.getElementById('order-when'), 'no times');
+      assert(!doc.querySelector('#client-orders-list .oreq'), 'and no time asked for');
+    } finally {
+      plain.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v241 online booking) in the office by real taps at 375 px: the order says the time asked for; Book it fills New Job\'s day and time (a double tap opens it once) and says so; booked over meanwhile: says so, and saving asks about the clash first; saved at another time, the order is booked with that job; the notes and What\'s new say the time', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    const BN = win.BookingNotice;
+    const realOffer = BN && BN.offer;
+    if (BN) BN.offer = async () => {};
+    // One person's diary, whatever earlier tests left on this phone (with a
+    // team, a job nobody has yet is not checked for a clash: v213).
+    const realTeam = win.Team.isTeamMode;
+    win.Team.isTeamMode = () => false;
+    let agent = null;
+    const made = [];
+    try {
+      await frameViewport(win, 375);
+      await atJobList(win, doc);
+      agent = await o240Agent(win, 'O241 Agent');
+      const d = new win.Date();
+      d.setDate(d.getDate() + 11);
+      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+      d.setHours(10, 0, 0, 0);
+      const asked = d.getTime();
+      const rows = [o240Row({ id: 'co_ob241', client_id: agent.id, from_day: '', to_day: '', requested_at: asked, requested_tech: '', created_at: win.Date.now() - 60000 })];
+      const fake = o240Fake(rows);
+      O._reset();
+      O._useClient(fake);
+      await O.pull();
+      assertEqual(O.find('co_ob241').requestedAt, asked, 'the time asked for is kept');
+      await win.renderJobListPublic();
+      const item = () => doc.querySelector('#client-orders-home .orders-item[data-order="co_ob241"]');
+      await waitFor(() => item(), 'on Home');
+      const words = O.whenWords(asked);
+      assert(/^\w{3} \d{1,2} \w{3}, 10am$/.test(words), `"${words}"`);
+      assertEqual(item().querySelector('.orders-when').textContent, `Asked for ${words}`, 'the card says the time asked for');
+
+      // Book it, twice quickly: New Job once, the day and time filled in.
+      const book = item().querySelector('.orders-book');
+      w237Tap(doc, book, 'Book it');
+      book.click();
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job, filled in');
+      const pad = (n) => String(n).padStart(2, '0');
+      assertEqual(doc.getElementById('job-scheduled-date').value, `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, 'the day asked for');
+      assertEqual(doc.getElementById('job-scheduled-time').value, '10:00', 'the time asked for');
+      const top = doc.getElementById('job-form-order');
+      assertEqual(top.textContent, `📥 Booking an order from ${agent.name}: Termite Inspection. They asked for ${words}, filled in below. Saving marks the order booked.`, 'said at the top');
+      assert(!top.classList.contains('job-form-taken'), 'not marked as taken');
+      assert(/\nThey asked for .+, 10am \(a request: confirm it with them\)\.\n/.test(doc.getElementById('job-notes').value), `the notes: ${doc.getElementById('job-notes').value}`);
+      assert(!/Any day suits|Suits /.test(doc.getElementById('job-notes').value), 'no days with a time');
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'closed');
+      assertEqual(rows[0].status, 'waiting', 'still waiting');
+
+      // Booked over meanwhile.
+      const clash = await win.DB.addJob({ name: 'O241 Booked Meanwhile', jobType: 'termite', address: '9 Other St', scheduledAt: asked + 30 * 60000, scheduledDurationMins: 60 });
+      made.push(clash);
+      assertEqual(await O.takenWhy(O.find('co_ob241')), 'booked', 'found');
+      await waitFor(() => item() && item().querySelector('.orders-book'), 'still on Home');
+      w237Tap(doc, item().querySelector('.orders-book'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && /since they asked/.test((doc.getElementById('job-form-order') || {}).textContent || ''), 'said at the top');
+      const warn = doc.getElementById('job-form-order');
+      assertEqual(warn.textContent, `📥 Booking an order from ${agent.name}: Termite Inspection. They asked for ${words}. Something has been booked at that time since they asked: pick another. Saving marks the order booked.`, 'in words');
+      assert(warn.classList.contains('job-form-taken') && win.getComputedStyle(warn).borderLeftWidth === '4px', 'marked, as drawn');
+      assertEqual(doc.getElementById('job-scheduled-time').value, '10:00', 'still filled in with the time asked for');
+      // Saving asks first (the clash), and No keeps the form.
+      const theirs = async () => (await win.DB.getJobs()).filter((j) => j.clientId === agent.id).length;
+      const realCheck = win.Scheduler.confirmNoOverlap;
+      let checked = null;
+      win.Scheduler.confirmNoOverlap = async (...a) => { const r = await realCheck(...a); checked = { at: a[1], r }; return r; };
+      const no = expectQuestion(win, doc, 'Cancel', false);
+      try {
+        w237Tap(doc, doc.getElementById('job-form-save'), 'Create Job');
+        await no();
+        await waitFor(() => checked, 'the clash is checked');
+      } finally { win.Scheduler.confirmNoOverlap = realCheck; }
+      assert(checked.at === asked && checked.r === false, 'at the time asked for, and answered No');
+      await wait(200);
+      assertEqual(await theirs(), 0, 'not saved over the clash');
+      assert(!doc.getElementById('job-form').classList.contains('hidden'), 'the form stays');
+      // Another time: saved, the order booked with the job.
+      doc.getElementById('job-scheduled-time').value = '15:00';
+      w237Tap(doc, doc.getElementById('job-form-save'), 'Create Job');
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job is made and opens');
+      const job = (await win.DB.getJobs()).find((j) => j.clientId === agent.id && /Ordered on their client page/.test(j.notes || ''));
+      assert(job, 'made');
+      made.push(job);
+      const at3 = new win.Date(asked);
+      at3.setHours(15, 0, 0, 0);
+      assertEqual(job.scheduledAt, at3.getTime(), 'at the time the office picked');
+      await waitFor(() => rows[0].status === 'booked' && rows[0].booked_job_id === job.id, 'the order is booked, with that job');
+      assertEqual(rows[0].requested_at, asked, 'the time asked for is not changed by booking');
+    } finally {
+      win.Team.isTeamMode = realTeam;
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      if (BN) BN.offer = realOffer;
+      unOrg();
+      o240Tidy(win, doc);
+      for (const j of made) await win.DB.deleteJob(j.id).catch(() => {});
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      frame.style.width = '';
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v241 online booking) with a team, Book it puts the person who was free on "Who is doing it?"; What\'s new says the time; on a PC the card says it and Book it fills the time; an order with no time is exactly as v240', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    const unOrg = o240Org(win);
+    const T = win.Team;
+    const realTeam = T.isTeamMode;
+    let agent = null;
+    try {
+      agent = await o240Agent(win, 'O241 Team Agent');
+      const d = new win.Date();
+      d.setDate(d.getDate() + 12);
+      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+      d.setHours(13, 30, 0, 0);
+      const asked = d.getTime();
+      const fake = o240Fake([
+        o240Row({ id: 'co_ob241_t', client_id: agent.id, from_day: '', to_day: '', requested_at: asked, requested_tech: 'alex@samplepest.example', created_at: win.Date.now() - 60000 }),
+        o240Row({ id: 'co_ob241_n', client_id: agent.id, created_at: win.Date.now() - 120000 }),
+      ]);
+      O._reset();
+      O._useClient(fake);
+      await O.pull();
+      // What's new: the time with the order.
+      const src = await (await fetch('../whats-new.js', { cache: 'reload' })).text();
+      assert(/, for \$\{window\.ClientOrders\.whenWords\(r\.requestedAt\)\}/.test(src), 'What\'s new adds the time asked for');
+      // An order with no time: as v240 (the days, no time on New Job).
+      assertEqual(O.whenOf(O.find('co_ob241_n')), O.daysWords(O.find('co_ob241_n')), 'no time: the days, as before');
+      // A team on this phone: the person free then is picked on New Job.
+      T.isTeamMode = () => true;
+      await deskOn(win, doc);
+      await win.HomeUI.open();
+      const row = () => doc.querySelector('#home-orders-section .orders-item[data-order="co_ob241_t"]');
+      await waitFor(() => row(), 'on a PC\'s Home');
+      assertEqual(row().querySelector('.orders-when').textContent, `Asked for ${O.whenWords(asked)}`, 'the time asked for');
+      w237Tap(doc, row().querySelector('.orders-book'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job');
+      assertEqual(doc.getElementById('job-scheduled-time').value, '13:30', 'the time');
+      assertEqual(win.newJobPrefill().person, 'alex@samplepest.example', 'the person free then goes with it');
+      if (doc.getElementById('job-form-who')) {
+        await waitFor(() => win.newJobWho() === 'alex@samplepest.example', 'Who is doing it? starts on the person free then');
+        const chip = doc.querySelector('#job-form-who .team-chip.active');
+        assert(chip && chip.dataset.person === 'alex@samplepest.example', 'drawn picked');
+      }
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'closed');
+      // Without a team on this phone, nobody is put on the job.
+      T.isTeamMode = () => false;
+      await win.HomeUI.open();
+      await waitFor(() => row(), 'on Home');
+      w237Tap(doc, row().querySelector('.orders-book'), 'Book it');
+      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden') && doc.getElementById('job-notes').value, 'New Job');
+      assertEqual(win.newJobPrefill().person, undefined, 'nobody named without a team');
+      assert(!doc.getElementById('job-form-for'), 'no "For" line');
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => doc.getElementById('job-form').classList.contains('hidden'), 'closed');
+    } finally {
+      T.isTeamMode = realTeam;
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      await deskOff(win, doc);
+      unOrg();
+      o240Tidy(win, doc);
+      if (agent) await win.DB.deleteClient(agent.id).catch(() => {});
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v241 online booking) Settings > Online booking: the owner\'s, off until ticked (the checkbox itself, 44 px), saved with Settings; before 082 shown greyed with why; the demo business has it on, and the client page sample carries times=1 only while it is on', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realSave = win.Org.save;
+    const realGet = win.Org.get;
+    let saved = null;
+    win.Org.save = async (changes) => { saved = changes; return { ...realGet(), ...changes }; };
+    try {
+      win.Org.get = () => ({ ...realGet(), orderTimesSupported: true, orderTimesOn: false });
+      await win.openBusinessDetails();
+      const box = doc.getElementById('business-order-times');
+      assert(box, 'Settings has Online booking');
+      assertEqual(doc.querySelector('#business-online-booking h3').textContent, 'Online booking', 'headed');
+      assert(!box.checked && !box.disabled, 'off, and can be ticked');
+      assert(box.closest('label').getBoundingClientRect().height >= 44, 'a 44 px row');
+      assert(/A time they pick is a request: it is not held, and nothing is booked until you book the order\./.test(doc.getElementById('business-online-booking').textContent), 'says it is a request');
+      assert(/Off until you tick it/.test(doc.getElementById('business-online-booking').textContent), 'says why it starts off');
+      w237Tap(doc, box, 'the checkbox itself');
+      assert(box.checked, 'ticked');
+      const nameBox = doc.getElementById('business-name');
+      if (nameBox && !nameBox.value) nameBox.value = 'Probe Pest Pty Ltd';
+      const panel = doc.getElementById('business-panel');
+      Array.from(panel.querySelectorAll('button')).find((x) => x.textContent === 'Save').click();
+      await waitFor(() => !doc.getElementById('business-panel'), 'saved');
+      assertEqual(saved.orderTimesOn, true, 'goes with Settings');
+      // Before 082: shown, greyed, with why; never sent.
+      saved = null;
+      win.Org.get = () => ({ ...realGet(), orderTimesSupported: false, orderTimesOn: false });
+      if (!win.IS_DEMO) {
+        await win.openBusinessDetails();
+        const box2 = doc.getElementById('business-order-times');
+        assert(box2.disabled && !box2.checked, 'greyed');
+        assertEqual(doc.getElementById('business-order-times-later').textContent, 'This can be switched on once Scope\u2019s server has its next update.', 'why');
+        const panel2 = doc.getElementById('business-panel');
+        const n2 = doc.getElementById('business-name');
+        if (n2 && !n2.value) n2.value = 'Probe Pest Pty Ltd';
+        Array.from(panel2.querySelectorAll('button')).find((x) => x.textContent === 'Save').click();
+        await waitFor(() => !doc.getElementById('business-panel'), 'saved');
+        assert(saved && !('orderTimesOn' in saved), 'not sent to a server without the column');
+      }
+      // The sample agent's page link: times=1 only while it is on.
+      win.Org.get = () => ({ ...realGet(), orderTimesOn: true });
+      assert(/[?&]times=1(&|$)/.test(win.ClientPageLink.demoUrl(false, true)), 'on: the sample offers times');
+      assert(!/times=1/.test(win.ClientPageLink.demoUrl(false, false)), 'no ordering: no times');
+      assert(!/times=1/.test(win.ClientPageLink.demoUrl(true, true)), 'the turned-off sample: no times');
+      win.Org.get = () => ({ ...realGet(), orderTimesOn: false });
+      assert(!/times=1/.test(win.ClientPageLink.demoUrl(false, true)), 'off: none');
+      // The demo business starts with it on; a real one starts off.
+      const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+      assert(/orderTimesSupported: false, orderTimesOn: false,/.test(org), 'a business: off');
+      assert(/orderTimesSupported: true, orderTimesOn: true,/.test(org), 'the demo: on');
+      assert(/orderTimesOn: orgRow\.order_times_on === true,/.test(org) && /row\.order_times_on = changes\.orderTimesOn === true;/.test(org), 'read and saved');
+      // The demo's waiting order asks for a time (client-orders.js seedDemo).
+      const co = await (await fetch('../client-orders.js', { cache: 'reload' })).text();
+      assert(/requestedAt: asked, requestedTech: '',/.test(co), 'the demo order has a time asked for');
+    } finally {
+      win.Org.save = realSave;
+      win.Org.get = realGet;
+      const p = doc.getElementById('business-panel');
+      if (p) p.remove();
+    }
+  });
+
+  // v241 review fixes: the findings of the three reviews of online booking.
+  test('(v241 online booking, review fixes) R1-1: the diary is read whole, a page at a time (the server hands back 1000 rows at most): a busy diary offers nothing over its jobs; too big to read whole, or a page that fails: said, never part of it as the whole; who did jobs before is read apart', async () => {
+    const B = await ob241Booking();
+    const NOW = ob241At(2027, 2, 1, 10);
+    // The server's cap, as supabase/config.toml sets it.
+    const toml = await (await fetch('../supabase/config.toml', { cache: 'reload' })).text();
+    const cap = Number((toml.match(/^max_rows\s*=\s*(\d+)/m) || [])[1]);
+    assertEqual(B.PAGE_ROWS, cap, `a page is the server's most (${cap})`);
+    // A stand-in server: the rows in id order, never more than `cap` a request.
+    const serve = (rows, failAt) => {
+      let asked = 0;
+      const page = async (from, to) => {
+        asked++;
+        if (failAt && asked === failAt) return { data: null, error: { message: 'boom' } };
+        return { data: rows.slice(from, Math.min(to + 1, from + cap)), error: null };
+      };
+      page.asked = () => asked;
+      return page;
+    };
+    // 1000 jobs in the weeks before, then three weeks booked solid (nine a day).
+    const rows = [];
+    for (let i = 0; i < 1000; i++) rows.push({ id: `a${String(i).padStart(5, '0')}`, scheduled_at: ob241At(2027, 0, 2 + (i % 50), 9), scheduled_duration_mins: 60, assigned_to: '' });
+    const { from, to } = B.windowOf(NOW);
+    let n = 0;
+    for (let d = 0; d < 21; d++) {
+      const p = ob241Parts(ob241At(2027, 2, 2 + d, 12));
+      for (let h = 8; h < 17; h++) rows.push({ id: `b${String(n++).padStart(5, '0')}`, scheduled_at: ob241At(p.y, p.m, p.d, h), scheduled_duration_mins: 60, assigned_to: '' });
+    }
+    const services = [{ id: 'termite-inspection', name: 'Termite Inspection' }];
+    const view = (list) => B.timesView({ diary: { jobs: B.jobsFrom(list), blocks: [], team: [], hours: null }, services, allServices: null, nowMs: NOW })['termite-inspection'];
+    // The fault: one request hands back the first 1000 only, and times were
+    // offered over the jobs it never saw.
+    assert(view(rows.slice(0, cap)).length > 0, 'cut short at the server\'s 1000, times are offered over real jobs (what was wrong)');
+    const page = serve(rows);
+    const got = await B.readPaged(page, B.TIMES.maxJobsRead);
+    assertEqual(got.rows.length, rows.length, `every row (${rows.length}), a page at a time`);
+    assertEqual(page.asked(), Math.ceil((rows.length + 1) / cap), 'pages until a short one');
+    assertEqual(view(got.rows).length, 0, 'read whole: booked solid, nothing offered');
+    // Too many to read whole: said (what was read comes too, for a caller
+    // that can use part); a page that fails: an error, never the part read.
+    const big = await B.readPaged(serve(rows), 1100);
+    assert(big.tooMany === true && big.rows.length === 1100, 'past the ceiling: too many');
+    const bad = await B.readPaged(serve(rows, 2), 5000);
+    assert(bad.error && bad.error.message === 'boom' && !bad.rows, 'a page that fails: an error only');
+    const none = serve([]);
+    assertEqual((await B.readPaged(none, 10)).rows.length, 0, 'nothing to read');
+    assertEqual(none.asked(), 1, 'one request');
+    // The bookings are read over the window (and a day either side); who did
+    // jobs, over the 60 days before, apart, so those never crowd them out.
+    const w = B.readWindowOf(NOW);
+    assertEqual(w.jobsFrom, from - 86400000, 'bookings from the day before the window');
+    assertEqual(w.jobsTo, to + 86400000, 'to the day after');
+    assertEqual(w.recentFrom, NOW - 60 * 86400000, 'who did jobs: the 60 days before');
+    const team = ['alex@ob241.test', 'sam@ob241.test'];
+    assertEqual(B.peopleOf({ team, jobs: [], recent: ['Alex@ob241.test', 'sam@ob241.test', 'someone@else.test', ''] }).join(','), 'alex@ob241.test,sam@ob241.test', 'people with jobs in the weeks before count (not people off the team)');
+    const two = B.freeTimes({ diary: { jobs: B.jobsFrom([{ id: 'x', scheduled_at: ob241At(2027, 2, 3, 8), scheduled_duration_mins: 540, assigned_to: 'alex@ob241.test' }]), blocks: [], team, recent: ['sam@ob241.test'], hours: null }, durationMins: 60, nowMs: NOW });
+    assert(two.some((s) => ob241Day(s.at) === '2027-3-3' && s.person === 'sam@ob241.test'), 'Sam (whose jobs were all in the weeks before) is free the day Alex is booked');
+  });
+
+  test('(v241 online booking, review fixes) R2-241-1/2, R1-2: an order takes only a time the page was shown; any other is refused from what was shown, with no read of the diary (it cannot map the diary between the times offered, or make the function read it again and again); a time shown is checked against the diary now; fresh reads per link are limited; a diary not read just now is said as that, never as switched off', async () => {
+    const R = await o240Rules();
+    const B = await ob241Booking();
+    const NOW = ob241At(2026, 11, 14, 11); // Mon 14 Dec 2026, 11am
+    const link = o240Link();
+    const ordering = R.orderingView({ link, on: true, client: null, services: null });
+    const biz = { name: 'Arcadian Test Pest', phone: '0400 111 222' };
+    // One job no agent may learn about: Wed 16 Dec, 10 to 12.
+    const diary = { jobs: B.jobsFrom([{ id: 'hidden', scheduled_at: ob241At(2026, 11, 16, 10), scheduled_duration_mins: 120, assigned_to: '' }]), blocks: [], team: [], hours: null };
+    // As client-portal wires it: what was shown is kept; read when not kept.
+    let reads = 0;
+    let mode = 'on';
+    let kept = null;
+    const readNow = async () => {
+      reads++;
+      let st;
+      if (mode === 'off') st = { off: true };
+      else if (mode === 'unreadable') st = { unreadable: true };
+      else st = { times: B.timesView({ diary, services: ordering.services, allServices: null, nowMs: NOW }), read: { diary, services: null } };
+      kept = st.times ? { times: st.times } : st;
+      return st;
+    };
+    let allowed = 100;
+    const times = B.timesChecker({ shown: async () => kept || readNow(), fresh: readNow, allow: () => allowed-- > 0, nowMs: NOW });
+    const store = o240Store();
+    let n = 0;
+    const take = (k, at) => R.takeOrder({ link, body: { action: 'order', key: o240Key(k), address: '1 Test Street, Camden NSW 2570', serviceId: 'termite-inspection', name: 'Jo Test', at }, ordering, biz, store, nowMs: NOW, newId: () => `co_r2_${++n}`, times });
+    // The page was opened (the GET): what it was shown.
+    const shown = (await readNow()).times;
+    reads = 0;
+    const offered = shown['termite-inspection'];
+    assert(offered.length >= 4, 'times shown');
+    // Every half hour of that Wednesday, sent at once.
+    const probes = [];
+    for (let m = 7 * 60; m <= 17 * 60; m += 30) probes.push(ob241At(2026, 11, 16, 0, m));
+    const out = await Promise.all(probes.map((at, i) => take(100 + i, at)));
+    const onWed = offered.filter((t) => ob241Day(t) === '2026-12-16');
+    for (let i = 0; i < probes.length; i++) {
+      const at = probes[i];
+      if (onWed.includes(at)) {
+        assertEqual(out[i].status, 200, `${ob241SlotTime(at)}: shown, free: taken`);
+      } else {
+        assert(out[i].status === 409 && out[i].body.error === 'time-gone', `${ob241SlotTime(at)}: never shown: refused (${out[i].status})`);
+        assertEqual(JSON.stringify(out[i].body.times), JSON.stringify(shown), `${ob241SlotTime(at)}: with the times already shown, nothing more`);
+      }
+    }
+    assertEqual(store.rows.length, onWed.length, 'only times shown made orders');
+    assertEqual(reads, onWed.length, 'the diary read only for a time that was shown');
+    // A time that is never free, again and again: refused, and never a read.
+    reads = 0;
+    const sunday3am = ob241At(2026, 11, 20, 3);
+    for (let i = 0; i < 200; i++) {
+      const r = await take(1000 + i, sunday3am);
+      if (!(r.status === 409 && r.body.error === 'time-gone')) throw new Error(`post ${i}: ${r.status} ${r.body.error}`);
+    }
+    assertEqual(reads, 0, '200 refused: the diary never read');
+    // A time shown, booked over since: refused, with the times now.
+    const thu = offered.find((t) => ob241Day(t) === '2026-12-17');
+    diary.jobs = diary.jobs.concat(B.jobsFrom([{ id: 'meanwhile', scheduled_at: thu, scheduled_duration_mins: 60, assigned_to: '' }]));
+    let r = await take(2000, thu);
+    assert(r.status === 409 && r.body.error === 'time-gone', 'taken meanwhile: refused');
+    assert(!r.body.times['termite-inspection'].includes(thu), 'with the times now, that one not among them');
+    assertEqual(reads, 1, 'read once');
+    r = await take(2001, thu);
+    assertEqual(reads, 1, 'asked again: refused from what is kept now, no read');
+    // Fresh reads used up for this link: not checked, said as that.
+    allowed = 0;
+    const fri = kept.times['termite-inspection'].find((t) => ob241Day(t) === '2026-12-18');
+    const rows = store.rows.length;
+    r = await take(2002, fri);
+    assert(r.status === 409 && r.body.error === 'times-unchecked', 'too many checks just now: not checked');
+    assertEqual(r.body.message, 'The times could not be checked just now. Try again in a minute, or send it without a time and we will call you.', 'in words, never "switched off"');
+    assert(!('times' in r.body), 'the page keeps its times');
+    allowed = 100;
+    // The diary could not be read (an error, or too big to read whole).
+    kept = null;
+    mode = 'unreadable';
+    r = await take(2003, fri);
+    assert(r.status === 409 && r.body.error === 'times-unchecked', 'not read: said as that');
+    // Switched off (or before 082): said as switched off.
+    kept = null;
+    mode = 'off';
+    r = await take(2004, fri);
+    assert(r.status === 409 && r.body.error === 'times-off', 'switched off: said');
+    assertEqual(store.rows.length, rows, 'none of those made an order');
+    // checkTime on its own: a free start that was never offered is refused.
+    const empty = { jobs: [], blocks: [], team: [], hours: null };
+    const all = B.freeTimes({ diary: empty, durationMins: 120, nowMs: NOW });
+    const picks = B.pickTimes(all);
+    const between = all.find((s) => !picks.includes(s.at)).at;
+    assertEqual(B.checkTime({ at: between, serviceId: 'termite-inspection', diary: empty, allServices: null, nowMs: NOW }).ok, false, 'free but never offered: refused');
+    assertEqual(B.checkTime({ at: between, serviceId: 'termite-inspection', diary: empty, allServices: null, nowMs: NOW, shown: [between] }).ok, true, 'free and shown to this page: taken');
+    assertEqual(B.checkTime({ at: picks[0], serviceId: 'termite-inspection', diary: empty, allServices: null, nowMs: NOW }).ok, true, 'one of the times offered now: taken');
+  });
+
+  test('(v241 online booking, review fixes) R3-241-1/3: never on an NSW public holiday: the Monday after one on a weekend (Mon 28 Dec 2026), Easter, the King\'s Birthday, Labour Day; the sample agent\'s page skips the same days, from the same list', async () => {
+    const A = globalThis.Availability;
+    const B = await ob241Booking();
+    const has = (y, d) => A.nswHolidays(y).includes(d);
+    for (const d of ['2026-12-25', '2026-12-26', '2026-12-28']) assert(has(2026, d), `${d} is a holiday`);
+    assert(!has(2026, '2026-12-24') && !has(2026, '2026-12-29'), 'Christmas Eve and Tue 29 Dec 2026 are not');
+    assert(has(2027, '2027-12-27') && has(2027, '2027-12-28'), 'Christmas and Boxing Day on a weekend (2027): Monday and Tuesday');
+    assert(has(2022, '2022-12-27') && !has(2022, '2022-12-28'), 'Christmas on a Sunday (2022): Tuesday the 27th');
+    assert(has(2022, '2022-01-03') && has(2028, '2028-01-03'), 'New Year\'s Day on a Saturday: the Monday after');
+    assert(has(2020, '2020-01-27') && !has(2026, '2026-01-27'), 'Australia Day on a Sunday (2020): the Monday after');
+    assertEqual(['2026-04-03', '2026-04-04', '2026-04-05', '2026-04-06'].filter((d) => has(2026, d)).length, 4, 'Easter 2026: Good Friday to Easter Monday');
+    assert(has(2027, '2027-03-26') && has(2027, '2027-03-29') && !has(2027, '2027-03-30'), 'Easter 2027');
+    assert(has(2026, '2026-06-08') && has(2027, '2027-06-14'), 'the King\'s Birthday: the second Monday in June');
+    assert(has(2026, '2026-10-05') && has(2027, '2027-10-04'), 'Labour Day: the first Monday in October');
+    assert(!has(2026, '2026-08-03'), 'not the Bank Holiday (banks only)');
+    for (const md of A.NSW_FIXED_CLOSURES) assert(has(2031, `2031-${md}`), `${md}: every year`);
+    // The function's copy is this file.
+    const root = await (await fetch('../availability.js', { cache: 'reload' })).text();
+    const copy = await (await fetch('../supabase/functions/_shared/availability.js', { cache: 'reload' })).text();
+    assert(root === copy, 'supabase/functions/_shared/availability.js is a copy of availability.js');
+    // The times from Fri 18 Dec 2026, a business open every day 8 to 5.
+    const every = B.hoursOf({ v: 1, days: { 0: [8, 17], 1: [8, 17], 2: [8, 17], 3: [8, 17], 4: [8, 17], 5: [8, 17], 6: [8, 17] } });
+    const NOW = ob241At(2026, 11, 18, 10);
+    const diary = { jobs: [], blocks: [], team: [], hours: every };
+    const all = B.freeTimes({ diary, durationMins: 60, nowMs: NOW });
+    for (const d of ['2026-12-25', '2026-12-26', '2026-12-28', '2027-1-1']) assert(!all.some((s) => ob241Day(s.at) === d), `${d}: not offered`);
+    for (const d of ['2026-12-24', '2026-12-27', '2026-12-29', '2026-12-31']) assert(all.some((s) => ob241Day(s.at) === d), `${d}: a day like any other`);
+    assertEqual(B.checkTime({ at: ob241At(2026, 11, 28, 9), serviceId: 'x', diary, allServices: null, nowMs: NOW, shown: [ob241At(2026, 11, 28, 9)] }).ok, false, 'Mon 28 Dec 2026 9am, even sent: refused');
+    const easter = B.freeTimes({ diary, durationMins: 60, nowMs: ob241At(2027, 2, 20, 10) });
+    for (const d of ['2027-3-26', '2027-3-27', '2027-3-28', '2027-3-29']) assert(!easter.some((s) => ob241Day(s.at) === d), `${d} (Easter): not offered`);
+    assert(easter.some((s) => ob241Day(s.at) === '2027-3-30'), 'the Tuesday after Easter is');
+    // The sample agent's page: its own copy of the list, the same days.
+    const demo = await v232cPortal(async () => ({ body: {} }), '?demo=1&kind=client&orders=1&times=1&n=Demo+Pest+Co');
+    try {
+      const win = demo.contentWindow;
+      const doc = demo.contentDocument;
+      await waitFor(() => doc.getElementById('client-order'), 'the sample order card');
+      assertEqual(typeof win.__portalHolidays, 'function', 'the page\'s copy');
+      for (let y = 2020; y <= 2045; y++) assertEqual(win.__portalHolidays(y).join(','), A.nswHolidays(y).join(','), `${y}: the same days`);
+      w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
+      w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'a service');
+      await waitFor(() => o240Shown(win, doc.getElementById('order-when')), 'sample times');
+      const times = Array.from(doc.querySelectorAll('input[name="order-time"]')).map((i) => i.value).filter(Boolean).map(Number);
+      assert(times.length === 8, 'eight sample times');
+      for (const t of times) {
+        const p = ob241Parts(t);
+        const key = `${p.y}-${String(p.m + 1).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`;
+        assert(!A.nswHolidays(p.y).includes(key), `${ob241SlotDay(t)}: not a holiday`);
+      }
+      const asked = Array.from(doc.querySelectorAll('#client-orders-list .oreq')).map((x) => x.textContent);
+      assert(asked.length === 1 && /, 1:30pm\./.test(asked[0]), `the waiting sample asks for 1:30pm: ${asked.join(' | ')}`);
+    } finally {
+      demo.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v241 online booking, review fixes) the agent\'s page by real taps at 360 x 740: a time is kept when the service changes and it is still offered, and said when it is not (R3-241-4); times not checked just now: said, the time kept (R1-2); a time gone is said above the new times, brought into view (R3-241-7); sent, the time just asked for is not offered again (R3-241-5) and Back leaves at once (R3-241-9)', async () => {
+    const B = await ob241Booking();
+    // A job at 10:30 on a day whose 8am is offered: 8am stays free for a
+    // 2-hour inspection, not for a 2.5-hour one.
+    const probe = B.timesView({ diary: { jobs: [], blocks: [], team: [], hours: null }, services: [{ id: 'termite-inspection' }], allServices: null, nowMs: ob241Real() })['termite-inspection'];
+    const eight = probe.find((t) => ob241Mins(t) === 480);
+    assert(eight, 'an 8am offered');
+    const ep = ob241Parts(eight);
+    const st = await ob241Page({ jobs: [{ id: 'ten-thirty', scheduledAt: ob241At(ep.y, ep.m, ep.d, 10.5), scheduledDurationMins: 60, person: '' }] });
+    const f = st.frame;
+    const doc = f.contentDocument;
+    const win = f.contentWindow;
+    const $ = (id) => doc.getElementById(id);
+    const radio = (v) => doc.querySelector(`input[name="order-time"][value="${v}"]`);
+    const service = (id) => doc.querySelector(`input[name="order-service"][value="${id}"]`);
+    try {
+      f.style.width = '360px';
+      f.style.height = '740px';
+      await waitFor(() => win.innerWidth === 360 && win.innerHeight === 740, '360 x 740');
+      await waitFor(() => $('client-order'), 'the order card');
+      win.__orderBackTest = true;
+      const termite = st.times()['termite-inspection'];
+      const longer = st.times()['specialist-timber-pest'];
+      assert(termite.includes(eight) && !longer.includes(eight), 'that 8am: free for the one, not the other');
+      const both = termite.find((t) => longer.includes(t));
+      assert(both, 'a time offered for both');
+      w237Tap(doc, $('order-open'), 'Order an inspection');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
+      // R3-241-4: a time not offered for the other service is said.
+      w237Tap(doc, service('termite-inspection'), 'Termite Inspection');
+      await waitFor(() => radio(eight), 'the times');
+      w237Tap(doc, radio(eight), ob241SlotTime(eight));
+      await waitFor(() => !o240Shown(win, $('order-days')), 'a time puts the days away');
+      w237Tap(doc, service('specialist-timber-pest'), 'the longer inspection');
+      await waitFor(() => $('order-times-said'), 'said');
+      assertEqual($('order-times-said').textContent, 'The time you picked is not free for this one. Pick another, or leave it as any time.', 'in plain words');
+      assert(radio('').checked && o240Shown(win, $('order-days')), 'Any time picked, the days back');
+      const card = $('client-order');
+      assert($('order-times-said').getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, 'the line fits');
+      w237Tap(doc, radio(both), ob241SlotTime(both));
+      await waitFor(() => !$('order-times-said'), 'a time picked: the line goes');
+      // Kept when it is offered for the other service too.
+      w237Tap(doc, service('termite-inspection'), 'back to Termite Inspection');
+      await waitFor(() => radio(both) && radio(both).checked, 'the time kept');
+      assert(!$('order-times-said') && !o240Shown(win, $('order-days')), 'nothing said, the days still away');
+      $('order-name').value = 'Jordan Ellis';
+      // R1-2: the times could not be checked just now: said; the time kept.
+      st.unreadable = true;
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => /could not be checked/.test($('order-err').textContent), 'said');
+      assertEqual($('order-err').textContent, 'The times could not be checked just now. Try again in a minute, or send it without a time and we will call you.', 'never "switched off"');
+      assert(radio(both) && radio(both).checked && o240Shown(win, $('order-when')), 'the time and the times kept');
+      assertEqual(st.store.rows.length, 0, 'nothing made');
+      st.unreadable = false;
+      // R3-241-7: taken meanwhile: said above the times drawn again, in view.
+      st.diary.jobs.push({ id: 'meanwhile', scheduledAt: both, scheduledDurationMins: 60, person: '' });
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => $('order-times-said') && !radio(both), 'the times drawn again');
+      const gone = 'Sorry, that time has just gone. Pick another, or send it without a time and we will call you.';
+      assertEqual($('order-times-said').textContent, gone, 'said above the times');
+      assertEqual($('order-err').textContent, gone, 'and by Send');
+      await waitFor(() => { const r = $('order-when').getBoundingClientRect(); return r.top >= -2 && r.top < win.innerHeight / 2; }, 'the times brought into view');
+      w237OnTop(doc, $('order-times-said'), 'the line above the times');
+      // Sent with another time.
+      const pick = st.times()['termite-inspection'].find((t) => radio(t));
+      w237Tap(doc, radio(pick), ob241SlotTime(pick));
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => o240Shown(win, $('order-done')), 'sent');
+      assertEqual(st.store.rows[0].requested_at, pick, 'with that time');
+      // R3-241-9: the form's Back entry goes with it.
+      await waitFor(() => !win.__orderForm.backWaiting(), 'Back taken');
+      assert(!win.__orderForm.backKept(), 'no Back kept');
+      assert(!(win.history.state && win.history.state.scopeOrderForm), 'the form\'s entry is gone, so Back leaves the page');
+      // R3-241-5: Order another: the time just asked for is not offered.
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => o240Shown(win, $('order-form')), 'the form again');
+      await waitFor(() => win.__orderForm.backKept(), 'Back kept again for the form');
+      for (const id of ['specialist-timber-pest', 'termite-inspection']) {
+        w237Tap(doc, service(id), id);
+        await waitFor(() => doc.querySelectorAll('input[name="order-time"]').length > 1, 'the times');
+        assert(!radio(pick), `${id}: the time just asked for is not offered again`);
+      }
+      win.history.back();
+      await waitFor(() => !o240Shown(win, $('order-form')), 'Back folds the form, as before');
+    } finally {
+      if (win.__orderForm && win.__orderForm.backKept()) { win.history.back(); await wait(100); }
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v241 online booking, review fixes) the office: the demo order asks for a time its demo diary has free (R3-241-6); Settings says what is really offered, and that the times are Sydney\'s (R3-241-8, R1-3); the sample page link follows Settings > Online booking without opening the client again (R3-241-2)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const O = win.ClientOrders;
+    // (1) The demo order (client-orders.js seedDemo) against the demo diary (demo.js).
+    const before = O.all().map((o) => ({ ...o }));
+    const wasDemo = win.IS_DEMO;
+    const real = { jobs: win.DB.getJobs, team: win.Team.isTeamMode, blocked: win.Unavailability && win.Unavailability.conflictsFor };
+    try {
+      win.IS_DEMO = true;
+      O.seedDemo({ id: 'cli-ob241-demo', name: 'Harbour Lane Property' });
+      const o = O.all().find((x) => x.id === 'co_demo_0001');
+      assert(o && o.requestedAt, 'the demo order asks for a time');
+      const at = new win.Date(o.requestedAt);
+      assertEqual(`${at.getHours()}:${at.getMinutes()}`, '13:30', '1:30pm');
+      assert(at.getDay() !== 0 && at.getDay() !== 6, 'a weekday');
+      const key = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`;
+      assert(!win.Availability.nswHolidays(at.getFullYear()).includes(key), 'not a holiday');
+      // The demo's jobs to come, made as demo.js makes them (atLocal).
+      const demo = await (await fetch('../demo.js', { cache: 'reload' })).text();
+      const jobs = [...demo.matchAll(/dayOffset: (-?\d+), hour: (\d+), mins: (\d+)/g)].map((m, i) => {
+        const d = new win.Date();
+        d.setDate(d.getDate() + Number(m[1]));
+        d.setHours(Number(m[2]), 0, 0, 0);
+        return { id: `demo-${i}`, scheduledAt: d.getTime(), scheduledDurationMins: Number(m[3]), assignedTo: '' };
+      });
+      assert(jobs.length > 20, `the demo's jobs read: ${jobs.length}`);
+      const end = o.requestedAt + 120 * 60000;
+      assert(!jobs.some((j) => j.scheduledAt < end + 1800000 && j.scheduledAt + j.scheduledDurationMins * 60000 > o.requestedAt - 1800000), 'no demo job within half an hour of it');
+      win.DB.getJobs = async () => jobs;
+      win.Team.isTeamMode = () => false;
+      if (win.Unavailability) win.Unavailability.conflictsFor = () => [];
+      assertEqual(await O.takenWhy(o), '', 'Book it opens without "Something has been booked"');
+      // What it was: 9am four days out, in the Pemberton Street Units job.
+      const was = new win.Date(o.requestedAt);
+      const nine = new win.Date();
+      nine.setDate(nine.getDate() + 4);
+      nine.setHours(9, 0, 0, 0);
+      if (nine.getDay() !== 0) assertEqual(await O.takenWhy({ ...o, requestedAt: nine.getTime() }), 'booked', 'the old time sat in a demo job (what was wrong)');
+      assert(was.getTime() === o.requestedAt, 'unchanged');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      win.DB.getJobs = real.jobs;
+      win.Team.isTeamMode = real.team;
+      if (win.Unavailability && real.blocked) win.Unavailability.conflictsFor = real.blocked;
+      O._seed(before);
+    }
+
+    // (2) Settings > Online booking says what is really offered.
+    const realGet = win.Org.get;
+    const realSet = win.WorkingHours.isSet;
+    const hint = async (set) => {
+      win.WorkingHours.isSet = () => set;
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-order-times-hint'), 'Online booking');
+      const text = doc.getElementById('business-order-times-hint').textContent;
+      const p = doc.getElementById('business-panel');
+      if (p) p.remove();
+      return text;
+    };
+    try {
+      win.Org.get = () => ({ ...realGet(), orderTimesSupported: true, orderTimesOn: false });
+      const unset = await hint(false);
+      assert(unset.includes('Until you set your working hours, that is Mon–Fri 8am–5pm and Sat 8am–12pm.'), `no hours set: the public hours said: ${unset}`);
+      assert(unset.includes('Never within a day, never on a public holiday.'), 'never within a day (not "the same day")');
+      assert(!/same day/.test(unset), 'not "never the same day"');
+      assert(unset.includes('Times are Sydney time.'), 'Sydney\'s clock (R1-3)');
+      assert(unset.includes('A time they pick is a request: it is not held, and nothing is booked until you book the order.'), 'a request');
+      assert(unset.length < 560, `shorter: ${unset.length}`);
+      const set = await hint(true);
+      assert(!/Until you set/.test(set) && /worked out from your diary, working hours and blocked-out time/.test(set), 'hours set: theirs, not the public ones');
+    } finally {
+      win.Org.get = realGet;
+      win.WorkingHours.isSet = realSet;
+      const p = doc.getElementById('business-panel');
+      if (p) p.remove();
+    }
+
+    // (3) The sample page link, with the client still open.
+    const client = await v232cClient(win, { name: 'Demo Booking Agent' });
+    const fake = v232cFake({ throwAll: true });
+    let timesOn = false;
+    try {
+      win.IS_DEMO = true;
+      win.supabaseClient = fake;
+      win.Org.get = () => ({ ...realGet(), orderTimesOn: timesOn });
+      await frameViewport(win, 375);
+      await win.ClientsUI.openClient(client.id);
+      await waitFor(() => doc.getElementById('client-page-link-make'), 'Make in the demo');
+      doc.getElementById('client-page-link-make').click();
+      await waitFor(() => doc.getElementById('client-page-link-orders'), 'a sample link');
+      w237Tap(doc, doc.getElementById('client-page-link-orders'), 'the ordering checkbox itself');
+      await waitFor(() => doc.getElementById('client-page-link-orders') && doc.getElementById('client-page-link-orders').checked && /orders=1/.test(doc.getElementById('client-page-link-url').value), 'ordering on');
+      const sample = doc.getElementById('client-page-link-sample');
+      w237Tap(doc, sample, 'See the sample page');
+      assert(/orders=1/.test(win.__clientPageLinkOpened) && !/times=1/.test(win.__clientPageLinkOpened), `Online booking off: no times (${win.__clientPageLinkOpened})`);
+      // Settings saved with Online booking on, this client still open.
+      timesOn = true;
+      assert(doc.getElementById('client-page-link-sample') === sample, 'the card was not drawn again');
+      w237Tap(doc, sample, 'See the sample page again');
+      assert(/[?&]times=1(&|$)/.test(win.__clientPageLinkOpened), `on now: the sample offers times (${win.__clientPageLinkOpened})`);
+      assertEqual(doc.getElementById('client-page-link-url').value, win.__clientPageLinkOpened, 'the link shown is the one opened');
+      timesOn = false;
+      w237Tap(doc, sample, 'and again, switched off');
+      assert(!/times=1/.test(win.__clientPageLinkOpened), 'off again: no times');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      win.Org.get = realGet;
+      delete win.supabaseClient;
+      delete win.__clientPageLinkOpened;
+      await win.DB.deleteClientLocalOnly(client.id).catch(() => {});
     }
   });
 

@@ -5813,6 +5813,12 @@ body.desk .build-add-card { width: min(560px, 92vw); }
 /* On a PC's Home the section draws the card's frame (as #home-requests). */
 body.desk #home-orders { margin: 0; }
 
+/* ---------- v241: a time the agent asked for (client-orders.js, app.js) ---------- */
+/* Book it: the time they asked for has been taken since (amber, as a caution). */
+.job-form-from.job-form-taken { border-left: 4px solid var(--warn, #b45309); }
+.online-booking-settings .business-toggle { min-height: 44px; display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.online-booking-settings .business-toggle input { flex: none; width: 22px; height: 22px; margin: 0; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

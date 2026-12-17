@@ -459,7 +459,8 @@
         const where = [String(r.unit || '').trim(), street].filter(Boolean).join(', ');
         items.push({
           key: `order:${r.id}`, kind: 'order', at: num(r.createdAt), verb: 'Ordered',
-          text: `Order from ${who}: ${String(r.serviceName || '').trim() || 'an inspection'}${where ? ` (${where})` : ''}`,
+          // v241: and the time they asked for, if they picked one.
+          text: `Order from ${who}: ${String(r.serviceName || '').trim() || 'an inspection'}${where ? ` (${where})` : ''}${r.requestedAt && window.ClientOrders && window.ClientOrders.whenWords ? `, for ${window.ClientOrders.whenWords(r.requestedAt)}` : ''}`,
           ref: { type: 'order', id: r.id },
         });
       }

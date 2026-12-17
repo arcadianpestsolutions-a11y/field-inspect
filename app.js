@@ -2928,6 +2928,10 @@
   // order booked (ClientOrders.bookedAs); Cancel leaves it waiting. A new
   // address is offered as one of their locations by New Job itself (v227).
   // Nothing is sent by opening it.
+  // v241: a time the agent asked for is filled in (with whoever was free
+  // then on "Who is doing it?", for a team), and the line at the top says
+  // so, or that it has been taken since (ClientOrders.takenWhy). Saving
+  // asks about a clash as for any booking.
   let newJobOrderId = null;
   // v240 review R1-2: the Orders card shows Decline again once New Job is
   // no longer open for the order (it is hidden while it is).
@@ -2968,8 +2972,19 @@
       }
     }
     const client = order.clientId ? await DB.getClient(order.clientId).catch(() => null) : null;
+    const asked = Number(order.requestedAt) > 0 ? Number(order.requestedAt) : null;
+    let taken = '';
+    if (asked && window.ClientOrders && window.ClientOrders.takenWhy) {
+      try { taken = await window.ClientOrders.takenWhy(order); } catch (e) { taken = ''; }
+    }
     showJobListView();
-    openNewJobForm(null);
+    // v241: the time asked for, as a free slot in the diary fills it in
+    // (from: 'order', so Cancel does not go back to the diary).
+    // Who was free then goes on "Who is doing it?" only where this phone
+    // runs a team diary too.
+    let who = lowerEmail(order.requestedTech);
+    try { if (who && !(window.Team && window.Team.isTeamMode && window.Team.isTeamMode(await DB.getJobs()))) who = ''; } catch (e) { who = ''; }
+    openNewJobForm(asked ? { scheduledAt: asked, from: 'order', team: !!who, person: who || undefined } : null);
     newJobOrderId = order.id;
     newJobClientId = client ? client.id : null;
     jobNameInput.value = (client && client.name) || order.clientName || '';
@@ -2990,7 +3005,7 @@
         });
       }
     }
-    showNewJobOrder(order, client);
+    showNewJobOrder(order, client, taken);
     syncAgreementRow();
     fitNewJobNotes(NOTES_ORDER_ROWS);
     // Filled in for them, not typed: Cancel asks only about what is typed next.
@@ -3000,7 +3015,7 @@
     if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
   };
   window.newJobOrderId = () => newJobOrderId;
-  function showNewJobOrder(order, client) {
+  function showNewJobOrder(order, client, taken) {
     let line = document.getElementById('job-form-order');
     if (!order) { if (line) line.remove(); return; }
     if (!line) {
@@ -3010,7 +3025,20 @@
       jobForm.insertBefore(line, jobForm.firstChild);
     }
     const who = (client && client.name) || order.clientName || '';
-    line.textContent = `📥 Booking an order${who ? ` from ${who}` : ''}: ${order.serviceName || 'inspection'}. Pick a time; saving marks the order booked.`;
+    // v241: the time they asked for, filled in below, or that it has gone.
+    const O = window.ClientOrders;
+    const asked = Number(order.requestedAt) > 0 && O && O.whenWords ? O.whenWords(order.requestedAt) : '';
+    const what = `📥 Booking an order${who ? ` from ${who}` : ''}: ${order.serviceName || 'inspection'}.`;
+    if (!asked) {
+      line.textContent = `${what} Pick a time; saving marks the order booked.`;
+      line.classList.remove('job-form-taken');
+      return;
+    }
+    const gone = taken && O.TAKEN_WORDS ? O.TAKEN_WORDS[taken] || '' : '';
+    line.textContent = gone
+      ? `${what} They asked for ${asked}. ${gone} Saving marks the order booked.`
+      : `${what} They asked for ${asked}, filled in below. Saving marks the order booked.`;
+    line.classList.toggle('job-form-taken', !!gone);
   }
   function showNewJobQuote(quote) {
     let line = document.getElementById('job-form-quote');
@@ -5469,6 +5497,14 @@
     if (window.WorkingHours && isAdminUser() && !isSubUser()) {
       card.appendChild(window.WorkingHours.settingsSection().node);
     }
+    // v241: Settings > Online booking (client-orders.js): whether a client
+    // ordering from their client page may pick one of the free times. The
+    // owner's alone, off until ticked. Saved with the rest of Settings.
+    let bookingSection = null;
+    if (window.ClientOrders && window.ClientOrders.timesSettingsSection && isAdminUser() && !isSubUser()) {
+      bookingSection = window.ClientOrders.timesSettingsSection();
+      card.appendChild(bookingSection.node);
+    }
 
     // Settings > Terms on your reports (v214, report-terms.js): the owner's
     // alone, like Services, with its own screen and its own Save. A
@@ -5746,6 +5782,7 @@
       if (aiLearningSection) changes.aiLearningOff = !aiLearningSection.value();
       if (squareSection && current.squareSupported) changes.squareOn = squareSection.value();
       if (remindersSection && current.remindersSupported) changes.remindersOn = remindersSection.value();
+      if (bookingSection && bookingSection.supported) changes.orderTimesOn = bookingSection.value();
       if (officeSection) {
         const officeProblem = officeSection.problem();
         if (officeProblem) { toast(officeProblem); save.disabled = false; return; }

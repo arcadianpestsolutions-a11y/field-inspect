@@ -94,6 +94,48 @@
   // a starting point, not a substitute for a real list.
   const NSW_FIXED_CLOSURES = ['01-01', '01-26', '04-25', '12-25', '12-26'];
 
+  // v241 review (R3-241-1): every NSW public holiday of a year, as
+  // 'YYYY-MM-DD' (closedDates takes these). The fixed ones above; the days
+  // added when one falls on a weekend (New Year's Day and Australia Day: the
+  // Monday after; Christmas and Boxing Day: the next weekdays not already a
+  // holiday, so Boxing Day on a Saturday closes Monday 28 December); Good
+  // Friday to Easter Monday; the King's Birthday (second Monday in June);
+  // Labour Day (first Monday in October). Not the Bank Holiday (banks only)
+  // and not a one-off a government announces.
+  function nswHolidays(year) {
+    const y = Math.floor(Number(year));
+    if (!Number.isFinite(y)) return [];
+    const at = (m, d) => new Date(Date.UTC(y, m - 1, d));
+    const key = (m, d) => {
+      const t = at(m, d);
+      return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`;
+    };
+    const dow = (m, d) => at(m, d).getUTCDay();
+    const out = new Set(NSW_FIXED_CLOSURES.map((md) => `${y}-${md}`));
+    for (const d of [1, 26]) {
+      if (dow(1, d) === 6) out.add(key(1, d + 2));
+      if (dow(1, d) === 0) out.add(key(1, d + 1));
+    }
+    let owed = [25, 26].filter((d) => dow(12, d) === 0 || dow(12, d) === 6).length;
+    for (let d = 27; owed > 0; d++) {
+      if (dow(12, d) !== 0 && dow(12, d) !== 6) { out.add(key(12, d)); owed--; }
+    }
+    // Easter Sunday (the Gregorian rule).
+    const a = y % 19;
+    const b = Math.floor(y / 100);
+    const c = y % 100;
+    const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+    const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - (c % 4)) % 7;
+    const mm = Math.floor((a + 11 * h + 22 * l) / 451);
+    const em = Math.floor((h + l - 7 * mm + 114) / 31);
+    const ed = ((h + l - 7 * mm + 114) % 31) + 1;
+    for (const off of [-2, -1, 0, 1]) out.add(key(em, ed + off));
+    const firstMonday = (m) => 1 + ((8 - dow(m, 1)) % 7);
+    out.add(key(6, firstMonday(6) + 7));
+    out.add(key(10, firstMonday(10)));
+    return [...out].sort();
+  }
+
   const REFUSALS = {
     outside_service_area: 'That address is outside the area we cover. Give us a call — we may still be able to help.',
     address_not_located: 'We could not find that address on the map. Check the street number and suburb, then try again.',
@@ -103,10 +145,59 @@
 
   const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
   const pad = (n) => String(n).padStart(2, '0');
-  const isoDate = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const startOfDay = (ts) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d; };
   const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  // v241: WHICH CLOCK. Every day, opening hour and label below is read off a
+  // calendar. In the app that is the device's own clock, exactly as before
+  // (LOCAL). On a server it is not: an Edge Function runs on UTC, where
+  // "8am" is 7pm in Camden, so the online booking times are worked out with
+  // config.timeZone ('Australia/Sydney'), which reads the same days and
+  // hours whatever clock the machine running it keeps.
+  //   parts(ts)            -> { y, m (0-11), d, dow (0 = Sunday), h, min }
+  //   at(y, m, d, minutes) -> the time that is, on that calendar. m, d and
+  //                           minutes may run over (d + 7 is next week).
+  const LOCAL = Object.freeze({
+    parts(ts) {
+      const x = new Date(ts);
+      return { y: x.getFullYear(), m: x.getMonth(), d: x.getDate(), dow: x.getDay(), h: x.getHours(), min: x.getMinutes() };
+    },
+    at(y, m, d, minutes) { return new Date(y, m, d, 0, minutes || 0, 0, 0).getTime(); },
+  });
+  const zones = new Map();
+  function zoneCalendar(timeZone) {
+    if (!timeZone) return LOCAL;
+    if (zones.has(timeZone)) return zones.get(timeZone);
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone, hourCycle: 'h23', weekday: 'short',
+      year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+    });
+    const parts = (ts) => {
+      const p = {};
+      for (const x of fmt.formatToParts(new Date(ts))) p[x.type] = x.value;
+      const h = Number(p.hour) % 24;
+      return { y: Number(p.year), m: Number(p.month) - 1, d: Number(p.day), dow: DOW.indexOf(p.weekday), h, min: Number(p.minute), s: Number(p.second) };
+    };
+    // How far the zone's clock is ahead of UTC at that moment, in ms.
+    const offset = (ts) => {
+      const p = parts(ts);
+      return Date.UTC(p.y, p.m, p.d, p.h, p.min, p.s) - Math.floor(ts / 1000) * 1000;
+    };
+    const cal = Object.freeze({
+      parts: (ts) => { const p = parts(ts); return { y: p.y, m: p.m, d: p.d, dow: p.dow, h: p.h, min: p.min }; },
+      at(y, m, d, minutes) {
+        const wall = Date.UTC(y, m, d, 0, minutes || 0, 0, 0);
+        const first = wall - offset(wall);
+        const second = wall - offset(first);
+        return second;
+      },
+    });
+    zones.set(timeZone, cal);
+    return cal;
+  }
+  const calendarOf = (cfg) => zoneCalendar(cfg && cfg.timeZone);
+  const keyOf = (p) => `${p.y}-${pad(p.m + 1)}-${pad(p.d)}`;
+  const startOfDay = (ts, cal) => { const p = (cal || LOCAL).parts(ts); return (cal || LOCAL).at(p.y, p.m, p.d, 0); };
 
   function configFrom(overrides) {
     const cfg = Object.assign({}, DEFAULT_CONFIG, overrides || {});
@@ -178,11 +269,14 @@
     };
   }
 
-  function dayLabel(d, now) {
-    const diff = Math.round((startOfDay(d).getTime() - startOfDay(now).getTime()) / 86400000);
+  // `day` is that day's start on `cal` (LOCAL when not given).
+  function dayLabel(day, now, cal) {
+    const c = cal || LOCAL;
+    const diff = Math.round((startOfDay(day, c) - startOfDay(now, c)) / 86400000);
     if (diff === 0) return 'Today';
     if (diff === 1) return 'Tomorrow';
-    return `${DOW[d.getDay()]} ${d.getDate()} ${MON[d.getMonth()]}`;
+    const p = c.parts(day);
+    return `${DOW[p.dow]} ${p.d} ${MON[p.m]}`;
   }
 
   const durationOf = (job) => job.scheduledDurationMins || 60;
@@ -245,9 +339,12 @@
       typeof o.from === 'number' ? o.from : now,
       now + cfg.minLeadMins * 60000
     );
+    // v241: the calendar the days are read on (the device's own, unless
+    // config.timeZone says otherwise; see LOCAL above).
+    const cal = calendarOf(cfg);
     const latest = typeof o.to === 'number'
       ? o.to
-      : startOfDay(earliest).getTime() + cfg.horizonDays * 86400000;
+      : startOfDay(earliest, cal) + cfg.horizonDays * 86400000;
     if (latest <= earliest) return fail('empty_window');
 
     // Only booked jobs matter, and only their time and place.
@@ -257,7 +354,7 @@
 
     const byDay = new Map();
     for (const j of booked) {
-      const key = isoDate(new Date(j.scheduledAt));
+      const key = keyOf(cal.parts(j.scheduledAt));
       if (!byDay.has(key)) byDay.set(key, []);
       byDay.get(key).push(j);
     }
@@ -265,21 +362,22 @@
     const closed = new Set(cfg.closedDates || []);
     const slots = [];
     const days = [];
-    const firstDay = startOfDay(earliest);
-    const lastDay = startOfDay(latest);
+    const firstDay = cal.parts(earliest);
+    const lastDay = startOfDay(latest, cal);
 
-    // Days are stepped with the Date constructor, never by adding 86400000.
+    // Days are stepped with the calendar, never by adding 86400000.
     // NSW puts its clocks forward on the first Sunday in October, and a
     // millisecond-stepped loop drifts an hour at that point — which would
     // quietly shift every offered time for the rest of the horizon.
     for (let i = 0; ; i++) {
-      const day = new Date(firstDay.getFullYear(), firstDay.getMonth(), firstDay.getDate() + i);
-      if (day.getTime() > lastDay.getTime()) break;
+      const dayAt = cal.at(firstDay.y, firstDay.m, firstDay.d + i, 0);
+      if (dayAt > lastDay) break;
       if (i > 400) break;   // a stop, not a limit
       if (slots.length >= limit) break;
+      const day = cal.parts(dayAt);
 
-      const key = isoDate(day);
-      const window = cfg.hours[day.getDay()];
+      const key = keyOf(day);
+      const window = cfg.hours[day.dow];
       if (!window || closed.has(key) || closed.has(key.slice(5))) { excluded.closed++; continue; }
 
       const dayJobs = (byDay.get(key) || []);
@@ -287,14 +385,14 @@
       const full = bookedMins >= cfg.maxMinutesPerDay || dayJobs.length >= cfg.maxJobsPerDay;
       if (strict && (full || bookedMins + durationMins > cfg.maxMinutesPerDay)) {
         excluded.capacity++;
-        days.push({ date: key, label: dayLabel(day, now), slots: [], bookedMins, bookedJobs: dayJobs.length, full: true });
+        days.push({ date: key, label: dayLabel(dayAt, now, cal), slots: [], bookedMins, bookedJobs: dayJobs.length, full: true });
         continue;
       }
 
       // v228: in minutes, so a business's own hours can open at 7:30 (the
       // Date constructor drops the half of an hour given as 7.5).
-      const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, Math.round(window[0] * 60), 0, 0).getTime();
-      const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, Math.round(window[1] * 60), 0, 0).getTime();
+      const dayStart = cal.at(day.y, day.m, day.d, Math.round(window[0] * 60));
+      const dayEnd = cal.at(day.y, day.m, day.d, Math.round(window[1] * 60));
       const step = cfg.slotStepMins * 60000;
       const daySlots = [];
 
@@ -379,7 +477,7 @@
       if (daySlots.length || dayJobs.length) {
         days.push({
           date: key,
-          label: dayLabel(day, now),
+          label: dayLabel(dayAt, now, cal),
           slots: daySlots,
           bookedMins,
           bookedJobs: dayJobs.length,
@@ -413,6 +511,7 @@
   const API = {
     DEFAULT_CONFIG,
     NSW_FIXED_CLOSURES,
+    nswHolidays,
     REFUSALS,
     configFrom,
     coordsOf,
@@ -421,11 +520,17 @@
     serviceAreaCheck,
     freeSlots,
     nextFreeSlot,
+    // v241: the calendar a time zone keeps (or the device's, given none).
+    zoneCalendar,
   };
 
   // globalThis rather than window, so this same file can be imported by a Deno
   // Edge Function unchanged when the public booking page needs the strict
   // policy computed server-side.
+  // v241: it is. supabase/functions/_shared/availability.js is a copy of this
+  // file, letter for letter (a function can only load what is under
+  // supabase/functions), and the suite fails if the two ever differ. Change
+  // this one, then copy it there.
   globalThis.Availability = API;
   if (typeof module === 'object' && module.exports) module.exports = API;
 })();
