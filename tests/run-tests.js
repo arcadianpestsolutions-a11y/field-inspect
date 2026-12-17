@@ -59694,6 +59694,961 @@
     assert(/if \(d\.visit\.scheduledAt\) \{\s*visitRows\.push\(`<div class="row"><dt>Next appointment<\/dt>/.test(page), 'the page draws the line only when it is sent a time');
   });
 
+  // =====================================================================
+  // v237: What's new (whats-new.js) - Tal's list item 1.10, "Notifications:
+  // job booked, invoice paid, client opened the report". In the app only,
+  // for the business's own people; nothing is sent to anyone.
+  // =====================================================================
+  const w237Day = 86400000;
+  // A finger on the middle of it lands on it, then the tap.
+  function w237OnTop(doc, el, what) {
+    assert(el, `${what} is there`);
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    assert(r.width > 0 && r.height > 0, `${what} is drawn`);
+    const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    assert(hit === el || el.contains(hit), `${what} is on top where it is drawn (found ${hit && (hit.id || hit.className)})`);
+  }
+  function w237Tap(doc, el, what) {
+    w237OnTop(doc, el, what);
+    el.click();
+  }
+  // A fresh store for this person, as if it had been there all along (so
+  // what comes in now counts as new).
+  function w237Fresh(win, email) {
+    const W = win.WhatsNew;
+    W._reset(email);
+    const st = W._load(email);
+    st.since = 0;
+    W._save(st, email);
+    W._useClient(null);
+    W._setOnline(null);
+    return W;
+  }
+  // A stand-in for the server: answers the two reads with the rows given and
+  // remembers what was asked.
+  function w237Client(rows) {
+    const asked = [];
+    return {
+      asked,
+      from(table) {
+        const q = { table, select: '', filters: [], limit: 0 };
+        asked.push(q);
+        const chain = {
+          select(cols) { q.select = cols; return chain; },
+          gte(c, v) { q.filters.push(['gte', c, v]); return chain; },
+          is(c, v) { q.filters.push(['is', c, v]); return chain; },
+          order(c) { q.order = c; return chain; },
+          limit(n) { q.limit = n; return Promise.resolve({ data: (rows[table] || []).map((r) => ({ ...r })), error: null }); },
+        };
+        return chain;
+      },
+    };
+  }
+  async function w237Job(win, name, over) {
+    const job = await win.DB.addJob({ name, address: over && over.address ? over.address : `${name} House, 12 Smith St, Camden NSW 2570`, jobType: 'pest_treatment', scheduledAt: over && over.scheduledAt });
+    if (over && (over.assignedTo !== undefined || over.status)) {
+      const ch = {};
+      if (over.assignedTo !== undefined) ch.assignedTo = over.assignedTo;
+      if (over.status) ch.status = over.status;
+      await win.DB.updateJob(job.id, ch);
+    }
+    return win.DB.getJob(job.id);
+  }
+  async function w237Invoice(win, job, over) {
+    const now = win.Date.now();
+    const inv = {
+      id: win.DB.uid(), jobId: job.id, number: 'INV-9237', issueDate: '2026-11-01', dueDate: '2026-11-15',
+      clientName: job.name, clientEmail: '', propertyAddress: job.address, reference: '',
+      lineItems: [{ id: win.DB.uid(), description: 'General Pest Treatment', quantity: 1, unitAmountCents: 20000, taxExempt: false }],
+      gstRegistered: true, status: 'sent', createdAt: now - w237Day, updatedAt: now, paidAt: now, paidMethod: 'Card (Square)', ...over,
+    };
+    await win.DB.putInvoiceRaw(inv);
+    return inv;
+  }
+
+  test('(v237 notifications) the list: each kind once, newest first, only what a person may see; another business\'s rows never; repeats grouped; 30 days kept', async () => {
+    const win = frame.contentWindow;
+    const W = win.WhatsNew;
+    assert(W && typeof W.build === 'function', 'WhatsNew is loaded');
+    const now = win.Date.now();
+    const H = 3600000;
+    const jobs = [
+      { id: 'j1', name: 'Pat Bill', address: '12 Smith St', scheduledAt: now + w237Day, assignedTo: 'alex@wn.example' },
+      { id: 'j2', name: 'Kim Lee', address: '4 Oak Rd', assignedTo: 'sam@wn.example' },
+      { id: 'j3', name: 'Old Job', address: '9 Old St' },
+    ];
+    const inv = { id: 'i1', jobId: 'j1', number: 'INV-0123', clientName: 'Pat Bill', paidAt: now - H, paidMethod: 'Card (Square)', lineItems: [{ quantity: 1, unitAmountCents: 20000 }], gstRegistered: true };
+    const quote = { id: 'q1', number: 'Q-0045', clientName: 'Cafe Roma', clientResponse: { kind: 'accepted', name: 'Cafe Roma', at: now - 3 * H } };
+    const base = {
+      now, role: 'admin', parts: { invoices: true }, me: 'sam@wn.example', off: {}, read: [], since: 0,
+      events: [
+        { kind: 'booked', id: 'j1', at: now - 10 * 60000, by: 'u-alex', byEmail: 'alex@wn.example' },
+        { kind: 'paid', id: 'i1', at: now - 2 * H },
+        { kind: 'booked', id: 'gone', at: now - H, by: 'u-alex' }, // a job no longer here
+        { kind: 'booked', id: 'j3', at: now - 31 * w237Day, by: 'u-alex' }, // too old
+      ],
+      opened: [{ jobId: 'j2', n: 3, at: now - 30 * 60000 }, { jobId: 'nothere', n: 1, at: now - H }],
+      signed: [{ jobId: 'j1', kind: 'agreement', at: now - 4 * H }, { jobId: 'j2', kind: 'quote', at: now - 5 * H }],
+      jobs, invoices: [inv], quotes: [quote, { id: 'q2', number: 'Q-0046', clientResponse: { kind: 'accepted', at: now - 40 * w237Day } }],
+      requests: [{ id: 'r1', jobId: 'j2', status: 'open', requestedByEmail: 'alex@wn.example', createdAt: now - 6 * H }, { id: 'r2', jobId: 'j2', status: 'declined', createdAt: now - H }],
+    };
+    const m = W.build(base);
+    const kinds = m.items.map((i) => i.kind);
+    assertEqual(kinds.join(), 'booked,opened,paid,quote,signed,signed,request', `each kind once, newest first: ${kinds}`);
+    const text = (k) => m.items.filter((i) => i.kind === k).map((i) => i.text);
+    assert(/^Job booked: Pat Bill, tomorrow \d{1,2}(:\d\d)?[ap]m \(by alex\)$/.test(text('booked')[0]), `the booking says who and when: ${text('booked')[0]}`);
+    assertEqual(text('paid')[0], 'Pat Bill paid invoice INV-0123 ($220.00, Square)', 'the payment: who, which, how much, how');
+    assertEqual(text('opened')[0], 'Kim Lee opened their report (3 times)', 'opened three times is one line');
+    assertEqual(text('quote')[0], 'Quote Q-0045 accepted by Cafe Roma', 'the quote answer');
+    assertEqual(text('signed').join(' | '), 'Agreement signed: Pat Bill (12 Smith St) | Kim Lee accepted the action plan', 'agreement and plan: named like every other line (v237 review R3-7)');
+    assert(/^Job request from \S+: Kim Lee$/.test(text('request')[0]), `the open request only: ${text('request')}`);
+    assertEqual(m.unread, 7, 'all new');
+    assertEqual(m.items.find((i) => i.kind === 'paid').ref.type, 'invoice', 'the payment opens the invoice');
+    assertEqual(m.items.find((i) => i.kind === 'quote').ref.id, 'q1', 'the answer opens the quote');
+    assertEqual(m.items.find((i) => i.kind === 'opened').ref.id, 'j2', 'opened opens the job');
+
+    // Read: the keys remembered; opened again comes back as new.
+    const read = m.items.map((i) => i.key);
+    assertEqual(W.build({ ...base, read }).unread, 0, 'all read');
+    const again = W.build({ ...base, read, opened: [{ jobId: 'j2', n: 4, at: now - 60000 }] });
+    assertEqual(again.unread, 1, 'opened once more is new again');
+    assertEqual(again.items[0].text, 'Kim Lee opened their report (4 times)', 'and on top, counted');
+    // Before this person's list began: not new.
+    assertEqual(W.build({ ...base, since: now }).unread, 0, 'what came before the list began is not new');
+
+    // Turned off: gone, and not counted.
+    const off = W.build({ ...base, off: { paid: true, opened: true } });
+    assert(!off.items.some((i) => i.kind === 'paid' || i.kind === 'opened'), 'turned off: not listed');
+    assertEqual(off.unread, 5, 'and not counted');
+
+    // A technician: only jobs given to them, never money, clients or quotes.
+    const tech = W.build({ ...base, role: 'tech', me: 'alex@wn.example',
+      events: [...base.events, { kind: 'given', id: 'j2', at: now - 2 * 60000, by: 'u-sam', byEmail: 'sam@wn.example' }] });
+    assertEqual(tech.items.map((i) => i.kind).join(), 'booked', `a technician: only their own job: ${tech.items.map((i) => i.text)}`);
+    assert(/^New job for you: Pat Bill/.test(tech.items[0].text), tech.items[0].text);
+    assertEqual(W.kindsFor('tech').join(), 'booked', 'a technician can choose only that');
+    // A job moved off them since: gone from their list.
+    const moved = W.build({ ...base, role: 'tech', me: 'alex@wn.example', jobs: jobs.map((j) => (j.id === 'j1' ? { ...j, assignedTo: 'sam@wn.example' } : j)) });
+    assertEqual(moved.items.length, 0, 'a job moved to someone else leaves their list');
+    // A subcontractor: nothing at all.
+    assertEqual(W.build({ ...base, role: 'none' }).items.length, 0, 'a subcontractor sees nothing');
+    assertEqual(W.kindsFor('none').length, 0, 'and has nothing to choose');
+    // Money switched off for the business (parts.js): no payments.
+    assert(!W.kindsFor('admin', { invoices: false }).includes('paid'), 'invoices off: no payments');
+
+    // Grouping: three or more booked by one person in ten minutes is one line.
+    const many = ['a', 'b', 'c', 'd'].map((x, i) => ({ id: `g${x}`, name: `Group ${x}`, scheduledAt: now + w237Day }));
+    const g = W.build({ ...base, jobs: many, events: many.map((j, i) => ({ kind: 'booked', id: j.id, at: now - i * 60000, by: 'u-alex', byEmail: 'alex@wn.example' })),
+      opened: [], signed: [], quotes: [], requests: [], invoices: [] });
+    assertEqual(g.items.length, 1, `four bookings in four minutes: one line: ${g.items.map((i) => i.text)}`);
+    assert(/booked 4 jobs$/.test(g.items[0].text), g.items[0].text);
+    assertEqual(g.items[0].ref.type, 'jobs', 'it opens the job list');
+    const two = W.build({ ...base, jobs: many, events: many.slice(0, 2).map((j, i) => ({ kind: 'booked', id: j.id, at: now - i * 60000, by: 'u-alex' })),
+      opened: [], signed: [], quotes: [], requests: [], invoices: [] });
+    assertEqual(two.items.length, 2, 'two are two lines');
+    // The same job twice: once.
+    const dup = W.build({ ...base, events: [base.events[0], { ...base.events[0], at: now - 5 * 60000 }], opened: [], signed: [], quotes: [], requests: [], invoices: [] });
+    assertEqual(dup.items.length, 1, 'the same job noticed twice is one line');
+    // A paid invoice since unmarked, or voided: gone.
+    assertEqual(W.build({ ...base, invoices: [{ ...inv, paidAt: null, paidMethod: '' }] }).items.filter((i) => i.kind === 'paid').length, 0, 'no longer paid: not listed');
+    assertEqual(W.build({ ...base, invoices: [{ ...inv, xeroStatus: 'VOIDED' }] }).items.filter((i) => i.kind === 'paid').length, 0, 'voided: not listed');
+    // Words for when.
+    assert(/^today /.test(W.bookedWords(now + H, now)) || /^tomorrow /.test(W.bookedWords(now + H, now)), 'a booking today or tomorrow says so');
+
+    // The server read: only this business's rows, only this device's jobs,
+    // only job, count and when (never a name or a signature).
+    const email = 'sam@wn.example';
+    const realOrgGet = win.Org.get;
+    win.Org.get = () => ({ ...realOrgGet(), id: 'org-A' });
+    const realMe = win.Team.me;
+    win.Team.me = () => email;
+    try {
+      w237Fresh(win, email);
+      const fake = w237Client({
+        client_access: [
+          { job_id: 'j2', org_id: 'org-A', view_count: 2, last_seen_at: now - H },
+          { job_id: 'j2', org_id: 'org-A', view_count: 1, last_seen_at: now - 10 * 60000 }, // a second link for the same job
+          { job_id: 'j2', org_id: 'org-B', view_count: 9, last_seen_at: now - 60000 }, // another business
+          { job_id: 'j1', org_id: 'org-A', view_count: 0, last_seen_at: now - H }, // never opened
+        ],
+        client_acceptances: [
+          { job_id: 'j1', org_id: 'org-A', kind: 'agreement', accepted_at: now - 2 * H },
+          { job_id: 'j1', org_id: 'org-B', kind: 'agreement', accepted_at: now - 60000 },
+        ],
+      });
+      W._useClient(fake);
+      assert(await W.readServer(true), 'it read');
+      const st = W._load(email);
+      assertEqual(JSON.stringify(st.opened), JSON.stringify([{ jobId: 'j2', n: 3, at: now - 10 * 60000 }]), 'two links for one job, this business only: 3 opens, the latest time');
+      assertEqual(st.signed.length, 1, 'the other business\'s signature is not kept');
+      const sel = fake.asked.map((q) => `${q.table}: ${q.select}`).join(' | ');
+      assertEqual(sel, 'client_access: job_id, org_id, view_count, last_seen_at | client_acceptances: job_id, org_id, kind, accepted_at', `only what it needs: ${sel}`);
+      assert(fake.asked.every((q) => q.filters.some((f) => f[0] === 'gte' && f[2] >= now - 30 * w237Day - 1000)), 'the last 30 days only');
+      assert(fake.asked[1].filters.some((f) => f[0] === 'is' && f[1] === 'superseded_at'), 'a withdrawn acceptance is not news');
+      assert(!JSON.stringify(st).includes('Pat') && !JSON.stringify(st).includes('Smith'), 'no client details kept');
+      // Not again within five minutes, unless asked.
+      fake.asked.length = 0;
+      assertEqual(await W.readServer(false), false, 'not again so soon');
+      assertEqual(fake.asked.length, 0, 'nothing asked');
+      // A technician never reads it.
+      await asTechnician(win, 'alex@wn.example', async () => {
+        assertEqual(await W.readServer(true), false, 'a technician: no read');
+      });
+      assertEqual(fake.asked.length, 0, 'nothing asked for them');
+      // Offline: nothing asked, what was read is kept.
+      W._setOnline(false);
+      assertEqual(await W.readServer(true), false, 'offline: no read');
+      assertEqual(fake.asked.length, 0, 'nothing asked offline');
+      assertEqual(W._load(email).opened.length, 1, 'what was read is still there');
+    } finally {
+      win.Org.get = realOrgGet;
+      win.Team.me = realMe;
+      W._useClient(null);
+      W._setOnline(null);
+      W._reset(email);
+    }
+  });
+
+  test('(v237 notifications) what sync brings down: a job someone else booked, a job moved to a technician, an invoice paid; not before the first whole sync, not my own, not old work', async () => {
+    const win = frame.contentWindow;
+    const W = w237Fresh(win, '');
+    const now = win.Date.now();
+    const job = { id: 'wn-j1', name: 'Pulled Job', assignedTo: 'alex@wn.example', createdAt: now - 60000, scheduledAt: now + w237Day };
+    // Before this device has finished a whole sync: nothing (a new phone does
+    // not announce years of work).
+    assertEqual(W.pulled('jobs', null, job, { by: 'u-alex' }), false, 'not before the first whole sync');
+    W._prime('');
+    assertEqual(W.pulled('jobs', null, job, { by: 'u-alex' }), true, 'a new job someone else made');
+    assertEqual(W.pulled('jobs', null, { ...job, id: 'wn-j2' }, { by: '' }), false, 'nobody known: not news');
+    assertEqual(W.pulled('jobs', null, { ...job, id: 'wn-j3', createdAt: now - 10 * w237Day }, { by: 'u-alex' }), false, 'old work arriving late: not news');
+    assertEqual(W.pulled('jobs', job, { ...job, notes: 'x' }, { by: 'u-alex' }), false, 'a change to a job the owner has: not news');
+    assertEqual(W.pulled('invoices', { id: 'wn-i1', paidAt: null }, { id: 'wn-i1', paidAt: now }, null), true, 'an invoice that came down paid');
+    assertEqual(W.pulled('invoices', { id: 'wn-i1', paidAt: now }, { id: 'wn-i1', paidAt: now }, null), false, 'already paid here: not again');
+    assertEqual(W.pulled('invoices', null, { id: 'wn-i2', paidAt: now - 10 * w237Day }, null), false, 'an old payment arriving late: not news');
+    const st = W._load('');
+    assertEqual(st.events.map((e) => `${e.kind}:${e.id}`).join(), 'booked:wn-j1,paid:wn-i1', `kept: ${st.events.map((e) => e.kind + ':' + e.id)}`);
+    assert(!JSON.stringify(st).includes('Pulled Job'), 'no names kept');
+    W._reset('');
+
+    // A technician: their own new jobs and jobs moved to them, from someone
+    // else; never one they made or moved themselves on another phone.
+    await asTechnician(win, 'alex@wn.example', async () => {
+      const T = w237Fresh(win, 'alex@wn.example');
+      T._prime('alex@wn.example');
+      assertEqual(T.pulled('jobs', null, { ...job, assignedTo: 'sam@wn.example' }, { by: 'u-sam' }), false, 'someone else\'s new job: not theirs');
+      assertEqual(T.pulled('jobs', null, job, { by: 'tech-1' }), false, 'made by them on another phone: not news');
+      assertEqual(T.pulled('jobs', null, job, { by: 'u-sam' }), true, 'booked for them by the office');
+      const theirs = { ...job, id: 'wn-j9', assignedTo: '' };
+      assertEqual(T.pulled('jobs', theirs, { ...theirs, assignedTo: 'alex@wn.example' }, { by: 'u-sam' }), true, 'a job moved to them');
+      assertEqual(T.pulled('jobs', theirs, { ...theirs, assignedTo: 'alex@wn.example' }, { by: 'tech-1' }), false, 'taken by them on another phone: not news');
+      assertEqual(T.pulled('invoices', { id: 'x', paidAt: null }, { id: 'x', paidAt: now }, null), false, 'payments are the owner\'s');
+      assertEqual(T._load('alex@wn.example').events.map((e) => e.kind).join(), 'booked,given', 'kept for them');
+      T._reset('alex@wn.example');
+    });
+
+    // sync.js tells it, after the record is stored, never for a
+    // subcontractor, and starts it after each whole sync.
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(/const putPulledJob = async \(rec\) => \{\s*await DB\.putJobRaw\(rec\);\s*if \(!asSub\) tellWhatsNew\('jobs', jobsHere\.get\(rec\.id\) \|\| null, rec, savedBy\.get\(rec\.id\) \|\| \{ by: '', bookedBy: '' \}\);/.test(sync), 'jobs: told after storing, with who booked it, never for a subcontractor');
+    assert(/putRaw: putPulledJob, push: pushJob,/.test(sync), 'the jobs pass uses it');
+    assert(/await DB\.putInvoiceRaw\(rec\);\s*tellWhatsNew\('invoices', invoicesHere\.get\(rec\.id\) \|\| null, rec, null\);/.test(sync), 'invoices: told after storing');
+    assert(/if \(!asSub && window\.WhatsNew && window\.WhatsNew\.afterSync\) \{\s*window\.WhatsNew\.afterSync\(\)\.catch\(/.test(sync), 'after each whole sync, never holding it up');
+    assert(/function tellWhatsNew\(table, before, after, extra\) \{\s*try \{/.test(sync), 'a problem there never fails a sync');
+    // The page loads it, and it works offline.
+    const page = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+    assert(/<script src="whats-new\.js"><\/script>/.test(page), 'the page loads it');
+    assert(/'\.\/whats-new\.js',/.test(sw), 'kept for no signal');
+    // Org: who a user id is, kept with the team.
+    const org = await (await fetch('../org.js', { cache: 'reload' })).text();
+    assert(/\.from\('user_roles'\)\.select\('user_id, email, display_name'\)/.test(org), 'the team read brings the user ids');
+    assertEqual(typeof win.Org.emailForUser, 'function', 'Org.emailForUser');
+    // Never sends anything.
+    const src = await (await fetch('../whats-new.js', { cache: 'reload' })).text();
+    assert(!/functions\.invoke|\.insert\(|\.update\(|\.upsert\(|\.rpc\(|fetch\(|sendBeacon|Notification\(/.test(src), 'it reads only: no send, no write, no push');
+  });
+
+  test('(v237 notifications) the bell: a real tap at 375 px opens the list, the count clears once looked at, each line opens its screen, double taps open once; choosing what shows; offline', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const W = w237Fresh(win, '');
+    W._prime('');
+    const now = win.Date.now();
+    const jobA = await w237Job(win, 'WN Pat Bill', { scheduledAt: now + w237Day });
+    const jobB = await w237Job(win, 'WN Kim Lee', { status: 'completed' });
+    const inv = await w237Invoice(win, jobA);
+    const quote = { ...win.Quotes.blank({ clientName: 'WN Cafe Roma' }), number: 'Q-9237', clientResponse: { kind: 'accepted', name: 'WN Cafe Roma', at: now - 60000, revision: 0, source: 'client' } };
+    await win.DB.putQuoteRaw(quote);
+    const st = W._load('');
+    st.opened = [{ jobId: jobB.id, n: 2, at: now - 5 * 60000 }];
+    W._save(st, '');
+    W.pulled('jobs', null, jobA, { by: 'u-other' });
+    W.pulled('invoices', { ...inv, paidAt: null }, inv, null);
+    const realOpen = win.JobRequests.openList;
+    try {
+      await W.refresh();
+      const bell = doc.getElementById('whats-new-btn');
+      await waitFor(() => bell && !bell.classList.contains('hidden') && bell.querySelector('.whats-new-count').textContent === '4', `the bell counts 4: ${bell && bell.querySelector('.whats-new-count').textContent}`);
+      assert(/4 new/.test(bell.getAttribute('aria-label')), `a reader hears the count: ${bell.getAttribute('aria-label')}`);
+      assert(win.getComputedStyle(bell.querySelector('.whats-new-count')).display !== 'none', 'the count is drawn');
+      assert(bell.getBoundingClientRect().height >= 44 && bell.getBoundingClientRect().width >= 44, 'the bell is 44 px');
+      // Two taps: one list.
+      w237Tap(doc, bell, 'the bell');
+      bell.click();
+      await waitFor(() => doc.querySelectorAll('#whats-new-list .whats-new-item').length === 4, 'the list shows the four');
+      assertEqual(doc.querySelectorAll('#whats-new-panel').length, 1, 'a double tap opens one list');
+      const items = Array.from(doc.querySelectorAll('#whats-new-list .whats-new-item'));
+      const order = items.map((b) => b.dataset.kind);
+      // The booking and the payment came in just now; the answer a minute ago, the report five.
+      assert(order.slice(0, 2).sort().join() === 'booked,paid' && order.slice(2).join() === 'quote,opened', `newest first: ${order}`);
+      assert(items.every((b) => b.classList.contains('is-new')), 'all marked new this time');
+      assert(items.every((b) => /^New · /.test(b.querySelector('.whats-new-when').textContent)), 'and say so in words, not only a dot');
+      await waitFor(() => bell.querySelector('.whats-new-count').classList.contains('hidden'), 'looked at: the count clears');
+      assertEqual(W.count(), 0, 'nothing unread');
+      // Close, open again: nothing new now.
+      w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'closed');
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => doc.querySelectorAll('#whats-new-list .whats-new-item').length === 4, 'open again');
+      assert(!doc.querySelector('#whats-new-list .whats-new-item.is-new'), 'read now');
+
+      // Each line opens its own screen. The quote.
+      const line = (kind) => doc.querySelector(`#whats-new-list .whats-new-item[data-kind="${kind}"]`);
+      const q = line('quote');
+      w237Tap(doc, q, 'the quote line');
+      q.click(); // the second tap of a double tap
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'the quote opens');
+      assert(!doc.getElementById('whats-new-panel'), 'the list is put away');
+      await atJobList(win, doc);
+      // The job a client opened the report of.
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('opened'), 'the list');
+      assert(/WN Kim Lee opened their report \(2 times\)/.test(line('opened').textContent), line('opened').textContent);
+      w237Tap(doc, line('opened'), 'the opened line');
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens');
+      assert(/WN Kim Lee/.test(doc.getElementById('view-job').textContent), 'that job');
+      await atJobList(win, doc);
+      // The invoice.
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('paid'), 'the list');
+      assert(/WN Pat Bill paid invoice INV-9237 \(\$220\.00, Square\)/.test(line('paid').textContent), line('paid').textContent);
+      w237Tap(doc, line('paid'), 'the payment line');
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      await atJobList(win, doc);
+      // The booked job.
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('booked'), 'the list');
+      assert(/^Job booked: WN Pat Bill, /.test(line('booked').querySelector('.whats-new-text').textContent), line('booked').textContent);
+      w237Tap(doc, line('booked'), 'the booked line');
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens');
+      assert(/WN Pat Bill/.test(doc.getElementById('view-job').textContent), 'that job');
+      await atJobList(win, doc);
+
+      // A request from the team (job-requests.js) shows, and goes once answered.
+      win.JobRequests.openList = () => [{ id: 'wn-r1', jobId: jobB.id, status: 'open', requestedByEmail: 'alex@wn.example', createdAt: win.Date.now() - 1000, pending: null }];
+      await W.refresh();
+      await waitFor(() => bell.querySelector('.whats-new-count').textContent === '1', 'the request is new');
+      win.JobRequests.openList = () => [];
+      await W.refresh();
+      await waitFor(() => bell.querySelector('.whats-new-count').classList.contains('hidden'), 'answered: gone');
+
+      // Choose what shows: payments off.
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('paid'), 'the list');
+      w237Tap(doc, doc.getElementById('whats-new-choose'), 'Choose what shows');
+      await waitFor(() => doc.getElementById('whats-new-kind-paid'), 'the choices');
+      const labels = Array.from(doc.querySelectorAll('#whats-new-kinds .whats-new-kind')).map((l) => l.textContent);
+      assertEqual(labels.join(' | '), 'Jobs booked by someone else | Invoices paid | Clients opening their report | Agreements and action plans signed | Quote answers | Job requests from your team', 'every kind, in words');
+      const box = doc.getElementById('whats-new-kind-paid');
+      assert(box.checked, 'on to start');
+      w237Tap(doc, box.closest('label'), 'Invoices paid');
+      await waitFor(() => !line('paid'), 'payments gone from the list');
+      assert(W.isOff('paid'), 'kept as off');
+      w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
+      // A new payment while off: not counted.
+      W.pulled('invoices', { id: 'wn-other', paidAt: null }, { ...inv, id: 'wn-other' }, null);
+      await win.DB.putInvoiceRaw({ ...inv, id: 'wn-other' });
+      await W.refresh();
+      assertEqual(W.count(), 0, 'switched off: not counted');
+      W.setOff('paid', false);
+      await W.refresh();
+      assertEqual(W.count(), 1, 'back on: counted');
+
+      // Offline: the list still opens from what is on the phone, the opened
+      // report included, and asks the server nothing.
+      const fake = w237Client({ client_access: [], client_acceptances: [] });
+      W._useClient(fake);
+      W._setOnline(false);
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('opened') && line('booked'), 'offline: the list from the phone');
+      await wait(100);
+      assertEqual(fake.asked.length, 0, 'offline: nothing asked');
+      w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
+      // Esc and Back put it away.
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => doc.getElementById('whats-new-panel'), 'open for Esc');
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'Esc closes it');
+      await wait(300);
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => doc.getElementById('whats-new-panel'), 'open for Back');
+      assert(/closed whats-new-panel/.test(win.NavHistory.handleBack()), 'Back closes the list');
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'closed by Back');
+      await wait(250);
+      assertEqual(navView(doc), 'view-joblist', 'still on the job list');
+    } finally {
+      win.JobRequests.openList = realOpen;
+      W.close();
+      W._reset('');
+      for (const id of [jobA.id, jobB.id]) await win.DB.deleteJob(id).catch(() => {});
+      await win.DB.putQuoteRaw({ ...quote, removedAt: win.Date.now() }).catch(() => {});
+      if (win.QuotesUI && win.QuotesUI.refreshCounts) await win.QuotesUI.refreshCounts();
+      await W.refresh();
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v237 notifications) a technician sees only jobs given to them; a subcontractor has no bell; the demo shows samples', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const now = win.Date.now();
+    const mine = await w237Job(win, 'WN Tech Mine', { scheduledAt: now + w237Day, assignedTo: 'alex@wn.example' });
+    const other = await w237Job(win, 'WN Tech Other', { scheduledAt: now + w237Day, assignedTo: 'sam@wn.example' });
+    const inv = await w237Invoice(win, mine, { id: 'wn-tech-inv' });
+    const done = await w237Job(win, 'WN Demo Done', { status: 'completed' });
+    try {
+      await asTechnician(win, 'alex@wn.example', async () => {
+        const W = w237Fresh(win, 'alex@wn.example');
+        W._prime('alex@wn.example');
+        W.pulled('jobs', null, mine, { by: 'u-sam' });
+        W.pulled('jobs', null, other, { by: 'u-sam' });
+        W.pulled('invoices', { ...inv, paidAt: null }, inv, null);
+        // Even a planted line about money or someone else's job is not shown.
+        const st = W._load('alex@wn.example');
+        st.events.push({ kind: 'paid', id: inv.id, at: now }, { kind: 'booked', id: other.id, at: now, by: 'u-sam' });
+        st.opened = [{ jobId: mine.id, n: 1, at: now }];
+        W._save(st, 'alex@wn.example');
+        await W.refresh();
+        const bell = doc.getElementById('whats-new-btn');
+        await waitFor(() => !bell.classList.contains('hidden') && bell.querySelector('.whats-new-count').textContent === '1', `one for them: ${bell.querySelector('.whats-new-count').textContent}`);
+        w237Tap(doc, bell, 'the bell');
+        await waitFor(() => doc.querySelectorAll('#whats-new-list .whats-new-item').length === 1, 'one line');
+        const t = doc.querySelector('#whats-new-list .whats-new-item').textContent;
+        assert(/New job for you: WN Tech Mine/.test(t), t);
+        assert(!/WN Tech Other|paid|opened/.test(doc.getElementById('whats-new-panel').textContent), 'nothing else');
+        w237Tap(doc, doc.getElementById('whats-new-choose'), 'Choose what shows');
+        await waitFor(() => doc.querySelector('#whats-new-kinds .whats-new-kind'), 'their one choice');
+        assertEqual(Array.from(doc.querySelectorAll('#whats-new-kinds .whats-new-kind')).map((l) => l.textContent).join(), 'Jobs given to you', 'only theirs');
+        W.close();
+        W._reset('alex@wn.example');
+      });
+      // A subcontractor: no bell, no list.
+      const realSub = win.Subcontractor && win.Subcontractor.isSub;
+      win.Subcontractor.isSub = () => true;
+      try {
+        await win.WhatsNew.refresh();
+        await waitFor(() => doc.getElementById('whats-new-btn').classList.contains('hidden'), 'no bell for a subcontractor');
+        assertEqual(win.getComputedStyle(doc.getElementById('whats-new-btn')).display, 'none', 'not drawn');
+        await win.WhatsNew.open();
+        assert(!doc.getElementById('whats-new-panel'), 'and no list');
+      } finally {
+        win.Subcontractor.isSub = realSub;
+        await win.WhatsNew.refresh();
+      }
+      // The demo: a few samples, all new, nothing sent.
+      win.IS_DEMO = true;
+      const demoMe = win.Team.me();
+      try {
+        const W = win.WhatsNew;
+        W._reset(demoMe);
+        assert(await W.seedDemo(), 'the demo seeds');
+        assertEqual(await W.seedDemo(), false, 'once');
+        const m = await W.refresh();
+        assert(m.items.length >= 2 && m.unread === m.items.length, `samples to see, all new: ${m.items.map((i) => i.text)}`);
+        assert(m.items.some((i) => i.kind === 'opened'), 'one is a report opened');
+      } finally {
+        win.WhatsNew._reset(demoMe);
+        win.IS_DEMO = false;
+        await win.WhatsNew.refresh();
+      }
+    } finally {
+      for (const id of [mine.id, other.id, done.id]) await win.DB.deleteJob(id).catch(() => {});
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v237 notifications) fits 320 px at 125% text and a PC: the bell and every line 44 px and on top, nothing wider than the screen', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const W = w237Fresh(win, '');
+    W._prime('');
+    const now = win.Date.now();
+    const job = await w237Job(win, 'WN Narrow Mrs Bartholomew-Featherstonehaugh', { scheduledAt: now + 3 * w237Day, address: '1234 A Very Long Street Name Avenue, Gregory Hills NSW 2557' });
+    W.pulled('jobs', null, job, { by: 'u-other' });
+    const st = W._load('');
+    st.opened = [{ jobId: job.id, n: 12, at: now - 60000 }];
+    st.signed = [{ jobId: job.id, kind: 'agreement', at: now - 120000 }];
+    W._save(st, '');
+    const root = doc.documentElement;
+    try {
+      await frameViewport(win, 320);
+      root.style.fontSize = '125%';
+      await W.refresh();
+      const bell = doc.getElementById('whats-new-btn');
+      await waitFor(() => bell.querySelector('.whats-new-count').textContent === '3', 'three new');
+      const top = doc.querySelector('#view-joblist > .topbar');
+      assert(top.scrollWidth <= top.clientWidth + 1, `the bar fits: ${top.scrollWidth} in ${top.clientWidth}`);
+      assert(bell.getBoundingClientRect().right <= win.innerWidth, 'the bell is on the screen');
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => doc.querySelectorAll('#whats-new-list .whats-new-item').length === 3, 'the list');
+      w237Tap(doc, doc.getElementById('whats-new-choose'), 'Choose what shows');
+      await waitFor(() => doc.querySelector('#whats-new-kinds .whats-new-kind'), 'the choices');
+      const card = doc.querySelector('#whats-new-panel .business-card');
+      assert(card.scrollWidth <= card.clientWidth + 1, `fits 320 px at 125% text: ${card.scrollWidth} in ${card.clientWidth}`);
+      assert(card.getBoundingClientRect().right <= win.innerWidth + 0.5, 'the card is on the screen');
+      for (const b of card.querySelectorAll('button, .whats-new-kind')) {
+        if (!b.offsetParent) continue;
+        assert(b.getBoundingClientRect().height >= 44, `${b.id || b.textContent.trim().slice(0, 30)} is ${Math.round(b.getBoundingClientRect().height)} px tall`);
+      }
+      for (const b of card.querySelectorAll('.whats-new-item')) w237OnTop(doc, b, `"${b.textContent.slice(0, 30)}"`);
+      for (const b of card.querySelectorAll('.whats-new-text')) assert(b.getBoundingClientRect().right <= card.getBoundingClientRect().right, 'a long line wraps inside the card');
+      W.close();
+    } finally {
+      root.style.fontSize = '';
+      frame.style.width = '';
+      W.close();
+      await atJobList(win, doc);
+    }
+    // A PC: the bell on the bar across the top, the list a centred card.
+    try {
+      await deskOn(win, doc);
+      await W.refresh();
+      const bell = doc.getElementById('desk-whats-new');
+      await waitFor(() => bell && deskShown(win, bell), 'the bell is on the PC bar');
+      assert(doc.querySelector('#desk-bar .desk-actions').contains(bell), 'beside + New job');
+      assert(!deskShown(win, doc.getElementById('whats-new-btn')), 'the phone\'s bell is not drawn twice');
+      assert(bell.getBoundingClientRect().height >= 44, 'the PC bell is 44 px');
+      w237Tap(doc, bell, 'the PC bell');
+      await waitFor(() => doc.querySelectorAll('#whats-new-list .whats-new-item').length === 3, 'the list on a PC');
+      const card = doc.querySelector('#whats-new-panel .business-card');
+      const r = card.getBoundingClientRect();
+      assert(r.width <= 560 && r.left > 100, `a centred card, not the whole screen: ${Math.round(r.left)}..${Math.round(r.right)}`);
+      const booked = doc.querySelector('#whats-new-list .whats-new-item[data-kind="booked"]');
+      w237Tap(doc, booked, 'the booked line on a PC');
+      await waitFor(() => deskShown(win, doc.getElementById('view-job')), 'the job opens on a PC');
+      assert(!doc.getElementById('whats-new-panel'), 'the list is put away');
+    } finally {
+      W.close();
+      await deskOff(win, doc);
+      W._reset('');
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await W.refresh();
+      await atJobList(win, doc);
+    }
+  });
+
+  // v237 review: the fixes to "What's new" (R2-1..R2-5, R3-1..R3-8).
+  test('(v237 notifications review) who BOOKED a job, not who saved it last (R2-1): migration 080 keeps booked_by; my own booking edited by Alex is not news, Alex\'s booking I edited is', async () => {
+    const win = frame.contentWindow;
+    const S = win.SyncSub;
+    // sync.js: who booked, from the server row.
+    const who = (r) => JSON.stringify(S.whoBookedJob(r));
+    assertEqual(who({ created_by: 'u-alex', booked_by: 'u-tal', created_at: 1, updated_at: 5 }), JSON.stringify({ by: 'u-alex', bookedBy: 'u-tal' }), 'booked_by is the booker; created_by only who saved it last');
+    assertEqual(who({ created_by: 'u-alex', booked_by: null, created_at: 1, updated_at: 1 }), JSON.stringify({ by: 'u-alex', bookedBy: '' }), 'a job from before 080: not known');
+    assertEqual(who({ created_by: 'u-alex', created_at: 7, updated_at: 7 }), JSON.stringify({ by: 'u-alex', bookedBy: 'u-alex' }), 'no 080 yet, never saved again: the maker booked it');
+    assertEqual(who({ created_by: 'u-alex', created_at: 7, updated_at: 9 }), JSON.stringify({ by: 'u-alex', bookedBy: '' }), 'no 080 yet, saved again since: not known');
+    const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
+    assert(!/booked_by:/.test(sync), 'the app never sends booked_by: it is the server\'s');
+    // The migration: additive, set by the server, a subcontractor never sees it.
+    const sql = await (await fetch('../supabase-migration-080-jobs-booked-by.sql', { cache: 'reload' })).text();
+    assert(/alter table public\.jobs add column if not exists booked_by uuid;/.test(sql), '080 adds the column, safe to run twice');
+    assert(/if tg_op = 'INSERT' then\s*new\.booked_by := auth\.uid\(\);\s*else\s*new\.booked_by := old\.booked_by;/.test(sql), 'set once by the server when the job is made, never changed');
+    assert(/create trigger jobs_keep_booked_by_new\s*before insert on public\.jobs/.test(sql) && /create trigger jobs_keep_booked_by\s*before update of booked_by on public\.jobs/.test(sql), 'on insert and on any update that names it');
+    assert(/revoke all on function public\.jobs_keep_booked_by\(\) from public, anon, authenticated(, service_role)?;/.test(sql), 'nobody calls the guard');
+    assert(/'day_before_sent_for_at', null,\s*'booked_by', null\)\) r/.test(sql), 'sub_my_jobs blanks it for a subcontractor, as 069 left it otherwise');
+    assert(!/revoke all on (table )?public\.jobs\b/.test(sql) && !/drop (table|column)/i.test(sql) && !/\bupdate public\./.test(sql) && !/delete from/i.test(sql), 'nothing taken away, no row changed');
+    assert(/-- -+ check ---\s*select[\s\S]*booked_now;\s*$/.test(sql), 'ends with a read-only check');
+    assert(!/created_by/.test(sql.split('-- ------------------------------------------ set once')[1] || 'x'), 'created_by is left as it is (sub_save_job reads it)');
+
+    // whats-new.js: the booker, not the last saver.
+    const realSync = win.Sync;
+    win.Sync = { ...realSync, currentUserId: () => 'u-me' };
+    const W = w237Fresh(win, '');
+    try {
+      W._prime('');
+      const now = win.Date.now();
+      const job = { id: 'wnr-j1', name: 'Pat Bill', assignedTo: 'alex@wn.example', createdAt: now - 60000, updatedAt: now - 1000, scheduledAt: now + w237Day };
+      assertEqual(W.pulled('jobs', null, job, { by: 'u-alex', bookedBy: 'u-me' }), false, '(a) I booked it, Alex saved it since: not news, and never "by Alex"');
+      assertEqual(W.pulled('jobs', null, { ...job, id: 'wnr-j2' }, { by: 'u-me', bookedBy: 'u-alex' }), true, '(b) Alex booked it, I saved it since: news');
+      assertEqual(W.pulled('jobs', null, { ...job, id: 'wnr-j3' }, { by: 'u-alex', bookedBy: '' }), false, 'who booked it not known: not news');
+      const ev = W._load('').events;
+      assertEqual(ev.map((e) => `${e.kind}:${e.id}:${e.by}`).join(), 'booked:wnr-j2:u-alex', `kept with the booker: ${ev.map((e) => e.id + '/' + e.by)}`);
+      // A job moved to a technician: who saved it last is who moved it.
+      await asTechnician(win, 'alex@wn.example', async () => {
+        win.Sync.currentUserId = () => 'tech-1';
+        const T = w237Fresh(win, 'alex@wn.example');
+        T._prime('alex@wn.example');
+        const theirs = { ...job, id: 'wnr-j9', assignedTo: '', updatedAt: now - 5000 };
+        assertEqual(T.pulled('jobs', theirs, { ...theirs, assignedTo: 'alex@wn.example' }, { by: 'u-sam', bookedBy: 'tech-1' }), true, 'moved to them by Sam: news, whoever booked it');
+        assertEqual(T.pulled('jobs', { ...theirs, id: 'wnr-j10' }, { ...theirs, id: 'wnr-j10', assignedTo: 'alex@wn.example' }, { by: 'tech-1', bookedBy: 'u-sam' }), false, 'taken by them on another phone: not news');
+        T._reset('alex@wn.example');
+      });
+    } finally {
+      win.Sync = realSync;
+      W._reset('');
+    }
+  });
+
+  test('(v237 notifications review) when it happened, not when the phone heard (R2-2, R2-4): old payments and old moves are not news, nothing before the first whole sync, bookings hours apart stay apart', async () => {
+    const win = frame.contentWindow;
+    const W = w237Fresh(win, '');
+    const now = win.Date.now();
+    const H = 3600000;
+    try {
+      // Not primed: nothing at all, a payment or a move included.
+      assertEqual(W.pulled('invoices', { id: 'wnr-i0', paidAt: null }, { id: 'wnr-i0', paidAt: now - H }, null), false, 'before the first whole sync: a payment is not news');
+      W._prime('');
+      // A device that last synced in October: weeks-old payments are old news.
+      assertEqual(W.pulled('invoices', { id: 'wnr-i1', paidAt: null }, { id: 'wnr-i1', paidAt: now - 40 * w237Day }, null), false, 'paid 40 days ago, heard today: not news');
+      assertEqual(W.pulled('invoices', { id: 'wnr-i2', paidAt: null }, { id: 'wnr-i2', paidAt: now - 2 * H }, null), true, 'paid two hours ago: news');
+      assertEqual(W.pulled('invoices', { id: 'wnr-i3', paidAt: null }, { id: 'wnr-i3', paidAt: new win.Date(now - 3 * H).toISOString() }, null), true, 'a time stored as text is read too');
+      const st = W._load('');
+      const paid = st.events.find((e) => e.id === 'wnr-i2');
+      assertEqual(paid.at, now - 2 * H, 'the line carries when it was paid, not when the phone heard');
+      assert(paid.got >= now, 'and when the phone heard, for the count');
+      // A payment made before this person's list began, heard after: still new.
+      const s2 = W._load('');
+      s2.since = now - H;
+      W._save(s2, '');
+      const inv = { id: 'wnr-i2', jobId: 'x', number: 'INV-R22', clientName: 'Pat Bill', paidAt: now - 2 * H, paidMethod: 'Card (Square)', lineItems: [{ quantity: 1, unitAmountCents: 10000 }] };
+      const m = W.build({ now, role: 'admin', parts: { invoices: true }, me: '', events: W._load('').events, read: {}, since: now - H, jobs: [], invoices: [inv], quotes: [], requests: [] });
+      const line = m.items.find((i) => i.kind === 'paid');
+      assert(line && line.unread, 'paid before the list began, heard after: new');
+      assertEqual(W.whenWords(line, now), `Paid ${W.whenLabel(now - 2 * H, now).replace(/^(Today|Yesterday)$/, (x) => x.toLowerCase())}`, `the time under it is when it was paid: ${W.whenWords(line, now)}`);
+      // Xero: the day only (midnight UTC), and a fortnight is still news.
+      const day = Math.floor((now - 5 * w237Day) / w237Day) * w237Day;
+      assertEqual(W.pulled('invoices', { id: 'wnr-x1', paidAt: null }, { id: 'wnr-x1', paidAt: day }, { via: 'xero' }), true, 'Xero, matched five days late: news');
+      assert(W._load('').events.find((e) => e.id === 'wnr-x1').dayOnly, 'and only the day is said');
+      assertEqual(W.pulled('invoices', { id: 'wnr-x2', paidAt: null }, { id: 'wnr-x2', paidAt: now - 20 * w237Day }, { via: 'xero' }), false, 'Xero, 20 days ago: not news');
+      const today = Math.floor(now / w237Day) * w237Day;
+      assert(/^Paid (today|yesterday)$/.test(W.whenWords({ at: today, verb: 'Paid', dayOnly: true }, now)), `a day-only payment never shows a made-up time: ${W.whenWords({ at: today, verb: 'Paid', dayOnly: true }, now)}`);
+      W._reset('');
+      // A technician: a job moved to them three weeks ago is not news.
+      await asTechnician(win, 'alex@wn.example', async () => {
+        const T = w237Fresh(win, 'alex@wn.example');
+        const theirs = { id: 'wnr-g1', name: 'Old move', assignedTo: '', createdAt: now - 60 * w237Day };
+        assertEqual(T.pulled('jobs', theirs, { ...theirs, assignedTo: 'alex@wn.example', updatedAt: now - H }, { by: 'u-sam' }), false, 'before the first whole sync: not news');
+        T._prime('alex@wn.example');
+        assertEqual(T.pulled('jobs', theirs, { ...theirs, assignedTo: 'alex@wn.example', updatedAt: now - 21 * w237Day }, { by: 'u-sam' }), false, 'moved 21 days ago: not news');
+        assertEqual(T.pulled('jobs', theirs, { ...theirs, assignedTo: 'alex@wn.example', updatedAt: now - H }, { by: 'u-sam' }), true, 'moved an hour ago: news');
+        assertEqual(T._load('alex@wn.example').events[0].at, now - H, 'when it was moved');
+        T._reset('alex@wn.example');
+      });
+      // Three jobs Alex booked 4, 8 and 12 hours apart, heard in one sync: three lines, each with its own time.
+      W._prime('');
+      const jobs = [1, 2, 3].map((n) => ({ id: `wnr-k${n}`, name: `Far ${n}`, createdAt: now - n * 4 * H, scheduledAt: now + w237Day }));
+      for (const j of jobs) assert(W.pulled('jobs', null, j, { by: 'u-alex', bookedBy: 'u-alex' }), `${j.name} noticed`);
+      const apart = W.build({ now, role: 'admin', parts: { invoices: true }, me: '', events: W._load('').events, read: {}, since: 0, jobs, invoices: [], quotes: [], requests: [] });
+      assertEqual(apart.items.length, 3, `hours apart: three lines, not one "booked 3 jobs": ${apart.items.map((i) => i.text)}`);
+      assertEqual(apart.items.map((i) => i.at).join(), jobs.map((j) => j.createdAt).join(), 'each at its own booking time, newest first');
+      assert(apart.items.every((i) => /^Booked /.test(W.whenWords(i, now))), 'and it says "Booked" under each');
+      // Three a minute apart: one line.
+      W._reset('');
+      W._prime('');
+      const close = [1, 2, 3].map((n) => ({ id: `wnr-c${n}`, name: `Near ${n}`, createdAt: now - n * 60000, scheduledAt: now + w237Day }));
+      for (const j of close) W.pulled('jobs', null, j, { by: 'u-alex', bookedBy: 'u-alex' });
+      const together = W.build({ now, role: 'admin', parts: { invoices: true }, me: '', events: W._load('').events, read: {}, since: 0, jobs: close, invoices: [], quotes: [], requests: [] });
+      assertEqual(together.items.length, 1, 'a minute apart: one line');
+    } finally {
+      W._reset('');
+    }
+  });
+
+  test('(v237 notifications review) a payment Xero or Square tells this phone about shows (R2-3); nothing is sent', async () => {
+    const win = frame.contentWindow;
+    const W = w237Fresh(win, '');
+    W._prime('');
+    const now = win.Date.now();
+    // Xero: the real xero.js, with a stand-in for Scope's server.
+    const realXero = win.Xero;
+    const hadXero = Object.prototype.hasOwnProperty.call(win, 'Xero');
+    const hadClient = Object.prototype.hasOwnProperty.call(win, 'supabaseClient');
+    const realClient = win.supabaseClient;
+    const job = await w237Job(win, 'WNR Xero Job', {});
+    const day = Math.floor(now / w237Day) * w237Day;
+    const xinv = await w237Invoice(win, job, { id: 'wnr-xero-inv', number: 'INV-R23X', paidAt: null, paidMethod: '', xeroInvoiceId: 'XR-1', xeroStatus: 'AUTHORISED' });
+    const asked = [];
+    try {
+      win.supabaseClient = {
+        functions: { invoke: async (name, opts) => { asked.push(`${name}:${opts.body.action}`); return { data: { invoices: [{ xeroInvoiceId: 'XR-1', xeroStatus: 'PAID', fullyPaidAt: day }] }, error: null }; } },
+      };
+      // The real file, loaded again into the app now that it has a client.
+      await new Promise((resolve, reject) => {
+        const tag = win.document.createElement('script');
+        tag.src = `../xero.js?wnr=${win.Date.now()}`;
+        tag.onload = () => { tag.remove(); resolve(); };
+        tag.onerror = () => reject(new Error('xero.js did not load'));
+        win.document.head.appendChild(tag);
+      });
+      assert(win.Xero && typeof win.Xero.refreshStatuses === 'function', 'xero.js loaded with the stand-in');
+      const r = await win.Xero.refreshStatuses();
+      assertEqual(r.changed, 1, 'Xero says it is paid');
+      assertEqual(asked.join(), 'xero:invoice-statuses', 'only Scope\'s own server is asked');
+      const ev = W._load('').events.find((e) => e.id === xinv.id);
+      assert(ev && ev.kind === 'paid', 'the payment Xero told this phone about is news');
+      assert(ev.dayOnly, 'with the day Xero gives');
+      const m = await W.refresh();
+      const line = m.items.find((i) => i.kind === 'paid');
+      assert(line && /WNR Xero Job paid invoice INV-R23X/.test(line.text) && line.unread, `shown, new: ${line && line.text}`);
+      // Asked again: not twice.
+      W._reset('');
+      W._prime('');
+      await win.DB.putInvoiceRaw({ ...(await win.DB.getInvoice(xinv.id)), xeroStatus: 'AUTHORISED' });
+      await win.Xero.refreshStatuses();
+      assert(!W._load('').events.length, 'already paid on this phone: not news again');
+    } finally {
+      if (hadXero) win.Xero = realXero; else delete win.Xero;
+      if (hadClient) win.supabaseClient = realClient; else delete win.supabaseClient;
+      W._reset('');
+    }
+    // Square: a pay-link refresh that comes back paid.
+    W._prime('');
+    await withSquareApp(win, { on: true, answer: (body) => ({ data: { ok: true, url: '', square: { squareStatus: 'PAID', paidAt: win.Date.now(), paidMethod: 'Card (Square)' } } }) }, async () => {
+      const sq = await squareLiveCopy(win, 'WNR Square Job', {});
+      await win.SquareCopy.refreshLink(sq.id);
+      const stored = await win.DB.getInvoice(sq.id);
+      assert(stored.paidAt, 'Square said paid');
+      const ev = W._load('').events.find((e) => e.id === sq.id);
+      assert(ev && ev.kind === 'paid', 'the payment Square told this phone about is news');
+      await win.DB.deleteJob(stored.jobId).catch(() => {});
+    });
+    W._reset('');
+    await win.DB.deleteJob(job.id).catch(() => {});
+    const xs = await (await fetch('../xero.js', { cache: 'reload' })).text();
+    const sqs = await (await fetch('../square.js', { cache: 'reload' })).text();
+    assert(/window\.WhatsNew\.pulled\('invoices', latest, next, \{ via: 'xero' \}\)/.test(xs) && /window\.WhatsNew\.pulled\('invoices', latest, next, null\)/.test(sqs), 'both tell "What\'s new", which only reads');
+  });
+
+  test('(v237 notifications review) read stays read (R2-5): a kind switched off and on, a group that splits, an older link passing 30 days', async () => {
+    const win = frame.contentWindow;
+    const W = w237Fresh(win, '');
+    W._prime('');
+    const now = win.Date.now();
+    const H = 3600000;
+    try {
+      const jobs = [1, 2, 3].map((n) => ({ id: `wnr-r${n}`, name: `Client ${n}`, createdAt: now - n * 60000, scheduledAt: now + w237Day }));
+      const inv = { id: 'wnr-ri', jobId: 'wnr-r1', number: 'INV-R25', clientName: 'Client 1', paidAt: now - H, paidMethod: 'Cash', lineItems: [{ quantity: 1, unitAmountCents: 1000 }] };
+      for (const j of jobs) W.pulled('jobs', null, j, { by: 'u-alex', bookedBy: 'u-alex' });
+      W.pulled('invoices', { id: inv.id, paidAt: null }, inv, null);
+      const at = (o) => W.build({ now, role: 'admin', parts: { invoices: true }, me: '', events: W._load('').events, read: W._load('').read, done: W._load('').done, since: 0, jobs, invoices: [inv], quotes: [], requests: [], opened: [], signed: [], ...(o || {}) });
+      let m = at();
+      assertEqual(m.items.map((i) => i.kind).join(), 'booked,paid', `a group and a payment: ${m.items.map((i) => i.text)}`);
+      assertEqual(m.unread, 2, 'both new');
+      // Opened with payments switched off: payments not on screen.
+      m = at({ off: { paid: true } });
+      W.markRead(m.items);
+      assertEqual(at().unread, 1, 'the payment was not looked at: still new');
+      W.markRead(at().items);
+      // Switched off, looked at, switched on: still read.
+      W.markRead(at({ off: { paid: true } }).items);
+      assertEqual(at().unread, 0, 'switched off and on again: read stays read');
+      // One job of the read group deleted: the two left are read.
+      const split = at({ jobs: jobs.slice(0, 2) });
+      assertEqual(split.items.filter((i) => i.kind === 'booked').length, 2, 'the group splits into two lines');
+      assertEqual(split.unread, 0, 'and both are read');
+      // Kept across a reload of the page (stored), pruned only by age.
+      const st = W._load('');
+      assert(!Array.isArray(st.read) && Object.keys(st.read).length >= 5, 'read kept by line, with its time');
+      st.read['booked:old:1'] = now - 40 * w237Day;
+      W._save(st, '');
+      W.markRead([]);
+      assert(!('booked:old:1' in W._load('').read), 'a read mark older than 30 days is dropped');
+      // A report: an old link (5 views) and a new one (1); the old one passes 30 days, nobody opens anything.
+      const ojob = { id: 'wnr-o1', name: 'Raby Road' };
+      const first = W.build({ now, role: 'admin', parts: {}, me: '', events: [], read: W._load('').read, since: 0, jobs: [ojob], opened: [{ jobId: 'wnr-o1', n: 6, at: now - 60000 }] });
+      W.markRead(first.items);
+      const later = W.build({ now, role: 'admin', parts: {}, me: '', events: [], read: W._load('').read, since: 0, jobs: [ojob], opened: [{ jobId: 'wnr-o1', n: 1, at: now - 60000 }] });
+      assertEqual(later.unread, 0, 'fewer views counted, nobody opened it: not new');
+      const again = W.build({ now, role: 'admin', parts: {}, me: '', events: [], read: W._load('').read, since: 0, jobs: [ojob], opened: [{ jobId: 'wnr-o1', n: 2, at: now - 1000 }] });
+      assertEqual(again.unread, 1, 'opened again: new');
+    } finally {
+      W._reset('');
+    }
+  });
+
+  test('(v237 notifications review) the list on a phone (R3-1..R3-8): says what is switched off, a tapped line is "Checked", Back returns to the job list, one tap on Choose, Close in sight, plain words', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const W = w237Fresh(win, '');
+    W._prime('');
+    const now = win.Date.now();
+    const jobA = await w237Job(win, 'WNR Pat Bill', { scheduledAt: now + w237Day });
+    const jobB = await w237Job(win, 'WNR David Kellerman', { scheduledAt: now + 2 * w237Day, address: '41 Airds Road, Minto NSW 2566' });
+    const inv = await w237Invoice(win, jobA, { number: 'INV-R3' });
+    const quote = { ...win.Quotes.blank({ clientName: 'WNR Cafe Roma' }), number: 'Q-9238', clientResponse: { kind: 'accepted', name: 'WNR Cafe Roma', at: now - 60000, revision: 0, source: 'client' } };
+    await win.DB.putQuoteRaw(quote);
+    const st = W._load('');
+    st.signed = [{ jobId: jobB.id, kind: 'agreement', at: now - 5 * 60000 }];
+    W._save(st, '');
+    W.pulled('jobs', null, jobA, { by: 'u-other', bookedBy: 'u-other' });
+    W.pulled('invoices', { ...inv, paidAt: null }, inv, null);
+    const bell = doc.getElementById('whats-new-btn');
+    const line = (kind) => doc.querySelector(`#whats-new-list .whats-new-item[data-kind="${kind}"]`);
+    const kindsShown = () => !doc.getElementById('whats-new-kinds').classList.contains('hidden') && win.getComputedStyle(doc.getElementById('whats-new-kinds')).display !== 'none';
+    const root = doc.documentElement;
+    try {
+      await frameViewport(win, 375);
+      await W.refresh();
+      await waitFor(() => bell.querySelector('.whats-new-count').textContent === '4', `four new: ${bell.querySelector('.whats-new-count').textContent}`);
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => doc.querySelectorAll('#whats-new-list .whats-new-item').length === 4, 'the list');
+      // R3-7: the agreement names the client, the street after.
+      assertEqual(line('signed').querySelector('.whats-new-text').textContent, 'Agreement signed: WNR David Kellerman (41 Airds Road)', 'named like the screen it opens');
+      // R3-8: under each line, what happened and when.
+      assertEqual(line('booked').querySelector('.whats-new-when').textContent.replace(/\d{1,2}(:\d\d)?[ap]m$/, 'T'), 'New · Booked T', `booked: ${line('booked').querySelector('.whats-new-when').textContent}`);
+      assert(/^New · Paid /.test(line('paid').querySelector('.whats-new-when').textContent), line('paid').querySelector('.whats-new-when').textContent);
+      assert(/^New · Signed /.test(line('signed').querySelector('.whats-new-when').textContent), line('signed').querySelector('.whats-new-when').textContent);
+      assert(/^New · Accepted /.test(line('quote').querySelector('.whats-new-when').textContent), line('quote').querySelector('.whats-new-when').textContent);
+
+      // R3-5: a double tap on Choose what shows opens it, once.
+      const choose = doc.getElementById('whats-new-choose');
+      w237Tap(doc, choose, 'Choose what shows');
+      choose.click();
+      await wait(50);
+      assert(kindsShown(), 'a double tap opens the switches and leaves them open');
+      assertEqual(choose.getAttribute('aria-expanded'), 'true', 'and says so to a reader');
+
+      // R3-2: payments off, list closed, opened, payments on again: still read, the bell stays clear.
+      w237Tap(doc, doc.getElementById('whats-new-kind-paid').closest('label'), 'Invoices paid');
+      await waitFor(() => !line('paid'), 'payments off');
+      // R3-1: something is off: it says so.
+      const note = doc.getElementById('whats-new-off-note');
+      await waitFor(() => win.getComputedStyle(note).display !== 'none' && /switched off/.test(note.textContent), 'it says some are switched off');
+      w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'closed');
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('booked'), 'open again');
+      assert(win.getComputedStyle(doc.getElementById('whats-new-off-note')).display !== 'none', 'still says some are switched off, the switches folded away');
+      w237Tap(doc, doc.getElementById('whats-new-choose'), 'Choose what shows');
+      await waitFor(() => doc.getElementById('whats-new-kind-paid'), 'the switches');
+      w237Tap(doc, doc.getElementById('whats-new-kind-paid').closest('label'), 'Invoices paid');
+      await waitFor(() => line('paid'), 'payments back');
+      assert(!line('paid').classList.contains('is-new') && !/^New/.test(line('paid').querySelector('.whats-new-when').textContent), 'a payment already looked at is not new again');
+      await waitFor(() => win.getComputedStyle(doc.getElementById('whats-new-off-note')).display === 'none', 'nothing off: nothing said');
+      w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'closed');
+      assert(bell.querySelector('.whats-new-count').classList.contains('hidden'), 'the bell has nothing to count');
+
+      // R3-1: every kind off: different words, the switches open, and again next time.
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('booked'), 'the list');
+      w237Tap(doc, doc.getElementById('whats-new-choose'), 'Choose what shows');
+      await waitFor(() => doc.querySelector('#whats-new-kinds input'), 'the switches');
+      for (const box of Array.from(doc.querySelectorAll('#whats-new-kinds input'))) {
+        w237Tap(doc, doc.getElementById(box.id).closest('label'), box.id);
+        await waitFor(() => !doc.getElementById(box.id) || !doc.getElementById(box.id).checked, `${box.id} off`);
+      }
+      await waitFor(() => doc.getElementById('whats-new-empty'), 'nothing listed');
+      assert(/switched everything off/.test(doc.getElementById('whats-new-empty').textContent), `not "nothing new": ${doc.getElementById('whats-new-empty').textContent}`);
+      w237Tap(doc, doc.getElementById('whats-new-close'), 'Close');
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'closed');
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => doc.getElementById('whats-new-empty'), 'open again');
+      assert(/switched everything off/.test(doc.getElementById('whats-new-empty').textContent), 'it still says so');
+      assert(kindsShown(), 'and the switches are open, ready to tick');
+      for (const k of W.KINDS) W.setOff(k.key, false);
+      W.close();
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'closed');
+
+      // R3-3: tap one line; the others are left as they were, that one says "Checked".
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('booked'), 'the list');
+      w237Tap(doc, line('booked'), 'the booked line');
+      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens');
+      await atJobList(win, doc);
+      await wait(300);
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('booked'), 'the list again');
+      assert(line('booked').classList.contains('is-done') && /^Checked · Booked /.test(line('booked').querySelector('.whats-new-when').textContent), `the one looked at says so: ${line('booked').querySelector('.whats-new-when').textContent}`);
+      assert(['paid', 'signed', 'quote'].every((k) => !line(k).classList.contains('is-done') && !/Checked/.test(line(k).textContent)), 'the others are not marked as looked at');
+      assert(win.getComputedStyle(line('booked').querySelector('.whats-new-text')).color !== win.getComputedStyle(line('paid').querySelector('.whats-new-text')).color, 'and it is drawn quieter');
+
+      // R3-4: Back from the invoice, and from the quote, goes straight to the job list.
+      w237Tap(doc, line('paid'), 'the payment line');
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      await wait(300);
+      win.NavHistory.handleBack();
+      await waitFor(() => navView(doc) === 'view-joblist', `Back: the job list, where the bell is (${navView(doc)})`);
+      await wait(300);
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line('quote'), 'the list');
+      w237Tap(doc, line('quote'), 'the quote line');
+      await waitFor(() => !doc.getElementById('view-quote').classList.contains('hidden'), 'the quote opens');
+      await wait(300);
+      win.NavHistory.handleBack();
+      await waitFor(() => navView(doc) === 'view-joblist', `Back from the quote: the job list (${navView(doc)})`);
+      await wait(300);
+
+      // R3-6: a short screen with many lines: Close stays in sight and on top; a tap outside puts it away.
+      const s3 = W._load('');
+      for (let i = 0; i < 12; i++) s3.opened.push({ jobId: i % 2 ? jobA.id : jobB.id, n: i + 1, at: now - (i + 10) * 60000 });
+      s3.opened = s3.opened.filter((r, i, all) => all.findIndex((x) => x.jobId === r.jobId) === i);
+      W._save(s3, '');
+      frame.style.height = '480px';
+      root.style.fontSize = '125%';
+      await wait(100);
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => doc.querySelectorAll('#whats-new-list .whats-new-item').length >= 5, 'the list');
+      w237Tap(doc, doc.getElementById('whats-new-choose'), 'Choose what shows');
+      await waitFor(() => doc.querySelector('#whats-new-kinds .whats-new-kind'), 'the switches open too');
+      const closeBtn = doc.getElementById('whats-new-close');
+      const r = closeBtn.getBoundingClientRect();
+      assert(r.bottom <= win.innerHeight + 0.5 && r.top >= 0, `Close is on the screen: ${Math.round(r.top)}..${Math.round(r.bottom)} of ${win.innerHeight}`);
+      const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      assert(hit === closeBtn, `Close is on top (found ${hit && (hit.id || hit.className)})`);
+      const body = doc.getElementById('whats-new-body');
+      assert(body.scrollHeight > body.clientHeight, 'the lines scroll inside the card');
+      const card = doc.querySelector('#whats-new-panel .business-card');
+      assert(card.scrollWidth <= card.clientWidth + 1, 'nothing wider than the card');
+      const cr = card.getBoundingClientRect();
+      const outside = doc.elementFromPoint(Math.max(2, cr.left / 2), Math.max(2, cr.top / 2));
+      assertEqual(outside && outside.id, 'whats-new-panel', 'outside the card is the dark around it');
+      await wait(450);
+      outside.click();
+      await waitFor(() => !doc.getElementById('whats-new-panel'), 'a tap outside the card puts it away');
+      assertEqual(navView(doc), 'view-joblist', 'still on the job list');
+    } finally {
+      root.style.fontSize = '';
+      frame.style.height = '';
+      frame.style.width = '';
+      for (const k of W.KINDS) W.setOff(k.key, false);
+      W.close();
+      W._reset('');
+      for (const id of [jobA.id, jobB.id]) await win.DB.deleteJob(id).catch(() => {});
+      await win.DB.putQuoteRaw({ ...quote, removedAt: win.Date.now() }).catch(() => {});
+      if (win.QuotesUI && win.QuotesUI.refreshCounts) await win.QuotesUI.refreshCounts();
+      await W.refresh();
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v237 notifications review) a technician\'s line says when it was moved, not a bare time (R3-8)', async () => {
+    const win = frame.contentWindow;
+    const now = win.Date.now();
+    const W = win.WhatsNew;
+    const job = { id: 'wnr-t1', name: 'St George\'s Parish Hall', assignedTo: 'alex@wn.example', scheduledAt: now + 2 * w237Day };
+    const m = W.build({ now, role: 'tech', me: 'alex@wn.example', events: [{ kind: 'given', id: 'wnr-t1', at: now - 60000, got: now, by: 'u-sam' }], read: {}, since: 0, jobs: [job] });
+    assertEqual(m.items.length, 1, 'their line');
+    assert(/^Moved to you /.test(W.whenWords(m.items[0], now)), `says what the time is: ${W.whenWords(m.items[0], now)}`);
+    const b = W.build({ now, role: 'tech', me: 'alex@wn.example', events: [{ kind: 'booked', id: 'wnr-t1', at: now - 60000, got: now, by: 'u-sam' }], read: {}, since: 0, jobs: [job] });
+    assert(/^Booked /.test(W.whenWords(b.items[0], now)), W.whenWords(b.items[0], now));
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

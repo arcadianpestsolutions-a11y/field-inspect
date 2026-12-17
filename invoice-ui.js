@@ -49,8 +49,11 @@
   // figures): back to Money, on the list it came from, not to the job.
   let returnTo = null;
   // v214: opened from a client's record (its Invoices list): Back returns there.
+  // v237 review (R3-4): opened from "What's new" on the job list: Back goes
+  // straight back there (opts.back), not to the invoice's job.
   const returnFrom = (opts) => (opts && opts.from === 'business' ? { kind: 'business', list: String(opts.list || '') }
-    : opts && opts.from === 'client' && opts.clientId ? { kind: 'client', clientId: String(opts.clientId) } : null);
+    : opts && opts.from === 'client' && opts.clientId ? { kind: 'client', clientId: String(opts.clientId) }
+      : opts && typeof opts.back === 'function' ? { kind: 'back', fn: opts.back } : null);
   // The copy this screen last read from or wrote to the database (v211,
   // button-mash H5). A field of `current` that still matches it was not
   // changed on this screen, so a newer stored value (marked paid on Alex's
@@ -1328,6 +1331,7 @@
     returnTo = null;
     if (back && back.kind === 'business' && window.BusinessUI) window.BusinessUI.open({ list: back.list });
     else if (back && back.kind === 'client' && window.ClientsUI) window.ClientsUI.openClient(back.clientId);
+    else if (back && back.kind === 'back') { try { await back.fn(); } catch (e) { if (window.showJobListView) window.showJobListView(); } }
     else if (returnToJobId && window.showJobViewById) window.showJobViewById(returnToJobId);
     else if (window.showJobListView) window.showJobListView();
   });

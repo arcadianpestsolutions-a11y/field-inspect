@@ -96,6 +96,11 @@
         if (String(r.xeroStatus).toUpperCase() === 'PAID' && !next.paidAt) next.paidAt = r.fullyPaidAt || Date.now();
         await DB.saveInvoice(next);
         changed += 1;
+        // v237 review (R2-3): a payment Xero tells this device about is
+        // news for "What's new" (whats-new.js decides; it sends nothing).
+        if (next.paidAt && !latest.paidAt) {
+          try { if (window.WhatsNew && typeof window.WhatsNew.pulled === 'function') window.WhatsNew.pulled('invoices', latest, next, { via: 'xero' }); } catch (e) { /* not news, then */ }
+        }
       }
     }
     return { changed, asked: open.length };

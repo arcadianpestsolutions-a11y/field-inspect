@@ -180,6 +180,11 @@
       next.paidMethod = fields.paidMethod || PAID_METHOD;
     }
     await window.DB.putInvoiceRaw(next);
+    // v237 review (R2-3): paid, as Square told this device: news for
+    // "What's new" (whats-new.js decides; it sends nothing).
+    if (next.paidAt && !latest.paidAt) {
+      try { if (window.WhatsNew && typeof window.WhatsNew.pulled === 'function') window.WhatsNew.pulled('invoices', latest, next, null); } catch (e) { /* not news, then */ }
+    }
     announce(id);
     return next;
   }

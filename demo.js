@@ -1453,6 +1453,8 @@
       if (window.FollowUpDrafts && window.FollowUpDrafts.clearDevice) window.FollowUpDrafts.clearDevice();
       // v234: and the demo's kept copies of signed reports, held on this device.
       if (window.KeptCopies && window.KeptCopies._reset) await window.KeptCopies._reset().catch(() => {});
+      // v237: and What's new seeds its samples again for the new jobs.
+      if (window.WhatsNew && window.WhatsNew._reset) window.WhatsNew._reset();
       // v233 review (R2-4): and the report templates go back to the sample.
       if (window.ReportTemplates && window.ReportTemplates.clearDemo) window.ReportTemplates.clearDemo();
       location.reload();
@@ -1497,6 +1499,12 @@
       if (window.Quotes && window.Quotes.seedDemo) {
         await window.Quotes.seedDemo().catch((err) => console.warn('[demo] no sample quotes:', err));
         if (window.QuotesUI) window.QuotesUI.refreshCounts();
+      }
+      // v237: a few lines in What's new (whats-new.js), kept on this device
+      // only: a job Alex booked, a payment, a report opened, an agreement
+      // signed. Quote answers and Alex's request come from the samples above.
+      if (window.WhatsNew && window.WhatsNew.seedDemo) {
+        await window.WhatsNew.seedDemo().catch((err) => console.warn('[demo] no sample notices:', err));
       }
       // The home screen on a PC, the job list on a phone (v208).
       if (window.showStartView) window.showStartView();

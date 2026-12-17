@@ -5658,6 +5658,52 @@ body.desk .rt-card, body.desk .rt-preview-card { width: min(820px, 92vw); }
 .kept-none { margin: 0 0 8px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .kept-sha { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; word-break: break-all; }
 
+/* ---------- v237: What's new (whats-new.js) ----------
+   A bell with a count on the job list (a phone) and on the bar across the
+   top (a PC); the list opens as a card over the screen. */
+.whats-new-btn { position: relative; }
+.whats-new-btn.hidden { display: none; }
+.whats-new-icon { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.whats-new-count {
+  position: absolute; top: 2px; right: 0;
+  min-width: 18px; height: 18px; padding: 0 5px; box-sizing: border-box;
+  border-radius: 9px; background: var(--danger); color: var(--danger-ink);
+  font-size: 0.68rem; font-weight: 800; line-height: 18px; text-align: center;
+  pointer-events: none;
+}
+.whats-new-count.hidden { display: none; }
+#whats-new-panel { align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.72); padding: 20px; }
+/* v237 review (R3-6): the lines and the switches scroll inside the card,
+   Close stays in sight below them on a short screen. */
+.whats-new-card { box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; }
+.whats-new-card > h2, .whats-new-card > .whats-new-hint, .whats-new-card > #whats-new-close { flex: none; }
+.whats-new-card > .whats-new-hint { margin-bottom: 12px; }
+.whats-new-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -4px 10px; padding: 0 4px; }
+.whats-new-off { margin: 0 0 4px; }
+.whats-new-off.hidden { display: none; }
+.whats-new-item.is-done .whats-new-text { color: var(--text-dim); }
+.whats-new-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.whats-new-row { margin: 0; min-width: 0; }
+.whats-new-item {
+  display: grid; grid-template-columns: 10px minmax(0, 1fr); column-gap: 10px; row-gap: 2px; align-items: start;
+  width: 100%; min-height: 44px; box-sizing: border-box; padding: 9px 12px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
+  text-align: left; font: inherit; cursor: pointer;
+}
+.whats-new-item:active { opacity: 0.75; }
+.whats-new-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.whats-new-dot { grid-row: 1 / span 2; width: 10px; height: 10px; margin-top: 5px; border-radius: 50%; background: transparent; }
+.whats-new-item.is-new .whats-new-dot { background: var(--accent); }
+.whats-new-item.is-new .whats-new-text { font-weight: 700; }
+.whats-new-text { min-width: 0; overflow-wrap: anywhere; font-size: 0.92rem; line-height: 1.35; }
+.whats-new-when { grid-column: 2; color: var(--text-dim); font-size: 0.78rem; }
+.whats-new-choose { min-height: 44px; margin: 4px 0; padding: 0 4px; }
+.whats-new-kinds { border: 0; margin: 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.whats-new-kinds.hidden { display: none; }
+.whats-new-kind { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 0.9rem; overflow-wrap: anywhere; min-width: 0; cursor: pointer; }
+.whats-new-kind input { width: 22px; height: 22px; flex: none; margin: 0; }
+body.desk .desk-actions .whats-new-btn { width: 44px; height: 44px; flex-shrink: 0; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

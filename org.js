@@ -101,6 +101,10 @@
   }
 
   const ROSTER_KEY = 'scope.roster.v1';
+  // v237: user id -> email for the same people, so "What's new" can say who
+  // booked a job (jobs.created_by is a user id). Its own key: the roster's
+  // shape is read elsewhere (sync.js, the device owner check).
+  const ROSTER_IDS_KEY = 'scope.roster-ids.v1';
   // The business's approved subcontractors (v166): [{ email, name, businessName }].
   // Kept apart from the roster because the app treats them differently: their
   // reports wait for the business to review and send.
@@ -164,6 +168,7 @@
   // The demo has a made-up team of two (v200), so assigning a job and
   // blocking out someone's time can be tried.
   let roster = window.IS_DEMO ? { 'sam@samplepest.example': 'Sam Rivera', 'alex@samplepest.example': 'Alex Chen' } : read(ROSTER_KEY, {});
+  let rosterIds = window.IS_DEMO ? { 'demo-sam': 'sam@samplepest.example', 'demo-alex': 'alex@samplepest.example' } : read(ROSTER_IDS_KEY, {});
   // v226 (OWN-9): a demo team member's details changed on the Team screen
   // reach the diary, the jobs and new reports, and are kept on this device
   // until "Reset demo". The rename used to say Saved and go nowhere, and was
@@ -256,6 +261,9 @@
       const sub = subs.find((s) => lower(s.email) === key);
       return (sub && sub.name) || email;
     },
+
+    // v237: the email of a team member from their user id, or ''.
+    emailForUser: (uid) => (uid && rosterIds[String(uid)]) || '',
 
     // Everyone on the team (v200): [{ email, name }], named people first.
     team: () => Object.entries(roster).map(([email, name]) => ({ email, name: name || email }))
@@ -489,23 +497,29 @@
           write(ME_KEY, me);
           roster = {};
           write(ROSTER_KEY, roster);
+          rosterIds = {};
+          write(ROSTER_IDS_KEY, rosterIds);
           subs = [];
           write(SUBS_KEY, subs);
           return { ...org };
         }
 
         const { data: people } = await client
-          .from('user_roles').select('email, display_name');
+          .from('user_roles').select('user_id, email, display_name');
         if (Array.isArray(people)) {
           const next = {};
+          const ids = {};
           // v200: everyone on the team, named or not, so the assign picker
           // and Block out time can list the whole team. A blank name falls
           // through to the email in nameFor.
           for (const p of people) {
             if (p.email) next[String(p.email).toLowerCase()] = p.display_name || '';
+            if (p.email && p.user_id) ids[String(p.user_id)] = String(p.email).toLowerCase();
           }
           roster = next;
           write(ROSTER_KEY, roster);
+          rosterIds = ids;
+          write(ROSTER_IDS_KEY, rosterIds);
         }
 
         // Approved subcontractors, for names on job lists and the "assign to"

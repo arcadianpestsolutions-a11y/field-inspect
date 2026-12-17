@@ -173,6 +173,19 @@
     };
   }
 
+  // v237 review (R2-1): who last saved a job (created_by: every save sends
+  // it) and who booked it. booked_by (migration 080) is set by the server
+  // when the row is made and never changes. Without 080 yet, created_by is
+  // the booker only while the job has not been saved again since it was
+  // made; otherwise who booked it is not known (and nothing is announced).
+  function whoBookedJob(r) {
+    const by = r && r.created_by ? String(r.created_by) : '';
+    let bookedBy = '';
+    if (r && Object.prototype.hasOwnProperty.call(r, 'booked_by')) bookedBy = r.booked_by ? String(r.booked_by) : '';
+    else if (by && Number(r.updated_at) > 0 && Number(r.updated_at) === Number(r.created_at)) bookedBy = by;
+    return { by, bookedBy };
+  }
+
   // Which jobs leave a subcontractor's phone: ones the server no longer lists
   // for them (reassigned, or their access ended) that this phone had already
   // synced. A job made here and not yet uploaded has no agreed copy and stays.
@@ -288,7 +301,7 @@
   }
 
   window.SyncSub = {
-    pickHost, jobsNoLongerMine,
+    pickHost, jobsNoLongerMine, whoBookedJob,
     scrubReportRowForSub, scrubLocalReportForSub, subPushRow, fetchReportsForSub, saveReportForSub,
     // For the suite: start each test as a phone that has not yet asked.
     resetSubReportCheck: () => { subReportFnsMissing = false; },
@@ -1580,7 +1593,7 @@
   const OWNER_KEY = 'scope.device-owner.v1';
   // v228 review (R1-2): the review link and switch, and the working hours,
   // kept on the device before the server had their columns, go too.
-  const PROFILE_KEYS = ['scope.org.v1', 'scope.me.v1', 'scope.roster.v1', 'field-inspect-last-rates', 'scope.sub.v1',
+  const PROFILE_KEYS = ['scope.org.v1', 'scope.me.v1', 'scope.roster.v1', 'scope.roster-ids.v1', 'field-inspect-last-rates', 'scope.sub.v1',
     'scope.reviews.v1', 'scope.workingHours.v1'];
   const readOwner = () => { try { return localStorage.getItem(OWNER_KEY) || ''; } catch (e) { return ''; } };
   const writeOwner = (id) => { try { localStorage.setItem(OWNER_KEY, id); } catch (e) { /* private window: checked again next time */ } };
@@ -4200,6 +4213,13 @@
   // ---------- Full two-way sync ----------
   let pulling = false;
   let pullAgain = false;
+  // v237: a record brought down is shown to "What's new" (whats-new.js),
+  // which decides whether it is news. Never fails or holds up a sync.
+  function tellWhatsNew(table, before, after, extra) {
+    try {
+      if (window.WhatsNew && typeof window.WhatsNew.pulled === 'function') window.WhatsNew.pulled(table, before, after, extra);
+    } catch (e) { /* not news, then */ }
+  }
   async function pullAll() {
     // v228: said in the sync bar, so "not synced" has a reason and a way out.
     if (!pulling && !twoStepHold && isOnline() && twoStepWaiting()) {
@@ -4254,10 +4274,20 @@
 
       // v212 review: a '{}' list the server was never told is not a clear.
       const extras = asSub ? null : await settleJobExtraEmails(remoteJobs, localJobs);
+      // v237: a job new here that someone else made, or moved to this
+      // technician, is told to "What's new" (whats-new.js), with who booked
+      // it and who last saved it (whoBookedJob above), so it knows it was
+      // not this person.
+      const jobsHere = new Map(localJobs.map((j) => [j.id, j]));
+      const savedBy = new Map(remoteJobs.map((r) => [r.id, whoBookedJob(r)]));
+      const putPulledJob = async (rec) => {
+        await DB.putJobRaw(rec);
+        if (!asSub) tellWhatsNew('jobs', jobsHere.get(rec.id) || null, rec, savedBy.get(rec.id) || { by: '', bookedBy: '' });
+      };
       await reconcileTable({
         table: 'jobs', remoteRows: extras ? extras.rows : remoteJobs, localRows: localJobs,
         remoteId: (r) => r.id, localId: (l) => l.id,
-        toLocal: (r, local) => remoteJobToLocal(r, local), putRaw: (rec) => DB.putJobRaw(rec), push: pushJob,
+        toLocal: (r, local) => remoteJobToLocal(r, local), putRaw: putPulledJob, push: pushJob,
         dead: deadJobs, label: (j) => j.name || j.address || 'A job',
       });
       await sendMissingServices(remoteJobs, deadJobs);
@@ -4295,6 +4325,7 @@
       // backup below it — the sync looked like one broken thing when four
       // were being missed. A failure here is recorded and the rest continues.
       const failed = [];
+      let invoicesHere = new Map();
       const collections = [
         {
           table: 'captures',
@@ -4305,9 +4336,14 @@
         },
         {
           table: 'invoices',
-          localAll: () => DB.getAllInvoices(),
+          // v237: what this device held, so an invoice that comes down paid
+          // (Square, or marked paid elsewhere) is told to "What's new".
+          localAll: async () => { const all = await DB.getAllInvoices(); invoicesHere = new Map(all.map((i) => [i.id, i])); return all; },
           toLocal: remoteInvoiceToLocal,
-          putRaw: (rec) => DB.putInvoiceRaw(rec),
+          putRaw: async (rec) => {
+            await DB.putInvoiceRaw(rec);
+            tellWhatsNew('invoices', invoicesHere.get(rec.id) || null, rec, null);
+          },
           push: pushInvoice,
           label: (i) => `Invoice ${i.number || ''}`.trim(),
           // The Square copy and Square's "paid" are the server's (v209).
@@ -4445,6 +4481,12 @@
       // their reports (client-agreement.js). Never holds up or fails a sync.
       if (!asSub && window.ClientAgreement && window.ClientAgreement.applyPending) {
         window.ClientAgreement.applyPending().catch((e) => console.warn('[sync] agreements not filed:', e.message || e));
+      }
+
+      // v237: "What's new" (whats-new.js) counts what comes down from now
+      // on, and asks which client links were opened. Never holds up a sync.
+      if (!asSub && window.WhatsNew && window.WhatsNew.afterSync) {
+        window.WhatsNew.afterSync().catch((e) => console.warn('[sync] what\'s new not checked:', e.message || e));
       }
 
       // Which invoices have been paid in Xero since, and so which referrals
