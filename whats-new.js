@@ -915,9 +915,18 @@
         // On the screen now: looked at, as when the list opens (R3-2).
         markRead(m.items);
       });
-      box.appendChild(el('label', { class: 'whats-new-kind' }, [
+      const row = el('label', { class: 'whats-new-kind' }, [
         input, el('span', { text: role === 'admin' ? k.label : (k.techLabel || k.label) }),
-      ]));
+      ]);
+      // A tap on the words ticks the box here, not by the browser passing it
+      // on: Chromium 129 (GitHub's test browser) did not pass it on.
+      row.addEventListener('click', (e) => {
+        if (e.target === input) return;
+        e.preventDefault();
+        input.checked = !input.checked;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      box.appendChild(row);
     }
   }
 
