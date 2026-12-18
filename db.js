@@ -1401,9 +1401,15 @@ const DB = {
   // Only ever touches jobs whose clientId is still unset, so running it twice
   // creates nothing the second time. Jobs with neither a phone nor an email
   // are left unlinked rather than merged into a guess.
+  //
+  // v244 fix H2 (mash243 CODE-1, CODE-2): never a job a calendar import
+  // brought in (importBatch). The owner already said who each one is for:
+  // "Not them" to a possible client, or no new client (the box unticked).
+  // Joining it at the next start undid that answer (its emails then went to
+  // the other client) and made Undo think somebody had changed the job.
   async backfillClients() {
     const jobs = (await this.getJobs())
-      .filter((j) => !j.clientId && (j.clientPhone || j.clientEmail))
+      .filter((j) => !j.clientId && !j.importBatch && (j.clientPhone || j.clientEmail))
       // Newest first, so where details changed over the years the client
       // record ends up holding the most recent version of them.
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));

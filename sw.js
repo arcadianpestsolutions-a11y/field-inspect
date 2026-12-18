@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v243';
+const CACHE_NAME = 'field-inspect-v244';
 const APP_SHELL = [
   './',
   './index.html',
@@ -56,6 +56,8 @@ const APP_SHELL = [
   // not in this list: it is fetched the first time a PDF plan is opened and
   // kept then (the fetch handler below caches it).
   './plan-markup.js',
+  // v244: where a PDF plan is opened and drawn, off the screen's thread.
+  './plan-pdf-worker.js',
   // v234: the frozen copy of each signed version of a report.
   './kept-copies.js',
   './report.js',

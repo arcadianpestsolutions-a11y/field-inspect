@@ -2207,7 +2207,12 @@
         for (const x of before) {
           if (!has(x, oldId)) { after.push(x); continue; }
           if (already || put) continue;
-          after.push({ ...x, id: DB.uid(), captureId: fresh.id, blob: fresh.blob });
+          // v244 fix H1: the old photo's server copy (`path`) is not carried
+          // over, or the next sync sends that path again and never uploads
+          // the retaken photo: the office, the PDF and the client copy kept
+          // the old one.
+          const { path: oldPath, ...rest } = x; // eslint-disable-line no-unused-vars
+          after.push({ ...rest, id: DB.uid(), captureId: fresh.id, blob: fresh.blob });
           put = true;
         }
         values[p.fieldId] = after;

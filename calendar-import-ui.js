@@ -162,11 +162,27 @@
     else if (window.hideAllAppViews) window.hideAllAppViews();
   }
 
+  let stopAsk = null;
+  function closeStopAsk() {
+    const o = stopAsk;
+    stopAsk = null;
+    if (o && o.parentNode && typeof o.__dismiss === 'function') o.__dismiss();
+  }
   async function goBack() {
     if (st.running) {
-      const ok = await askConfirm('The bookings saved so far are kept. Choose the same file again later to bring in the rest: nothing is brought in twice.',
+      // v244 fix L13 (mash243 OFF-3): the question is kept by the screen, so
+      // an import that finishes while it is open closes it ("Keep going").
+      const open = () => document.querySelector('body > .app-dialog');
+      const before = open();
+      const asking = askConfirm('The bookings saved so far are kept. Choose the same file again later to bring in the rest: nothing is brought in twice.',
         { title: 'Stop bringing them in?', okLabel: 'Stop', cancelLabel: 'Keep going' });
+      const shown = open();
+      const mine = shown && shown !== before ? shown : null;
+      if (mine) stopAsk = mine;
+      const ok = await asking;
+      if (stopAsk === mine) stopAsk = null;
       if (ok && st.running) st.stop = true;
+      else if (ok) toast('It had already finished: nothing was stopped.');
       return;
     }
     // v242 review (R3-242-7): the answers are kept with the file they were
@@ -447,13 +463,20 @@
       const j = jobs[0];
       const scopeAt = j ? `${fmtDay(j.scheduledAt)}, ${fmtTime(j.scheduledAt)}` : '';
       const more = jobs.length > 1 ? ` (and ${plural(jobs.length - 1, 'more visit')})` : '';
+      const calAt = item.start ? `${fmtDay(item.start)}, ${fmtTime(item.start)}` : '';
+      // v244 fix L11 (mash243 OFF-4): never "changed in your calendar" for
+      // a job the office moved in Scope on purpose.
+      const by = item.changed.kind === 'time' ? item.changed.by : 'calendar';
       const words = {
-        time: `Your calendar now: ${item.start ? `${fmtDay(item.start)}, ${fmtTime(item.start)}` : ''}. Scope still has it at ${scopeAt}.`,
+        time: by === 'calendar' ? `Your calendar now: ${calAt}. Scope still has it at ${scopeAt}.`
+          : by === 'scope' ? `Moved in Scope since it was brought in: ${scopeAt}. Your calendar has it at ${calAt}.`
+            : `Your calendar: ${calAt}. Scope: ${scopeAt}.`,
         cancelled: `Cancelled in your calendar. Scope still has it booked for ${scopeAt}${more}.`,
         gone: `No longer in your calendar. Scope still has it booked for ${scopeAt}.`,
       }[item.changed.kind] || '';
       card.appendChild(el('div', 'import-row-line cal-import-when', words));
-      card.appendChild(el('div', 'import-row-match', 'The job in Scope is left as it is. Move or cancel it in the Diary if your calendar is right.'));
+      card.appendChild(el('div', 'import-row-match', by === 'scope' ? 'The job in Scope is left as it is.'
+        : 'The job in Scope is left as it is. Move or cancel it in the Diary if your calendar is right.'));
     } else if (item.state === 'repeat') {
       card.appendChild(el('div', 'import-row-match', 'In the file twice: only the first is used.'));
     } else if (item.state === 'left') {
@@ -477,6 +500,33 @@
     }
     return card;
   }
+  // v244 fix L11 (mash243 OFF-4): "changed in your calendar" only when
+  // every one of them did; a job moved in Scope is said to be.
+  function changedWords() {
+    const k = (st.plan && st.plan.counts) || {};
+    const total = k.changed || 0;
+    const notCal = k.changedNotCalendar || 0;
+    const inScope = k.changedInScope || 0;
+    if (!notCal) {
+      return {
+        tile: 'changed in your calendar since (Scope left as it is)',
+        list: LIST_WORDS.changed,
+        warn: `${plural(total, 'booking')} brought in before ${total === 1 ? 'is' : 'are'} not the same in your calendar now (another time, cancelled or gone). Scope's jobs are left as they are: tap the count to see them.`,
+      };
+    }
+    if (inScope === total) {
+      return {
+        tile: 'moved in Scope since (left as it is)',
+        list: 'Moved in Scope since they were brought in',
+        warn: `${plural(total, 'booking')} brought in before ${total === 1 ? 'was' : 'were'} moved in Scope since, so ${total === 1 ? 'it is' : 'they are'} not at the time in your calendar. Scope's jobs are left as they are: tap the count to see them.`,
+      };
+    }
+    return {
+      tile: 'not the same in your calendar and Scope (Scope left as it is)',
+      list: 'Not the same in your calendar and Scope',
+      warn: `${plural(total, 'booking')} brought in before ${total === 1 ? 'is' : 'are'} not the same in your calendar and Scope now (moved in one of them, cancelled or gone). Scope's jobs are left as they are: tap the count to see them.`,
+    };
+  }
   function itemsFor(key) {
     const items = st.plan ? st.plan.items : [];
     if (key === 'left') return items.filter((i) => i.state === 'left' || i.state === 'repeat' || i.state === 'asked-skip');
@@ -488,7 +538,7 @@
     const key = st.listing;
     if (!key) return;
     const all = itemsFor(key);
-    box.appendChild(el('h2', 'business-heading', `${LIST_WORDS[key]} (${n(all.length)})`));
+    box.appendChild(el('h2', 'business-heading', `${key === 'changed' ? changedWords().list : LIST_WORDS[key]} (${n(all.length)})`));
     if (!all.length) { box.appendChild(el('p', 'import-hint', 'None.')); return; }
     const shown = Math.max(PAGE, st.listShown || 0);
     all.slice(0, shown).forEach((item, i) => box.appendChild(itemCard(item, key === 'left' ? `l${i}` : null)));
@@ -540,11 +590,13 @@
       ['', `Phone: ${item.phones.join(', ') || '(none)'}`], ['', `Email: ${item.emails.join(', ') || '(none)'}`],
     ]));
     sides.appendChild(sideOf('Already in Scope', [
-      ['', c.name || '(no name)'], ['', `Phone: ${c.phone || '(none)'}`], ['', `Email: ${c.email || '(none)'}`], ['', `Address: ${c.address || '(none)'}`],
+      ['', c.name || '(no name)'], ['', `Phone: ${c.phone || '(none)'}`], ['', `Email: ${c.email || '(none)'}`],
+      // v244 fix M5 (mash243 OFF-1): most clients have their address only on their jobs.
+      ['', `Address: ${(item.match.near && item.match.place) || c.address || item.match.place || '(none)'}`],
     ]));
     card.appendChild(sides);
     const what = item.match.how === 'place' ? 'address' : item.match.how;
-    const why = item.match.how === 'name' ? 'Their name is in the booking, but nothing else is the same.'
+    const why = item.match.how === 'name' ? (item.match.near ? 'Their name is in the booking, and its address is like one of theirs.' : 'Their name is in the booking, but nothing else is the same.')
       : item.match.otherName ? `Same ${what === 'phone' ? 'phone number' : what}, but the booking names ${item.match.otherName}, not ${c.name || 'this client'}.`
       : item.match.differs ? 'Same address, but the booking\'s phone or email is not theirs (a new owner or a tenant?).'
         : `${item.match.others ? `${n(item.match.others)} clients have the ${what}` : `Same ${what}`} in this booking.`;
@@ -784,7 +836,7 @@
       grid.appendChild(t);
     };
     tile('bring', k.bring, k.bring === 1 ? 'booking to bring in' : 'bookings to bring in', 'new');
-    if (k.changed) tile('changed', k.changed, 'changed in your calendar since (Scope left as it is)', 'possible');
+    if (k.changed) tile('changed', k.changed, changedWords().tile, 'possible');
     if (k.already) tile('already', k.already, 'brought in before (left as they are)', 'match');
     const bookedLeft = (k.booked - k.bookedBring) + (k.moved - k.movedBring);
     if (bookedLeft) tile('booked', bookedLeft, 'already booked in Scope (skipped)', 'possible');
@@ -808,7 +860,7 @@
       body.appendChild(why);
     }
     if (k.changed) {
-      const w = el('p', 'import-warn', `${plural(k.changed, 'booking')} brought in before ${k.changed === 1 ? 'is' : 'are'} not the same in your calendar now (another time, cancelled or gone). Scope's jobs are left as they are: tap the count to see them.`);
+      const w = el('p', 'import-warn', changedWords().warn);
       w.id = 'calendar-import-changed';
       body.appendChild(w);
     }
@@ -917,6 +969,7 @@
     }
     if (!ran) {
       st.running = false;
+      closeStopAsk();
       toast('An import is already running in another Scope tab or window. Let it finish, then choose the file again here: nothing is brought in twice.');
     }
   }
@@ -1001,6 +1054,7 @@
       st.result = Object.assign(st.result || {}, { failed: 'The import did not finish.' });
     } finally {
       st.running = false;
+      closeStopAsk();
     }
     try { document.dispatchEvent(new CustomEvent('scope-jobs-changed', { detail: { source: 'calendar-import' } })); } catch (e) { /* nothing listening */ }
     await goTo('done');

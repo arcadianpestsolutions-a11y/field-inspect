@@ -55722,6 +55722,10 @@
   // portal.html in a frame of its own, its endpoint stubbed, opened with
   // `query` (portal.html?c=... by default).
   async function v232cPortal(handler, query) {
+    // v244 (L8): the order form keeps what was typed for this visit (in
+    // sessionStorage, which a frame of the same address shares with this
+    // page). Each frame here is a new visit: nothing kept from a test before.
+    try { for (const k of Object.keys(sessionStorage)) if (k.startsWith('scope-order-draft:')) sessionStorage.removeItem(k); } catch (e) { /* none */ }
     const html = await (await fetch('../portal.html', { cache: 'reload' })).text();
     const q = query || `?c=${v232cTok('c')}`;
     const stub = `<script>
@@ -62907,12 +62911,12 @@
       w237Tap(doc, open, 'Order an inspection');
       await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
       assert(!o240Shown(win, open), 'the button is put away');
-      // Their places, the first picked; the new address folded away.
+      // Their places, none picked (v244 L2); the new address folded away.
       const places = Array.from(doc.querySelectorAll('input[name="order-place"]'));
       assertEqual(places.map((p) => p.value).join(','), 's1,s2,', 'their two places, then Another address');
-      assert(places[0].checked, 'the first is picked');
+      assert(places.every((p) => !p.checked), 'none is picked (v244 L2)');
       assert(/8 Kellicar Road <b>Campbelltown<\/b>/.test($('order-where').textContent) && !$('order-where').querySelector('b'), 'a place\'s markup is text');
-      assert(!o240Shown(win, $('order-new')), 'no address to type for a saved place');
+      assert(!o240Shown(win, $('order-new')), 'no address to type until Another address is picked');
       for (const l of doc.querySelectorAll('#order-form .oradio')) assert(l.getBoundingClientRect().height >= 44, `"${l.textContent}" is a 44 px row`);
       assertEqual($('order-address').maxLength, 200, 'the address is capped');
       assertEqual($('order-notes').maxLength, 500, 'the notes are capped');
@@ -62920,7 +62924,13 @@
       // Send with nothing picked: said, nothing sent.
       w237Tap(doc, $('order-send'), 'Send order');
       await waitFor(() => o240Shown(win, $('order-err')), 'a problem is said');
-      assertEqual($('order-err').textContent, 'Pick what you would like done.', 'what is missing');
+      assertEqual($('order-err').textContent, 'Pick where, or type the address.', 'what is missing');
+      // The first place, and how we get in.
+      w237Tap(doc, places[0], 'the first place');
+      w237Tap(doc, doc.querySelector('input[name="order-access"][value="keys"]'), 'Pick up keys');
+      assert(!o240Shown(win, $('order-new')), 'no address to type for a saved place');
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => $('order-err').textContent === 'Pick what you would like done.', 'what is missing');
       assertEqual(posts.length, 0, 'nothing sent');
       // Pick the service (the radio itself), type a name, send twice quickly.
       w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'Termite Inspection');
@@ -63058,6 +63068,9 @@
       w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
       await waitFor(() => o240Shown(win, doc.getElementById('order-form')), 'the form');
       assertEqual(doc.querySelectorAll('input[name="order-place"]').length, 4, 'the sample agent\'s three places and Another address');
+      // v244 (L2): where and how we get in are picked, never ticked for them.
+      w237Tap(doc, doc.querySelector('input[name="order-place"]'), 'the first place');
+      w237Tap(doc, doc.querySelector('input[name="order-access"]'), 'the first way in');
       w237Tap(doc, doc.querySelector('input[name="order-service"]'), 'a service');
       doc.getElementById('order-name').value = 'Sample Agent';
       w237Tap(doc, doc.getElementById('order-send'), 'Send order');
@@ -63583,6 +63596,9 @@
       w237Tap(doc, $('order-open'), 'Order an inspection');
       await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
       assert(win.__orderForm.backKept(), 'Back is kept for the form');
+      // v244 (L2): where and how we get in are picked, never ticked for them.
+      w237Tap(doc, doc.querySelector('input[name="order-place"][value="s1"]'), 'the first rental');
+      w237Tap(doc, doc.querySelector('input[name="order-access"][value="keys"]'), 'Pick up keys');
       w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'Termite Inspection');
       $('order-name').value = 'Jordan Ellis';
       $('order-notes').value = 'Buyer wants it before Friday';
@@ -64060,9 +64076,10 @@
       assertEqual(store.rows.length, 2, 'the second order');
       const second = store.rows[1];
       assert(second.site_id === 's2' && second.access === 'vacant' && !second.tenant_name && !second.tenant_phone, `for the second rental, vacant, no tenant: ${JSON.stringify({ site: second.site_id, access: second.access, tn: second.tenant_name, tp: second.tenant_phone })}`);
-      // A first order on a fresh page still starts with a way in picked.
+      // v244 (L2): a first order on a fresh page starts with no way in
+      // picked too (only a single choice is picked for them).
       const g = await (await fetch('../portal.html', { cache: 'reload' })).text();
-      assert(/radio\('order-access', a\.key, a\.label, i === 0\)/.test(g), 'a new form starts with the first way in picked');
+      assert(/radio\('order-access', a\.key, a\.label, o\.access\.length === 1 && i === 0\)/.test(g), 'a new form starts with no way in picked, unless there is only one');
     } finally {
       if (win.__orderForm && win.__orderForm.backKept()) { win.history.back(); await wait(100); }
       f.remove();
@@ -64498,6 +64515,9 @@
       win.__orderBackTest = true;
       w237Tap(doc, $('order-open'), 'Order an inspection');
       await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
+      // v244 (L2): where and how we get in are picked, never ticked for them.
+      if (doc.querySelector('input[name="order-place"]')) w237Tap(doc, doc.querySelector('input[name="order-place"]'), 'the first place');
+      w237Tap(doc, doc.querySelector('input[name="order-access"]'), 'the first way in');
       assert(!o240Shown(win, $('order-when')), 'no times until a service is picked');
       w237Tap(doc, doc.querySelector('input[name="order-service"][value="termite-inspection"]'), 'Termite Inspection');
       await waitFor(() => o240Shown(win, $('order-when')), 'Pick a time shows');
@@ -64672,6 +64692,8 @@
       const pick = times[0];
       w237Tap(doc, doc.querySelector(`input[name="order-time"][value="${pick}"]`), 'a sample time');
       w237Tap(doc, doc.querySelector('input[name="order-place"][value="demo-p1"]'), 'a place');
+      // v244 (L2): how we get in is picked, never ticked for them.
+      w237Tap(doc, doc.querySelector('input[name="order-access"][value="keys"]'), 'Pick up keys');
       doc.getElementById('order-name').value = 'Sample Agent';
       w237Tap(doc, doc.getElementById('order-send'), 'Send order');
       await waitFor(() => o240Shown(win, doc.getElementById('order-done')), 'sent (in the demo)');
@@ -65167,6 +65189,9 @@
       assert(both, 'a time offered for both');
       w237Tap(doc, $('order-open'), 'Order an inspection');
       await waitFor(() => o240Shown(win, $('order-form')), 'the form opens');
+      // v244 (L2): where and how we get in are picked, never ticked for them.
+      if (doc.querySelector('input[name="order-place"]')) w237Tap(doc, doc.querySelector('input[name="order-place"]'), 'the first place');
+      w237Tap(doc, doc.querySelector('input[name="order-access"]'), 'the first way in');
       // R3-241-4: a time not offered for the other service is said.
       w237Tap(doc, service('termite-inspection'), 'Termite Inspection');
       await waitFor(() => radio(eight), 'the times');
@@ -66659,7 +66684,9 @@
     await reloadFrame();
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
-    const pdfjsLoaded = () => win.performance.getEntriesByType('resource').some((e) => /vendor\/pdfjs\//.test(e.name));
+    // v244 (M7): pdf.js is loaded by the plan's own worker
+    // (plan-pdf-worker.js), so that worker starting counts too.
+    const pdfjsLoaded = () => win.performance.getEntriesByType('resource').some((e) => /vendor\/pdfjs\/|plan-pdf-worker\.js/.test(e.name));
     try {
       await frameViewport(win, 375);
       assert(!pdfjsLoaded(), 'the app starts without the PDF reader');
@@ -67836,6 +67863,1399 @@
       assert(said.some((t) => /^Amendment recorded \(1 field\)\./.test(t)), said.join(' | '));
     } finally {
       win.prompt = realPrompt;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  // =====================================================================
+  // v244: fixes from the v243 bug hunt (mash243-report.md), calendar import.
+  // =====================================================================
+  const a244Ev = (uid, day, hm, summary, ...more) => c242Ev(`UID:${uid}@test`, `DTSTART;TZID=Australia/Sydney:${day}T${hm}00`, 'DURATION:PT1H', `SUMMARY:${summary}`, ...more);
+  // The card in the open list whose first line is this booking's title.
+  const a244Card = (doc, title) => Array.from(doc.querySelectorAll('#calendar-import-list .import-row'))
+    .find((c) => { const nm = c.querySelector('.import-row-name'); return nm && nm.textContent === title; });
+  async function a244List(win, doc, key) {
+    const tile = doc.querySelector(`#calendar-import-counts [data-count="${key}"]`);
+    assert(tile, `the ${key} count is drawn`);
+    if (tile.getAttribute('aria-pressed') === 'true') return tile;
+    w237Tap(doc, tile, `the ${key} count`);
+    await waitFor(() => tile.getAttribute('aria-pressed') === 'true' && doc.querySelector('#calendar-import-list h2'), `the ${key} list is open`);
+    return tile;
+  }
+
+  test('(v244 fix H2) a calendar booking answered "Not them", and one with "Add new clients" unticked, still have no client after the app starts again; Undo then removes every job of the import; an old job with a phone and no import still gets its client', async () => {
+    let win = frame.contentWindow;
+    let doc = frame.contentDocument;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      const ics = c242Ics([
+        // Jess Hartley's phone, but the booking names Noah Patel: asked.
+        ...a244Ev('a244-h2-noah', '20270112', '0900', 'Termite inspection - Noah Patel', 'DESCRIPTION:Ring 0491 570 242'),
+        // Somebody new: offered as a new client, not ticked.
+        ...a244Ev('a244-h2-omar', '20270113', '0900', 'Rodent treatment - Omar Haddad', 'DESCRIPTION:Mob 0491 570 299'),
+      ]);
+      await c242ToPreview(win, doc, ics, 'a244-h2.ics');
+      await waitFor(() => c242Count(doc, 'bring') === 2, 'two to bring in');
+      const card = doc.querySelector('#calendar-import-possibles .import-possible');
+      assert(card && /Noah Patel/.test(card.textContent) && /Jess Hartley/.test(card.textContent), 'asked about Jess Hartley');
+      assert(card.querySelector('input[data-choice="not"]').checked, '"Not them" is the answer');
+      assert(!doc.getElementById('calendar-import-make-clients').checked, '"Add new clients" is not ticked');
+      await c242PickService(win, doc);
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const brought = (await win.DB.getJobs()).filter(c242Mine);
+      assertEqual(brought.length, 2, 'two jobs');
+      assert(brought.every((j) => !j.clientId), 'neither has a client');
+      const batch = brought[0].importBatch;
+      // The control: a job from before clients existed, with a phone.
+      const old = await win.DB.addJob({ name: 'C242 old job', address: '1 Old Street, Camden NSW 2570', clientPhone: '0491 570 288' });
+      assert(!old.clientId, 'the old job starts with no client');
+      // The app starts again (its start-up grouping of old jobs runs).
+      await reloadFrame();
+      win = frame.contentWindow;
+      doc = frame.contentDocument;
+      win.IS_DEMO = true;
+      await waitFor(async () => !!((await win.DB.getJob(old.id)) || {}).clientId, 'the start-up grouping ran: the old job has its client', 8000);
+      const after = (await win.DB.getJobs()).filter(c242Mine);
+      assertEqual(after.length, 2, 'still two');
+      assert(after.every((j) => !j.clientId), `the imported jobs still have no client (${after.map((j) => j.clientId).join(', ')})`);
+      const clients = await win.DB.getClients();
+      assert(!clients.some((c) => /0491\s?570\s?299/.test(c.phone || '') || /Omar Haddad|Rodent treatment/i.test(c.name || '')), 'no client made from the unticked booking');
+      // Jess's own screen: no job of hers.
+      await win.ClientsUI.openClient('c242-jess');
+      await waitFor(() => b214Shown(doc.getElementById('view-client')) && doc.getElementById('client-title').textContent === 'Jess Hartley', 'Jess Hartley\'s screen');
+      assertEqual(doc.getElementById('client-subtitle').textContent, 'No jobs yet', 'Noah Patel\'s booking is not on Jess\'s history');
+      assert(!/Noah Patel|Termite inspection/.test(doc.getElementById('view-client').textContent), 'and not listed on her screen');
+      // Undo: both go, and the toast says so.
+      await c242Open(win, doc);
+      const undoBtn = doc.querySelector(`#calendar-import-past [data-batch="${batch}"] .import-undo-btn`);
+      const toastEl = doc.getElementById('toast');
+      if (toastEl) toastEl.textContent = '';
+      const answer = expectQuestion(win, doc, 'Remove 2 jobs', true);
+      w237Tap(doc, undoBtn, 'Undo this import');
+      await answer();
+      await waitFor(async () => (await win.DB.getJobs()).filter(c242Mine).length === 0, 'every job of the import removed');
+      await waitFor(() => /2 jobs removed/.test((doc.getElementById('toast') || {}).textContent || ''), 'the toast says 2 jobs removed');
+    } finally {
+      win.IS_DEMO = false;
+      // The client the start-up grouping made for the old job.
+      const made = (await win.DB.getClients()).filter((c) => /0491\s?570\s?288/.test(c.phone || '')).map((c) => c.id);
+      if (made.length) await win.DB.deleteClientsBatch(made);
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v244 fix M5) calendar import knows a client by the address of their jobs: a booking there is theirs, and a booking with their name and the place written shorter shows that address, not "(none)"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      // As most clients are: no address on the client, only on their jobs.
+      await win.DB.saveClientsBatch([
+        { id: 'c242-m5-wendy', name: 'Wendy Marsh', phone: '0491 570 311', email: '', address: '', sites: [], createdAt: Date.now(), updatedAt: Date.now() },
+        { id: 'c242-m5-lena', name: 'Lena Fischer', phone: '0491 570 312', email: '', address: '', sites: [], createdAt: Date.now(), updatedAt: Date.now() },
+      ]).then((r) => r.pushed);
+      await win.DB.addJob({ name: 'C242 Wendy', address: '9 Macarthur Road, Camden NSW 2570', clientPhone: '0491 570 311', clientId: 'c242-m5-wendy' });
+      await win.DB.addJob({ name: 'C242 Lena', address: '15 Carlisle Street, Ingleburn NSW 2565', clientPhone: '0491 570 312', clientId: 'c242-m5-lena' });
+      const ics = c242Ics([
+        ...a244Ev('a244-m5-rodent', '20270112', '0900', 'Rodent treatment', 'LOCATION:9 Macarthur Road\\, Camden NSW 2570\\, Australia'),
+        ...a244Ev('a244-m5-lena', '20270113', '0900', 'General pest spray - Lena Fischer', 'LOCATION:15 Carlisle Street'),
+      ]);
+      await c242ToPreview(win, doc, ics, 'a244-m5.ics');
+      await waitFor(() => c242Count(doc, 'bring') === 2, 'two to bring in');
+      // Lena: asked, with her job's address on the Scope side.
+      const card = Array.from(doc.querySelectorAll('#calendar-import-possibles .import-possible')).find((c) => /Lena Fischer/.test(c.textContent));
+      assert(card, 'Lena\'s booking is asked about');
+      w237OnTop(doc, card.querySelector('.import-possible-sides'), 'the two sides');
+      const scopeSide = card.querySelectorAll('.import-possible-side')[1].textContent;
+      assert(/Address: 15 Carlisle Street, Ingleburn NSW 2565/.test(scopeSide) && !/\(none\)/.test(scopeSide.split('Address:')[1]), `her job's address is shown: ${scopeSide}`);
+      assert(!/nothing else is the same/.test(card.textContent), `not "nothing else is the same": ${card.textContent}`);
+      // Rodent treatment at Wendy's job address: Wendy's.
+      await a244List(win, doc, 'bring');
+      const rodent = a244Card(doc, 'Rodent treatment');
+      assert(rodent, 'the rodent booking is listed');
+      assert(/Client: Wendy Marsh .*same address/.test(rodent.textContent), `matched to Wendy Marsh by address: ${rodent.textContent}`);
+      assert(!/No client in Scope/.test(rodent.textContent), 'not "No client in Scope"');
+      w237OnTop(doc, rodent, 'the rodent booking');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v244 fix M6) calendar import never guesses a service from one everyday word ("New client", "end of day", "Check station"): those wait for the service chosen for bookings with none guessed; "Termite inspection" is still a Termite Inspection', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.CalendarImport;
+    const list = win.Services.list();
+    const g = (t) => { const s = CI.guessService(t, list); return s ? s.id : ''; };
+    for (const t of ['New client - Jones', 'Pick up keys, end of day', 'Check station at Bob', 'Quote visit - new house']) assertEqual(g(t), '', `nothing guessed for "${t}"`);
+    assertEqual(g('Termite inspection'), 'termite-inspection');
+    assertEqual(g('Flea treatment - Priya'), 'flea-treatment');
+    assertEqual(g('End of lease flea'), 'end-of-lease-flea');
+    assertEqual(g('Rodents'), 'rodent-treatment');
+    assertEqual(g('General pest'), 'general-pest-spray');
+    assertEqual(g('Termite installation'), 'termite-installation');
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      const ics = c242Ics([
+        ...a244Ev('a244-m6-1', '20270112', '0900', 'New client - Jones'),
+        ...a244Ev('a244-m6-2', '20270112', '1100', 'Pick up keys\\, end of day'),
+        ...a244Ev('a244-m6-3', '20270112', '1300', 'Check station at Bob'),
+        ...a244Ev('a244-m6-4', '20270112', '1500', 'Termite inspection'),
+      ]);
+      await c242ToPreview(win, doc, ics, 'a244-m6.ics');
+      await waitFor(() => c242Count(doc, 'bring') === 4, 'four to bring in');
+      const go = doc.getElementById('calendar-import-go');
+      assertEqual(go.textContent, 'Choose a service for 3 bookings first', 'three wait for a service');
+      w237OnTop(doc, doc.getElementById('calendar-import-service'), 'the service for bookings with none guessed');
+      await a244List(win, doc, 'bring');
+      for (const t of ['New client - Jones', 'Pick up keys, end of day', 'Check station at Bob']) {
+        const c = a244Card(doc, t);
+        assert(c && /Service: not chosen yet/.test(c.textContent), `${t}: no service guessed (${c && c.textContent})`);
+      }
+      assert(/Service: Termite Inspection/.test(a244Card(doc, 'Termite inspection').textContent), 'Termite inspection is guessed');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v244 fix L11) choosing the calendar again after the office moved an imported job in Scope says it was moved in Scope, not "changed in your calendar"; a booking moved in the calendar still says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      const first = c242Ics([
+        ...a244Ev('a244-l11-a', '20270112', '0900', 'Termite inspection - Alpha job'),
+        ...a244Ev('a244-l11-b', '20270114', '0900', 'Termite inspection - Bravo job'),
+      ]);
+      await c242ToPreview(win, doc, first, 'a244-l11.ics');
+      await waitFor(() => c242Count(doc, 'bring') === 2, 'two to bring in');
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const jobs = (await win.DB.getJobs()).filter(c242Mine);
+      const alpha = jobs.find((j) => /Alpha/.test(j.notes) || /Alpha/.test(j.name));
+      assert(alpha, 'Alpha came in');
+      // The office moves Alpha a day later in Scope.
+      await win.DB.updateJob(alpha.id, { scheduledAt: alpha.scheduledAt + 86400000 });
+      // The calendar moves Bravo to the afternoon.
+      const second = c242Ics([
+        ...a244Ev('a244-l11-a', '20270112', '0900', 'Termite inspection - Alpha job'),
+        ...a244Ev('a244-l11-b', '20270114', '1300', 'Termite inspection - Bravo job'),
+      ]);
+      await c242ToPreview(win, doc, second, 'a244-l11.ics');
+      await waitFor(() => c242Count(doc, 'changed') === 2, 'two not the same');
+      const tile = doc.querySelector('#calendar-import-counts [data-count="changed"]');
+      assert(!/changed in your calendar/i.test(tile.textContent), `the count does not blame the calendar: ${tile.textContent}`);
+      assert(!/changed in your calendar/i.test((doc.getElementById('calendar-import-changed') || {}).textContent || ''), 'nor the line under the counts');
+      await a244List(win, doc, 'changed');
+      assert(!/changed in your calendar/i.test(doc.querySelector('#calendar-import-list h2').textContent), `nor the list's heading: ${doc.querySelector('#calendar-import-list h2').textContent}`);
+      const a = a244Card(doc, 'Termite inspection - Alpha job');
+      assert(a, 'Alpha is listed');
+      w237OnTop(doc, a, 'Alpha\'s card');
+      assert(!/changed in your calendar|still has it/i.test(a.textContent), `Alpha does not blame the calendar: ${a.textContent}`);
+      assert(/Moved in Scope/.test(a.textContent), `Alpha says it was moved in Scope: ${a.textContent}`);
+      const b = a244Card(doc, 'Termite inspection - Bravo job');
+      assert(b && /Your calendar now: .*Scope still has it at/.test(b.textContent), `Bravo was moved in the calendar: ${b && b.textContent}`);
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v244 fix L12) calendar import keeps words in angle brackets (a gate code, "left of door") in the job\'s notes; real web tags are still taken out', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const CI = win.CalendarImport;
+    assertEqual(CI.tidyDescription('Side gate <code 4471>, dog inside'), 'Side gate <code 4471>, dog inside');
+    assertEqual(CI.tidyDescription('Key <left of door> under the pot'), 'Key <left of door> under the pot');
+    assertEqual(CI.tidyDescription('Mind <a few words> here'), 'Mind <a few words> here');
+    assertEqual(CI.tidyDescription('<b>Gate</b> <code 4471><br>dog'), 'Gate <code 4471>\ndog', 'with real tags: those go, the code stays');
+    assertEqual(CI.tidyDescription('Call first<script>alert(1)</script>'), 'Call first');
+    assertEqual(CI.tidyDescription('A <script> B'), 'A  B');
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      const ics = c242Ics([...a244Ev('a244-l12', '20270112', '0900', 'Termite inspection - Gate code', 'DESCRIPTION:Side gate <code 4471>\\, dog inside')]);
+      await c242ToPreview(win, doc, ics, 'a244-l12.ics');
+      await waitFor(() => c242Count(doc, 'bring') === 1, 'one to bring in');
+      const rows = doc.getElementById('calendar-import-rows');
+      assert(rows && /Side gate <code 4471>, dog inside/.test(rows.textContent), `the preview shows the gate code: ${rows && rows.textContent}`);
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const job = (await win.DB.getJobs()).find(c242Mine);
+      assert(job && job.notes.includes('Side gate <code 4471>, dog inside'), `the notes keep it: ${job && JSON.stringify(job.notes)}`);
+      await win.showJobViewById(job.id);
+      await waitFor(() => { const v = doc.querySelector('#view-job .job-details-view') || doc.querySelector('.job-details-view'); return v && v.getClientRects().length && /code 4471/.test(v.textContent); }, 'the job\'s notes show "code 4471"');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      if (win.showJobListView) win.showJobListView();
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v244 fix L13) Back during a big calendar import asks "Stop bringing them in?"; when the import finishes first, the question closes itself', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    const double = win.Dialog;
+    const realSave = win.DB.saveJobsBatch;
+    try {
+      await c242Setup(win);
+      // The real question on screen, not the suite's stand-in.
+      if (win.__realDialog) win.Dialog = win.__realDialog;
+      // A slow phone: each batch of 100 takes a moment to save.
+      win.DB.saveJobsBatch = async (...a) => { await wait(700); return realSave.apply(win.DB, a); };
+      const ics = c242Ics([...c242Ev('UID:a244-l13@test', 'DTSTART;TZID=Australia/Sydney:20270104T090000', 'DURATION:PT1H', 'RRULE:FREQ=DAILY;COUNT=250', 'SUMMARY:Termite inspection')]);
+      await c242ToPreview(win, doc, ics, 'a244-l13.ics');
+      await waitFor(() => c242Count(doc, 'bring') === 250, '250 to bring in');
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => win.CalendarImportUI.state().running && doc.getElementById('calendar-import-progress-words'), 'saving');
+      w237Tap(doc, doc.getElementById('calendar-import-back-btn'), 'Back');
+      await waitFor(() => { const d = doc.querySelector('body > .app-dialog'); return d && /Stop bringing them in\?/.test(d.textContent); }, 'asked: Stop bringing them in?');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      assertEqual(doc.getElementById('calendar-import-done-title').textContent, 'Import finished');
+      await waitFor(() => !doc.querySelector('body > .app-dialog'), 'the question has gone');
+      const hit = doc.elementFromPoint(win.innerWidth / 2, win.innerHeight / 2);
+      assert(hit && !hit.closest('.app-dialog, .modal'), `nothing over the screen (found ${hit && (hit.id || hit.className)})`);
+      assert(!doc.body.classList.contains('dialog-open'), 'the page is not held by a question');
+      assertEqual((await win.DB.getJobs()).filter(c242Mine).length, 250, 'all 250 brought in, none stopped');
+    } finally {
+      win.DB.saveJobsBatch = realSave;
+      win.Dialog = double;
+      const left = doc.querySelector('body > .app-dialog');
+      if (left && typeof left.__dismiss === 'function') left.__dismiss();
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  // ---------- v244 fixes, part B (photos and the builder's plan) ----------
+  // A PDF of one page that is one path of `n` long lines, stroked once: the
+  // reviewer's ml50k.pdf (agent243/genheavy2.mjs), uncompressed.
+  function v244LinesPdf(win, n) {
+    const s = [];
+    for (let i = 0; i < n; i++) s.push(`${i % 595} ${(i * 7) % 842} m ${(i * 3) % 595} ${(i * 11) % 842} l`);
+    s.push('S');
+    const content = s.join('\n');
+    const parts = [];
+    parts[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+    parts[2] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+    parts[3] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << >> >>';
+    parts[4] = `<< /Length ${content.length} >>\nstream\n${content}\nendstream`;
+    let out = '%PDF-1.4\n'; const offs = [];
+    for (let i = 1; i < parts.length; i++) { offs[i] = out.length; out += `${i} 0 obj\n${parts[i]}\nendobj\n`; }
+    const xref = out.length;
+    out += `xref\n0 ${parts.length}\n0000000000 65535 f \n${offs.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+    out += `trailer\n<< /Size ${parts.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    return new win.File([out], 'builder-plan.pdf', { type: 'application/pdf' });
+  }
+  // A CAD-style plan: one long line of `n` corners (path200k.pdf, smaller).
+  function v244PolylinePdf(win, n) {
+    const a = ['0.3 w'];
+    for (let i = 0; i < n; i++) a.push(`${(i * 37) % 1190} ${(i * 53) % 842} ${i ? 'l' : 'm'}`);
+    a.push('S');
+    const content = a.join('\n');
+    const parts = [];
+    parts[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+    parts[2] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+    parts[3] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1190 842] /Contents 4 0 R /Resources << >> >>';
+    parts[4] = `<< /Length ${content.length} >>\nstream\n${content}\nendstream`;
+    let out = '%PDF-1.4\n'; const offs = [];
+    for (let i = 1; i < parts.length; i++) { offs[i] = out.length; out += `${i} 0 obj\n${parts[i]}\nendobj\n`; }
+    const xref = out.length;
+    out += `xref\n0 ${parts.length}\n0000000000 65535 f \n${offs.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+    out += `trailer\n<< /Size ${parts.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    return new win.File([out], 'cad-plan.pdf', { type: 'application/pdf' });
+  }
+  // The longest the page went without answering while `fn` ran: a timer
+  // every 100 ms on the app's own page.
+  async function v244Heartbeat(win, fn) {
+    const beats = [];
+    const t0 = win.performance.now();
+    const id = win.setInterval(() => beats.push(win.performance.now()), 100);
+    let result;
+    try { result = await fn(); } finally { win.clearInterval(id); }
+    let gap = 0; let prev = t0;
+    for (const b of beats) { gap = Math.max(gap, b - prev); prev = b; }
+    gap = Math.max(gap, win.performance.now() - prev);
+    return { result, gap: Math.round(gap), ms: Math.round(win.performance.now() - t0) };
+  }
+  // A real tap on the screen at (x, y): a finger's pointer events on what is
+  // there, then the click a browser sends after them.
+  function v244Finger(win, doc, x, y) {
+    const el = doc.elementFromPoint(x, y);
+    const ev = { clientX: x, clientY: y, pointerId: 7, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, bubbles: true, cancelable: true };
+    el.dispatchEvent(new win.PointerEvent('pointerdown', ev));
+    el.dispatchEvent(new win.PointerEvent('pointerup', { ...ev, buttons: 0 }));
+    el.dispatchEvent(new win.MouseEvent('click', { clientX: x, clientY: y, button: 0, bubbles: true, cancelable: true, detail: 1 }));
+    return el;
+  }
+  // The plan editor opened on the sample plan (demo), fitted.
+  async function v244Sample(win, doc, name, o) {
+    const job = await p243Cert(win, doc, { name, ...(o || {}) });
+    w237Tap(doc, doc.getElementById('plan-sample-btn'), 'Try the sample plan');
+    const ed = await p243EditorUp(win);
+    return { ed, job };
+  }
+
+  test('(v244 fix H1) Retake on a report photo that had already synced: the new photo does not keep the old one\'s server copy, so the next sync uploads the new photo (not the old path), and the report shows the new photo', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const PC = win.PhotoCoach;
+    const job = await win.DB.addJob({ name: 'V244 Retake Synced', address: '46 Coach St', jobType: 'termite' });
+    const modal = walkModal(doc);
+    const cam = doc.getElementById('inspection-camera-input');
+    const toastEl = doc.getElementById('toast');
+    const cardEl = () => doc.getElementById('report-photo-coach');
+    const hadMedia = Object.prototype.hasOwnProperty.call(win, 'Media');
+    const realMedia = win.Media;
+    // No storage in test mode: a stand-in that only counts what it is given.
+    const uploads = [];
+    const media = {
+      pathFor: (jobId, kind, id) => `${jobId}/${kind}/${id}.jpg`,
+      uploadWithReason: async (path, blob) => { uploads.push({ path, blob }); return { path: `v244-test/${uploads.length}.jpg` }; },
+      uploadBlob: async (path, blob) => { uploads.push({ path, blob }); return `v244-test/${uploads.length}.jpg`; },
+    };
+    try {
+      win.PHOTO_COACH_IN_TEST = true;
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const frontCap = await win.DB.addCapture({ jobId: job.id, zone: 'Front Elevation', type: 'photo', photoBlob: await v238Photo(win, 'sharp') });
+      await win.DB.updateCapture(frontCap.id, { isFrontElevation: true });
+      const a = await win.DB.addCapture({ jobId: job.id, zone: 'Subfloor Entry', type: 'photo', photoBlob: await v238Photo(win, 'sharp') });
+      const b = await win.DB.addCapture({ jobId: job.id, zone: 'Subfloor Entry', type: 'photo', photoBlob: await v238Photo(win, 'dark') });
+      await win.ReportUI.attachChecklistPhotos(job.id);
+      const where = await win.ReportUI.whereCaptureIsInReport(job.id, b.id);
+      assert(where && where.places.length, 'the dark photo is filed in the report');
+      const { sectionId, fieldId, sectionTitle } = where.places[0];
+      const entries = async () => (await win.DB.getReport(job.id)).sections[sectionId][fieldId] || [];
+      // Synced: the sync writes each uploaded photo's storage path on its entry.
+      const OLD = `${job.id}/report/${sectionId}-${fieldId}-old-dark.jpg`;
+      const synced = await win.DB.getReport(job.id);
+      const old = synced.sections[sectionId][fieldId].find((p) => p.captureId === b.id);
+      old.path = OLD;
+      await win.DB.putReportRaw(synced);
+      const at = (await entries()).findIndex((p) => p.captureId === b.id);
+      assertEqual((await entries())[at].path, OLD, 'the old photo is on the server');
+      PC.note(job.id, b.id, 'dark');
+
+      // Retake from "A photo to look at", as the technician does.
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => cardEl() && cardEl().querySelector(`[data-coach-photo="${b.id}"] .photo-coach-retake`), 'the card lists it');
+      w237Tap(doc, cardEl().querySelector(`[data-coach-photo="${b.id}"] .photo-coach-retake`), 'Retake');
+      await waitFor(() => !modal.classList.contains('hidden') && v238Strip(doc) && v238Strip(doc).dataset.coachFor === b.id, 'the inspection opens on that photo with its line', 10000);
+      cam.click = () => {};
+      v238Strip(doc).querySelector('[data-coach-action="retake"]').click();
+      toastEl.textContent = '';
+      v238Land(win, cam, [await v238Photo(win, 'sharp')]);
+      await waitFor(() => /Retaken: the new photo replaces the first one/.test(toastEl.textContent), `retaken: ${toastEl.textContent}`);
+      const fresh = (await win.DB.getCaptures(job.id)).find((c) => ![frontCap.id, a.id, b.id].includes(c.id));
+      assert(fresh, 'the new photo is on the job');
+      await waitFor(async () => { const e = (await entries())[at]; return e && e.captureId === fresh.id; }, 'the new photo is in the report where the old one was');
+      const entry = (await entries())[at];
+      assert(!entry.path, `the new photo does not carry the old one's server copy (path: ${entry.path})`);
+      assert(entry.blob && entry.blob.size > 0, 'it holds the new photo itself, to upload');
+      assertEqual(await p243Bytes(entry.blob), await p243Bytes(fresh.photoBlob || fresh.blob), 'the new photo\'s own bytes');
+
+      // The next sync: the new photo is uploaded, never sent as the old path.
+      const rep = await win.DB.getReport(job.id);
+      win.Media = media;
+      let out;
+      try { out = await win.SyncSections.pushFor(job.id, rep.sections); } finally { if (hadMedia) win.Media = realMedia; else delete win.Media; }
+      const sent = out.sections[sectionId][fieldId].find((p) => p.id === entry.id);
+      assert(sent && sent.path && sent.path !== OLD, `the push sends a new upload, not the old path (${sent && sent.path})`);
+      assert(uploads.some((u) => u.blob === rep.sections[sectionId][fieldId][at].blob), 'the retaken photo is the one uploaded');
+      assert(out.newPaths.some((n) => n.photoId === entry.id), 'and its new path is kept after');
+      assert(!JSON.stringify(out.sections).includes(OLD), 'the old photo\'s path is sent nowhere');
+
+      // What is drawn: the report's photo is the new (bright) one.
+      delete cam.click;
+      const answer = expectQuestion(win, doc, 'Leave for now', true);
+      doc.getElementById('inspection-leave-btn').click();
+      await answer();
+      await waitFor(() => modal.classList.contains('hidden'), 'left for now');
+      await win.ReportUI.openReview(job.id);
+      await waitFor(() => doc.querySelector('#report-section-list .report-section-item'), 'the report is open');
+      openReportSection(doc, sectionTitle);
+      const tileImg = () => { const row = doc.querySelector(`#report-section-fields [data-field-row="${fieldId}"]`); const imgs = row ? row.querySelectorAll('.photo-field-tile img') : []; return imgs[at] || null; };
+      await waitFor(() => sectionEditorUp(doc) && tileImg() && tileImg().complete && tileImg().naturalWidth > 0, 'the photo is drawn on the report');
+      const img = tileImg();
+      const c = doc.createElement('canvas');
+      c.width = 40; c.height = 30;
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0, 40, 30);
+      const d = g.getImageData(0, 0, 40, 30).data;
+      let sum = 0;
+      for (let i = 0; i < d.length; i += 4) sum += (d[i] + d[i + 1] + d[i + 2]) / 3;
+      const mean = sum / (d.length / 4);
+      assert(mean > 60, `the drawn photo is the new one, not the dark old one (brightness ${Math.round(mean)})`);
+    } finally {
+      if (hadMedia) win.Media = realMedia; else delete win.Media;
+      delete cam.click;
+      win.PHOTO_COACH_IN_TEST = false;
+      if (!modal.classList.contains('hidden')) { doc.getElementById('inspection-finish-btn').click(); await waitFor(() => modal.classList.contains('hidden'), 'closed', 10000).catch(() => {}); await wait(400); }
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v244 fix M2) a double tap to end a barrier line keeps that corner: double-tapping the start corner closes the slab (54.0 m, as printed), double-tapping a new corner ends the line there; a double tap on the last corner adds no second one', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await frameViewport(win, 360);
+      const { ed } = await v244Sample(win, doc, 'V244 Double Tap');
+      // The scale: the 16.0 m dimension.
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      win.prompt = () => '16.0';
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => ed.marks().scale, 'the scale is set');
+      w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+      // The L-shaped slab: its six corners, then a double tap on the first.
+      const L = [[300, 350], [1900, 350], [1900, 1450], [900, 1450], [900, 1050], [300, 1050]];
+      for (const p of L) { p243Tap(win, doc, p); await wait(450); }
+      p243Tap(win, doc, [300, 350]);
+      p243Tap(win, doc, [300, 350]);
+      assert(!ed.current(), 'the double tap ends the line');
+      assertEqual(ed.marks().lines.length, 1, 'one barrier line');
+      const pts = ed.marks().lines[0].pts;
+      assertEqual(JSON.stringify(pts), JSON.stringify([...L, [300, 350]]), 'every corner kept, and the line closes on its first corner');
+      const hint = doc.getElementById('plan-markup-hint').textContent;
+      assert(/Barrier in total: 54\.0 m\./.test(hint), `the slab's 54.0 m, all the way round (${hint})`);
+      await p243Save(win, doc);
+      const caption = doc.getElementById('plan-caption').textContent;
+      assert(/54\.0 m/.test(caption), `the saved caption says 54.0 m (${caption})`);
+      await p243Leave(win, doc);
+
+      // Three corners, then a double tap on a new fourth: four corners.
+      const { ed: ed2 } = await v244Sample(win, doc, 'V244 Double Tap New');
+      for (const p of [[300, 350], [1900, 350], [1900, 1450]]) { p243Tap(win, doc, p); await wait(450); }
+      p243Tap(win, doc, [900, 1450]);
+      p243Tap(win, doc, [900, 1450]);
+      assert(!ed2.current(), 'the double tap ends the line');
+      assertEqual(JSON.stringify(ed2.marks().lines[0].pts), '[[300,350],[1900,350],[1900,1450],[900,1450]]', 'the double-tapped corner is the line\'s last');
+      // A corner, then a double tap on that same corner: no second corner.
+      w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+      for (const p of [[300, 1050], [900, 1050]]) { p243Tap(win, doc, p); await wait(450); }
+      p243Tap(win, doc, [900, 1050]);
+      p243Tap(win, doc, [900, 1050]);
+      assertEqual(ed2.marks().lines.length, 2, 'a second line');
+      assertEqual(JSON.stringify(ed2.marks().lines[1].pts), '[[300,1050],[900,1050]]', 'with no corner twice');
+      // Nor a double tap a finger's slip off the last corner (it lands as a
+      // near-copy first). v244 review (R2-244-1): a slip is under 10 px; 12 px
+      // or more is a short last leg, kept (see the R2-244-1 test).
+      const s = ed2.toScreen([300, 350]);
+      for (const p of [[300, 1450], [300, 1250]]) { p243Tap(win, doc, p); await wait(450); }
+      const near = ed2.toPlan(ed2.toScreen([300, 1250])[0] + 8, ed2.toScreen([300, 1250])[1]);
+      p243Tap(win, doc, near);
+      p243Tap(win, doc, near);
+      assertEqual(JSON.stringify(ed2.marks().lines[2].pts), '[[300,1450],[300,1250]]', 'the near-copy is taken back');
+      assert(s, 'the plan is on screen');
+    } finally {
+      win.prompt = realPrompt;
+      win.IS_DEMO = wasDemo;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v244 fix M4) a double tap on "Try the sample plan" opens the plan with nothing marked: the second tap, landing on the plan as it opens, is no corner; a tap there a moment later is', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await frameViewport(win, 360);
+      await p243Cert(win, doc, { name: 'V244 Sample Double Tap' });
+      const btn = doc.getElementById('plan-sample-btn');
+      w237OnTop(doc, btn, 'Try the sample plan');
+      const r = btn.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      // First tap on the button; the second lands as the plan opens.
+      v244Finger(win, doc, x, y);
+      await waitFor(() => doc.getElementById('plan-markup-canvas') && doc.elementFromPoint(x, y) === doc.getElementById('plan-markup-canvas'), 'the plan opens under the finger', 8000, 5);
+      const second = v244Finger(win, doc, x, y);
+      assertEqual(second.id, 'plan-markup-canvas', 'the second tap landed on the plan');
+      const ed = await p243EditorUp(win);
+      assert(!ed.current(), `no barrier line was started (${JSON.stringify(ed.current())})`);
+      assertEqual(ed.marks().lines.length, 0, 'nothing marked');
+      const hint = doc.getElementById('plan-markup-hint').textContent;
+      assert(/^Tap along the slab edge/.test(hint), `the start hint, not "Tap the next corner" (${hint})`);
+      // Nothing red drawn at the spot.
+      const cv = ed.canvas;
+      const cr = cv.getBoundingClientRect();
+      const k = cv.width / cr.width;
+      const px = cv.getContext('2d').getImageData(Math.round((x - cr.left) * k), Math.round((y - cr.top) * k), 1, 1).data;
+      assert(!(px[0] > 160 && px[1] < 80 && px[2] < 80), `no red corner drawn there (${px[0]},${px[1]},${px[2]})`);
+      // A moment later, a tap at the same spot is a corner.
+      await wait(500);
+      v244Finger(win, doc, x, y);
+      assert(ed.current() && ed.current().pts.length === 1, 'a tap a moment later starts the line');
+      assert(/^Tap the next corner/.test(doc.getElementById('plan-markup-hint').textContent), 'and the hint moves on');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v244 fix M3) the plan editor with the phone on its side (812x375, 740x360, 667x375, and 667x375 at 125% text): Undo, Redo, Finish line, Clear, the tools and Save are all on the screen and on top, 44 px; the plan keeps room to draw on', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    const root = doc.documentElement;
+    try {
+      for (const [W, H, text] of [[812, 375, ''], [740, 360, ''], [667, 375, ''], [667, 375, '125%']]) {
+        const bw = frame.offsetWidth - frame.clientWidth;
+        const bh = frame.offsetHeight - frame.clientHeight;
+        frame.style.width = `${W + bw}px`;
+        frame.style.height = `${H + bh}px`;
+        await waitFor(() => win.innerWidth === W && win.innerHeight === H, `the phone on its side, ${W}x${H}`);
+        root.style.fontSize = text;
+        const { ed } = await v244Sample(win, doc, `V244 Sideways ${W}`);
+        // A line under way, so Finish line and Clear are live too.
+        p243Tap(win, doc, [300, 350]);
+        await wait(450);
+        p243Tap(win, doc, [1900, 350]);
+        await wait(80);
+        for (const [id, what] of [['plan-undo', 'Undo'], ['plan-redo', 'Redo'], ['plan-finish', 'Finish line'], ['plan-clear', 'Clear'],
+          ['plan-tool-line', 'Barrier line'], ['plan-tool-label', 'Label'], ['plan-tool-scale', 'Set scale'], ['plan-tool-measure', 'Measure'], ['plan-markup-save', 'Save']]) {
+          const el = doc.getElementById(id);
+          const b = el.getBoundingClientRect();
+          const at = `${W}x${H}${text ? ` at ${text} text` : ''}`;
+          assert(b.top >= -0.5 && b.left >= -0.5 && b.bottom <= H + 0.5 && b.right <= W + 0.5, `${what} is on the screen at ${at} (${Math.round(b.left)},${Math.round(b.top)} to ${Math.round(b.right)},${Math.round(b.bottom)})`);
+          assert(b.height >= 43.5 && b.width >= 43.5, `${what} is a 44 px target at ${at} (${Math.round(b.width)}x${Math.round(b.height)})`);
+          const hit = doc.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+          assert(hit === el || el.contains(hit), `${what} is on top at ${at} (found ${hit && (hit.id || hit.className)})`);
+          assert(el.scrollHeight <= el.clientHeight + 1, `${what}'s words fit at ${at}`);
+        }
+        assert(!doc.getElementById('plan-finish').disabled, 'Finish line is live with a line under way');
+        const cr = ed.canvas.getBoundingClientRect();
+        assert(cr.width >= 300 && cr.height >= 200, `the plan keeps room to draw on (${Math.round(cr.width)}x${Math.round(cr.height)})`);
+        const hint = doc.getElementById('plan-markup-hint').getBoundingClientRect();
+        assert(hint.height > 20 && hint.bottom <= H + 0.5, 'the hint is on the screen too');
+        // Undo, really tapped, takes the second corner back.
+        w237Tap(doc, doc.getElementById('plan-undo'), 'Undo');
+        assertEqual(ed.current().pts.length, 1, 'Undo works sideways');
+        w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+        await p243Leave(win, doc);
+        root.style.fontSize = '';
+      }
+    } finally {
+      root.style.fontSize = '';
+      win.IS_DEMO = wasDemo;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+      frame.style.height = '';
+    }
+  });
+
+  test('(v244 fix M7) a builder\'s PDF that is one huge line (the reviewer\'s ml50k plan) is opened off the screen\'s thread: the app keeps answering, the time limit says "too detailed", Cancel (really tapped) stops it at once; ordinary and CAD-style plans still open', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const TOO = 'That plan is too detailed to open on this phone. Take a photo of it instead.';
+    try {
+      const heavy = v244LinesPdf(win, 100000);
+      // The time limit (shortened here): said, and the page never stops answering.
+      const limited = await v244Heartbeat(win, async () => {
+        try { await win.PlanMarkup.planFromFile(heavy, { limitMs: 2500 }); return 'opened'; } catch (e) { return e.userMessage || e.message; }
+      });
+      assertEqual(limited.result, TOO, 'too detailed, said');
+      assert(limited.ms < 6000, `stopped at the limit (${limited.ms} ms)`);
+      assert(limited.gap < 1500, `the app kept answering while it was drawn (longest wait ${limited.gap} ms)`);
+      // Cancel from outside: nothing, at once.
+      const ac = new win.AbortController();
+      const cancelled = await v244Heartbeat(win, async () => {
+        const p = win.PlanMarkup.planFromFile(heavy, { signal: ac.signal });
+        win.setTimeout(() => ac.abort(), 1200);
+        return p;
+      });
+      assertEqual(cancelled.result, null, 'Cancel gives nothing');
+      assert(cancelled.ms < 3000 && cancelled.gap < 1500, `stopped at once (${cancelled.ms} ms, longest wait ${cancelled.gap} ms)`);
+      // On the page: "Opening the plan" with its Cancel, really tapped mid-draw.
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'V244 Heavy Plan' });
+      const onPage = await v244Heartbeat(win, () => catchToasts(win, async (got) => {
+        await p243Choose(win, doc, heavy, { waitEditor: false });
+        await waitFor(() => doc.getElementById('plan-status-cancel'), 'Opening the plan, with a Cancel');
+        await wait(1500);
+        const c = doc.getElementById('plan-status-cancel');
+        assert(c, 'still opening after a second and a half');
+        w237Tap(doc, c, 'Cancel');
+        await waitFor(() => !doc.getElementById('plan-status'), 'stopped', 3000);
+        await waitFor(() => got.includes('The plan was not added.'), 'and says so');
+      }));
+      assert(onPage.gap < 1500, `the page answered all the while (longest wait ${onPage.gap} ms)`);
+      assert(doc.getElementById('plan-add-btn') && !doc.getElementById('plan-markup'), 'nothing kept');
+      // Ordinary plans: one page, and a CAD plan of 60,000 corners.
+      const one = await win.PlanMarkup.planFromFile(p243Pdf(win, 1));
+      assert(one && one.from === 'pdf' && Math.max(one.w, one.h) === 3000, 'a one-page plan opens, 3000 px');
+      const px = await p243Pixel(win, one.blob, Math.round(one.w * 100 / 842), Math.round(one.h * (1 - 100 / 595)));
+      assert(px.r < 90 && px.g < 90 && px.b < 90, `its lines are drawn (${px.r},${px.g},${px.b})`);
+      const cad = await v244Heartbeat(win, () => win.PlanMarkup.planFromFile(v244PolylinePdf(win, 60000)));
+      assert(cad.result && cad.result.from === 'pdf', 'a CAD-style plan opens');
+      // Where a worker cannot draw, the page draws it, as before.
+      win.PLAN_PDF_ON_PAGE = true;
+      try {
+        const here = await win.PlanMarkup.planFromFile(p243Pdf(win, 1));
+        assert(here && here.from === 'pdf' && Math.max(here.w, here.h) === 3000, 'opened on the page where there is no worker');
+      } finally { delete win.PLAN_PDF_ON_PAGE; }
+      // The worker is the app's own file, kept for offline, and sends nothing.
+      const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
+      assert(sw.includes("'./plan-pdf-worker.js'"), 'the worker is kept for offline');
+      const src = (await (await fetch('../plan-pdf-worker.js', { cache: 'reload' })).text()).replace(/\/\/[^\n]*/g, '');
+      assert(!/\bfetch\(|XMLHttpRequest|sendBeacon|supabase|console\.(log|info)/.test(src), 'the worker sends nothing and logs nothing');
+      assert(win.performance.getEntriesByType('resource').some((e) => /plan-pdf-worker\.js/.test(e.name)), 'the plans were opened in it');
+    } finally {
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v244 fix L3, L4) the barrier total is the sum of the lengths printed on the plan: while a line is being drawn the hint counts it as Save does, and lines of 53.96 m and 5.26 m (tags 54.0 m and 5.3 m) total 59.3 m in the hint, the caption and the certificate', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await frameViewport(win, 375);
+      const { ed } = await v244Sample(win, doc, 'V244 Totals');
+      // The scale: 100 plan pixels to the metre (the 16.0 m dimension).
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      win.prompt = () => '16.0';
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => ed.marks().scale, 'the scale is set');
+      w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+      // A finished line of 20.0 m, then 2 corners of a new one (11.0 m).
+      for (const p of [[300, 350], [1900, 350], [1900, 750]]) { p243Tap(win, doc, p); await wait(450); }
+      w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+      for (const p of [[300, 1050], [1400, 1050]]) { p243Tap(win, doc, p); await wait(450); }
+      const hintText = () => doc.getElementById('plan-markup-hint').textContent;
+      assert(/Barrier in total: 31\.0 m\./.test(hintText()), `the line being drawn counts (${hintText()})`);
+      w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save');
+      await waitFor(() => !doc.getElementById('plan-markup') && doc.getElementById('plan-caption'), 'saved', 8000);
+      assert(/31\.0 m/.test(doc.getElementById('plan-caption').textContent), `the caption says what the hint said (${doc.getElementById('plan-caption').textContent})`);
+      await p243Leave(win, doc);
+
+      // 53.96 m and 5.26 m: printed 54.0 m and 5.3 m, so 59.3 m (not 59.2 m).
+      const { ed: ed2, job } = await v244Sample(win, doc, 'V244 Rounding', { report: { documentType: 'termite_certificate', sections: { inspector: { inspectorName: 'Alex Nguyen' } }, auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION } });
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => ed2.marks().scale, 'the scale is set');
+      w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+      for (const p of [[300, 350], [1900, 350], [1900, 1450], [900, 1450], [900, 1050], [300, 1050], [300, 354]]) { p243Tap(win, doc, p); await wait(450); }
+      w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+      for (const p of [[300, 1450], [826, 1450]]) { p243Tap(win, doc, p); await wait(450); }
+      w237Tap(doc, doc.getElementById('plan-finish'), 'Finish line');
+      const each = win.PlanMarkup.lengthsOf(ed2.marks()).lines;
+      assertEqual(each.map((m) => m.toFixed(2)).join(), '53.96,5.26', 'two lines of 53.96 m and 5.26 m');
+      assert(/Barrier in total: 59\.3 m\./.test(hintText()), `the hint adds up the tags (${hintText()})`);
+      w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save');
+      await waitFor(() => !doc.getElementById('plan-markup') && doc.getElementById('plan-caption'), 'saved', 8000);
+      const caption = doc.getElementById('plan-caption').textContent;
+      assert(/59\.3 m/.test(caption) && !/59\.2 m/.test(caption), `the caption: 59.3 m (${caption})`);
+      // The certificate, from the page as saved.
+      await b212SaveSection(doc);
+      const report = await win.DB.getReport(job.id);
+      const html = win.ReportPrint.buildBodyHtml(await win.DB.getJob(job.id), report, []);
+      assert(html.includes('Termite barrier line: 59.3 m in total (from the scale set on the plan).'), 'the certificate prints 59.3 m in total');
+      assert(!/59\.2 m/.test(html), 'never 59.2 m');
+    } finally {
+      win.prompt = realPrompt;
+      win.IS_DEMO = wasDemo;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v244 fix L9) Set scale reads "120,000" as 120 m and "12,000mm" as 12 m; "12,5" is 12.5 m and "16" is 16 m', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await frameViewport(win, 375);
+      const { ed } = await v244Sample(win, doc, 'V244 Scale Commas');
+      for (const [typed, m, said] of [['120,000', 120, /^Scale set: 120\.0 m \(120000 mm\) between those points\./], ['12,000mm', 12, /^Scale set: 12\.0 m \(12000 mm\) between those points\./],
+        ['12,5', 12.5, /^Scale set: 12\.5 m between those points\./], ['16', 16, /^Scale set: 16\.0 m between those points\./]]) {
+        w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+        win.prompt = () => typed;
+        const toasts = await catchToasts(win, async (got) => {
+          p243Tap(win, doc, [300, 300]);
+          p243Tap(win, doc, [1900, 300]);
+          await waitFor(() => got.some((t) => /^Scale set/.test(t)), `the scale is set from "${typed}"`);
+        });
+        assertEqual(ed.marks().scale.m, m, `"${typed}" is ${m} m`);
+        const t = toasts.find((x) => /^Scale set/.test(x));
+        assert(said.test(t), `"${typed}" is said as ${m} m (${t})`);
+      }
+    } finally {
+      win.prompt = realPrompt;
+      win.IS_DEMO = wasDemo;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v244 fix L1) the walk\'s hint names the button as it is drawn: "All OK" in the roof void before any row is answered, "Rest are OK" once one is (and outside, whichever is drawn)', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V244 Rest Are OK', address: '7 Walk St', jobType: 'termite' });
+    await openInspection(win, doc, job, { guided: true });
+    const walk = doc.getElementById('inspection-walk');
+    const hintSays = () => { const h = walk.querySelector('.walk-hint'); const m = h && /Then “([^”]+)”/.exec(h.textContent); return m ? m[1] : null; };
+    const sweepBtn = () => Array.from(walk.querySelectorAll('[data-action="all-ok"]')).find((b) => b.getClientRects().length) || null;
+    try {
+      await snap(win, doc);
+      await waitFor(() => !walk.classList.contains('hidden') && walk.querySelector('.walk-check') && sweepBtn(), 'the outside list is up');
+      assertEqual(hintSays(), sweepBtn().textContent.trim(), `outside, the hint names the button on screen (${walk.querySelector('.walk-hint').textContent})`);
+      w237Tap(doc, walk.querySelector('.walk-check[data-item="weepHoles"] [data-result="ok"]'), 'OK');
+      await waitFor(() => sweepBtn() && sweepBtn().textContent.trim() === 'Rest are OK', 'one answered: Rest are OK');
+      assertEqual(hintSays(), 'Rest are OK', 'the hint follows the button');
+      // The durable notice is never swept (its OK needs a photo): not here.
+      await wait(700);
+      w237Tap(doc, walk.querySelector('.walk-check[data-item="meterBox"] [data-result="nothere"]'), 'N/A');
+      await wait(700);
+      w237Tap(doc, sweepBtn(), 'Rest are OK');
+      await waitFor(() => /Is there a subfloor\?/.test(walk.textContent), 'on to the subfloor question');
+      await wait(700);
+      w237Tap(doc, walk.querySelector('[data-answer="no"]'), 'No, it\'s a slab');
+      await waitFor(() => /Is there a roof void\?/.test(walk.textContent), 'on to the roof void question');
+      await wait(700);
+      w237Tap(doc, walk.querySelector('[data-answer="yes"]'), 'Yes, going in');
+      await waitFor(() => walk.querySelector('.walk-check[data-item="roofTimbers"]') && sweepBtn(), 'the roof void list');
+      const shown = sweepBtn().textContent.trim();
+      assertEqual(shown, 'All OK', 'in the roof void, nothing answered: All OK');
+      assertEqual(hintSays(), shown, `the roof void hint names the button on screen (${walk.querySelector('.walk-hint').textContent})`);
+      w237OnTop(doc, sweepBtn(), shown);
+      // One row answered there: both say "Rest are OK".
+      await wait(700);
+      w237Tap(doc, walk.querySelector('.walk-check[data-item="roofTimbers"] [data-result="ok"]'), 'OK');
+      await waitFor(() => sweepBtn() && sweepBtn().textContent.trim() === 'Rest are OK', 'one answered in the roof void: Rest are OK');
+      assertEqual(hintSays(), 'Rest are OK', 'and the hint says so too');
+    } finally {
+      await closeInspection(win, doc, job);
+    }
+  });
+
+  // =====================================================================
+  // v244 fixer C: the agent's client page (portal.html) and two office
+  // screens (Builds, What's new on a PC). Demo and stand-ins only: nothing
+  // is sent to anyone.
+  // =====================================================================
+  const c244Shown = (win, el) => !!el && win.getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0;
+  // Typing, as a person does: each letter is an input event; the box's
+  // change comes when it loses focus.
+  function c244Type(win, doc, el, text) {
+    el.focus();
+    el.value = '';
+    let typed = false;
+    try { typed = doc.execCommand('insertText', false, text) && el.value === text; } catch (e) { typed = false; }
+    if (!typed) {
+      el.value = text;
+      el.dispatchEvent(new win.Event('input', { bubbles: true }));
+    }
+  }
+  // The finger leaves the box as it presses somewhere else: the box loses
+  // focus (its change fires, natively when it was really typed in).
+  function c244Leave(win, el) {
+    let changed = false;
+    const seen = () => { changed = true; };
+    el.addEventListener('change', seen, { once: true });
+    el.blur();
+    if (!changed) el.dispatchEvent(new win.Event('change', { bubbles: true }));
+    el.removeEventListener('change', seen);
+  }
+  // What is under a point, tapped.
+  function c244TapAt(doc, x, y) {
+    const at = doc.elementFromPoint(x, y);
+    if (at) at.click();
+    return at;
+  }
+  const c244Pick = (doc, name, value) => doc.querySelector(`input[name="${name}"][value="${value}"]`);
+  async function c244OpenOrder(f) {
+    const doc = f.contentDocument;
+    const win = f.contentWindow;
+    await waitFor(() => doc.getElementById('order-open'), 'the Order card');
+    w237Tap(doc, doc.getElementById('order-open'), 'Order an inspection');
+    await waitFor(() => c244Shown(win, doc.getElementById('order-form')), 'the form opens');
+  }
+
+  test('(v244 fix M1) on the agent\'s page, fixing "Type your name" and tapping Send order sends it: the error line does not fold away under the finger; a quick double tap there sends one order and never lands on Not now', async () => {
+    let fetched = 0;
+    const f = await v232cPortal(async () => { fetched++; return { body: {} }; }, '?demo=1&kind=client&orders=1&times=1&n=Demo+Pest+Co');
+    try {
+      const doc = f.contentDocument;
+      const win = f.contentWindow;
+      const $ = (id) => doc.getElementById(id);
+      await c244OpenOrder(f);
+      w237Tap(doc, c244Pick(doc, 'order-place', 'demo-p1'), '14 Waminda Avenue');
+      w237Tap(doc, c244Pick(doc, 'order-service', 'termite-inspection'), 'Termite Inspection');
+      w237Tap(doc, c244Pick(doc, 'order-access', 'keys'), 'Pick up keys');
+      // No name: said.
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => c244Shown(win, $('order-err')), 'a problem is said');
+      assertEqual($('order-err').textContent, 'Type your name, so we know who to talk to.', 'the name is asked for');
+      const before = win.__demoOrders.length;
+      // The name typed; the finger goes straight to Send order.
+      c244Type(win, doc, $('order-name'), 'Sam Agent');
+      const send = $('order-send');
+      send.scrollIntoView({ block: 'center' });
+      const r = send.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      c244Leave(win, $('order-name'));
+      const hit = c244TapAt(doc, x, y);
+      assert(hit === send, `the tap lands on Send order (found ${hit && (hit.id || hit.className || hit.tagName)})`);
+      await waitFor(() => c244Shown(win, $('order-done')), 'Order sent');
+      assert(/Order sent\./.test($('order-done').textContent), `it says so: ${$('order-done').textContent.replace(/\s+/g, ' ').trim()}`);
+      assertEqual(win.__demoOrders.length, before + 1, 'one order sent');
+
+      // Again, and this time a quick double tap.
+      w237Tap(doc, $('order-again'), 'Order another');
+      await waitFor(() => c244Shown(win, $('order-form')), 'the form again');
+      w237Tap(doc, c244Pick(doc, 'order-place', 'demo-p2'), '8 Kellicar Road');
+      w237Tap(doc, c244Pick(doc, 'order-access', 'vacant'), 'vacant');
+      c244Type(win, doc, $('order-name'), '');
+      c244Leave(win, $('order-name'));
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => c244Shown(win, $('order-err')) && /Type your name/.test($('order-err').textContent), 'the name is asked for again');
+      const before2 = win.__demoOrders.length;
+      c244Type(win, doc, $('order-name'), 'Sam Agent');
+      send.scrollIntoView({ block: 'center' });
+      const r2 = send.getBoundingClientRect();
+      const x2 = r2.left + r2.width / 2;
+      const y2 = r2.top + r2.height / 2;
+      c244Leave(win, $('order-name'));
+      const first = c244TapAt(doc, x2, y2);
+      await wait(150);
+      const second = c244TapAt(doc, x2, y2);
+      assert(first === send, `the first tap lands on Send order (found ${first && (first.id || first.className || first.tagName)})`);
+      assert(second !== $('order-cancel'), 'the second tap is not on Not now');
+      await waitFor(() => c244Shown(win, $('order-done')), 'Order sent again');
+      await wait(500);
+      assertEqual(win.__demoOrders.length, before2 + 1, 'a double tap sends one order');
+      assert(c244Shown(win, $('order-done')) && !c244Shown(win, $('order-open')), 'it shows Order sent, not the folded form');
+      assertEqual(fetched, 0, 'the demo sends nothing');
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v244 fix L2) on the agent\'s page the first order has no place and no way in picked: Send says "Pick where, or type the address." and then "Pick how we get in.", and sends nothing until both are picked', async () => {
+    const f = await v232cPortal(async () => ({ body: {} }), '?demo=1&kind=client&orders=1&n=Demo+Pest+Co');
+    try {
+      const doc = f.contentDocument;
+      const win = f.contentWindow;
+      const $ = (id) => doc.getElementById(id);
+      await c244OpenOrder(f);
+      const placed = Array.from(doc.querySelectorAll('input[name="order-place"]')).filter((n) => n.checked).map((n) => n.value);
+      const access = Array.from(doc.querySelectorAll('input[name="order-access"]')).filter((n) => n.checked).map((n) => n.value);
+      assertEqual(placed.join(','), '', 'no place picked');
+      assertEqual(access.join(','), '', 'no way in picked');
+      assert(!c244Shown(win, $('order-new')), 'and no address box until Another address is picked');
+      const before = win.__demoOrders.length;
+      w237Tap(doc, c244Pick(doc, 'order-service', 'termite-inspection'), 'Termite Inspection');
+      c244Type(win, doc, $('order-name'), 'Sam Agent');
+      c244Leave(win, $('order-name'));
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => c244Shown(win, $('order-err')) && $('order-err').textContent === 'Pick where, or type the address.', 'where is asked for');
+      w237Tap(doc, c244Pick(doc, 'order-place', 'demo-p3'), 'Unit 3, 52 Lithgow Street');
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => c244Shown(win, $('order-err')) && $('order-err').textContent === 'Pick how we get in.', 'the way in is asked for');
+      await wait(500);
+      assertEqual(win.__demoOrders.length, before, 'nothing sent yet');
+      w237Tap(doc, c244Pick(doc, 'order-access', 'tenant'), 'The tenant will let you in');
+      c244Type(win, doc, $('order-tenant-phone'), '0400 555 244');
+      c244Leave(win, $('order-tenant-phone'));
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => c244Shown(win, $('order-done')), 'sent');
+      assertEqual(win.__demoOrders.length, before + 1, 'one order');
+      assertEqual(win.__demoOrders[0].address, 'Unit 3, 52 Lithgow Street, Campbelltown NSW 2560', 'for the place picked');
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v244 fix L5) the business\'s phone and email at the foot of the client, quote and report pages are 44 px taps, on top', async () => {
+    for (const [what, q] of [['client page', '?demo=1&kind=client&n=Demo+Pest+Co'], ['agent\'s page', '?demo=1&kind=client&orders=1&n=Demo+Pest+Co'], ['quote', '?demo=1&kind=quote&n=Demo+Pest+Co'], ['report', '?demo=1&n=Demo+Pest+Co']]) {
+      const f = await v232cPortal(async () => ({ body: {} }), q);
+      try {
+        const doc = f.contentDocument;
+        await waitFor(() => doc.querySelectorAll('.contact a').length >= 2, `${what}: the phone and email`);
+        for (const a of doc.querySelectorAll('.contact a')) {
+          const h = a.getBoundingClientRect().height;
+          assert(h >= 44, `${what}: "${a.textContent}" is ${Math.round(h)} px tall`);
+          w237OnTop(doc, a, `${what}: "${a.textContent}"`);
+        }
+        assert(doc.documentElement.scrollWidth <= f.contentWindow.innerWidth + 1, `${what}: no sideways scroll`);
+      } finally {
+        f.remove();
+        delete window.__v232cStub;
+      }
+    }
+  });
+
+  test('(v244 fix L10) the times to pick are never broken mid-word ("12:30p / m"): one line each at 256 px, at 320 px with 125% text and at 375 px, every time 44 px and inside the card', async () => {
+    const f = await v232cPortal(async () => ({ body: {} }), '?demo=1&kind=client&orders=1&times=1&n=Demo+Pest+Co');
+    try {
+      const doc = f.contentDocument;
+      const win = f.contentWindow;
+      await c244OpenOrder(f);
+      w237Tap(doc, c244Pick(doc, 'order-service', 'termite-inspection'), 'Termite Inspection');
+      await waitFor(() => doc.querySelectorAll('#order-times .otimes .oradio').length >= 2, 'the times');
+      assert(Array.from(doc.querySelectorAll('#order-times .otimes .oradio span')).some((s) => /:30/.test(s.textContent)), 'a half-past time is among them');
+      for (const [width, font] of [[256, ''], [320, '125%'], [375, '']]) {
+        f.style.width = `${width}px`;
+        doc.documentElement.style.fontSize = font;
+        await waitFor(() => win.innerWidth === width, `${width} px`);
+        await wait(50);
+        const card = doc.getElementById('client-order');
+        for (const span of doc.querySelectorAll('#order-times .otimes .oradio span')) {
+          const range = doc.createRange();
+          range.selectNodeContents(span.firstChild || span);
+          const lines = new Set(Array.from(range.getClientRects()).map((r) => Math.round(r.top)));
+          assertEqual(lines.size, 1, `${width} px${font ? ` at ${font} text` : ''}: "${span.textContent}" is on one line`);
+          const label = span.closest('.oradio');
+          assert(label.getBoundingClientRect().height >= 44, `${width} px: "${span.textContent}" is 44 px`);
+          assert(span.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1, `${width} px: "${span.textContent}" is inside the card`);
+          w237OnTop(doc, label.querySelector('input'), `${width} px: the time ${span.textContent}`);
+        }
+        assert(doc.documentElement.scrollWidth <= win.innerWidth + 1, `${width} px: no sideways scroll`);
+      }
+      // A PC keeps two to a row.
+      f.style.width = '1100px';
+      doc.documentElement.style.fontSize = '';
+      await waitFor(() => win.innerWidth === 1100, '1100 px');
+      const row = doc.querySelector('#order-times .otimes');
+      const tops = Array.from(row.querySelectorAll('.oradio')).slice(0, 2).map((l) => Math.round(l.getBoundingClientRect().top));
+      if (tops.length === 2) assertEqual(tops[0], tops[1], 'on a PC, two times to a row');
+      assertEqual(win.getComputedStyle(row).gridTemplateColumns.split(' ').length, 2, 'two columns on a PC');
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+    }
+  });
+
+  test('(v244 fix L8) on the agent\'s page a reload part way through an order keeps what was typed and picked; once the order is sent, a reload starts empty', async () => {
+    const f = await v232cPortal(async () => ({ body: {} }), '?demo=1&kind=client&orders=1&n=Demo+Pest+Co');
+    const reload = async () => {
+      const old = f.contentDocument;
+      f.contentWindow.location.reload();
+      await waitFor(() => f.contentDocument !== old && f.contentDocument.getElementById('order-open'), 'the page loads again', 6000);
+      await c244OpenOrder(f);
+    };
+    try {
+      let doc = f.contentDocument;
+      let win = f.contentWindow;
+      let $ = (id) => doc.getElementById(id);
+      await c244OpenOrder(f);
+      w237Tap(doc, c244Pick(doc, 'order-place', ''), 'Another address');
+      await waitFor(() => c244Shown(win, $('order-new')), 'the address box');
+      c244Type(win, doc, $('order-address'), '17 Jacaranda Drive, Narellan NSW 2567');
+      w237Tap(doc, c244Pick(doc, 'order-service', 'specialist-timber-pest'), 'Specialist Visual Timber Pest Inspection');
+      w237Tap(doc, c244Pick(doc, 'order-access', 'tenant'), 'The tenant will let you in');
+      await waitFor(() => c244Shown(win, $('order-tenant')), 'the tenant');
+      c244Type(win, doc, $('order-tenant-phone'), '0400 555 018');
+      c244Type(win, doc, $('order-notes'), 'Side gate code 4471. Dog in the yard.');
+      c244Type(win, doc, $('order-name'), 'Sam Agent');
+      // Pulled down to refresh, by mistake.
+      await reload();
+      doc = f.contentDocument;
+      win = f.contentWindow;
+      $ = (id) => doc.getElementById(id);
+      assertEqual($('order-notes').value, 'Side gate code 4471. Dog in the yard.', 'the notes are back');
+      assertEqual($('order-address').value, '17 Jacaranda Drive, Narellan NSW 2567', 'the address is back');
+      assertEqual($('order-tenant-phone').value, '0400 555 018', 'the tenant\'s phone is back');
+      assertEqual($('order-name').value, 'Sam Agent', 'their name is back');
+      assert(c244Pick(doc, 'order-place', '').checked && c244Shown(win, $('order-new')), 'Another address, with its box');
+      assert(c244Pick(doc, 'order-service', 'specialist-timber-pest').checked, 'the service picked');
+      assert(c244Pick(doc, 'order-access', 'tenant').checked && c244Shown(win, $('order-tenant')), 'the tenant, with their details');
+      const before = win.__demoOrders.length;
+      w237Tap(doc, $('order-send'), 'Send order');
+      await waitFor(() => c244Shown(win, $('order-done')), 'sent');
+      assertEqual(win.__demoOrders.length, before + 1, 'one order');
+      // Sent: a reload starts again.
+      await reload();
+      doc = f.contentDocument;
+      win = f.contentWindow;
+      $ = (id) => doc.getElementById(id);
+      for (const id of ['order-address', 'order-tenant-phone', 'order-notes', 'order-name']) assertEqual($(id).value, '', `${id} is empty after sending`);
+      assertEqual(Array.from(doc.querySelectorAll('#order-form input[type="radio"]')).filter((n) => n.checked).map((n) => n.value).join(','), '', 'nothing picked');
+    } finally {
+      f.remove();
+      delete window.__v232cStub;
+      try { for (const k of Object.keys(sessionStorage)) if (k.startsWith('scope-order-draft:')) sessionStorage.removeItem(k); } catch (e) { /* none */ }
+    }
+  });
+
+  test('(v244 fix L6) + Add a build with the lot typed as just "7": the board, the toast and the pre-slab booking\'s notes say "Lot 7"', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const made = [];
+    let builder = null;
+    try {
+      builder = await b239SaveBuilder(win, 'C244 Lot Homes', [{ address: '2 Banksia Crescent, Gregory Hills NSW 2557', label: 'Lot 2' }]);
+      await win.ClientsUI.openClient(builder.id);
+      await waitFor(() => doc.getElementById('client-builds-btn'), 'See their builds');
+      w237Tap(doc, doc.getElementById('client-builds-btn'), 'See their builds');
+      await waitFor(() => b239Shown(doc, 'view-builds') && doc.getElementById('builds-add-btn'), 'their board');
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet opens');
+      doc.getElementById('build-add-address').value = '9 Saltbush Way, Oran Park NSW 2570';
+      doc.getElementById('build-add-lot').value = '7';
+      doc.getElementById('toast').textContent = '';
+      w237Tap(doc, doc.getElementById('build-add-save'), 'Save build');
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'saved');
+      await waitFor(() => /Build added/.test(doc.getElementById('toast').textContent), 'the toast');
+      assertEqual(doc.getElementById('toast').textContent, 'Build added: Lot 7.', 'the toast says it is a lot');
+      const key = win.Builds.buildKey('9 Saltbush Way, Oran Park NSW 2570');
+      await waitFor(() => b239Card(doc, key), 'the build is on the board');
+      assertEqual(b239Card(doc, key).querySelector('.build-title').textContent, 'Lot 7', 'the card says Lot 7');
+      assertEqual(win.Clients.sitesOf(await win.DB.getClient(builder.id)).filter((s) => s.label === 'Lot 7').length, 1, 'saved as Lot 7');
+      w237Tap(doc, b239Stage(doc, key, 'pre').querySelector('.build-book'), 'Book pre-slab');
+      await waitFor(() => doc.getElementById('job-form').getBoundingClientRect().height > 0, 'New Job');
+      await waitFor(() => /pre-slab/.test(doc.getElementById('job-notes').value), 'filled in');
+      assertEqual(doc.getElementById('job-notes').value, 'New build: pre-slab (Part A). Lot 7.', 'the notes end "Lot 7."');
+      // "Lot 7a" and words are kept as typed.
+      w237Tap(doc, doc.getElementById('job-form-cancel'), 'Cancel');
+      await waitFor(() => b239Shown(doc, 'view-builds'), 'back on the board');
+      w237Tap(doc, doc.getElementById('builds-add-btn'), '+ Add a build');
+      await waitFor(() => doc.getElementById('build-add-panel'), 'the sheet again');
+      doc.getElementById('build-add-address').value = '11 Saltbush Way, Oran Park NSW 2570';
+      doc.getElementById('build-add-lot').value = 'Stage 2 display home';
+      w237Tap(doc, doc.getElementById('build-add-save'), 'Save build');
+      await waitFor(() => !doc.getElementById('build-add-panel'), 'saved');
+      await waitFor(async () => win.Clients.sitesOf(await win.DB.getClient(builder.id)).some((s) => s.label === 'Stage 2 display home'), 'words are kept as typed');
+    } finally {
+      if (!doc.getElementById('job-form').classList.contains('hidden')) win.closeNewJobFormQuietly();
+      await b239Tidy(win, made, [builder]);
+      await atJobList(win, doc);
+    }
+  });
+
+  test('(v244 fix L7) on a PC, a quote opened from What\'s new on Home goes Back to Home (the browser\'s Back and the quote\'s own back arrow), not to the quotes list', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await atJobList(win, doc);
+    const W = w237Fresh(win, '');
+    W._prime('');
+    const now = win.Date.now();
+    const quote = { ...win.Quotes.blank({ clientName: 'C244 Cafe Roma' }), number: 'Q-9244', clientResponse: { kind: 'accepted', name: 'C244 Cafe Roma', at: now - 60000, revision: 0, source: 'client' } };
+    await win.DB.putQuoteRaw(quote);
+    const line = () => doc.querySelector('#whats-new-list .whats-new-item[data-kind="quote"]');
+    try {
+      await deskOn(win, doc);
+      for (const how of ['Back', 'the back arrow']) {
+        await win.HomeUI.open();
+        await waitFor(() => navView(doc) === 'view-home', 'Home');
+        await W.refresh();
+        const bell = doc.getElementById('desk-whats-new');
+        await waitFor(() => bell && deskShown(win, bell), 'the bell on the PC bar');
+        w237Tap(doc, bell, 'the bell');
+        await waitFor(() => line(), 'the quote line');
+        w237Tap(doc, line(), 'the quote line');
+        await waitFor(() => deskShown(win, doc.getElementById('view-quote')), 'the quote opens');
+        await wait(300);
+        if (how === 'Back') win.NavHistory.handleBack();
+        else w237Tap(doc, doc.getElementById('quote-back-btn'), 'the quote\'s back arrow');
+        await waitFor(() => navView(doc) !== 'view-quote', 'it leaves the quote');
+        await wait(200);
+        assertEqual(navView(doc), 'view-home', `${how} from the quote: Home, where the bell was opened`);
+        assert(deskShown(win, doc.getElementById('view-home')), `${how}: Home is drawn`);
+      }
+      // Opened from the quotes list, the bell still goes Back to the quotes list.
+      await win.QuotesUI.open();
+      await waitFor(() => navView(doc) === 'view-quotes', 'the quotes list');
+      await W.refresh();
+      const bell = doc.getElementById('desk-whats-new');
+      w237Tap(doc, bell, 'the bell');
+      await waitFor(() => line(), 'the quote line');
+      w237Tap(doc, line(), 'the quote line');
+      await waitFor(() => deskShown(win, doc.getElementById('view-quote')), 'the quote opens');
+      await wait(300);
+      win.NavHistory.handleBack();
+      await waitFor(() => navView(doc) !== 'view-quote', 'it leaves the quote');
+      assertEqual(navView(doc), 'view-quotes', 'from the quotes list: back to the quotes list');
+    } finally {
+      W.close();
+      await deskOff(win, doc);
+      W._reset('');
+      await win.DB.putQuoteRaw({ ...quote, removedAt: win.Date.now() }).catch(() => {});
+      if (win.QuotesUI && win.QuotesUI.refreshCounts) await win.QuotesUI.refreshCounts();
+      await W.refresh();
+      await atJobList(win, doc);
+    }
+  });
+
+  // =====================================================================
+  // v244 review fixes (R1-M5-a, R1-M5-b, R1-M7-a, R2-244-1, R2-244-2).
+  // =====================================================================
+  // The plan's worker, watched: each one made, and whether it was closed.
+  // `delayMs` holds back its "open" (as a slow first fetch of the PDF
+  // reader on weak signal would).
+  function r244Workers(win, delayMs) {
+    const Real = win.Worker;
+    const made = [];
+    class Watched extends Real {
+      constructor(url, o) { super(url, o); this.r244Ended = false; made.push(this); }
+      postMessage(m, t) {
+        if (delayMs && m && m.type === 'open') win.setTimeout(() => { if (!this.r244Ended) super.postMessage(m, t); }, delayMs);
+        else super.postMessage(m, t);
+      }
+      terminate() { this.r244Ended = true; super.terminate(); }
+    }
+    win.Worker = Watched;
+    return {
+      made,
+      running: () => made.filter((w) => !w.r244Ended).length,
+      restore: () => { win.Worker = Real; for (const w of made) if (!w.r244Ended) w.terminate(); },
+    };
+  }
+
+  test('(v244 fix R1-M5-a) calendar import: a booking that names someone else at a client\'s old job address is asked about with "Not them" picked, and comes in with no client; one that names nobody there is still theirs', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      // Wendy has her address only on a past job (the house she sold).
+      await win.DB.saveClientsBatch([
+        { id: 'c242-r1-wendy', name: 'Wendy Marsh', phone: '0491 570 321', email: 'wendy.c242@example.com', address: '', sites: [], createdAt: Date.now(), updatedAt: Date.now() },
+      ]).then((r) => r.pushed);
+      await win.DB.addJob({ name: 'C242 Wendy old house', address: '9 Macarthur Road, Camden NSW 2570', clientPhone: '0491 570 321', clientEmail: 'wendy.c242@example.com', clientId: 'c242-r1-wendy' });
+      const ics = c242Ics([
+        // The new owner: named, no phone or email.
+        ...a244Ev('r244-m5a-noah', '20270112', '0900', 'Termite inspection - Noah Patel', 'LOCATION:9 Macarthur Road\\, Camden NSW 2570'),
+        // Nobody named: Wendy's, as v244 fix M5 made it.
+        ...a244Ev('r244-m5a-rodent', '20270113', '0900', 'Rodent treatment', 'LOCATION:9 Macarthur Road\\, Camden NSW 2570'),
+      ]);
+      await c242ToPreview(win, doc, ics, 'r244-m5a.ics');
+      await waitFor(() => c242Count(doc, 'bring') === 2, 'two to bring in');
+      const cards = Array.from(doc.querySelectorAll('#calendar-import-possibles .import-possible'));
+      const card = cards.find((c) => /Noah Patel/.test(c.textContent));
+      assert(card, `Noah Patel's booking is asked about, not joined to Wendy Marsh (${cards.length} asked)`);
+      assertEqual(cards.length, 1, 'only that booking is asked about');
+      w237OnTop(doc, card.querySelector('.import-row-match'), 'why it asks');
+      assert(/Same address, but the booking names Noah Patel, not Wendy Marsh\./.test(card.textContent), `the reason: ${card.textContent}`);
+      assert(card.querySelector('input[data-choice="not"]').checked, '"Not them" is picked');
+      await c242PickService(win, doc);
+      w237Tap(doc, doc.getElementById('calendar-import-go'), 'Bring in');
+      await waitFor(() => doc.getElementById('calendar-import-done-title'), 'finished', 20000);
+      const brought = (await win.DB.getJobs()).filter(c242Mine);
+      assertEqual(brought.length, 2, 'two jobs');
+      const noah = brought.find((j) => /Noah Patel/.test(`${j.name} ${j.notes || ''}`));
+      const rodent = brought.find((j) => j !== noah);
+      assert(noah, 'Noah Patel\'s job');
+      assert(!noah.clientId, `Noah Patel's job has no client (${noah.clientId})`);
+      assert(!/Wendy/.test(noah.name || '') && noah.clientEmail !== 'wendy.c242@example.com' && !/0491\s?570\s?321/.test(noah.clientPhone || ''), `none of Wendy's details on it (${noah.name}, ${noah.clientEmail}, ${noah.clientPhone})`);
+      assertEqual(rodent.clientId, 'c242-r1-wendy', 'the booking that names nobody is still Wendy\'s');
+      // Wendy's own screen: her old job and the rodent booking, not Noah's.
+      await win.ClientsUI.openClient('c242-r1-wendy');
+      await waitFor(() => b214Shown(doc.getElementById('view-client')) && doc.getElementById('client-title').textContent === 'Wendy Marsh', 'Wendy Marsh\'s screen');
+      assert(!/Noah Patel/.test(doc.getElementById('view-client').textContent), 'Noah Patel\'s booking is not on Wendy\'s screen');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v244 fix R1-M5-b) calendar import with an agency client of 4,000 rental jobs: the preview opens and a tap on "Same client" is drawn in well under a second and a half', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    const realGetJobs = win.DB.getJobs;
+    win.IS_DEMO = true;
+    try {
+      await c242Setup(win);
+      await win.DB.saveClientsBatch([
+        { id: 'c242-r1-agency', name: 'Camden Rentals', phone: '0491 570 331', email: '', address: '', sites: [], createdAt: Date.now(), updatedAt: Date.now() },
+      ]).then((r) => r.pushed);
+      // The agency's jobs, each at a rental of its own.
+      const many = [];
+      for (let i = 0; i < 4000; i++) many.push({ id: `r244-rental-${i}`, name: `Rental ${i}`, clientId: 'c242-r1-agency', address: `${i + 1} Rental${i} Street, Camden NSW 2570`, status: 'completed', createdAt: 1, updatedAt: 1 });
+      win.DB.getJobs = async (...a) => (await realGetJobs.apply(win.DB, a)).concat(many);
+      const t0 = win.performance.now();
+      await c242ToPreview(win, doc, c242Ics([
+        ...a244Ev('r244-m5b-dan', '20270112', '0900', 'Desmond Whitcombe follow up'),
+      ]), 'r244-m5b.ics');
+      const opened = win.performance.now() - t0;
+      assert(opened < 3000, `the preview opened in ${Math.round(opened)} ms`);
+      const sameIn = () => { const c = doc.querySelector('#calendar-import-possibles .import-possible'); return c && c.querySelector('input[data-choice="same"]'); };
+      assert(sameIn(), 'the name-only booking is asked about');
+      const t1 = win.performance.now();
+      w237Tap(doc, sameIn(), 'Same client');
+      await waitFor(() => sameIn() && sameIn().checked && sameIn().closest('label').classList.contains('active'), 'Same client is drawn picked', 15000);
+      const took = win.performance.now() - t1;
+      assert(took < 1500, `the tap was drawn in ${Math.round(took)} ms`);
+      // And the index keeps each place once.
+      const ix = win.CalendarImport.clientIndex([{ id: 'a', name: 'A B' }], [{ clientId: 'a', address: '1 Two Street, Camden' }, { clientId: 'a', address: '1 two street camden' }, { clientId: 'a', address: '3 Four Road, Camden' }]);
+      assertEqual(ix.places.get(ix.all[0]).join(' | '), '1 Two Street, Camden | 3 Four Road, Camden', 'each place once');
+    } finally {
+      win.DB.getJobs = realGetJobs;
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v244 fix R1-M7-a) a builder\'s PDF on weak signal: the time it takes to fetch the PDF reader is not counted against "too detailed" (an ordinary plan opens), the open itself still is, and Cancel works while it fetches', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const TOO = 'That plan is too detailed to open on this phone. Take a photo of it instead.';
+    let watched = null;
+    try {
+      // A slow fetch (2 s) and a 1 s limit: the one-page plan still opens.
+      watched = r244Workers(win, 2000);
+      let said = '';
+      let got = null;
+      try { got = await win.PlanMarkup.planFromFile(p243Pdf(win, 1), { limitMs: 1000 }); } catch (e) { said = e.userMessage || e.message; }
+      assert(got && got.from === 'pdf', `an ordinary plan opens after a slow fetch (said: ${said})`);
+      watched.restore();
+      // The open itself is still timed, from when the reader is in.
+      watched = r244Workers(win, 1500);
+      const heavy = v244LinesPdf(win, 100000);
+      const t0 = win.performance.now();
+      said = '';
+      try { await win.PlanMarkup.planFromFile(heavy, { limitMs: 1500 }); said = 'opened'; } catch (e) { said = e.userMessage || e.message; }
+      const ms = win.performance.now() - t0;
+      assertEqual(said, TOO, 'a plan too detailed is still said to be');
+      assert(ms > 2900 && ms < 9000, `timed from when the reader was in, not from the start (${Math.round(ms)} ms)`);
+      await waitFor(() => watched.running() === 0, 'its worker closed');
+      watched.restore();
+      // On the page: Cancel, really tapped while the reader is still coming.
+      watched = r244Workers(win, 4000);
+      await frameViewport(win, 375);
+      await p243Cert(win, doc, { name: 'V244 Weak Signal' });
+      const toasts = await catchToasts(win, async (got2) => {
+        await p243Choose(win, doc, p243Pdf(win, 1), { waitEditor: false });
+        await waitFor(() => doc.getElementById('plan-status-cancel'), 'Opening the plan, with a Cancel');
+        await wait(700);
+        w237Tap(doc, doc.getElementById('plan-status-cancel'), 'Cancel');
+        await waitFor(() => !doc.getElementById('plan-status'), 'stopped', 2000);
+        await waitFor(() => got2.includes('The plan was not added.'), 'and says so');
+      });
+      assert(toasts.includes('The plan was not added.'), toasts.join(' | '));
+      assertEqual(watched.running(), 0, 'the worker is closed');
+      assert(p243Shown(win, doc, 'plan-add-btn') && !doc.getElementById('plan-markup'), 'nothing added; the question is back');
+    } finally {
+      if (watched) watched.restore();
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v244 fix R2-244-1) a double tap ending a barrier line on a short last leg (1.5 m, about 18 px on a 360 px phone) keeps that corner: 3 corners, and the hint, caption and certificate say 9.5 m; a double tap that slips just off the last corner adds none, and the hint says so', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const realPrompt = win.prompt;
+    const wasDemo = win.IS_DEMO;
+    win.IS_DEMO = true;
+    try {
+      await frameViewport(win, 360);
+      const hintText = () => doc.getElementById('plan-markup-hint').textContent;
+      // A slip: a double tap 7 px off the last corner.
+      const { ed: ed0 } = await v244Sample(win, doc, 'V244 Slip');
+      for (const p of [[300, 1050], [900, 1050]]) { p243Tap(win, doc, p); await wait(450); }
+      const s0 = ed0.toScreen([900, 1050]);
+      const slip = ed0.toPlan(s0[0] + 7, s0[1]);
+      p243Tap(win, doc, slip);
+      p243Tap(win, doc, slip);
+      assert(!ed0.current(), 'the double tap ends the line');
+      assertEqual(JSON.stringify(ed0.marks().lines[0].pts), '[[300,1050],[900,1050]]', 'no corner on top of the last one');
+      assert(/^Line ended on its last corner \(the double tap was on it\)\./.test(hintText()), `said in the hint (${hintText()})`);
+      p243Tap(win, doc, [300, 1450]);
+      assert(/^Tap the next corner/.test(hintText()), 'the next tap moves the hint on');
+      await p243Leave(win, doc);
+
+      // The short last leg, with the scale set from the 16.0 m dimension.
+      const { ed, job } = await v244Sample(win, doc, 'V244 Short Leg', { report: { documentType: 'termite_certificate', sections: { inspector: { inspectorName: 'Alex Nguyen' } }, auditLog: [], schemaVersion: win.REPORT_SCHEMA_VERSION } });
+      w237Tap(doc, doc.getElementById('plan-tool-scale'), 'Set scale');
+      win.prompt = () => '16000';
+      p243Tap(win, doc, [300, 300]);
+      p243Tap(win, doc, [1900, 300]);
+      await waitFor(() => ed.marks().scale, 'the scale is set');
+      w237Tap(doc, doc.getElementById('plan-tool-line'), 'Barrier line');
+      for (const p of [[300, 350], [1100, 350]]) { p243Tap(win, doc, p); await wait(450); }
+      const a = ed.toScreen([1100, 350]);
+      const b = ed.toScreen([1100, 500]);
+      const gap = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      assert(gap > 12 && gap < 24, `the last leg is short on screen: ${gap.toFixed(1)} px`);
+      p243Tap(win, doc, [1100, 500]);
+      p243Tap(win, doc, [1100, 500]);
+      assert(!ed.current(), 'the double tap ends the line');
+      assertEqual(JSON.stringify(ed.marks().lines[0].pts), '[[300,350],[1100,350],[1100,500]]', 'three corners: the short last leg is kept');
+      assert(/Barrier in total: 9\.5 m\./.test(hintText()), `the hint: 9.5 m (${hintText()})`);
+      assert(!/Line ended on its last corner/.test(hintText()), 'nothing taken back, so nothing said about it');
+      w237Tap(doc, doc.getElementById('plan-markup-save'), 'Save');
+      await waitFor(() => !doc.getElementById('plan-markup') && doc.getElementById('plan-caption'), 'saved', 8000);
+      const caption = doc.getElementById('plan-caption').textContent;
+      assert(/9\.5 m/.test(caption) && !/8\.0 m/.test(caption), `the caption: 9.5 m (${caption})`);
+      await b212SaveSection(doc);
+      const html = win.ReportPrint.buildBodyHtml(await win.DB.getJob(job.id), await win.DB.getReport(job.id), []);
+      assert(html.includes('Termite barrier line: 9.5 m in total (from the scale set on the plan).'), 'the certificate prints 9.5 m in total');
+    } finally {
+      win.prompt = realPrompt;
+      win.IS_DEMO = wasDemo;
+      await p243Leave(win, doc);
+      frame.style.width = '';
+    }
+  });
+
+  test('(v244 fix R2-244-2) Back while a builder\'s PDF is still opening stops it: its worker is closed, no plan editor opens later over the report, and System Diagram still asks for the plan', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let watched = null;
+    try {
+      await frameViewport(win, 375);
+      const job = await p243Cert(win, doc, { name: 'V244 Back Mid Open' });
+      // The open takes 3 s (as a heavy plan does), so Back lands mid-open.
+      watched = r244Workers(win, 3000);
+      const toasts = await catchToasts(win, async () => {
+        await p243Choose(win, doc, p243Pdf(win, 1), { waitEditor: false });
+        await waitFor(() => doc.getElementById('plan-status-cancel'), 'Opening the plan, with a Cancel');
+        await wait(800);
+        assert(doc.getElementById('plan-status-cancel'), 'still opening');
+        win.NavHistory.handleBack();
+        await waitFor(() => !sectionEditorUp(doc), 'Back leaves System Diagram');
+        await waitFor(() => watched.running() === 0, 'the opening is stopped: its worker closed', 1500);
+        // Past the time the plan would have opened.
+        await wait(3500);
+      });
+      assert(!doc.getElementById('plan-markup'), 'no plan editor opened over the report');
+      assert(toasts.includes('The plan was not added.'), `said: ${toasts.join(' | ')}`);
+      assert(!toasts.some((t) => /Marked-up plan added/.test(t)), 'nothing said to be added');
+      const rep = await win.DB.getReport(job.id);
+      const plan = rep && rep.sections && rep.sections.systemDiagram && rep.sections.systemDiagram.builderPlan;
+      assert(!(Array.isArray(plan) && plan.length), 'no plan on the report');
+      openReportSection(doc, 'System Diagram');
+      await waitFor(() => p243Shown(win, doc, 'plan-add-btn'), 'System Diagram asks for the plan again');
+      w237OnTop(doc, doc.getElementById('plan-add-btn'), 'Add the builder\'s plan');
+    } finally {
+      if (watched) watched.restore();
       await p243Leave(win, doc);
       frame.style.width = '';
     }

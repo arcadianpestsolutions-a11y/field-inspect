@@ -982,6 +982,13 @@
         // v207: a may-not-be-here spot left blank is not "left to tick".
         const stillOpen = step.items.filter((i) => stillToTick(i, state));
         const nearlyDone = stillOpen.length > 0 && stillOpen.length <= 3 && stillOpen.length < step.items.length;
+        // "Rest are OK" never answers an item whose OK needs a photo (the
+        // durable notice): that one is answered on purpose.
+        const sweep = stillOpen.filter((i) => i.photoWhen !== 'ok');
+        // v244 fix L1: the hint names the button as it is drawn below ("All
+        // OK" before any row is answered), and none when there is none.
+        const sweepLabel = sweep.length === step.items.length ? 'All OK' : 'Rest are OK';
+        const thenSweep = sweep.length ? ` Then “${sweepLabel}”.` : '';
         const leftLine = () => {
           const names = stillOpen.map((i) => i.label).join(', ');
           if (stillOpen.length > 1) return `${stillOpen.length} left to tick: ${names}.`;
@@ -990,8 +997,8 @@
         const hintEl = el('div', 'walk-hint' + (nearlyDone ? ' walk-hint-left' : ''), nearlyDone ? leftLine() : (inside
           ? 'No photos needed inside unless something is wrong. Mark an Issue, then photograph it.'
           : (takePhoto
-            ? 'Tap Issue only where something is wrong: the camera opens for the photo. Then “Rest are OK”.'
-            : 'Tap Issue only where something is wrong, then photograph it. Then “Rest are OK”.')));
+            ? `Tap Issue only where something is wrong: the camera opens for the photo.${thenSweep}`
+            : `Tap Issue only where something is wrong, then photograph it.${thenSweep}`)));
         if (nearlyDone) hintEl.dataset.left = String(stillOpen.length);
         container.appendChild(hintEl);
         const list = el('div', 'walk-checks');
@@ -1159,16 +1166,13 @@
         container.appendChild(list);
         // v207: nor a spot that may not be at this property (a water tank,
         // bait stations): those are left blank unless ticked on purpose.
-        const unanswered = step.items.filter((i) => stillToTick(i, state));
-        // "Rest are OK" never answers an item whose OK needs a photo (the
-        // durable notice): that one is answered on purpose.
-        const sweep = unanswered.filter((i) => i.photoWhen !== 'ok');
+        const unanswered = stillOpen;
         // The sweep just made, with a way back (v198).
         if (lastSweep && !lastSweep.moved && lastSweep.step === index && lastSweep.ids.length) {
           container.insertBefore(sweepUndoRow(), list);
         }
         if (sweep.length) {
-          const all = btn(sweep.length === step.items.length ? 'All OK' : 'Rest are OK', 'walk-secondary', () => {
+          const all = btn(sweepLabel, 'walk-secondary', () => {
             commitDraft();
             const sweptAt = index;
             const swept = { step: index, kind: step.kind, area: step.area, title: step.areaTitle, ids: sweep.map((i) => i.id), reopen: noteOpenFor, draft: draft ? { ...draft, kinds: (draft.kinds || []).slice() } : null };

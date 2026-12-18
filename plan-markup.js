@@ -46,6 +46,10 @@
 // pdf.js's own JavaScript decoders vendored beside it, and a page with a
 // picture that still cannot be shown is refused, not shown blank; more than
 // 200 pages is refused; opening has a Cancel and a 45-second limit.
+// v244: the PDF is opened and drawn in a worker (plan-pdf-worker.js), so a
+// page that takes long to draw never freezes the app and Cancel and the
+// limit really work; on the page itself only where a worker cannot draw
+// (window.PLAN_PDF_ON_PAGE says so for the suite).
 //
 // EXPOSES  window.PlanMarkup = { render, forPrint, summarise, planFromFile,
 //          flatten, samplePlanBlob, lengthsOf, MAX_FILE_BYTES, MAX_EDGE }
@@ -61,11 +65,16 @@
   const MAX_EDGE = 3000;
   const QUALITY = 0.88;
   const THUMB_PAGES = 30;
+  // v244 review (R2-244-1): how near (screen px) a double tap's first tap
+  // must be to the corner before it to count as on top of it.
+  const ON_CORNER = 10;
   const ORIG = 'pln-o-';
   const MARK = 'pln-m-';
   const PDFJS_DIR = 'vendor/pdfjs/';
   const PDFJS_SRC = `${PDFJS_DIR}pdf.min.js`;
   const PDFJS_WORKER = `${PDFJS_DIR}pdf.worker.min.js`;
+  // v244 fix M7: where a PDF is opened and drawn, off the screen's thread.
+  const PLAN_WORKER = 'plan-pdf-worker.js';
   const COLOUR = {
     barrier: '#d0021b', measure: '#1565c0', scale: '#2e7d32',
     labelBg: '#fff59d', labelInk: '#111111', point: '#ff6f00',
@@ -102,12 +111,22 @@
   // show where anything is.
   const showsWhere = (m) => !!m && ((m.lines || []).length + (m.labels || []).length) > 0;
 
+  // A length as fmtM shows it, as a number: whole metres from 100 m, else
+  // to a tenth.
+  const shownM = (m) => (m >= 100 ? Math.round(m) : Number(m.toFixed(1)));
   // What each line and measurement comes to, in metres (0 with no scale).
+  // v244 fix L3/L4: the barrier's total is the sum of the line lengths as
+  // each is printed beside its line, so the figures on the plan add up to
+  // the total under it; barrierText is that total in words, the one
+  // figure the hint, the plan's key, the caption and the certificate use.
   function lengthsOf(marks) {
     const k = metresPerPx(marks && marks.scale);
     const lines = ((marks && marks.lines) || []).map((l) => polyLen(l.pts) * k);
     const measures = ((marks && marks.measures) || []).map((x) => dist(x.a, x.b) * k);
-    return { scaled: k > 0, lines, measures, barrierTotal: lines.reduce((a, b) => a + b, 0) };
+    const shown = lines.map(shownM);
+    const barrierTotal = Math.round(shown.reduce((a, b) => a + b, 0) * 10) / 10;
+    const barrierText = shown.length && shown.every((v) => v >= 100) ? `${Math.round(barrierTotal)} m` : `${barrierTotal.toFixed(1)} m`;
+    return { scaled: k > 0, lines, measures, barrierTotal, barrierText };
   }
 
   // The words printed on the plan and under it in the PDF.
@@ -213,6 +232,123 @@
     return c;
   }
 
+  // v244 fix M7: the PDF opened and drawn in a worker of its own
+  // (plan-pdf-worker.js). A page that takes a long time to draw (one huge
+  // line) froze the whole app when drawn here: no tap worked, so Cancel and
+  // the time limit never could. Stopping the drawing closes the worker (the
+  // next page drawn opens the file again in a new one). Same shape as
+  // mainDoc below: { numPages, render(n, maxEdge, hold), destroy() }.
+  function workerDoc(file) {
+    const abs = (p) => new URL(p, document.baseURI).href;
+    let w = null;
+    let opening = null;   // the open under way: one promise, shared
+    let ended = false;    // destroy()ed: nothing more is drawn
+    let seq = 0;
+    const waits = new Map(); // id -> { resolve, reject }
+    let onOpen = null;
+    const stoppedError = () => { const e = new Error('stopped'); e.code = 'stopped'; return e; };
+    const kill = () => {
+      if (w) { try { w.terminate(); } catch (e) { /* already gone */ } }
+      w = null;
+      opening = null;
+      if (onOpen) { const f = onOpen; onOpen = null; f.reject(stoppedError()); }
+      for (const [, x] of waits) x.reject(stoppedError());
+      waits.clear();
+    };
+    const open = () => {
+      if (ended) return Promise.reject(stoppedError());
+      if (opening) return opening;
+      opening = new Promise((resolve, reject) => {
+        onOpen = { resolve, reject };
+        let me;
+        try { me = new Worker(abs(PLAN_WORKER), { type: 'module' }); } catch (e) {
+          onOpen = null;
+          const u = new Error('unsupported'); u.code = 'unsupported';
+          reject(u);
+          return;
+        }
+        w = me;
+        me.onmessage = (ev) => {
+          const m = (ev && ev.data) || {};
+          if (m.id != null) {
+            const x = waits.get(m.id);
+            if (!x) { if (m.bitmap && m.bitmap.close) m.bitmap.close(); return; }
+            waits.delete(m.id);
+            if (m.type === 'rendered') x.resolve(m);
+            else { const e = new Error('draw'); e.code = 'draw'; x.reject(e); }
+            return;
+          }
+          // v244 review (R1-M7-a): pdf.js is fetched; the open itself next.
+          if (m.type === 'loaded') {
+            const f = api.onLoaded;
+            api.onLoaded = null;
+            if (f && onOpen) f();
+            return;
+          }
+          if (!onOpen) return;
+          const f = onOpen; onOpen = null;
+          if (m.type === 'opened') f.resolve(m.pages);
+          else { const e = new Error(m.code || 'damaged'); e.code = m.code || 'damaged'; f.reject(e); }
+        };
+        // The worker itself could not start (an older browser): drawn on
+        // the page instead. After it has opened, a draw that dies is a
+        // page that could not be drawn.
+        me.onerror = (ev) => {
+          if (ev && ev.preventDefault) ev.preventDefault();
+          if (onOpen) {
+            const f = onOpen; onOpen = null;
+            const u = new Error('unsupported'); u.code = 'unsupported';
+            if (w === me) { try { me.terminate(); } catch (e) { /* gone */ } w = null; opening = null; }
+            f.reject(u);
+            return;
+          }
+          for (const [, x] of waits) { const e = new Error('draw'); e.code = 'draw'; x.reject(e); }
+          waits.clear();
+        };
+        me.postMessage({ type: 'open', file, lib: abs(PDFJS_SRC), workerLib: abs(PDFJS_WORKER), wasmUrl: abs(PDFJS_DIR) });
+      });
+      return opening;
+    };
+    const api = {
+      numPages: 0,
+      onLoaded: null, // called once, when the worker has pdf.js (R1-M7-a)
+      async open() { api.numPages = await open(); return api.numPages; },
+      async render(n, maxEdge, hold) {
+        if (hold && hold.stopped) throw stoppedError();
+        await open();
+        if (ended || (hold && hold.stopped)) throw stoppedError();
+        const id = ++seq;
+        const got = new Promise((resolve, reject) => { waits.set(id, { resolve, reject }); });
+        const task = { cancel: () => kill() };
+        if (hold) hold.task = task;
+        w.postMessage({ type: 'render', id, n, maxEdge });
+        let m;
+        try { m = await got; } finally { if (hold && hold.task === task) hold.task = null; }
+        const c = document.createElement('canvas');
+        c.width = m.w;
+        c.height = m.h;
+        const g = c.getContext('2d');
+        g.fillStyle = '#fff';
+        g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(m.bitmap, 0, 0);
+        try { m.bitmap.close(); } catch (e) { /* freed */ }
+        c.__imageFailed = !!m.imageFailed;
+        return c;
+      },
+      destroy() { ended = true; kill(); },
+    };
+    return api;
+  }
+  // The same, drawn here on the page (before v244, and where a worker
+  // cannot draw).
+  const mainDoc = (doc) => ({
+    numPages: doc.numPages,
+    render: (n, maxEdge, hold) => renderPage(doc, n, maxEdge, hold),
+    destroy() {},
+  });
+  const canUseWorker = () => typeof Worker === 'function' && typeof OffscreenCanvas === 'function'
+    && typeof createImageBitmap === 'function' && !window.PLAN_PDF_ON_PAGE;
+
   async function isPdf(file) {
     try {
       const head = new Uint8Array(await file.slice(0, 5).arrayBuffer());
@@ -226,6 +362,8 @@
   const MAX_PAGES = 200;
   const OPEN_LIMIT_MS = 45000;
   const TOO_DETAILED = 'That plan is too detailed to open on this phone. Take a photo of it instead.';
+  const LOCKED = 'That PDF is locked with a password, so Scope can\'t open it. Take a photo of the plan instead.';
+  const DAMAGED = 'Scope couldn\'t open that PDF. It may be damaged. Take a photo of the plan instead.';
 
   // opts: { signal (an AbortSignal: Cancel), limitMs }. Resolves null when
   // cancelled or no page was chosen.
@@ -233,19 +371,19 @@
     const o = opts || {};
     const signal = o.signal || null;
     const limitMs = o.limitMs > 0 ? o.limitMs : OPEN_LIMIT_MS;
-    let lib;
-    try { lib = await loadPdfJs(); } catch (e) {
-      throw said('Opening a PDF needs signal the first time, to fetch the PDF reader. Try again with signal, or take a photo of the plan instead.');
-    }
     if (signal && signal.aborted) return null;
     let doc;
     let task = null;
+    let viaWorker = null;
     const hold = { task: null };
     let stopped = '';   // 'cancel' or 'time'
     let timer = null;
     // The file is closed after (its worker too): the loading task is what
     // pdf.js closes, not the document.
-    const close = () => { try { if (task) task.destroy(); } catch (e) { /* already closed */ } };
+    const close = () => {
+      try { if (task) task.destroy(); } catch (e) { /* already closed */ }
+      try { if (viaWorker) viaWorker.destroy(); } catch (e) { /* already closed */ }
+    };
     const stop = (why) => {
       if (stopped) return;
       stopped = why;
@@ -262,9 +400,20 @@
       if (stopped === 'time') throw said(TOO_DETAILED);
       return stopped === 'cancel';
     };
-    try {
+    // On the page itself (before v244, and where the worker can't).
+    // Resolves null when stopped.
+    // v244 review (R1-M7-a): fetching pdf.js (the first time, on weak
+    // signal, slow) is never timed: only the opening and drawing are.
+    const openOnPage = async () => {
+      let lib;
+      unlimit();
+      try { lib = await loadPdfJs(); } catch (e) {
+        if (ifStopped()) return null;
+        throw said('Opening a PDF needs signal the first time, to fetch the PDF reader. Try again with signal, or take a photo of the plan instead.');
+      }
+      if (ifStopped()) return null;
+      limit();
       try {
-        limit();
         const data = new Uint8Array(await file.arrayBuffer());
         // The pictures a scanned plan is made of (CCITT fax, JBIG2, JPEG
         // 2000) are decoded by pdf.js's own JavaScript decoders, vendored
@@ -274,25 +423,57 @@
           data, isEvalSupported: false, disableWorkerRendering: true, useWorkerFetch: false, enableXfa: false,
           useWasm: false, wasmUrl: new URL(PDFJS_DIR, document.baseURI).href,
         });
-        doc = await task.promise;
+        return mainDoc(await task.promise);
       } catch (e) {
         if (ifStopped()) return null;
-        if (e && e.name === 'PasswordException') throw said('That PDF is locked with a password, so Scope can\'t open it. Take a photo of the plan instead.');
-        throw said('Scope couldn\'t open that PDF. It may be damaged. Take a photo of the plan instead.');
+        if (e && e.name === 'PasswordException') throw said(LOCKED);
+        throw said(DAMAGED);
+      }
+    };
+    // v244 fix M7: the worker is done with; the page tries instead.
+    const dropWorker = () => { if (viaWorker) viaWorker.destroy(); viaWorker = null; };
+    try {
+      // v244 fix M7: opened in a worker first. Anything but a password
+      // (or a stop) the worker could not do is tried again on the page, as
+      // before v244, so a browser short of something the worker needs
+      // still opens every plan it opened before.
+      // v244 review (R1-M7-a): the time limit starts once the worker has
+      // pdf.js (Cancel works all the while).
+      if (canUseWorker()) {
+        viaWorker = workerDoc(file);
+        viaWorker.onLoaded = () => { if (!stopped) limit(); };
+        try { await viaWorker.open(); doc = viaWorker; } catch (e) {
+          if (ifStopped()) return null;
+          if (e && e.code === 'password') throw said(LOCKED);
+          dropWorker();
+        }
+      }
+      if (!doc) {
+        doc = await openOnPage();
+        if (!doc) return null;
       }
       unlimit();
       const pages = doc.numPages;
-      if (!(pages >= 1)) throw said('Scope couldn\'t open that PDF. It may be damaged. Take a photo of the plan instead.');
+      if (!(pages >= 1)) throw said(DAMAGED);
       if (pages > MAX_PAGES) {
         throw said(`This PDF has ${pages} pages, more than Scope opens (${MAX_PAGES}). Save just the plan page as a PDF of its own, or take a photo of it.`);
       }
       const page = pages > 1 ? await choose(doc, pages) : 1;
       if (!page || ifStopped()) return null;
       limit();
-      let c;
-      try { c = await renderPage(doc, page, MAX_EDGE, hold); } catch (e) {
+      let c = null;
+      try { c = await doc.render(page, MAX_EDGE, hold); } catch (e) {
         if (ifStopped()) return null;
-        throw said(`Scope couldn't draw page ${page} of that PDF. Try another page, or take a photo of the plan.`);
+        if (doc === viaWorker && e && e.code === 'draw') {
+          dropWorker();
+          const here = await openOnPage();
+          if (!here) return null;
+          try { c = await here.render(page, MAX_EDGE, hold); } catch (e2) {
+            if (ifStopped()) return null;
+            c = null;
+          }
+        }
+        if (!c) throw said(`Scope couldn't draw page ${page} of that PDF. Try another page, or take a photo of the plan.`);
       }
       unlimit();
       if (ifStopped()) return null;
@@ -378,7 +559,7 @@
         for (const t of thumbs) {
           if (done) return;
           try {
-            drawing = renderPage(doc, t.n, 220, hold);
+            drawing = doc.render(t.n, 220, hold);
             const c = await drawing;
             if (done) return;
             c.className = 'plan-page-thumb';
@@ -567,7 +748,7 @@
     probe.font = font;
     const L = lengthsOf(marks);
     const key = [];
-    if ((marks.lines || []).length) key.push({ kind: 'barrier', text: L.scaled ? `Termite barrier line: ${fmtM(L.barrierTotal)} in total` : 'Termite barrier line' });
+    if ((marks.lines || []).length) key.push({ kind: 'barrier', text: L.scaled ? `Termite barrier line: ${L.barrierText} in total` : 'Termite barrier line' });
     if ((marks.measures || []).length) key.push({ kind: 'measure', text: 'Measurement' });
     if ((marks.labels || []).length) key.push({ kind: 'label', text: 'Label' });
     if (marks.scale) key.push({ kind: 'scale', text: 'Scale line' });
@@ -643,7 +824,13 @@
     return b;
   }
 
-  // opts: { image, w, h, marks, subtitle, signed, by, isNew }. Resolves the
+  // v244 fix M4: where the tap that opened the plan was (from its click),
+  // and how soon after the plan opens a tap there is still that same
+  // double tap.
+  const OPEN_TAP_MS = 450;
+  const tapAt = (e) => (e && (e.clientX || e.clientY) ? { x: e.clientX, y: e.clientY } : null);
+
+  // opts: { image, w, h, marks, subtitle, signed, by, isNew, openedBy }. Resolves the
   // saved { marks, blob } (the marked-up copy), or null when left unsaved.
   function openEditor(opts) {
     return new Promise((resolve) => {
@@ -658,6 +845,7 @@
       const undoStack = [];
       const redoStack = [];
       let lastTap = null;      // { at, sx, sy } for a double tap
+      let tookBack = false;    // a double tap's first corner was taken back (R2-244-1)
       let saving = false;
       let asking = false;
       let closed = false;
@@ -666,6 +854,7 @@
       panel.id = 'plan-markup';
       panel.className = 'modal plan-markup';
       panel.__openedAt = Date.now();
+      const opener = opts.openedBy || null; // v244 fix M4
 
       const bar = document.createElement('header');
       bar.className = 'topbar plan-markup-bar';
@@ -794,12 +983,17 @@
       // says to zoom in on each end: a finger's few pixels at Fit put every
       // length out by several per cent.
       function sayHint() {
-        const L = lengthsOf(marks);
+        // v244 fix L3: with the line being drawn, as Save counts it.
+        const withCurrent = { ...marks, lines: (marks.lines || []).concat(current && current.pts.length >= 2 ? [current] : []) };
+        const L = lengthsOf(withCurrent);
         let t = '';
         if (tool === 'line') {
+          // v244 review (R2-244-1): a double tap on the last corner ended the
+          // line there, and added no second corner on top of it: said.
           t = current && current.pts.length
             ? 'Tap the next corner. Double-tap, or Finish line, to end it.'
-            : 'Tap along the slab edge to draw the termite barrier. Drag to move; pinch or + to zoom.';
+            : (tookBack ? 'Line ended on its last corner (the double tap was on it).'
+              : 'Tap along the slab edge to draw the termite barrier. Drag to move; pinch or + to zoom.');
         } else if (tool === 'label') {
           t = 'Tap a spot to label it (e.g. "Physical barrier to penetrations"). Tap a label to change it.';
         } else if (tool === 'scale') {
@@ -809,7 +1003,7 @@
           t = !marks.scale ? 'Set the scale first: tap Set scale, then both ends of a dimension printed on the plan.'
             : (pending ? 'Now tap the other end.' : 'Tap two points to measure. Measure another printed dimension to check the scale.');
         }
-        if (L.scaled && marks.lines.length) t += ` Barrier in total: ${fmtM(L.barrierTotal)}.`;
+        if (L.scaled && withCurrent.lines.length) t += ` Barrier in total: ${L.barrierText}.`;
         hint.textContent = t;
       }
       function syncButtons() {
@@ -840,6 +1034,7 @@
       }
       function undo() {
         if (!undoStack.length) return;
+        tookBack = false;
         redoStack.push(snapshot());
         restore(undoStack.pop());
         pending = null;
@@ -847,6 +1042,7 @@
       }
       function redo() {
         if (!redoStack.length) return;
+        tookBack = false;
         undoStack.push(snapshot());
         restore(redoStack.pop());
         pending = null;
@@ -860,6 +1056,7 @@
       }
       function setTool(next) {
         if (current) finishLine();
+        tookBack = false;
         pending = null;
         tool = next;
         refresh();
@@ -880,7 +1077,10 @@
       // is millimetres, and "12000mm", "12 m" and "12.0" are read too.
       // { m, mm } or null.
       function parseLength(text) {
-        const t = String(text || '').trim().toLowerCase().replace(',', '.').replace(/\s+/g, '');
+        // v244 fix L9: a comma between thousands ("120,000", "12,000mm")
+        // goes; any other comma is a decimal point ("12,5").
+        const t = String(text || '').trim().toLowerCase().replace(/\s+/g, '')
+          .replace(/(\d),(?=\d{3}(\D|$))/g, '$1').replace(',', '.');
         const mm = /^(\d+(?:\.\d+)?)mm$/.exec(t);
         if (mm) return { m: Number(mm[1]) / 1000, mm: true };
         const unit = /^(\d+(?:\.\d+)?)(m|metres|meters)$/.exec(t);
@@ -896,15 +1096,34 @@
         const now = Date.now();
         const prev = lastTap;
         lastTap = { at: now, sx, sy, added: false };
+        tookBack = false;
         if (tool === 'line') {
           // v243 review (R3-5): a double tap is one gesture. Two taps close
           // together in time and place end the line; a corner the first of
           // them put down is taken back (a finger is never exactly on the
           // last corner), and a double tap with no line under way (the
           // phone's usual "zoom here") starts nothing.
+          // v244 fix M2: the first tap's corner is only taken back when it
+          // sits on top of the corner before it (or began the line); a
+          // double tap on a new corner keeps that corner and ends the line
+          // there, and one on the first corner closes the loop on it.
+          // v244 review (R2-244-1): "on top of" is a finger's slip (under
+          // ON_CORNER px), not 24 px: at a phone's fitted zoom 24 px is about
+          // 2 m of slab, and a short last leg (a porch return) was dropped.
           if (prev && now - prev.at < 400 && Math.hypot(prev.sx - sx, prev.sy - sy) < 24) {
             lastTap = null;
-            if (prev.added && undoStack.length) restore(undoStack.pop());
+            if (prev.added && current && current.pts.length) {
+              const pts = current.pts;
+              const n = pts.length;
+              const before = n >= 2 ? toScreen(pts[n - 2]) : null;
+              const start = n >= 4 ? toScreen(pts[0]) : null;
+              if (!before || Math.hypot(before[0] - prev.sx, before[1] - prev.sy) < ON_CORNER) {
+                if (undoStack.length) restore(undoStack.pop());
+                if (before) tookBack = true;
+              } else if (start && Math.hypot(start[0] - prev.sx, start[1] - prev.sy) < 24) {
+                pts[n - 1] = pts[0].slice();
+              }
+            }
             if (current && current.pts.length >= 2) { remember(); finishLine(); }
             refresh();
             return;
@@ -1006,6 +1225,11 @@
       };
       canvas.addEventListener('pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0) return;
+        // v244 fix M4: the second tap of a double tap on the button that
+        // opened the plan (Try the sample plan, Mark up) lands on the plan
+        // as it opens: not a corner.
+        if (opener && Date.now() - panel.__openedAt < OPEN_TAP_MS
+          && Math.hypot(e.clientX - opener.x, e.clientY - opener.y) < 40) { e.preventDefault(); return; }
         try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* a synthetic pointer */ }
         down.set(e.pointerId, local(e));
         if (down.size === 1) {
@@ -1093,6 +1317,7 @@
         marks = emptyMarks();
         current = null;
         pending = null;
+        tookBack = false;
         refresh();
       });
       // Ctrl+Z / Ctrl+Y while the editor is open, wherever focus is (a
@@ -1200,6 +1425,8 @@
     wrapEl.className = 'plan-field';
     let thumbUrl = null;
     let busy = false;
+    // v244 review (R2-244-2): this page is still the one on the screen.
+    const onScreen = () => wrapEl.isConnected && wrapEl.getClientRects().length > 0;
 
     const input = document.createElement('input');
     input.type = 'file';
@@ -1244,12 +1471,13 @@
         wrapEl.append(add);
         if (window.IS_DEMO) {
           const sample = button('plan-sample-btn', 'Try the sample plan', 'btn btn-secondary full plan-field-btn');
-          sample.addEventListener('click', async () => {
+          sample.addEventListener('click', async (e) => {
             if (busy) return;
             busy = true;
+            const openedBy = tapAt(e);
             try {
               const s = await samplePlanBlob();
-              await edit({ blob: s.blob, w: s.w, h: s.h, from: 'sample', isNew: true });
+              await edit({ blob: s.blob, w: s.w, h: s.h, from: 'sample', isNew: true, openedBy });
             } finally { busy = false; }
           });
           wrapEl.appendChild(sample);
@@ -1275,7 +1503,7 @@
         none.textContent = 'This plan is not on this phone yet. Tap to bring it down (needs signal).';
         fig.appendChild(none);
       }
-      fig.addEventListener('click', () => openSaved());
+      fig.addEventListener('click', (e) => openSaved(tapAt(e)));
       const cap = document.createElement('p');
       cap.className = 'plan-field-caption';
       cap.id = 'plan-caption';
@@ -1289,13 +1517,13 @@
       if (marked && !matched) bits.push('Marked up.');
       else if (marked && d) bits.push(`${markCount(m) ? 'Marked up' : 'Added'} by ${d.by || 'the technician'}${d.at ? `, ${fmtDay(d.at)}` : ''}.`);
       else bits.push('Not marked up yet.');
-      if (L.scaled && m.lines.length) bits.push(`Barrier line ${fmtM(L.barrierTotal)} (from the scale set on the plan).`);
+      if (L.scaled && m.lines.length) bits.push(`Barrier line ${L.barrierText} (from the scale set on the plan).`);
       cap.textContent = bits.join(' ');
       const row = document.createElement('div');
       row.className = 'plan-field-buttons';
       const kept = marksOf(d);
       const editBtn = button('plan-edit-btn', markCount(kept) ? 'Change the marks' : 'Mark up the plan', 'btn btn-secondary plan-field-btn');
-      editBtn.addEventListener('click', () => openSaved());
+      editBtn.addEventListener('click', (e) => openSaved(tapAt(e)));
       const replace = button('plan-replace-btn', 'Use a different plan', 'btn btn-secondary plan-field-btn');
       replace.addEventListener('click', async () => {
         if (busy) return;
@@ -1338,7 +1566,11 @@
       const subtitle = src.from === 'pdf' ? `Page ${src.page} of ${src.pages}`
         : (src.from === 'sample' ? 'Sample plan (demo)' : 'Photo of the plan');
       const by = (host.markerName && host.markerName()) || '';
-      const result = await openEditor({ image, w: src.w, h: src.h, marks: src.marks, subtitle, by, isNew: !!src.isNew });
+      // v244 review (R2-244-2): the page this plan is for was left while the
+      // plan opened: no editor over another screen, whose Save had nowhere
+      // to keep the plan.
+      if (!onScreen()) { toast('The plan was not added.'); return; }
+      const result = await openEditor({ image, w: src.w, h: src.h, marks: src.marks, subtitle, by, isNew: !!src.isNew, openedBy: src.openedBy });
       if (!result) return;
       const keep = src.originalId ? find(src.originalId) : null;
       const originalId = keep ? keep.id : `${ORIG}${uid()}`;
@@ -1357,7 +1589,7 @@
       toast(signed() ? 'Plan changed. Save this page to record the amendment.' : 'Marked-up plan added. Save this page to keep it.');
     }
 
-    async function openSaved() {
+    async function openSaved(openedBy) {
       if (busy) return;
       busy = true;
       try {
@@ -1372,7 +1604,7 @@
           if (!img) { toast('Scope could not show that plan on this phone.'); return; }
           w = img.naturalWidth; h = img.naturalHeight;
         }
-        await edit({ blob, w, h, marks: marksOf(d), from: (d && d.from) || 'image', page: d && d.page, pages: d && d.pages, originalId: orig.id });
+        await edit({ blob, w, h, marks: marksOf(d), from: (d && d.from) || 'image', page: d && d.page, pages: d && d.pages, originalId: orig.id, openedBy });
       } finally { busy = false; }
     }
 
@@ -1395,8 +1627,12 @@
         status.appendChild(stop);
       }
       wrapEl.appendChild(status);
+      // v244 review (R2-244-2): leaving the page (Back, or any other screen)
+      // while the plan opens stops it, as Cancel does.
+      const watch = stopper ? setInterval(() => { if (!onScreen() && !stopper.signal.aborted) stopper.abort(); }, 200) : null;
       try {
         const plan = await planFromFile(file, { signal: stopper ? stopper.signal : null });
+        clearInterval(watch);
         status.remove();
         if (!plan) {
           if (stopper && stopper.signal.aborted) toast('The plan was not added.');
@@ -1407,7 +1643,7 @@
         status.remove();
         if (!err || !err.userMessage) { if (window.ErrorLog) window.ErrorLog.note(err, 'plan markup: open'); }
         toast((err && err.userMessage) || 'Scope could not open that plan.');
-      } finally { busy = false; }
+      } finally { clearInterval(watch); busy = false; }
     });
 
     draw();
@@ -1435,7 +1671,7 @@
     const L = lengthsOf(m);
     // v243 review (R3-6): the note about the scale is on the picture
     // itself; only the barrier's total is said again under it, as words.
-    const note = L.scaled && m.lines.length ? `Termite barrier line: ${fmtM(L.barrierTotal)} in total (from the scale set on the plan).` : '';
+    const note = L.scaled && m.lines.length ? `Termite barrier line: ${L.barrierText} in total (from the scale set on the plan).` : '';
     return { entry, caption, note };
   }
 

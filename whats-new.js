@@ -828,7 +828,11 @@
   // invoice's job, or the quotes list). A PC's Back already goes Home.
   let openedFromList = false;
   const backToList = () => { if (window.showJobListView) window.showJobListView(); };
-  async function openRef(ref, fromList) {
+  // v244 (L7): opened from Home on a PC, a quote goes Back to Home (not the
+  // quotes list).
+  let openedFromHome = false;
+  const backToHome = () => { if (window.HomeUI && window.HomeUI.open) window.HomeUI.open(); };
+  async function openRef(ref, fromList, fromHome) {
     if (!ref) return;
     try {
       if (ref.type === 'job') { if (window.showJobViewById) await window.showJobViewById(ref.id); return; }
@@ -843,7 +847,7 @@
         else if (ref.jobId) await window.InvoiceUI.open(ref.jobId);
         return;
       }
-      if (ref.type === 'quote' && window.QuotesUI && window.QuotesUI.openQuote) { await window.QuotesUI.openQuote(ref.id, back || undefined); }
+      if (ref.type === 'quote' && window.QuotesUI && window.QuotesUI.openQuote) { await window.QuotesUI.openQuote(ref.id, back || (fromHome && deskOn() ? backToHome : undefined)); }
       if (ref.type === 'order' && window.ClientOrders && window.ClientOrders.show) { await window.ClientOrders.show(ref.id); }
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'whats new: opening ' + ref.type);
@@ -905,9 +909,10 @@
         tapping = true;
         try {
           const fromList = openedFromList;
+          const fromHome = openedFromHome;
           markDone(it);
           close();
-          await openRef(it.ref, fromList);
+          await openRef(it.ref, fromList, fromHome);
         } finally {
           setTimeout(() => { tapping = false; }, 400);
         }
@@ -971,6 +976,9 @@
       // Where it was opened from: the job list on a phone (R3-4).
       const jl = document.getElementById('view-joblist');
       openedFromList = !deskOn() && !!jl && !jl.classList.contains('hidden');
+      // v244 (L7): or Home on a PC.
+      const home = document.getElementById('view-home');
+      openedFromHome = deskOn() && !!home && !home.classList.contains('hidden');
       const list = el('ul', { class: 'whats-new-list', id: 'whats-new-list', 'aria-live': 'polite' });
       const note = el('p', { class: 'business-hint whats-new-off hidden', id: 'whats-new-off-note' });
       const choose = el('button', { type: 'button', class: 'link-btn whats-new-choose', id: 'whats-new-choose', 'aria-expanded': 'false', 'aria-controls': 'whats-new-kinds', text: 'Choose what shows' });

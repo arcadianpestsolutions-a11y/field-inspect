@@ -5877,6 +5877,19 @@ body.desk #home-orders { margin: 0; }
 .plan-tool.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .plan-action:disabled { opacity: 0.45; cursor: default; }
 .plan-markup .plan-tools { border-top: 1px solid var(--border); }
+/* v244 fix M3: a phone on its side has no room for the plan, the hint and two
+   rows of buttons one above the other (Undo and Finish line were off the
+   bottom). The plan and its hint take the left; the tools and actions a
+   column on the right, two buttons to a row. */
+@media (orientation: landscape) and (max-height: 480px) {
+  .modal.plan-markup { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 38%); grid-template-rows: auto auto minmax(0, 1fr) auto; }
+  .plan-markup .plan-markup-bar { grid-column: 1 / -1; grid-row: 1; }
+  .plan-markup .plan-stage { grid-column: 1; grid-row: 2 / span 2; min-height: 0; }
+  .plan-markup .plan-hint { grid-column: 1; grid-row: 4; }
+  .plan-markup .plan-tools { grid-column: 2; grid-row: 2; border-left: 1px solid var(--border); padding: 6px 8px; }
+  .plan-markup .plan-actions { grid-column: 2; grid-row: 3 / span 2; align-content: flex-start; border-left: 1px solid var(--border); padding: 0 8px calc(8px + var(--safe-bottom)); }
+  .plan-markup .plan-tool, .plan-markup .plan-action { flex: 1 1 calc(50% - 6px); min-width: 0; padding: 6px 8px; }
+}
 
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a

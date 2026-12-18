@@ -67,7 +67,12 @@
   .msg { text-align: center; padding: 40px 16px; color: var(--dim); }
   .msg strong { display: block; color: var(--ink); font-size: 1.1rem; margin-bottom: 6px; }
   .contact { text-align: center; font-size: .86rem; color: var(--dim); margin-top: 24px; }
-  .contact a { color: var(--accent); }
+  /* v244 (L5): the business's phone and email are how someone reaches the
+     business when something here goes wrong: a 44 px tap each. */
+  .contact a {
+    color: var(--accent); display: inline-block; box-sizing: border-box;
+    min-height: 44px; padding: 12px 4px; line-height: 20px; vertical-align: middle;
+  }
   .btn[disabled] { opacity: .55; cursor: default; }
   .btn-quiet {
     background: transparent; color: var(--dim); border: 1px solid var(--line);
@@ -183,7 +188,11 @@
   /* v241: pick a time (optional) with an order. */
   .oday { margin: 12px 0 0; font-size: .86rem; font-weight: 600; color: var(--ink); }
   .otimes { display: grid; grid-template-columns: 1fr 1fr; column-gap: 12px; }
-  .otimes .oradio { border-bottom: 1px solid var(--line); }
+  /* v244 (L10): a time is never broken ("12:30p / m"). Two to a row while
+     both fit; one to a row on a small phone with big text. */
+  .otimes { grid-template-columns: repeat(auto-fit, minmax(max(7.5em, calc(50% - 7px)), 1fr)); }
+  .otimes .oradio { border-bottom: 1px solid var(--line); overflow-wrap: normal; }
+  .otimes .oradio span { white-space: nowrap; }
   .oany { border-bottom: 1px solid var(--line); }
   .otimes-note { margin: 8px 0 0; }
   .corder .oreq { color: var(--ink); }
@@ -597,7 +606,10 @@
   function orderCard(o) {
     const radio = (name, value, label, checked) => `<label class="oradio"><input type="radio" name="${name}" value="${esc(value)}"${checked ? ' checked' : ''}><span>${esc(label)}</span></label>`;
     const places = o.places.length
-      ? `<fieldset class="ofs" id="order-where"><legend>Where?</legend>${o.places.map((p, i) => radio('order-place', p.id, p.address, i === 0)).join('')}${radio('order-place', '', 'Another address', false)}</fieldset>`
+      // v244 (L2): nothing picked under Where? (always a choice: Another
+      // address is there too), as Order another starts, so an agent never
+      // sends an order for a place they did not pick.
+      ? `<fieldset class="ofs" id="order-where"><legend>Where?</legend>${o.places.map((p) => radio('order-place', p.id, p.address, false)).join('')}${radio('order-place', '', 'Another address', false)}</fieldset>`
       : '';
     const today = sydneyToday();
     return `<div class="card" id="client-order"><h2>Order an inspection</h2>
@@ -618,7 +630,7 @@
           <div><label class="f" for="order-from">Suits from (optional)</label><input class="t" id="order-from" type="date" min="${esc(today)}"></div>
           <div><label class="f" for="order-to">Until (optional)</label><input class="t" id="order-to" type="date" min="${esc(today)}"></div>
         </div>
-        <fieldset class="ofs" id="order-access"><legend>How do we get in?</legend>${o.access.map((a, i) => radio('order-access', a.key, a.label, i === 0)).join('')}</fieldset>
+        <fieldset class="ofs" id="order-access"><legend>How do we get in?</legend>${o.access.map((a, i) => radio('order-access', a.key, a.label, o.access.length === 1 && i === 0)).join('')}</fieldset>
         <div id="order-tenant" hidden>
           <label class="f" for="order-tenant-name">Tenant's name (optional)</label>
           <input class="t" id="order-tenant-name" type="text" maxlength="80">
@@ -722,15 +734,56 @@
       box.hidden = false;
       syncDays();
     };
+    // v244 (L8): what is typed and picked is kept for this visit (this tab
+    // only, on this device), so a pull-to-refresh or a reload does not lose
+    // it; it goes once the order is sent.
+    const DRAFT_KEY = `scope-order-draft:${token}`;
+    const DRAFT_TEXT = ['order-address', 'order-unit', 'order-from', 'order-to', 'order-tenant-name', 'order-tenant-phone', 'order-notes', 'order-name', 'order-phone'];
+    const DRAFT_PICK = ['order-place', 'order-service', 'order-access', 'order-time'];
+    const saveDraft = () => {
+      try {
+        const d = {};
+        for (const id of DRAFT_TEXT) { const n = $(id); if (n && n.value) d[id] = String(n.value).slice(0, 600); }
+        for (const name of DRAFT_PICK) { const v = picked(name); if (v !== null) d[name] = v; }
+        if (Object.keys(d).length) sessionStorage.setItem(DRAFT_KEY, JSON.stringify(d));
+        else sessionStorage.removeItem(DRAFT_KEY);
+      } catch (e) { /* no storage here: the form works as before */ }
+    };
+    const dropDraft = () => { try { sessionStorage.removeItem(DRAFT_KEY); } catch (e) { /* nothing kept */ } };
+    const pickIn = (name, value) => {
+      const n = Array.from(form.querySelectorAll(`input[name="${name}"]`)).find((x) => x.value === value);
+      if (n) n.checked = true;
+    };
+    const restoreDraft = () => {
+      let d = null;
+      try { d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null'); } catch (e) { d = null; }
+      if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+      for (const id of DRAFT_TEXT) { const n = $(id); if (n && typeof d[id] === 'string') n.value = d[id].slice(0, n.maxLength > 0 ? n.maxLength : 600); }
+      for (const name of ['order-place', 'order-service', 'order-access']) if (typeof d[name] === 'string') pickIn(name, d[name]);
+      return d;
+    };
     form.addEventListener('change', (e) => {
       if (e && e.target && e.target.name === 'order-service') drawTimes(true);
       // A time picked: what was said above the times is done with.
       if (e && e.target && e.target.name === 'order-time') { const n = $('order-times-said'); if (n) n.remove(); }
-      syncWhere(); syncAccess(); syncDays(); say('');
+      syncWhere(); syncAccess(); syncDays();
+      // v244 (M1): a typed box's change comes as it loses focus, which is
+      // in the middle of the tap on Send order: clearing the line above
+      // Send then moved Send out from under the finger (the tap was lost,
+      // or a second one landed on Not now). A pick (made by its own tap)
+      // still clears it here; typing clears it below.
+      if (e && e.target && (e.target.type === 'radio' || e.target.type === 'checkbox')) say('');
+      saveDraft();
     });
+    form.addEventListener('input', (e) => {
+      if (e && e.target && e.target.type !== 'radio' && e.target.type !== 'checkbox') say('');
+      saveDraft();
+    });
+    const drafted = restoreDraft();
     syncWhere();
     syncAccess();
     drawTimes(false);
+    if (drafted && typeof drafted['order-time'] === 'string') { pickIn('order-time', drafted['order-time']); syncDays(); }
 
     // v240 review R3-2: the form opens where the button was, so the second
     // tap of a double tap would land on a place and quietly pick it. A real
@@ -836,6 +889,8 @@
       // v241 review R3-241-9: the form is put away, so Back's entry for it
       // goes too, and the phone's next Back leaves the page.
       takeBack();
+      // v244 (L8): sent, so nothing typed is kept for a reload.
+      dropDraft();
       // v241: with the time they asked for.
       const asked = ordered && typeof ordered.requestedAt === 'number' && ordered.requestedAt > 0
         ? ` You asked for ${esc(slotWords(ordered.requestedAt))}. ${esc(name)} will confirm the time with you.`
@@ -870,6 +925,7 @@
         if (intro) intro.hidden = false;
         reveal(e);
         say('');
+        saveDraft();
         const first = form.querySelector('input');
         if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
       });

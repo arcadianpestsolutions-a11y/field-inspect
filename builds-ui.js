@@ -485,15 +485,19 @@
       try {
         const fresh = await DB.getClient(who.value);
         if (!fresh) { say('That builder is no longer here.'); return; }
-        let r = window.Clients.addSite(fresh, { address: address.value, label: lot.value });
+        // v244 (L6): a lot typed as just its number ("7", "7a") is saved as
+        // "Lot 7", so the board, the toast and the booking's notes say what
+        // it is, and it counts as a lot when two lots share a street number.
+        const lotLabel = /^\s*\d+[a-z]?\s*$/i.test(lot.value) ? `Lot ${lot.value.trim()}` : lot.value;
+        let r = window.Clients.addSite(fresh, { address: address.value, label: lotLabel });
         // v239 review (R1-2): a second lot at a street number already saved
         // for another lot (a duplex, a split block) is its own build: the
         // lot goes at the start of its address ("Lot 2, 5 Smith St").
-        const typedLot = B().lotOf('', /^\s*\d/.test(lot.value) ? `Lot ${lot.value}` : lot.value);
+        const typedLot = B().lotOf('', /^\s*\d/.test(lotLabel) ? `Lot ${lotLabel}` : lotLabel);
         if (!r.added && r.reason === 'duplicate' && r.site && typedLot && !B().lotOf(address.value, '')) {
           const theirs = B().lotOf(r.site.address, r.site.label);
           if (theirs && theirs !== typedLot) {
-            r = window.Clients.addSite(fresh, { address: `Lot ${typedLot.toUpperCase()}, ${address.value.trim()}`, label: lot.value });
+            r = window.Clients.addSite(fresh, { address: `Lot ${typedLot.toUpperCase()}, ${address.value.trim()}`, label: lotLabel });
           }
         }
         if (!r.added) { say(REASON[r.reason] || 'Could not save it.'); return; }

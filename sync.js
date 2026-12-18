@@ -1304,7 +1304,10 @@
   // sync it starts sends the photos instead of leaving them for an hour.
   try { window.addEventListener('online', () => pushUploadWaits.wake()); } catch (e) { /* no window events */ }
   // Hoisted from below the guard, so the suite tests the real ones.
-  window.SyncSections = { isMediaArray, mergeRemoteSections };
+  // v244 (H1): pushFor is what a report push would send for these sections
+  // and uploads (with no key, so no upload waits are touched): for the suite,
+  // which runs with sync off (sectionsForPush is hoisted, so it is here).
+  window.SyncSections = { isMediaArray, mergeRemoteSections, pushFor: (jobId, sections) => sectionsForPush(jobId, sections, null, false) };
   window.SyncUploadRetry = { retryPendingUploadsWith, pendingSectionPhotos, uploadRefused, serverAnswered, uploadWaits, wake: () => pushUploadWaits.wake(), state: uploadRetryState };
 
   // ---------- Chemical stock (v230, stock.js, migration 074) ----------

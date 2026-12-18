@@ -718,18 +718,26 @@
   // is never drawn as markup: this only ever makes text. A link keeps where
   // it goes when its words do not already say it.
   const ENTITIES = { amp: '&', nbsp: ' ', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'" };
+  // v244 fix L12 (mash243 TECH-4): only real web tags are taken out,
+  // so "Side gate <code 4471>" or "<left of door>" written in a plain
+  // calendar stays in the notes. A tag is a known name, then nothing, or
+  // settings written name="value" ("<a few words>" is words).
+  const TAG_NAMES = 'a|b|i|u|s|br|p|div|span|li|ul|ol|dl|dt|dd|font|strong|em|h[1-6]|script|style|img|table|thead|tbody|tfoot|tr|td|th|caption|col|colgroup'
+    + '|hr|blockquote|pre|sup|sub|small|big|center|strike|del|ins|mark|tt|nobr|wbr|html|head|body|meta|title|link|section|article|header|footer|label|o:p';
+  const TAG_RE = new RegExp(`<\\/?(?:${TAG_NAMES})(?:\\s*\\/?|\\s+[^<>]*=[^<>]*)>`, 'gi');
+  const TAG_TEST = new RegExp(`<\\/?(?:${TAG_NAMES})(?:\\s*\\/?|\\s+[^<>]*=[^<>]*)>`, 'i');
   function tidyDescription(v) {
     let s = String(v || '').slice(0, SEARCH.description * 2);
-    if (!/<\/?[a-z][^<>]*>|&[a-z#0-9]+;/i.test(s)) return s;
+    if (!TAG_TEST.test(s) && !/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]+);/i.test(s)) return s;
     s = s.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|h[1-6])>\s*/gi, '\n')
       .replace(/<(script|style)\b[^<>]*>[\s\S]*?<\/\1\s*>/gi, '')
       .replace(/<a\b[^<>]*href\s*=\s*"([^"]*)"[^<>]*>([\s\S]*?)<\/a\s*>/gi, (all, href, words) => {
-        const w = words.replace(/<\/?[a-z][^<>]*>/gi, '').trim();
+        const w = words.replace(TAG_RE, '').trim();
         const to = href.replace(/^(mailto|tel):/i, '').trim();
         if (!to || /^javascript:/i.test(href) || w.replace(/\s/g, '').includes(to.replace(/\s/g, ''))) return w;
         return w ? `${w} (${to})` : to;
       })
-      .replace(/<\/?[a-z][^<>]*>/gi, '');
+      .replace(TAG_RE, '');
     s = s.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]+);/gi, (all, name) => {
       const k = name.toLowerCase();
       if (ENTITIES[k] != null) return ENTITIES[k];
@@ -1016,9 +1024,35 @@
   // An address is worth matching on only with a number and a street in it:
   // "Camden" alone is half the town.
   const placeWorthIt = (a) => /\d/.test(a) && wordsOf(a).filter((w) => /\p{L}/u.test(w)).length >= 2;
-  function clientIndex(clients) {
-    const ix = { email: new Map(), phone: new Map(), place: new Map(), last: new Map(), all: clients || [] };
+  // v244 fix M5 (mash243 OFF-1): the same place written shorter ("15
+  // Carlisle Street" and "15 Carlisle Street, Ingleburn NSW 2565").
+  const placeLike = (a, b) => {
+    const x = addrKey(a).split(' ').filter(Boolean);
+    const y = addrKey(b).split(' ').filter(Boolean);
+    const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+    return short.length > 0 && placeWorthIt(short.join(' ')) && short.every((w, i) => long[i] === w);
+  };
+  // jobs (v244 fix M5): most clients have their address only on their jobs
+  // (New Job and the start-up grouping make a client without one), so a
+  // live client is known by the address of each of their jobs too.
+  function clientIndex(clients, jobs) {
+    const ix = { email: new Map(), phone: new Map(), place: new Map(), last: new Map(), places: new Map(), all: clients || [] };
     const push = (map, k, c) => { if (!k) return; const at = map.get(k); if (at) { if (!at.includes(c)) at.push(c); } else map.set(k, [c]); };
+    // v244 review (R1-M5-b): each client's places kept once, by key, with
+    // the key worked out once a place (an agency's hundreds of rentals made
+    // every tap in the preview slow).
+    const placeKeys = new Map();
+    const addPlace = (a, c) => {
+      if (!a || !placeWorthIt(a)) return;
+      const k = addrKey(a);
+      push(ix.place, k, c);
+      let keys = placeKeys.get(c);
+      if (!keys) { keys = new Set(); placeKeys.set(c, keys); ix.places.set(c, []); }
+      if (keys.has(k)) return;
+      keys.add(k);
+      ix.places.get(c).push(clip(a, CAP.address));
+    };
+    const byId = new Map();
     for (const c of clients || []) {
       if (!c) continue;
       // v242 review (R1-9): an offboarded client is still known by their
@@ -1027,9 +1061,14 @@
       push(ix.email, emailKey(c.email), c);
       push(ix.phone, phoneKey(c.phone), c);
       if (c.archivedAt) continue;
-      for (const a of [c.address].concat(sitesOf(c).map((s) => s && s.address))) if (a && placeWorthIt(a)) push(ix.place, addrKey(a), c);
+      if (c.id) byId.set(c.id, c);
+      for (const a of [c.address].concat(sitesOf(c).map((s) => s && s.address))) addPlace(a, c);
       const w = wordsOf(c.name).filter((x) => x.length > 1);
       if (w.length >= 2) push(ix.last, w[w.length - 1], c);
+    }
+    for (const j of jobs || []) {
+      const c = j && !j.deletedAt && j.clientId ? byId.get(j.clientId) : null;
+      if (c) addPlace(j.address, c);
     }
     // Where an active client and an offboarded one share a detail, the
     // active one is meant.
@@ -1040,12 +1079,25 @@
   }
   // The client a booking is for: { client, how, sure, others, differs, otherName }, or null.
   // Sure: its email or phone is one client's, or its place is one client's
-  // and the booking has no phone or email of its own that says otherwise.
+  // and the booking has no phone or email of its own that says otherwise,
+  // nor names someone else.
   // Maybe (asked): the place is several clients', the place is one client's
   // but the booking's phone and email are someone else's (a new owner, a
   // tenant, a buyer: v242 review R1-6), or a client's full name is in the
   // title with nothing else in common.
+  // v244 fix M5: with { place } too, the client's address the card shows
+  // (the one like the booking's, else their first), and { near } when the
+  // booking's place is like one of theirs, written shorter or longer.
   function matchClient(ix, occ) {
+    const m = matchBare(ix, occ);
+    if (!m || !m.client || !ix || !ix.places) return m;
+    const ps = ix.places.get(m.client) || [];
+    const near = occ && occ.location ? ps.find((p) => placeLike(p, occ.location)) : '';
+    if (near) m.near = true;
+    m.place = near || ps[0] || '';
+    return m;
+  }
+  function matchBare(ix, occ) {
     const one = (list) => (list && list.length === 1 ? list[0] : null);
     // v242 (main-session check): the same email or phone, but the booking
     // names someone else ("Termite inspection - Noah Patel" on Lena
@@ -1074,6 +1126,11 @@
         const theirs = occ.emails.length || occ.phones.length;
         const agree = occ.emails.some((e) => emailKey(e) === emailKey(c.email)) || occ.phones.some((p) => phoneKey(p) && phoneKey(p) === phoneKey(c.phone));
         if (theirs && !agree) return { client: c, how: 'place', sure: false, differs: true };
+        // v244 review (R1-M5-a): the booking names someone else ("Termite
+        // inspection - Noah Patel" at a house Rachel Tanner sold): asked,
+        // never joined to the old client without a word.
+        const other = namesOther(c);
+        if (other) return { client: c, how: 'place', sure: false, otherName: other };
         return { client: c, how: 'place', sure: true };
       }
       if (l && l.length > 1) return { client: named(l) || l[0], how: 'place', sure: false, others: l.length };
@@ -1092,6 +1149,14 @@
 
   // ---------- Which service ----------
   const SERVICE_STOP = new Set(['and', 'the', 'for', 'with', 'set', 'per', 'plus', 'yearly']);
+  // v244 fix M6 (mash243 CODE-4): everyday words in a service's name. One of
+  // them alone never picks the service ("New client - Jones" is not a
+  // Certificate of Installation; "end of day" is not an End of Lease Flea
+  // Treatment). They still count with a word that says the service
+  // ("Termite inspection"), or two of them together ("New construction").
+  const SERVICE_WEAK = new Set(['new', 'end', 'lease', 'construction', 'system', 'systems', 'inspection', 'inspections', 'station', 'stations',
+    'check', 'checks', 'visit', 'visits', 'client', 'clients', 'commercial', 'residential', 'treatment', 'treatments', 'refill', 'renewal',
+    'specialist', 'visual', 'management', 'proposal', 'service', 'services', 'job']);
   // The service whose name the title says best, or null when none, or two
   // equally (left for the owner).
   function guessService(title, services) {
@@ -1103,8 +1168,9 @@
       if (!s || !s.id || s.hidden) continue;
       const kw = Array.from(new Set(wordsOf(s.name).filter((w) => w.length >= 3 && !SERVICE_STOP.has(w))));
       if (!kw.length) continue;
-      const hit = kw.filter((k) => tw.some((t) => t === k || (t.length >= 4 && k.startsWith(t)) || (k.length >= 4 && t.startsWith(k)))).length;
-      if (!hit) continue;
+      const hits = kw.filter((k) => tw.some((t) => t === k || (t.length >= 4 && k.startsWith(t)) || (k.length >= 4 && t.startsWith(k))));
+      const hit = hits.length;
+      if (!hit || (hit < 2 && hits.every((k) => SERVICE_WEAK.has(k)))) continue;
       const score = hit * 1000 + Math.round((hit / kw.length) * 999);
       if (!best || score > best.score) { best = { s, score }; tie = false; } else if (score === best.score) tie = true;
     }
@@ -1185,8 +1251,8 @@
     const leaveCals = new Set((o.leaveCals || []).map(Number));
     const all = o.occ || occurrences(parsed, { now, aheadDays: o.aheadDays, own: o.own });
     const occ = leaveCals.size ? all.filter((x) => !leaveCals.has(Number(x.cal || 0))) : all;
-    const ix = clientIndex(o.clients || []);
     const jobs = (o.jobs || []).filter((j) => j && !j.deletedAt);
+    const ix = clientIndex(o.clients || [], jobs);
     // Jobs brought in before, by the booking (and the visit) they came from.
     const byRef = new Map();
     const bySeries = new Map();
@@ -1234,7 +1300,7 @@
     const asked = new Map();
     const counts = {
       events: (parsed.events || []).filter((e) => !leaveCals.has(Number(e.cal || 0))).length,
-      bring: 0, already: 0, changed: 0, booked: 0, bookedBring: 0, moved: 0, movedBring: 0, repeat: 0, left: 0, leftByYou: 0,
+      bring: 0, already: 0, changed: 0, changedNotCalendar: 0, changedInScope: 0, booked: 0, bookedBring: 0, moved: 0, movedBring: 0, repeat: 0, left: 0, leftByYou: 0,
       possible: 0, possibleVisits: 0, possibleSame: 0, possibleNot: 0, possibleSkip: 0, skippedVisits: 0,
       newClients: 0, sure: 0, noLength: 0, guessed: 0, repeating: occ.some((x) => x.repeating), why: {},
     };
@@ -1266,7 +1332,19 @@
       const before = byRef.get(x.ref);
       if (before) {
         // v242 review (R1-7, R3-242-4): moved in the calendar since.
-        if (before.scheduledAt !== x.start) { it.state = 'changed'; it.changed = { kind: 'time', jobs: [before] }; told.add(before.id); counts.changed++; continue; }
+        if (before.scheduledAt !== x.start) {
+          // v244 fix L11 (mash243 OFF-4): which side moved, from what the job
+          // looked like when it came in (its fingerprint): 'calendar' (the
+          // job is as it came in), 'scope' (the job came in at the
+          // calendar's time and was moved in Scope since), '' (cannot say).
+          const ref = String(before.importRef || '');
+          const fp = ref.lastIndexOf('#') > 0 ? ref.slice(ref.lastIndexOf('#') + 1) : '';
+          const by = !fp ? '' : fingerprint(before) === fp ? 'calendar' : fingerprint({ ...before, scheduledAt: x.start }) === fp ? 'scope' : '';
+          it.state = 'changed'; it.changed = { kind: 'time', jobs: [before], by }; told.add(before.id); counts.changed++;
+          if (by !== 'calendar') counts.changedNotCalendar++;
+          if (by === 'scope') counts.changedInScope++;
+          continue;
+        }
         it.state = 'already';
         counts.already++;
         continue;
