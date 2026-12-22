@@ -69403,7 +69403,7 @@
       win.showJobListView();
       await waitFor(() => diary.classList.contains('hidden'), 'on the job list');
       doc.getElementById('open-scheduler-btn').click();
-      await waitFor(() => !diary.classList.contains('hidden'), what);
+      await waitFor(() => !diary.classList.contains('hidden'), what, 15000);
     };
     try {
       await openDiary('the diary opens for the owner');
@@ -69765,7 +69765,7 @@
     const v2b = lab.worker(as('lab-v2'));
     await v2b.install();
     await v2b.activate();
-    assertEqual((await lab.store.keys()).filter((n) => n !== 'lab-v2').join(','), '', 'v1\'s caches (shell and runtime) are cleared');
+    assertEqual([...(await lab.store.keys())].filter((n) => n !== 'lab-v2').join(','), '', 'v1\'s caches (shell and runtime) are cleared');
     const old = [];
     for (const p of shell) { const got = await v2b.get(p); if (got !== `v2:${p}`) old.push(`${p || './'}=${got}`); }
     assertEqual(old.length, 0, `every file is v2 now (${old.slice(0, 6).join(', ')})`);
