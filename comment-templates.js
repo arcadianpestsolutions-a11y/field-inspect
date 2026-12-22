@@ -61,7 +61,10 @@
       T('Ageing system, add to it', 'Installation of an additional system alongside the existing one is recommended due to the age and potential failure of the [slab / Graniteguard] system.'),
     ],
     priorTreatmentComments: [
-      T('Looked after by us', 'Termite management system in place and looked after by Arcadian Pest Solutions.'),
+      // v246 (audit PROD-13): {business} is the business's own name, filled
+      // in when the comment is offered (forField). It named one business
+      // in every business's reports.
+      T('Looked after by us', 'Termite management system in place and looked after by {business}.'),
       T('Sticker in meter box', 'Treatment sticker located in the meter box.'),
     ],
     durableNoticeDetails: [
@@ -226,14 +229,26 @@
     const mine = rows.filter((r) => r.field_id === fieldId);
     const hidden = new Set(mine.filter((r) => r.kind === 'hidden').map((r) => r.label));
     const custom = mine.filter((r) => r.kind === 'custom').map((r) => ({ label: r.label, text: r.text, id: r.id, custom: true }));
-    const builtIn = (ALL[fieldId] || []).filter((t) => !hidden.has(t.label)).map((t) => ({ ...t, builtIn: true }));
+    const builtIn = (ALL[fieldId] || []).filter((t) => !hidden.has(t.label)).map((t) => ({ ...t, text: withBusiness(t.text), builtIn: true }));
     return custom.concat(builtIn);
+  }
+
+  // v246 (audit PROD-13): "{business}" in a built-in comment is the name of
+  // the business writing the report (Org.businessName: the trading name
+  // first). With no name set it is left as "[business name]" to fill in,
+  // like every other bracket.
+  function withBusiness(text) {
+    if (!/\{business\}/.test(text)) return text;
+    const name = window.Org && typeof window.Org.businessName === 'function' ? String(window.Org.businessName() || '').trim() : '';
+    return text.replace(/\{business\}/g, name || '[business name]');
   }
 
   async function write(row) {
     if (!online()) { rows.push(row); return row; }
     const { error } = await window.supabaseClient.from('comment_templates').insert(row);
-    if (error) throw new Error(/relation|does not exist/i.test(error.message) ? 'Saving your own comments needs a database update (migration 039).' : error.message);
+    // v246 (audit PROD-15): plain words, with the detail in the problem log.
+    if (error && /relation|does not exist/i.test(error.message) && window.ErrorLog) window.ErrorLog.note(error, 'comments: save');
+    if (error) throw new Error(/relation|does not exist/i.test(error.message) ? 'Your own comments cannot be saved on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.' : error.message);
     rows.push(row);
     keep();
     return row;

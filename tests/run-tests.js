@@ -1279,7 +1279,8 @@
   test('Client portal: a missing table reads as a setup step, not a broken app', async () => {
     const win = frame.contentWindow;
     const text = win.ClientLink.errorText({ message: 'Could not find the table \'public.client_access\' in the schema cache' });
-    assert(/migration-027/.test(text), `it should name the file to run, got: ${text}`);
+    // v246 (audit PROD-15): plain words and who to tell, no file name.
+    assert(/not ready on Scope's server yet/.test(text) && /Scope support/.test(text) && !/migration|\.sql/.test(text), `it says it is a setup step and who to tell, got: ${text}`);
     assert(/No connection/.test(win.ClientLink.errorText({ message: 'Failed to fetch' })));
     assert(/Sign in again/.test(win.ClientLink.errorText({ message: 'permission denied for table' })));
   });
@@ -1952,12 +1953,15 @@
   test('Email: names what is attached, the way the PDF does (v157)', async () => {
     const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
     assert(/const reportLabel = givenTitle \|\|/.test(fn), 'a report email uses the title printed on the PDF');
-    assert(/taxInvoice === false \? 'Invoice' : 'Tax Invoice'/.test(fn), 'not registered for GST: never called a tax invoice');
+    // v246 (PROD-2): and not without a real ABN either (_shared/payment-details.js).
+    assert(/const invoiceWord = invoiceWordFor\(\{ gst: taxInvoice, abn: biz\.abn, row: invoiceRow \}\);/.test(fn), 'not registered for GST: never called a tax invoice');
     const report = await (await fetch('../report.js', { cache: 'reload' })).text();
     // v226 (CODEB-1): the report held at the tap, `report`, since v226.
     assert(/documentTitle: reportTitleFor\(job\.jobType, (currentReport|report)\)/.test(report), 'the app sends the report title');
     const inv = await (await fetch('../invoice-ui.js', { cache: 'reload' })).text();
-    assert(/taxInvoice: totals\.gstRegistered/.test(inv), 'and the invoice says whether GST applies');
+    // v246 review (R2-2): decided once, as the PDF decides it (GST on it, and
+    // the ABN for one not sent yet).
+    assert(/taxInvoice: isTaxInvoice\(inv, totals\)/.test(inv) && inv.includes('const isTaxInvoice = (inv, totals) => !!(totals && totals.gstRegistered) && (!I.gstAllowed || I.gstAllowed(inv));'), 'and the invoice says whether GST applies');
   });
 
   test('Business: a client who ignored the reminder is counted separately from merely overdue', () => {
@@ -3583,49 +3587,53 @@
   });
 
   test('UI: creating an invoice prefills from the job and report', async () => {
-    const win = frame.contentWindow;
-    const doc = frame.contentDocument;
-    const job = await win.DB.addJob({ name: 'Invoice Prefill Job', address: '42 Bill St' });
-    await win.DB.updateJob(job.id, { status: 'completed' });
-    await win.DB.saveReport({
-      jobId: job.id,
-      sections: { clientDetails: { clientName: 'A Client', clientEmail: 'a@example.com', propertyAddress: '42 Bill St' } },
-      finalizedAt: Date.now(),
-    });
+    // v246 (PROD-2): GST on a new invoice needs the business's ABN.
+    const untax = withTestAbn(frame.contentWindow);
+    try {
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      const job = await win.DB.addJob({ name: 'Invoice Prefill Job', address: '42 Bill St' });
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      await win.DB.saveReport({
+        jobId: job.id,
+        sections: { clientDetails: { clientName: 'A Client', clientEmail: 'a@example.com', propertyAddress: '42 Bill St' } },
+        finalizedAt: Date.now(),
+      });
 
-    await win.InvoiceUI.open(job.id);
-    await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden')
-      && doc.getElementById('invoice-client-name').value === 'A Client', 'the invoice screen is up and filled in', 4000);
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden')
+        && doc.getElementById('invoice-client-name').value === 'A Client', 'the invoice screen is up and filled in', 4000);
 
-    assert(!doc.getElementById('view-invoice').classList.contains('hidden'), 'invoice view should be showing');
-    assertEqual(doc.getElementById('invoice-client-name').value, 'A Client', 'client name prefilled');
-    assertEqual(doc.getElementById('invoice-property').value, '42 Bill St', 'property prefilled');
-    assert(doc.querySelectorAll('.invoice-line').length >= 1, 'should start with a default line item');
+      assert(!doc.getElementById('view-invoice').classList.contains('hidden'), 'invoice view should be showing');
+      assertEqual(doc.getElementById('invoice-client-name').value, 'A Client', 'client name prefilled');
+      assertEqual(doc.getElementById('invoice-property').value, '42 Bill St', 'property prefilled');
+      assert(doc.querySelectorAll('.invoice-line').length >= 1, 'should start with a default line item');
 
-    // v226 (NAV-3): not kept just for being opened; Save keeps it, numbered.
-    assertEqual((await win.DB.getInvoicesForJob(job.id)).length, 0, 'not kept just for being opened (v226)');
-    doc.getElementById('invoice-save-btn').click();
-    await waitFor(async () => (await win.DB.getInvoicesForJob(job.id)).length === 1, 'Save keeps it');
-    const saved = await win.DB.getInvoicesForJob(job.id);
-    assertEqual(saved.length, 1, 'invoice should be persisted once saved');
-    assert(/^INV-\d{4}-\d{4}$/.test(saved[0].number), `unexpected invoice number: ${saved[0].number}`);
+      // v226 (NAV-3): not kept just for being opened; Save keeps it, numbered.
+      assertEqual((await win.DB.getInvoicesForJob(job.id)).length, 0, 'not kept just for being opened (v226)');
+      doc.getElementById('invoice-save-btn').click();
+      await waitFor(async () => (await win.DB.getInvoicesForJob(job.id)).length === 1, 'Save keeps it');
+      const saved = await win.DB.getInvoicesForJob(job.id);
+      assertEqual(saved.length, 1, 'invoice should be persisted once saved');
+      assert(/^INV-\d{4}-\d{4}$/.test(saved[0].number), `unexpected invoice number: ${saved[0].number}`);
 
-    // v157: the line's own amount follows the typing, and the printed copy is a
-    // proper tax invoice only when GST applies.
-    const amt = doc.querySelector('#invoice-lines .invoice-line input[placeholder="0.00"]');
-    amt.value = '200';
-    amt.dispatchEvent(new win.Event('input'));
-    assertEqual(doc.querySelector('.invoice-line-total').textContent, '$200.00', 'the line amount updates while typing');
-    let html = win.InvoiceUI.printableHtml();
-    assert(/<h1>Tax Invoice<\/h1>/.test(html) && /Total incl GST/.test(html), 'GST-registered prints as a tax invoice');
-    assert(!/Issued: \d{4}-/.test(html), 'dates print as a day, not 2026-11-17');
-    const gst = doc.getElementById('invoice-gst-registered');
-    gst.checked = false;
-    gst.dispatchEvent(new win.Event('change'));
-    html = win.InvoiceUI.printableHtml();
-    assert(/<h1>Invoice<\/h1>/.test(html) && !/GST \(10%\)/.test(html), 'not registered for GST: never called a tax invoice');
-    gst.checked = true;
-    gst.dispatchEvent(new win.Event('change'));
+      // v157: the line's own amount follows the typing, and the printed copy is a
+      // proper tax invoice only when GST applies.
+      const amt = doc.querySelector('#invoice-lines .invoice-line input[placeholder="0.00"]');
+      amt.value = '200';
+      amt.dispatchEvent(new win.Event('input'));
+      assertEqual(doc.querySelector('.invoice-line-total').textContent, '$200.00', 'the line amount updates while typing');
+      let html = win.InvoiceUI.printableHtml();
+      assert(/<h1>Tax Invoice<\/h1>/.test(html) && /Total incl GST/.test(html), 'GST-registered prints as a tax invoice');
+      assert(!/Issued: \d{4}-/.test(html), 'dates print as a day, not 2026-11-17');
+      const gst = doc.getElementById('invoice-gst-registered');
+      gst.checked = false;
+      gst.dispatchEvent(new win.Event('change'));
+      html = win.InvoiceUI.printableHtml();
+      assert(/<h1>Invoice<\/h1>/.test(html) && !/GST \(10%\)/.test(html), 'not registered for GST: never called a tax invoice');
+      gst.checked = true;
+      gst.dispatchEvent(new win.Event('change'));
+    } finally { untax(); }
   });
 
   // =====================================================================
@@ -4868,6 +4876,15 @@
   function sectionEditorUp(doc) {
     const view = doc.getElementById('view-report-section');
     return !!view && !view.classList.contains('hidden');
+  }
+
+  // v246 (PROD-2): a new invoice adds GST, and prints as a "Tax Invoice",
+  // only when the business has a real ABN; the test page's business has
+  // none. A test about GST on a new invoice gives it one for its run.
+  function withTestAbn(win) {
+    const realGet = win.Org.get;
+    win.Org.get = () => ({ ...realGet(), abn: '51 824 753 556' });
+    return () => { win.Org.get = realGet; };
   }
 
   function setTextInput(win, input, value) {
@@ -8665,10 +8682,12 @@
   test('Comms: an undeployed function is named as setup, not as a bug', () => {
     const win = frame.contentWindow;
     const msg = win.CommsMessages.failureText('Requested function was not found (404)');
-    assert(/not been deployed|not switched on/i.test(msg),
+    assert(/not switched on/i.test(msg),
       'it says the feature is not turned on yet');
-    assert(/send-client-message/.test(msg),
-      'and names the function, so whoever deploys it knows which one');
+    // v246 (audit PROD-15): another business's office cannot act on a
+    // function's name; the problem log carries it, and the words say who to tell.
+    assert(!/send-client-message|deployed/.test(msg) && /Scope support/.test(msg),
+      `no server part named, and it says who to tell: ${msg}`);
   });
 
   test('Comms: the opt-out control stays hidden until there is an email or a phone to stop', async () => {
@@ -11721,10 +11740,11 @@
     assert(!JSON.stringify(ready).includes(SQ_TOKEN), 'the token is never in the answer');
     assertEqual(Object.keys(ready).sort().join(), 'location,locationFound,problem,sandbox,tokenSet,webhookKeySet,webhookUrl', 'only booleans, the location\'s state and the address');
     const noKey = await S.statusReport({ env: { token: SQ_TOKEN, webhookKeySet: false }, square: sq2 });
-    assert(noKey.locationFound && /SQUARE_WEBHOOK_SIGNATURE_KEY/.test(noKey.problem), 'connected, but it says the webhook key is missing');
+    // v246 (audit PROD-15): said in plain words, no server setting named.
+    assert(noKey.locationFound && /will not come back to Scope/.test(noKey.problem) && !/[A-Z]{3,}_[A-Z_]{3,}|Supabase/.test(noKey.problem), `connected, but it says payments will not come back yet: ${noKey.problem}`);
     const many = fakeSquare({ locations: [{ id: 'A', status: 'ACTIVE', currency: 'AUD' }, { id: 'B', status: 'ACTIVE', currency: 'AUD' }, { id: 'C', status: 'INACTIVE' }] });
     const m = await S.statusReport({ env: { token: SQ_TOKEN, webhookKeySet: true }, square: sqApi(S, many) });
-    assert(!m.locationFound && /SQUARE_LOCATION_ID/.test(m.problem), 'several locations: it names the secret that picks one');
+    assert(!m.locationFound && /more than one location/.test(m.problem) && /Scope support/.test(m.problem) && !/[A-Z]{3,}_[A-Z_]{3,}|Supabase/.test(m.problem), `several locations: said in plain words (${m.problem})`);
     assertEqual((await S.findLocation(sqApi(S, many), 'B')).id, 'B', 'SQUARE_LOCATION_ID picks it');
     assertEqual((await S.findLocation(sqApi(S, many), 'C')).state, 'not-found', 'never an inactive one');
     assertEqual((await S.findLocation(sqApi(S, fakeSquare({ locations: [{ id: 'U', status: 'ACTIVE', currency: 'USD' }] })), '')).state, 'currency', 'nor one in other dollars');
@@ -13194,12 +13214,14 @@
     assert(/busy|overload/i.test(shown), `an overload should be recognised as busy, got: ${shown}`);
   });
 
-  test('AI errors: a key the AI service rejects is the owner\'s to renew, not a reason to log out and in (v147)', () => {
+  test('AI errors: a key the AI service rejects is Scope support\'s to renew, not a reason to log out and in (v147)', () => {
     const win = frame.contentWindow;
     // The exact text seen on 15 Nov 2026, when every AI feature was down.
     const shown = win.AIMessages.humanError(new Error(
       'Claude API call failed: 401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'));
-    assert(/key/i.test(shown) && /owner/i.test(shown), `says the key needs renewing by the owner, got: ${shown}`);
+    // v246 (audit PROD-15): the key is Scope's own, so Scope support renews
+    // it; a business owner could not, and no provider is named.
+    assert(/key/i.test(shown) && /Scope support/.test(shown) && !/owner|Anthropic/.test(shown), `says the key needs renewing by Scope support, got: ${shown}`);
     assert(!/signed out|log out/i.test(shown), 'and does not send the technician to log out and in');
     assert(/signed out/i.test(win.AIMessages.humanError(new Error('Not authenticated'))), 'a real sign-out still says so');
   });
@@ -13208,7 +13230,9 @@
     const win = frame.contentWindow;
     const msg = win.CalendarFeedMessages.feedErrorText(
       new Error("Could not find the table 'public.calendar_feed' in the schema cache"));
-    assert(/migration/i.test(msg), 'it names the actual fix, not just that something went wrong');
+    // v246 (audit PROD-15): the fix is Scope's, so it says who to tell; a
+    // migration file means nothing to another business's office.
+    assert(/not ready on Scope’s server/.test(msg) && /Scope support/.test(msg) && !/migration|\.sql/i.test(msg), `it says it is a setup problem and who to tell: ${msg}`);
     assert(!/schema cache/i.test(msg), 'the raw Postgres string never reaches the technician');
   });
 
@@ -13766,7 +13790,8 @@
     assert(/if \(kind === 'due_reminder'\) return sweepDueReminders\(orgId, dryRun, triggeredBy, now\);/.test(src), 'and every due_reminder sweep goes through it');
     const iLive = sweep.indexOf('if (!dryRun) {');
     const iGate = sweep.indexOf('await claimTodaysRun(orgId, now)');
-    const iRead = sweep.indexOf('loadBusiness(');
+    // v246 (audit PROD-1): the business is read through businessFor (loadBusiness and its test lists).
+    const iRead = sweep.indexOf('await businessFor(orgId)');
     assert(iLive >= 0 && iGate > iLive && iRead > iGate, 'a live run checks the switch and claims the day before it reads anything');
     assert(/if \(skipped\) return \{/.test(sweep), 'and stops there when it may not run');
     const iClaim = sweep.indexOf('await claimReminder(j, due.step, now)');
@@ -13792,7 +13817,8 @@
     const refuse = fnText('refuseDue');
     const order = ["return timing.reason;", "'not-general-pest-or-inspection'", "return 'rebooked'", "if (timing.reason) return timing.reason;",
       "return 'follow-up-stopped'", "if (job.comms_opt_out) return 'opted-out'", "isNumberOptedOut(job.client_phone, optedOut)", "return 'no-email-on-file'",
-      "if (!emailAllowed(to, EMAIL_ALLOWED)) return 'not-on-test-list'"].map((t) => refuse.indexOf(t));
+      // v246 (audit PROD-1): the business's own test list.
+      "if (!emailAllowed(to, ctx.emailList)) return 'not-on-test-list'"].map((t) => refuse.indexOf(t));
     assert(order.every((x, i) => x > 0 && (i === 0 || x > order[i - 1])), `refused for each reason, in order: ${order.join(',')}`);
     assert(/remindedDocument\(row, ctx\.reportTypes\.get\(job\.id\)\)/.test(refuse) && /rebookedBy\(row, ctx\.everyJob\)/.test(refuse), 'by the job\'s own report, and every job of the business');
     // v220 review fixes.
@@ -14544,8 +14570,13 @@
 
   test('Business details: a failed lookup degrades, and never stops a client getting their report', async () => {
     const b = await Biz();
+    // v246 (audit PROD-1): the old secrets are the earliest business's alone,
+    // so the stand-in says which business is first ('org-1').
     const stub = (result) => ({
-      from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => result() }) }) }),
+      from: () => ({ select: () => ({
+        eq: () => ({ maybeSingle: async () => result() }),
+        order: () => ({ order: () => ({ limit: async () => ({ data: [{ id: 'org-1' }], error: null }) }) }),
+      }) }),
     });
 
     const ok = await b.loadBusiness(stub(() => ({ data: { name: 'Real Co', phone: '123' }, error: null })), 'org-1', {});
@@ -14554,6 +14585,11 @@
     const dbError = await b.loadBusiness(stub(() => ({ data: null, error: { message: 'permission denied' } })), 'org-1',
       { BUSINESS_NAME: 'From Secret' });
     assertEqual(dbError.name, 'From Secret', 'a database error falls back to the old secret');
+    // v246: shown under that name, but nothing is sent from a business that was not read.
+    assertEqual(dbError.readOk, false, 'and says it was not read, so the sending functions answer \'try again shortly\'');
+    const other = await (await import(`../supabase/functions/_shared/business.js?cb=${Date.now()}`)).loadBusiness(stub(() => ({ data: null, error: { message: 'permission denied' } })), 'org-2',
+      { BUSINESS_NAME: 'From Secret' });
+    assertEqual(other.name, b.NEUTRAL_NAME, 'another business never gets the earliest business\'s secret');
 
     const thrown = await b.loadBusiness(stub(() => { throw new Error('network down'); }), 'org-1', {});
     assertEqual(thrown.name, b.NEUTRAL_NAME, 'a thrown error falls back to the neutral name rather than throwing');
@@ -20198,12 +20234,13 @@
 
   test('Test mode: every automated send and every report email checks the list', async () => {
     const send = await (await fetch('../supabase/functions/send-client-message/index.ts', { cache: 'reload' })).text();
-    assert(/if \(!numberAllowed\(composed\.to, SMS_ALLOWED\)\) return 'not-on-test-list';/.test(send), 'texts are refused in the pre-check');
-    assert(/if \(!emailAllowed\(to, EMAIL_ALLOWED\)\) return 'not-on-test-list';/.test(send), 'and emails');
+    // v246 (audit PROD-1): each business's own lists (biz.tests).
+    assert(/if \(!numberAllowed\(composed\.to, biz\.tests\.sms\)\) return 'not-on-test-list';/.test(send), 'texts are refused in the pre-check');
+    assert(/if \(!emailAllowed\(to, biz\.tests\.email\)\) return 'not-on-test-list';/.test(send), 'and emails');
     assert((send.match(/reason: 'not-on-test-list'/g) || []).length >= 2, 'and checked again at the moment of sending, for both');
     assert(/'not-on-test-list',\n\]\);/.test(send), 'and nobody is put on the call list for it');
     const report = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
-    assert(/if \(!emailAllowed\(recipientEmail, EMAIL_ALLOWED\)\)/.test(report), 'a report or invoice emailed by hand obeys it too');
+    assert(/if \(!emailAllowed\(recipientEmail, testLists\.email\)\)/.test(report), 'a report or invoice emailed by hand obeys it too');
     const comms = await (await fetch('../comms.js', { cache: 'reload' })).text();
     assert(/'not-on-test-list':/.test(comms), 'and the app says why in plain words');
   });
@@ -20379,51 +20416,55 @@
   });
 
   test('Referrals: enquiry to paid job to credit on the referrer’s next invoice, and a removed credit is owed again', async () => {
-    const win = frame.contentWindow;
-    const DB = win.DB; const UI = win.ReferralsUI; const I = win.Invoicing;
-    const alice = await DB.addClient({ name: 'Alice Referrer', phone: '0400 111 222' });
-    const lead = await DB.addLead({ name: 'Bob Referred', source: 'Referral' });
-    const ref = await UI.recordForLead(lead, alice.id);
-    assertEqual(ref.status, 'pending', 'recorded from the enquiry, pending');
-    assertEqual(ref.referrerName, 'Alice Referrer', 'with the referrer’s name kept on it');
-    assertEqual((await UI.recordForLead(lead, alice.id)).id, ref.id, 'saving the enquiry again does not record it twice');
+    // v246 (PROD-2): GST on a new invoice needs the business's ABN.
+    const untax = withTestAbn(frame.contentWindow);
+    try {
+      const win = frame.contentWindow;
+      const DB = win.DB; const UI = win.ReferralsUI; const I = win.Invoicing;
+      const alice = await DB.addClient({ name: 'Alice Referrer', phone: '0400 111 222' });
+      const lead = await DB.addLead({ name: 'Bob Referred', source: 'Referral' });
+      const ref = await UI.recordForLead(lead, alice.id);
+      assertEqual(ref.status, 'pending', 'recorded from the enquiry, pending');
+      assertEqual(ref.referrerName, 'Alice Referrer', 'with the referrer’s name kept on it');
+      assertEqual((await UI.recordForLead(lead, alice.id)).id, ref.id, 'saving the enquiry again does not record it twice');
 
-    const bobJob = await DB.addJob({ name: 'Bob Referred', jobType: 'termite' });
-    await DB.saveLead({ ...(await DB.getLead(lead.id)), stage: 'won', convertedJobId: bobJob.id });
-    await UI.onLeadConverted(await DB.getLead(lead.id), bobJob);
-    const bobInv = await DB.saveInvoice(I.buildDraftInvoice(bobJob, null, await DB.getAllInvoices()));
-    await UI.evaluate();
-    assertEqual((await DB.getReferral(ref.id)).status, 'pending', 'an invoice that is only drafted earns nothing');
+      const bobJob = await DB.addJob({ name: 'Bob Referred', jobType: 'termite' });
+      await DB.saveLead({ ...(await DB.getLead(lead.id)), stage: 'won', convertedJobId: bobJob.id });
+      await UI.onLeadConverted(await DB.getLead(lead.id), bobJob);
+      const bobInv = await DB.saveInvoice(I.buildDraftInvoice(bobJob, null, await DB.getAllInvoices()));
+      await UI.evaluate();
+      assertEqual((await DB.getReferral(ref.id)).status, 'pending', 'an invoice that is only drafted earns nothing');
 
-    await DB.saveInvoice({ ...bobInv, paidAt: Date.now() });
-    const { newlyEarned } = await UI.evaluate();
-    assertEqual(newlyEarned.length, 1, 'paying earns it');
-    assertEqual((await DB.getReferral(ref.id)).status, 'earned', 'and it is owed');
+      await DB.saveInvoice({ ...bobInv, paidAt: Date.now() });
+      const { newlyEarned } = await UI.evaluate();
+      assertEqual(newlyEarned.length, 1, 'paying earns it');
+      assertEqual((await DB.getReferral(ref.id)).status, 'earned', 'and it is owed');
 
-    const aliceJob = await DB.addJob({ name: 'Alice Referrer', jobType: 'termite', clientId: alice.id });
-    const aliceInv = I.buildDraftInvoice(aliceJob, null, await DB.getAllInvoices());
-    aliceInv.lineItems = [{ id: 'x', description: 'Inspection', quantity: 1, unitAmountCents: 30000 }];
-    const applied = await UI.applyTo(aliceInv);
-    await DB.saveInvoice(aliceInv);
-    assertEqual(applied.length, 1, 'the credit goes on Alice’s next invoice');
-    assertEqual(I.computeTotals(aliceInv).totalCents, 28000, '$330 less $50');
-    let after = await DB.getReferral(ref.id);
-    assertEqual(after.status, 'credited', 'credited');
-    assertEqual(after.creditedInvoiceId, aliceInv.id, 'on that invoice');
-    assertEqual((await UI.applyTo(aliceInv)).length, 0, 'and never twice');
+      const aliceJob = await DB.addJob({ name: 'Alice Referrer', jobType: 'termite', clientId: alice.id });
+      const aliceInv = I.buildDraftInvoice(aliceJob, null, await DB.getAllInvoices());
+      aliceInv.lineItems = [{ id: 'x', description: 'Inspection', quantity: 1, unitAmountCents: 30000 }];
+      const applied = await UI.applyTo(aliceInv);
+      await DB.saveInvoice(aliceInv);
+      assertEqual(applied.length, 1, 'the credit goes on Alice’s next invoice');
+      assertEqual(I.computeTotals(aliceInv).totalCents, 28000, '$330 less $50');
+      let after = await DB.getReferral(ref.id);
+      assertEqual(after.status, 'credited', 'credited');
+      assertEqual(after.creditedInvoiceId, aliceInv.id, 'on that invoice');
+      assertEqual((await UI.applyTo(aliceInv)).length, 0, 'and never twice');
 
-    aliceInv.lineItems = aliceInv.lineItems.filter((l) => !l.referralId);
-    await DB.saveInvoice(aliceInv);
-    await UI.reconcileInvoice(aliceInv);
-    after = await DB.getReferral(ref.id);
-    assertEqual(after.status, 'earned', 'a credit taken off the invoice is owed again, not lost');
-    assertEqual(after.creditedInvoiceId, null, 'and points at no invoice');
+      aliceInv.lineItems = aliceInv.lineItems.filter((l) => !l.referralId);
+      await DB.saveInvoice(aliceInv);
+      await UI.reconcileInvoice(aliceInv);
+      after = await DB.getReferral(ref.id);
+      assertEqual(after.status, 'earned', 'a credit taken off the invoice is owed again, not lost');
+      assertEqual(after.creditedInvoiceId, null, 'and points at no invoice');
 
-    I.rememberRates('termite', [{ description: 'Inspection', quantity: 1, unitAmountCents: 30000 }, win.Referrals.creditLine(after, {})]);
-    assert(!(I.recallRates('termite') || []).some((l) => /Referral credit/.test(l.description)), 'a credit is never remembered as a usual line');
+      I.rememberRates('termite', [{ description: 'Inspection', quantity: 1, unitAmountCents: 30000 }, win.Referrals.creditLine(after, {})]);
+      assert(!(I.recallRates('termite') || []).some((l) => /Referral credit/.test(l.description)), 'a credit is never remembered as a usual line');
 
-    const exported = await DB.exportAllData();
-    assert(Array.isArray(exported.referrals) && exported.referrals.some((r) => r.id === ref.id), 'the register is in the backup file');
+      const exported = await DB.exportAllData();
+      assert(Array.isArray(exported.referrals) && exported.referrals.some((r) => r.id === ref.id), 'the register is in the backup file');
+    } finally { untax(); }
   });
 
   test('Referrals: a new invoice for the referrer gets the credit by itself, and can be marked paid by hand', async () => {
@@ -24376,7 +24417,7 @@
     assert(!/\.ilike\(/.test(code), 'emails are compared exactly, never as a pattern');
     assert(code.includes("reason: 'self'"), 'assigning yourself sends nothing');
     assert(code.includes("alreadySent(jobId, assignee)") && code.includes("'23505'"), 'each assignment is sent once');
-    assert(code.includes('emailAllowed(assignee, EMAIL_ALLOWED)') && code.includes('numberAllowed(mobile, SMS_ALLOWED)'), 'test mode is respected for both');
+    assert(code.includes('emailAllowed(assignee, tests.email)') && code.includes('numberAllowed(mobile, tests.sms)'), 'test mode is respected for both (v246: the business\'s own)');
     const mig = await (await fetch('../supabase-migration-054-unavailability.sql', { cache: 'reload' })).text();
     assert(/constraint technician_notifications_once unique \(job_id, assignee_email, channel\)/.test(mig), 'the database holds the once-only rule');
     assert(/grant select, insert, update on public\.unavailability to authenticated/.test(mig) && !/grant[^;]*delete[^;]*unavailability to authenticated/i.test(mig), 'blocks are never deleted through the app, only marked');
@@ -31845,18 +31886,19 @@
     const plan = R.planRecipients({ client: 'client@home.test', extras: ['agent@realty.test', 'pm@manage.test'], office: 'office@biz.test', officeWanted: true, allowList: allow });
     assert(!plan.ok, 'one address off the list: not ok');
     assertEqual(plan.refused.map((r) => r.email).join(','), 'pm@manage.test,office@biz.test', 'every refused address is listed, the office copy too');
-    assertEqual(R.planWords(plan), 'Nothing was sent: test mode is on (EMAIL_ALLOWED_ADDRESSES) and pm@manage.test and office@biz.test (the office copy) are not on the test list.',
+    // v246 (audit PROD-1): no server setting named: test mode is the business's own.
+    assertEqual(R.planWords(plan), 'Nothing was sent: test mode is on and pm@manage.test and office@biz.test (the office copy) are not on the test list.',
       'said plainly: nothing was sent, and who is not on the list');
     assert(R.planRecipients({ client: 'Client@Home.test', extras: ['agent@realty.test'], allowList: allow }).ok, 'everyone on the list (capitals do not matter): ok');
     assert(R.planRecipients({ client: 'client@home.test', extras: ['pm@manage.test'] }).ok, 'no test list: anyone');
     // The server checks the whole list, the test list included, before it sends to anybody.
     const fn = await (await fetch('../supabase/functions/send-report-email/index.ts', { cache: 'reload' })).text();
-    assert(/allowList: EMAIL_ALLOWED,/.test(fn), 'send-report-email hands the test list to the shared rules');
+    assert(/allowList: testLists\.email,/.test(fn), 'send-report-email hands the test list to the shared rules');
     const refusedAt = fn.indexOf('if (plan.refused.length) return json({ error: planWords(plan), refused: plan.refused }, 403);');
     const problemsAt = fn.indexOf('if (plan.problems.length) return json({ error: planWords(plan), problems: plan.problems }, 400);');
     const sendAt = fn.indexOf('const sent = await sendEach(people, sendTo([]));');
     assert(refusedAt > 0 && problemsAt > 0 && sendAt > refusedAt && sendAt > problemsAt, 'a refused or bad address is answered before the first email is sent');
-    assert(fn.includes("return json({ error: 'Not sent: test mode is on (EMAIL_ALLOWED_ADDRESSES) and that address is not on the test list.' }, 403);"),
+    assert(fn.includes("return json({ error: 'Not sent: test mode is on and that address is not on the test list.' }, 403);"),
       'the client\'s own address is still checked first, in the words a v211 app already shows');
   });
 
@@ -36224,73 +36266,77 @@
   });
 
   test('Plan lines on the invoice (v214 A214): one tap adds the agreed lines to the plan job\'s invoice, GST as invoicing works it out; never by itself, never twice, not once it is paid', async () => {
-    const win = frame.contentWindow;
-    const doc = frame.contentDocument;
-    const I = win.Invoicing;
-    const options = a214Options('own');
-    const job = await a214Plan(win, { options, signed: true });
-    const row = () => doc.getElementById('invoice-plan-row');
-    const planLines = async () => ((await win.DB.getInvoicesForJob(job.id))[0] || { lineItems: [] }).lineItems.filter((l) => l.planLineId);
+    // v246 (PROD-2): GST on a new invoice needs the business's ABN.
+    const untax = withTestAbn(frame.contentWindow);
     try {
-      await win.InvoiceUI.open(job.id);
-      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
-      await waitFor(() => row() && !row().classList.contains('hidden'), 'the agreed lines are offered');
-      assertEqual((await planLines()).length, 0, 'nothing is added by itself');
-      const btn = doc.getElementById('invoice-plan-btn');
-      assertEqual(btn.textContent, 'Add the agreed lines from the action plan (1 Nov 2026)', 'the button names the plan by its date');
-      assert(/2 lines/.test(doc.getElementById('invoice-plan-text').textContent) && /\$2,710\.00 including GST/.test(doc.getElementById('invoice-plan-text').textContent), 'and says what they come to');
-      // v218 (B13): in a full run an earlier test's remembered rate prices
-      // the service line, so the tap asks first (answered Keep both, as
-      // before). Tapped twice, it is still asked and added once.
-      const realConfirm = win.confirm;
-      let askedTimes = 0;
-      win.confirm = (m) => { if (/with the agreed lines\?/.test(String(m))) { askedTimes += 1; return false; } return realConfirm.call(win, m); };
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      const I = win.Invoicing;
+      const options = a214Options('own');
+      const job = await a214Plan(win, { options, signed: true });
+      const row = () => doc.getElementById('invoice-plan-row');
+      const planLines = async () => ((await win.DB.getInvoicesForJob(job.id))[0] || { lineItems: [] }).lineItems.filter((l) => l.planLineId);
       try {
-        btn.click();
-        btn.click();
-        await waitFor(async () => (await planLines()).length === 2, 'the two agreed lines are on the invoice');
-        await wait(300);
-      } finally { win.confirm = realConfirm; }
-      assert(askedTimes <= 1, `asked at most once for two taps (asked ${askedTimes})`);
-      const added = await planLines();
-      assertEqual(added.length, 2, 'once, even tapped twice');
-      assertEqual(added.map((l) => l.description).join('|'), 'Bait stations around the house|Dust the live workings', 'the Yes lines only: not the No line, not the one not asked');
-      assertEqual(added.map((l) => l.planLineId).join('|'), `${options[0].id}|${options[2].id}`, 'each knows the plan line it came from');
-      for (const l of added) {
-        assertEqual(l.unitAmountCents + I.lineGstCents(l, true), l.planPriceCents, `ex GST plus GST is the agreed price exactly (${l.description})`);
+        await win.InvoiceUI.open(job.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+        await waitFor(() => row() && !row().classList.contains('hidden'), 'the agreed lines are offered');
+        assertEqual((await planLines()).length, 0, 'nothing is added by itself');
+        const btn = doc.getElementById('invoice-plan-btn');
+        assertEqual(btn.textContent, 'Add the agreed lines from the action plan (1 Nov 2026)', 'the button names the plan by its date');
+        assert(/2 lines/.test(doc.getElementById('invoice-plan-text').textContent) && /\$2,710\.00 including GST/.test(doc.getElementById('invoice-plan-text').textContent), 'and says what they come to');
+        // v218 (B13): in a full run an earlier test's remembered rate prices
+        // the service line, so the tap asks first (answered Keep both, as
+        // before). Tapped twice, it is still asked and added once.
+        const realConfirm = win.confirm;
+        let askedTimes = 0;
+        win.confirm = (m) => { if (/with the agreed lines\?/.test(String(m))) { askedTimes += 1; return false; } return realConfirm.call(win, m); };
+        try {
+          btn.click();
+          btn.click();
+          await waitFor(async () => (await planLines()).length === 2, 'the two agreed lines are on the invoice');
+          await wait(300);
+        } finally { win.confirm = realConfirm; }
+        assert(askedTimes <= 1, `asked at most once for two taps (asked ${askedTimes})`);
+        const added = await planLines();
+        assertEqual(added.length, 2, 'once, even tapped twice');
+        assertEqual(added.map((l) => l.description).join('|'), 'Bait stations around the house|Dust the live workings', 'the Yes lines only: not the No line, not the one not asked');
+        assertEqual(added.map((l) => l.planLineId).join('|'), `${options[0].id}|${options[2].id}`, 'each knows the plan line it came from');
+        for (const l of added) {
+          assertEqual(l.unitAmountCents + I.lineGstCents(l, true), l.planPriceCents, `ex GST plus GST is the agreed price exactly (${l.description})`);
+        }
+        const inv = (await win.DB.getInvoicesForJob(job.id))[0];
+        assertEqual(I.computeTotals({ ...inv, lineItems: added }).totalCents, 271000, 'the invoice charges what was agreed, including GST');
+        await waitFor(() => row().classList.contains('hidden'), 'the offer goes once they are on');
+        const said = await catchToasts(win, async () => { btn.click(); await wait(400); });
+        assertEqual((await planLines()).length, 2, 'a forced tap adds nothing more');
+        assert(said.includes('Those lines are already on an invoice.'), `and says why: ${said.join(' / ')}`);
+        // "Apply GST" off: the agreed price is still what is charged.
+        const gst = doc.getElementById('invoice-gst-registered');
+        gst.checked = false;
+        gst.dispatchEvent(new win.Event('change', { bubbles: true }));
+        doc.getElementById('invoice-save-btn').click();
+        await waitFor(async () => (await win.DB.getInvoicesForJob(job.id))[0].gstRegistered === false, 'saved without GST');
+        const noGst = await planLines();
+        assertEqual(noGst.map((l) => l.unitAmountCents).join('|'), '249000|22000', 'without GST each line is the agreed price');
+        win.hideAllAppViews();
+        // A paid invoice is not added to.
+        const saved = (await win.DB.getInvoicesForJob(job.id))[0];
+        saved.lineItems = saved.lineItems.filter((l) => !l.planLineId);
+        saved.paidAt = Date.now();
+        await win.DB.saveInvoice(saved, { paidChanged: true });
+        await win.InvoiceUI.open(job.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the paid invoice opens');
+        await wait(400);
+        assert(row().classList.contains('hidden'), 'a paid invoice is not offered the lines');
+        const inv2 = await win.DB.getInvoicesForJob(job.id);
+        assert(!inv2[0].lineItems.some((l) => l.planLineId), 'and nothing is added to it');
+        const rates = JSON.parse(win.localStorage.getItem('field-inspect-last-rates') || '{}');
+        assert(!JSON.stringify(rates).includes('Dust the live workings'), 'one client\'s agreed lines never start the next invoice (not remembered as rates)');
+      } finally {
+        win.hideAllAppViews();
+        await win.DB.deleteJob(job.id).catch(() => {});
       }
-      const inv = (await win.DB.getInvoicesForJob(job.id))[0];
-      assertEqual(I.computeTotals({ ...inv, lineItems: added }).totalCents, 271000, 'the invoice charges what was agreed, including GST');
-      await waitFor(() => row().classList.contains('hidden'), 'the offer goes once they are on');
-      const said = await catchToasts(win, async () => { btn.click(); await wait(400); });
-      assertEqual((await planLines()).length, 2, 'a forced tap adds nothing more');
-      assert(said.includes('Those lines are already on an invoice.'), `and says why: ${said.join(' / ')}`);
-      // "Apply GST" off: the agreed price is still what is charged.
-      const gst = doc.getElementById('invoice-gst-registered');
-      gst.checked = false;
-      gst.dispatchEvent(new win.Event('change', { bubbles: true }));
-      doc.getElementById('invoice-save-btn').click();
-      await waitFor(async () => (await win.DB.getInvoicesForJob(job.id))[0].gstRegistered === false, 'saved without GST');
-      const noGst = await planLines();
-      assertEqual(noGst.map((l) => l.unitAmountCents).join('|'), '249000|22000', 'without GST each line is the agreed price');
-      win.hideAllAppViews();
-      // A paid invoice is not added to.
-      const saved = (await win.DB.getInvoicesForJob(job.id))[0];
-      saved.lineItems = saved.lineItems.filter((l) => !l.planLineId);
-      saved.paidAt = Date.now();
-      await win.DB.saveInvoice(saved, { paidChanged: true });
-      await win.InvoiceUI.open(job.id);
-      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the paid invoice opens');
-      await wait(400);
-      assert(row().classList.contains('hidden'), 'a paid invoice is not offered the lines');
-      const inv2 = await win.DB.getInvoicesForJob(job.id);
-      assert(!inv2[0].lineItems.some((l) => l.planLineId), 'and nothing is added to it');
-      const rates = JSON.parse(win.localStorage.getItem('field-inspect-last-rates') || '{}');
-      assert(!JSON.stringify(rates).includes('Dust the live workings'), 'one client\'s agreed lines never start the next invoice (not remembered as rates)');
-    } finally {
-      win.hideAllAppViews();
-      await win.DB.deleteJob(job.id).catch(() => {});
-    }
+    } finally { untax(); }
   });
 
   test('Plan lines on the invoice (v214 A214): a later job for the same client at the same address within 12 months is offered them; not after 12 months, before the plan, at another address or for someone else', async () => {
@@ -36568,7 +36614,9 @@
       assertEqual(box.maxLength, 15000, 'with a limit');
       assert(/agreement clients accept before a visit/.test(doc.getElementById('terms-agreement-note').textContent), 'one line says the pre-visit agreement is not changed here');
       assertEqual(doc.getElementById('terms-state').textContent, 'Scope\'s wording.');
-      setTextInput(win, box, 'Something else entirely.');
+      // v246 (PROD-14): an inspection's own wording keeps clauses 1, 2, 2a, 5
+      // and 6, so the owner's words are added to Scope's here.
+      setTextInput(win, box, T.scopeText('inspection_4349') + '\n\nSomething else as well.');
       assertEqual(doc.getElementById('terms-state').textContent, 'Your own wording.', 'changed: said so');
       doc.getElementById('terms-reset').click();
       assertEqual(box.value, T.scopeText('inspection_4349'), 'Put back Scope\'s wording puts it back');
@@ -37718,72 +37766,76 @@
   const F214_HELD = 'scope.client-extras-held.v1';
 
   test('Plan lines on the invoice (v214 F214): agreed $500 and $1,600 invoice at $2,100.00 to the cent, with a GST-free rounding line said in words and never remembered as a rate; GST off and on keeps the agreed price, and a price typed by hand', async () => {
-    const win = frame.contentWindow;
-    const doc = frame.contentDocument;
-    const P = win.PlanOptions;
-    const I = win.Invoicing;
-    // Review C1: GST is worked out per line, so about one price in 11 has no
-    // ex-GST amount whose GST lands on it exactly.
-    assertEqual(P.shortBy(50000), 1, '$500 has no exact ex-GST amount');
-    assertEqual(P.shortBy(160000), 1, 'nor $1,600');
-    assertEqual(P.shortBy(249000) + P.shortBy(22000), 0, '$2,490 and $220 do');
-    const lines = P.agreedInvoiceLines([f214Line('pure', 50000, 'yes'), f214Line('pure', 160000, 'yes')], { gstRegistered: true, planJobId: 'pj-f214' });
-    const all = P.reworkPlanLines(lines, true, true);
-    const round = all.filter((l) => l.planRounding);
-    assertEqual(round.length, 1, 'one rounding line for the plan');
-    assert(round[0].taxExempt === true && round[0].unitAmountCents === 2 && round[0].description === P.ROUNDING_WORDS && !round[0].planLineId, `GST-free, 2 cents, in words: ${JSON.stringify(round[0])}`);
-    assertEqual(P.ROUNDING_WORDS, 'Rounding to the agreed price (no GST)');
-    assertEqual(I.computeTotals({ gstRegistered: true, lineItems: all }).totalCents, 210000, 'the invoice comes to the agreed $2,100.00, not $2,099.98');
-    assertEqual(I.computeTotals({ gstRegistered: true, lineItems: P.reworkPlanLines(all.map((l) => ({ ...l })), true, true) }).totalCents, 210000, 'worked out again: still one rounding line, still $2,100.00');
-    const off = P.reworkPlanLines(all.map((l) => ({ ...l })), true, false);
-    assertEqual(off.filter((l) => l.planLineId).map((l) => l.unitAmountCents).join('|'), '50000|160000', 'GST off: each line is the agreed price');
-    assert(!off.some((l) => l.planRounding), 'and nothing to round');
-    const on = P.reworkPlanLines(off.map((l) => ({ ...l })), false, true);
-    assertEqual(I.computeTotals({ gstRegistered: true, lineItems: on }).totalCents, 210000, 'GST on again: the agreed price again');
-    // Review C7: a price the owner typed over by hand is kept.
-    const typed = all.map((l) => ({ ...l }));
-    typed[0].unitAmountCents = 40000;
-    assertEqual(P.reworkPlanLines(typed, true, false)[0].unitAmountCents, 40000, 'a price typed by hand is kept when GST is switched');
-    // Never remembered for the next invoice.
-    const KEY = 'field-inspect-last-rates';
-    const before = win.localStorage.getItem(KEY);
+    // v246 (PROD-2): GST on a new invoice needs the business's ABN.
+    const untax = withTestAbn(frame.contentWindow);
     try {
-      I.rememberRates('f214_probe', all);
-      assertEqual(I.recallRates('f214_probe'), null, 'neither the plan lines nor the rounding line start the next invoice');
-    } finally {
-      if (before === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, before);
-    }
-    // On screen.
-    const job = await a214Plan(win, { options: [f214Line('ui', 50000, 'yes'), f214Line('ui', 160000, 'yes'), f214Line('ui', 30000, 'no')], signed: true });
-    const inv = async () => (await win.DB.getInvoicesForJob(job.id))[0];
-    const planOnly = (list) => (list || []).filter((l) => l.planLineId || l.planRounding);
-    try {
-      await win.InvoiceUI.open(job.id);
-      await waitFor(() => !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'the agreed lines are offered');
-      await b218TapPlanLines(win, doc, async () => planOnly((await inv() || {}).lineItems).length === 3, 'two agreed lines and the rounding line');
-      const saved = await inv();
-      assertEqual(I.computeTotals({ ...saved, lineItems: planOnly(saved.lineItems) }).totalCents, 210000, 'they come to $2,100.00 exactly');
-      await waitFor(() => doc.querySelectorAll('.invoice-plan-note').length === 3, 'each says what it is');
-      const notes = Array.from(doc.querySelectorAll('.invoice-plan-note')).map((p) => p.textContent);
-      assert(notes.includes('Agreed on the action plan at $500.00 including GST.') && notes.includes('Agreed on the action plan at $1,600.00 including GST.'), `the agreed price under each plan line (review U7): ${notes.join(' / ')}`);
-      assert(notes.includes('So the invoice comes to the agreed price to the cent.'), 'and the rounding line says why it is there');
-      const gst = doc.getElementById('invoice-gst-registered');
-      gst.checked = false;
-      gst.dispatchEvent(new win.Event('change', { bubbles: true }));
-      doc.getElementById('invoice-save-btn').click();
-      await waitFor(async () => (await inv()).gstRegistered === false, 'saved without GST');
-      const noGst = planOnly((await inv()).lineItems);
-      assertEqual(noGst.map((l) => `${l.planRounding ? 'r' : 'p'}${l.unitAmountCents}`).join('|'), 'p50000|p160000', 'without GST: the agreed prices and no rounding line');
-      gst.checked = true;
-      gst.dispatchEvent(new win.Event('change', { bubbles: true }));
-      doc.getElementById('invoice-save-btn').click();
-      await waitFor(async () => (await inv()).gstRegistered !== false, 'saved with GST again');
-      const back = await inv();
-      assertEqual(I.computeTotals({ ...back, lineItems: planOnly(back.lineItems) }).totalCents, 210000, 'with GST again: $2,100.00 to the cent');
-    } finally {
-      win.hideAllAppViews();
-      await win.DB.deleteJob(job.id).catch(() => {});
-    }
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      const P = win.PlanOptions;
+      const I = win.Invoicing;
+      // Review C1: GST is worked out per line, so about one price in 11 has no
+      // ex-GST amount whose GST lands on it exactly.
+      assertEqual(P.shortBy(50000), 1, '$500 has no exact ex-GST amount');
+      assertEqual(P.shortBy(160000), 1, 'nor $1,600');
+      assertEqual(P.shortBy(249000) + P.shortBy(22000), 0, '$2,490 and $220 do');
+      const lines = P.agreedInvoiceLines([f214Line('pure', 50000, 'yes'), f214Line('pure', 160000, 'yes')], { gstRegistered: true, planJobId: 'pj-f214' });
+      const all = P.reworkPlanLines(lines, true, true);
+      const round = all.filter((l) => l.planRounding);
+      assertEqual(round.length, 1, 'one rounding line for the plan');
+      assert(round[0].taxExempt === true && round[0].unitAmountCents === 2 && round[0].description === P.ROUNDING_WORDS && !round[0].planLineId, `GST-free, 2 cents, in words: ${JSON.stringify(round[0])}`);
+      assertEqual(P.ROUNDING_WORDS, 'Rounding to the agreed price (no GST)');
+      assertEqual(I.computeTotals({ gstRegistered: true, lineItems: all }).totalCents, 210000, 'the invoice comes to the agreed $2,100.00, not $2,099.98');
+      assertEqual(I.computeTotals({ gstRegistered: true, lineItems: P.reworkPlanLines(all.map((l) => ({ ...l })), true, true) }).totalCents, 210000, 'worked out again: still one rounding line, still $2,100.00');
+      const off = P.reworkPlanLines(all.map((l) => ({ ...l })), true, false);
+      assertEqual(off.filter((l) => l.planLineId).map((l) => l.unitAmountCents).join('|'), '50000|160000', 'GST off: each line is the agreed price');
+      assert(!off.some((l) => l.planRounding), 'and nothing to round');
+      const on = P.reworkPlanLines(off.map((l) => ({ ...l })), false, true);
+      assertEqual(I.computeTotals({ gstRegistered: true, lineItems: on }).totalCents, 210000, 'GST on again: the agreed price again');
+      // Review C7: a price the owner typed over by hand is kept.
+      const typed = all.map((l) => ({ ...l }));
+      typed[0].unitAmountCents = 40000;
+      assertEqual(P.reworkPlanLines(typed, true, false)[0].unitAmountCents, 40000, 'a price typed by hand is kept when GST is switched');
+      // Never remembered for the next invoice.
+      const KEY = 'field-inspect-last-rates';
+      const before = win.localStorage.getItem(KEY);
+      try {
+        I.rememberRates('f214_probe', all);
+        assertEqual(I.recallRates('f214_probe'), null, 'neither the plan lines nor the rounding line start the next invoice');
+      } finally {
+        if (before === null) win.localStorage.removeItem(KEY); else win.localStorage.setItem(KEY, before);
+      }
+      // On screen.
+      const job = await a214Plan(win, { options: [f214Line('ui', 50000, 'yes'), f214Line('ui', 160000, 'yes'), f214Line('ui', 30000, 'no')], signed: true });
+      const inv = async () => (await win.DB.getInvoicesForJob(job.id))[0];
+      const planOnly = (list) => (list || []).filter((l) => l.planLineId || l.planRounding);
+      try {
+        await win.InvoiceUI.open(job.id);
+        await waitFor(() => !doc.getElementById('invoice-plan-row').classList.contains('hidden'), 'the agreed lines are offered');
+        await b218TapPlanLines(win, doc, async () => planOnly((await inv() || {}).lineItems).length === 3, 'two agreed lines and the rounding line');
+        const saved = await inv();
+        assertEqual(I.computeTotals({ ...saved, lineItems: planOnly(saved.lineItems) }).totalCents, 210000, 'they come to $2,100.00 exactly');
+        await waitFor(() => doc.querySelectorAll('.invoice-plan-note').length === 3, 'each says what it is');
+        const notes = Array.from(doc.querySelectorAll('.invoice-plan-note')).map((p) => p.textContent);
+        assert(notes.includes('Agreed on the action plan at $500.00 including GST.') && notes.includes('Agreed on the action plan at $1,600.00 including GST.'), `the agreed price under each plan line (review U7): ${notes.join(' / ')}`);
+        assert(notes.includes('So the invoice comes to the agreed price to the cent.'), 'and the rounding line says why it is there');
+        const gst = doc.getElementById('invoice-gst-registered');
+        gst.checked = false;
+        gst.dispatchEvent(new win.Event('change', { bubbles: true }));
+        doc.getElementById('invoice-save-btn').click();
+        await waitFor(async () => (await inv()).gstRegistered === false, 'saved without GST');
+        const noGst = planOnly((await inv()).lineItems);
+        assertEqual(noGst.map((l) => `${l.planRounding ? 'r' : 'p'}${l.unitAmountCents}`).join('|'), 'p50000|p160000', 'without GST: the agreed prices and no rounding line');
+        gst.checked = true;
+        gst.dispatchEvent(new win.Event('change', { bubbles: true }));
+        doc.getElementById('invoice-save-btn').click();
+        await waitFor(async () => (await inv()).gstRegistered !== false, 'saved with GST again');
+        const back = await inv();
+        assertEqual(I.computeTotals({ ...back, lineItems: planOnly(back.lineItems) }).totalCents, 210000, 'with GST again: $2,100.00 to the cent');
+      } finally {
+        win.hideAllAppViews();
+        await win.DB.deleteJob(job.id).catch(() => {});
+      }
+    } finally { untax(); }
   });
 
   test('Plan lines on the invoice (v214 F214): a technician whose phone cannot hold every invoice that could carry the lines is told to check with the office, with no button; only the newest plan for a property is offered', async () => {
@@ -37926,7 +37978,8 @@
       await waitFor(() => !doc.getElementById('terms-panel') && ghostDropped(win, doc, at), 'Cancel closes it, and a second tap on that spot is dropped');
       // Save.
       await openTerms();
-      setTextInput(win, doc.getElementById('terms-text'), 'F214 terms of our own.');
+      // v246 (PROD-14): words added to Scope's (the clauses that stay are kept).
+      setTextInput(win, doc.getElementById('terms-text'), win.ReportTerms.scopeText('inspection_4349') + '\n\nF214 terms of our own.');
       await wait(450);
       const save = doc.getElementById('terms-save');
       at = centreOf(save);
@@ -42540,42 +42593,46 @@
   });
 
   test('Plan lines (v218, B13): with the service line already on the invoice, it asks "Replace the service line with the agreed lines?": Replace or Keep both, never both silently', async () => {
-    const win = frame.contentWindow;
-    const doc = frame.contentDocument;
-    const I = win.Invoicing;
-    const made = [];
-    const lines = async (job) => ((await win.DB.getInvoicesForJob(job.id))[0] || { lineItems: [] }).lineItems;
-    const run = async (label, yes) => {
-      const job = await a214Plan(win, { name: `B13 ${label}`, options: a214Options(`b13-${label}`), signed: true });
-      made.push(job.id);
-      await b218Invoice(win, job, { gstRegistered: true, lineItems: [{ id: win.DB.uid(), description: 'Termite management install', quantity: 1, unitAmountCents: 268000, taxExempt: false }] });
-      await win.InvoiceUI.open(job.id);
-      await waitFor(() => b218Shown(doc.getElementById('invoice-plan-btn')), 'the agreed lines are offered');
-      // The suite's question double hands the question to window.confirm.
-      let asked = '';
-      const realConfirm = win.confirm;
-      win.confirm = (m) => { asked = String(m); return yes; };
-      try {
-        doc.getElementById('invoice-plan-btn').click();
-        await waitFor(() => asked, `asked before adding (${label})`);
-      } finally { win.confirm = realConfirm; }
-      await waitFor(async () => (await lines(job)).some((l) => l.planLineId), `${label}: the agreed lines go on`);
-      await atJobList(win, doc);
-      return { job, asked, items: await lines(job) };
-    };
+    // v246 (PROD-2): GST on a new invoice needs the business's ABN.
+    const untax = withTestAbn(frame.contentWindow);
     try {
-      const rep = await run('Replace', true);
-      assert(/Replace the service line with the agreed lines\?/.test(rep.asked), `it asks first: ${rep.asked}`);
-      assert(/"Termite management install", \$2,948\.00 including GST/.test(rep.asked) && /\$2,710\.00 including GST/.test(rep.asked), 'naming the line and both totals');
-      assert(!rep.items.some((l) => l.description === 'Termite management install'), 'Replace: the service line is gone');
-      assertEqual(I.computeTotals({ gstRegistered: true, lineItems: rep.items }).totalCents, 271000, 'and the invoice is the agreed price, charged once');
-      const both = await run('Keep both', false);
-      assert(both.items.some((l) => l.description === 'Termite management install') && both.items.filter((l) => l.planLineId).length === 2, 'Keep both: both kept, because that was asked for');
-    } finally {
-      win.hideAllAppViews();
-      for (const id of made) await win.DB.deleteJob(id).catch(() => {});
-      await atJobList(win, doc);
-    }
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      const I = win.Invoicing;
+      const made = [];
+      const lines = async (job) => ((await win.DB.getInvoicesForJob(job.id))[0] || { lineItems: [] }).lineItems;
+      const run = async (label, yes) => {
+        const job = await a214Plan(win, { name: `B13 ${label}`, options: a214Options(`b13-${label}`), signed: true });
+        made.push(job.id);
+        await b218Invoice(win, job, { gstRegistered: true, lineItems: [{ id: win.DB.uid(), description: 'Termite management install', quantity: 1, unitAmountCents: 268000, taxExempt: false }] });
+        await win.InvoiceUI.open(job.id);
+        await waitFor(() => b218Shown(doc.getElementById('invoice-plan-btn')), 'the agreed lines are offered');
+        // The suite's question double hands the question to window.confirm.
+        let asked = '';
+        const realConfirm = win.confirm;
+        win.confirm = (m) => { asked = String(m); return yes; };
+        try {
+          doc.getElementById('invoice-plan-btn').click();
+          await waitFor(() => asked, `asked before adding (${label})`);
+        } finally { win.confirm = realConfirm; }
+        await waitFor(async () => (await lines(job)).some((l) => l.planLineId), `${label}: the agreed lines go on`);
+        await atJobList(win, doc);
+        return { job, asked, items: await lines(job) };
+      };
+      try {
+        const rep = await run('Replace', true);
+        assert(/Replace the service line with the agreed lines\?/.test(rep.asked), `it asks first: ${rep.asked}`);
+        assert(/"Termite management install", \$2,948\.00 including GST/.test(rep.asked) && /\$2,710\.00 including GST/.test(rep.asked), 'naming the line and both totals');
+        assert(!rep.items.some((l) => l.description === 'Termite management install'), 'Replace: the service line is gone');
+        assertEqual(I.computeTotals({ gstRegistered: true, lineItems: rep.items }).totalCents, 271000, 'and the invoice is the agreed price, charged once');
+        const both = await run('Keep both', false);
+        assert(both.items.some((l) => l.description === 'Termite management install') && both.items.filter((l) => l.planLineId).length === 2, 'Keep both: both kept, because that was asked for');
+      } finally {
+        win.hideAllAppViews();
+        for (const id of made) await win.DB.deleteJob(id).catch(() => {});
+        await atJobList(win, doc);
+      }
+    } finally { untax(); }
   });
 
   test('Delete job (v218, B23): every numbered invoice is named; a sent unpaid one keeps its job; a deleted number is never used again', async () => {
@@ -52514,85 +52571,89 @@
   });
 
   test('(v230 quotes) accepted -> booked -> invoiced by real taps: Follow-ups and the job list say "book it", New Job is filled in, the job keeps the quote, the invoice starts from its lines', async () => {
-    const win = frame.contentWindow;
-    const doc = frame.contentDocument;
-    const Q = win.Quotes;
-    const realNotice = win.BookingNotice;
-    let jobId = null;
+    // v246 (PROD-2): GST on a new invoice needs the business's ABN.
+    const untax = withTestAbn(frame.contentWindow);
     try {
-      await frameViewport(win, 375);
-      let q = v230QSent(win, {
-        clientName: 'V230 Book Client', clientEmail: 'book@v230.test', clientPhone: '0400 230 020', propertyAddress: '20 Book St, Narellan NSW 2567',
-        lineItems: [Q.serviceLine({ ...win.Services.get('general-pest-spray'), priceCents: 22000 }), { description: 'Garden shed (GST-free)', quantity: 1, unitAmountCents: 4000, taxExempt: true }],
-      }, { number: 'Q-0931' });
-      q = await Q.save({ ...q, clientResponse: { kind: 'accepted', name: 'Bea Booker', at: Date.now() - 1000, revision: 1, source: 'client' } });
-      await win.QuotesUI.refreshCounts();
-      // A count refresh started earlier can land after this one (seen once
-      // in a full run): wait for the count rather than read it once.
-      await waitFor(async () => { await win.QuotesUI.refreshCounts(); return win.QuotesUI.counts().accepted === 1; }, `one to book (${win.QuotesUI.counts().accepted})`);
-      assertEqual(win.QuotesUI.counts().accepted, 1, 'one to book');
-      // The job list says so.
-      win.showJobListView();
-      await waitFor(() => doc.getElementById('quotes-banner'), 'the job list has the banner');
-      assert(/Quote accepted - book it/.test(doc.getElementById('quotes-banner-text').textContent), `it says: ${doc.getElementById('quotes-banner-text').textContent}`);
-      // Follow-ups > Quotes.
-      await win.FollowUpsUI.open('quotes');
-      await waitFor(() => doc.querySelector(`#followups-list .followup-quote[data-quote-id="${q.id}"]`), 'Follow-ups lists it');
-      const card = doc.querySelector(`#followups-list .followup-quote[data-quote-id="${q.id}"]`);
-      assert(/Quote accepted - book it/.test(card.textContent), 'as "Quote accepted - book it"');
-      const bookBtn = card.querySelector('[data-action="quote-book"]');
-      assert(v230Tall(bookBtn) >= 44, 'a 44 px Book it');
-      win.BookingNotice = undefined;
-      bookBtn.click();
-      bookBtn.click();
-      await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job opens');
-      assertEqual(doc.getElementById('job-name').value, 'V230 Book Client', 'their name');
-      assertEqual(doc.getElementById('job-phone').value, '0400 230 020', 'their phone');
-      assertEqual(doc.getElementById('job-email').value, 'book@v230.test', 'their email');
-      assertEqual(doc.getElementById('job-address').value, '20 Book St, Narellan NSW 2567', 'the place');
-      assert(/Quote Q-0931 accepted/.test(doc.getElementById('job-notes').value), 'the notes name the quote');
-      assert(doc.getElementById('job-form-quote'), 'the form says it is from the quote');
-      assert(!doc.getElementById('job-form-quote-instead'), 'and does not offer a quote instead');
-      const chip = doc.querySelector('#job-type-picker .job-type-chip.active');
-      assert(chip && chip.dataset.serviceId === 'general-pest-spray', 'the service of the first line is picked');
-      const save = doc.getElementById('job-form-save');
-      save.click();
-      save.click();
-      await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens');
-      const jobs = (await win.DB.getJobs()).filter((j) => j.name === 'V230 Book Client');
-      assertEqual(jobs.length, 1, 'one job for a double tap');
-      jobId = jobs[0].id;
-      await waitFor(async () => (await Q.get(q.id)).bookedJobId === jobId, 'the quote keeps the job');
-      const booked = await Q.get(q.id);
-      assertEqual(Q.statusOf(booked), 'booked', 'and reads Booked');
-      await waitFor(() => doc.getElementById('job-quotes') && /Booked from quote Q-0931/.test(doc.getElementById('job-quotes').textContent), 'the job says where it came from');
-      // Book it again: the job, not a second one.
-      await win.QuotesUI.book(q.id);
-      assertEqual((await win.DB.getJobs()).filter((j) => j.name === 'V230 Book Client').length, 1, 'booked once');
-      // The invoice starts from the quote's lines.
-      await win.InvoiceUI.open(jobId);
-      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
-      const descs = () => Array.from(doc.querySelectorAll('#view-invoice .product-card-field'))
-        .filter((f) => /^Description$/.test((f.querySelector('label') || {}).textContent || ''))
-        .map((f) => f.querySelector('input').value);
-      await waitFor(() => descs().length === 2, `the quote's two lines: ${descs().join('|')}`);
-      assertEqual(descs().join('|'), 'General Pest Spray|Garden shed (GST-free)', 'the lines the client accepted');
-      await waitFor(() => doc.getElementById('invoice-total').textContent === '$282.00', `the same $282 the client accepted ($220 + $22 GST + $40 GST-free): ${doc.getElementById('invoice-total').textContent}`);
-      assertEqual(doc.getElementById('invoice-gst').textContent, '$22.00', 'GST as quoted, the shed GST-free');
-      const kept = await win.DB.getInvoicesForJob(jobId);
-      assert(kept.every((i) => !/^Q-/.test(i.number || '')), 'never a Q- number on an invoice');
-      // Follow-ups: no longer to book.
-      await win.QuotesUI.refreshCounts();
-      assertEqual(win.QuotesUI.counts().accepted, 0, 'nothing left to book');
-    } finally {
-      win.BookingNotice = realNotice;
-      v230QLeave(win, doc);
-      frame.style.width = '';
-      win.hideAllAppViews();
-      if (jobId) await win.DB.deleteJob(jobId).catch(() => {});
-      await v230QClear(win);
-      win.showJobListView();
-    }
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      const Q = win.Quotes;
+      const realNotice = win.BookingNotice;
+      let jobId = null;
+      try {
+        await frameViewport(win, 375);
+        let q = v230QSent(win, {
+          clientName: 'V230 Book Client', clientEmail: 'book@v230.test', clientPhone: '0400 230 020', propertyAddress: '20 Book St, Narellan NSW 2567',
+          lineItems: [Q.serviceLine({ ...win.Services.get('general-pest-spray'), priceCents: 22000 }), { description: 'Garden shed (GST-free)', quantity: 1, unitAmountCents: 4000, taxExempt: true }],
+        }, { number: 'Q-0931' });
+        q = await Q.save({ ...q, clientResponse: { kind: 'accepted', name: 'Bea Booker', at: Date.now() - 1000, revision: 1, source: 'client' } });
+        await win.QuotesUI.refreshCounts();
+        // A count refresh started earlier can land after this one (seen once
+        // in a full run): wait for the count rather than read it once.
+        await waitFor(async () => { await win.QuotesUI.refreshCounts(); return win.QuotesUI.counts().accepted === 1; }, `one to book (${win.QuotesUI.counts().accepted})`);
+        assertEqual(win.QuotesUI.counts().accepted, 1, 'one to book');
+        // The job list says so.
+        win.showJobListView();
+        await waitFor(() => doc.getElementById('quotes-banner'), 'the job list has the banner');
+        assert(/Quote accepted - book it/.test(doc.getElementById('quotes-banner-text').textContent), `it says: ${doc.getElementById('quotes-banner-text').textContent}`);
+        // Follow-ups > Quotes.
+        await win.FollowUpsUI.open('quotes');
+        await waitFor(() => doc.querySelector(`#followups-list .followup-quote[data-quote-id="${q.id}"]`), 'Follow-ups lists it');
+        const card = doc.querySelector(`#followups-list .followup-quote[data-quote-id="${q.id}"]`);
+        assert(/Quote accepted - book it/.test(card.textContent), 'as "Quote accepted - book it"');
+        const bookBtn = card.querySelector('[data-action="quote-book"]');
+        assert(v230Tall(bookBtn) >= 44, 'a 44 px Book it');
+        win.BookingNotice = undefined;
+        bookBtn.click();
+        bookBtn.click();
+        await waitFor(() => !doc.getElementById('job-form').classList.contains('hidden'), 'New Job opens');
+        assertEqual(doc.getElementById('job-name').value, 'V230 Book Client', 'their name');
+        assertEqual(doc.getElementById('job-phone').value, '0400 230 020', 'their phone');
+        assertEqual(doc.getElementById('job-email').value, 'book@v230.test', 'their email');
+        assertEqual(doc.getElementById('job-address').value, '20 Book St, Narellan NSW 2567', 'the place');
+        assert(/Quote Q-0931 accepted/.test(doc.getElementById('job-notes').value), 'the notes name the quote');
+        assert(doc.getElementById('job-form-quote'), 'the form says it is from the quote');
+        assert(!doc.getElementById('job-form-quote-instead'), 'and does not offer a quote instead');
+        const chip = doc.querySelector('#job-type-picker .job-type-chip.active');
+        assert(chip && chip.dataset.serviceId === 'general-pest-spray', 'the service of the first line is picked');
+        const save = doc.getElementById('job-form-save');
+        save.click();
+        save.click();
+        await waitFor(() => !doc.getElementById('view-job').classList.contains('hidden'), 'the job opens');
+        const jobs = (await win.DB.getJobs()).filter((j) => j.name === 'V230 Book Client');
+        assertEqual(jobs.length, 1, 'one job for a double tap');
+        jobId = jobs[0].id;
+        await waitFor(async () => (await Q.get(q.id)).bookedJobId === jobId, 'the quote keeps the job');
+        const booked = await Q.get(q.id);
+        assertEqual(Q.statusOf(booked), 'booked', 'and reads Booked');
+        await waitFor(() => doc.getElementById('job-quotes') && /Booked from quote Q-0931/.test(doc.getElementById('job-quotes').textContent), 'the job says where it came from');
+        // Book it again: the job, not a second one.
+        await win.QuotesUI.book(q.id);
+        assertEqual((await win.DB.getJobs()).filter((j) => j.name === 'V230 Book Client').length, 1, 'booked once');
+        // The invoice starts from the quote's lines.
+        await win.InvoiceUI.open(jobId);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+        const descs = () => Array.from(doc.querySelectorAll('#view-invoice .product-card-field'))
+          .filter((f) => /^Description$/.test((f.querySelector('label') || {}).textContent || ''))
+          .map((f) => f.querySelector('input').value);
+        await waitFor(() => descs().length === 2, `the quote's two lines: ${descs().join('|')}`);
+        assertEqual(descs().join('|'), 'General Pest Spray|Garden shed (GST-free)', 'the lines the client accepted');
+        await waitFor(() => doc.getElementById('invoice-total').textContent === '$282.00', `the same $282 the client accepted ($220 + $22 GST + $40 GST-free): ${doc.getElementById('invoice-total').textContent}`);
+        assertEqual(doc.getElementById('invoice-gst').textContent, '$22.00', 'GST as quoted, the shed GST-free');
+        const kept = await win.DB.getInvoicesForJob(jobId);
+        assert(kept.every((i) => !/^Q-/.test(i.number || '')), 'never a Q- number on an invoice');
+        // Follow-ups: no longer to book.
+        await win.QuotesUI.refreshCounts();
+        assertEqual(win.QuotesUI.counts().accepted, 0, 'nothing left to book');
+      } finally {
+        win.BookingNotice = realNotice;
+        v230QLeave(win, doc);
+        frame.style.width = '';
+        win.hideAllAppViews();
+        if (jobId) await win.DB.deleteJob(jobId).catch(() => {});
+        await v230QClear(win);
+        win.showJobListView();
+      }
+    } finally { untax(); }
   });
 
   test('(v230 quotes) made from an enquiry, a job and New Job; an answer by phone; a copy; a draft thrown away; Back keeps what was typed', async () => {
@@ -55957,7 +56018,7 @@
     assert(/missingTable\(error as Row\)\) return json\(REFUSAL, 404\)/.test(body), 'before 076: the refusal');
     // v240: plus what the agent may order and their own orders (client-orders.js rules).
     // v241: and the free times to pick (start times only, client-booking.js).
-    assert(/const view = clientView\(/.test(body) && /return json\(\{ \.\.\.view, ordering, orders, times \}\);/.test(body), 'only what clientView gives, the ordering rules\' view and (v241) the free times');
+    assert(/const view = clientView\(/.test(body) && /return json\(\{ \.\.\.view, (pay, )?ordering, orders, times \}\);/.test(body), 'only what clientView gives, the ordering rules\' view, (v241) the free times and (v246 PROD-2) how to pay');
     assert(/CLIENT_IN_CHUNK = 100/.test(fn) && /\.limit\(CLIENT_MAX_JOBS_READ\)/.test(body), 'bounded reads');
     const serve = fn.slice(end);
     assert(/if \(p\.has\('c'\) && !p\.has\('t'\) && !p\.has\('q'\)\) \{\s*if \(req\.method === 'GET'\) return handleClientGet\(req\);\s*if \(req\.method === 'POST'\) return handleClientOrder\(req\);\s*return json\(\{ error: 'bad-request', message: 'Not supported\.' \}, 405\);/.test(serve), '?c= alone: GET, and (v240) POST for an order only');
@@ -56258,7 +56319,8 @@
       // Before 076 is applied: said plainly.
       fake.o.missing = true;
       await win.ClientsUI.openClient(client.id);
-      await waitFor(() => /not switched on/.test((doc.getElementById('client-page-link-error') || {}).textContent || ''), 'before the server has it');
+      // v246 (audit PROD-15): "not ready on Scope's server yet", naming nobody.
+      await waitFor(() => { const t = (doc.getElementById('client-page-link-error') || {}).textContent || ''; return /not ready on Scope's server yet/.test(t) && !/\bTal\b/.test(t); }, 'before the server has it');
       fake.o.missing = false;
     } finally {
       win.confirm = realConfirm;
@@ -64449,7 +64511,7 @@
     assert(/state: state\.times \? \{ times: state\.times \} : state/.test(body), 'the diary itself is never kept');
     // Wired in: the GET's answer and the order.
     const get = fn.slice(fn.indexOf('async function handleClientGet'), fn.indexOf('Deno.serve('));
-    assert(/const times = await timesFor\(link as Row, ordering, now\);/.test(get) && /return json\(\{ \.\.\.view, ordering, orders, times \}\);/.test(get), 'the GET adds the times');
+    assert(/const times = await timesFor\(link as Row, ordering, now\);/.test(get) && /return json\(\{ \.\.\.view, (pay, )?ordering, orders, times \}\);/.test(get), 'the GET adds the times');
     const post = fn.slice(fn.indexOf('async function handleClientOrder'), fn.indexOf('async function handleClientGet'));
     assert(/times: timesCheckFor\(link as Row, ordering, now\),/.test(post), 'the order checks a picked time');
     assert(/const ORDER_COLUMNS = '[^']*requested_at'/.test(fn) && !/const ORDER_COLUMNS = '[^']*requested_tech/.test(fn), 'their orders: the time, never who');
@@ -69757,7 +69819,7 @@
     lab.offline = true;
     assertEqual(await v1.get('vendor/pdfjs/pdf.min.mjs'), 'v2:pdfjs', 'no signal: pdf.js still opens');
     assertEqual(await v1.get('app.js'), 'v1:app.js', 'and the app is v1');
-    assertEqual(await v1.get('scope-qr.html?x=1', 'navigate'), 'v1:index.html', 'a page never kept falls back to the app with no signal');
+    assertEqual(await v1.get('not-a-kept-page.html?x=1', 'navigate'), 'v1:index.html', 'a page never kept falls back to the app with no signal');
     lab.offline = false;
 
     // 5. Signal back, the whole of v2 comes down: v2 replaces v1 entirely.
@@ -70132,6 +70194,1654 @@
       SW.reset();
       win.SyncState.setTestInput(null);
       if (barWasHidden) syncBar.classList.add('hidden');
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  // ---------- v246 batch 2a, sending (audit of v244: PROD-1, SEC-8, OPS-7, PROD-8) ----------
+  // Tal, 22 Dec 2026: "Audit this app", then "yes go ahead with batch 1 and 2".
+  // Every name carries "(v246 fix". The server parts are proved by loading the
+  // shared modules the Edge Functions import (with a stand-in for the
+  // database), by reading the functions and migration 085 as they will be
+  // deployed, and by the rollback-only trial of 085 against the live database
+  // (m085/dryrun.mjs). The app parts drive the real screens.
+  async function v246Text(path) {
+    const res = await fetch(`../${path}`, { cache: 'reload' });
+    assert(res.ok, `${path} is there`);
+    return res.text();
+  }
+  const V246_MIG = 'supabase-migration-085-business-ready.sql';
+  const v246Sql = async () => (await v246Text(V246_MIG)).replace(/--[^\n]*/g, '');
+  const v246Ts = (src) => src.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  const v246Fresh = (path) => import(`../supabase/functions/_shared/${path}?cb=${Date.now()}-${Math.random()}`);
+  // A stand-in for the service-role client: the business rows, and whether
+  // the earliest-business question or the new columns fail.
+  function v246Admin(rows, opts) {
+    const o = opts || {};
+    return {
+      from() {
+        const q = {
+          cols: '', id: null,
+          select(c) { q.cols = c; return q; },
+          eq(k, v) { if (k === 'id') q.id = v; return q; },
+          order() { return q; },
+          async limit() {
+            if (o.earliestFails) return { data: null, error: { message: 'timeout' } };
+            const first = rows.slice().sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))[0];
+            return { data: first ? [{ id: first.id }] : [], error: null };
+          },
+          async maybeSingle() {
+            const r = rows.find((x) => x.id === q.id);
+            if (!r) return { data: null, error: null };
+            const out = {};
+            for (const c of q.cols.split(',').map((s) => s.trim())) {
+              if (!(c in r) && o.noSendingColumns) return { data: null, error: { code: '42703', message: `column organisations.${c} does not exist` } };
+              out[c] = r[c];
+            }
+            return { data: out, error: null };
+          },
+        };
+        return q;
+      },
+    };
+  }
+  const V246_ENV = {
+    BUSINESS_NAME: 'Old Secret Name', BUSINESS_REPLY_TO: 'old-secret@first.test', BUSINESS_SMS_NAME: 'OldSecret',
+    SMS_SENDER_ID: 'FirstBiz', EMAIL_ALLOWED_ADDRESSES: 'tal-test@first.test', SMS_ALLOWED_NUMBERS: '0400 111 222',
+  };
+  const V246_FIRST = { id: 'org-first', created_at: '2026-09-01T00:00:00Z', name: 'First Pest Pty Ltd', trading_name: 'First Pest', email: '', phone: '', abn: '', address: '', logo_data_url: '', brand_colour: '', referral_credit_cents: 5000, sms_name: '', test_mode_on: false, test_emails: '', test_numbers: '', order_alerts_on: true, office_copy_email: '' };
+  const V246_SECOND = { id: 'org-second', created_at: '2026-12-01T00:00:00Z', name: 'Second Pest Control', trading_name: '', email: 'office@second.test', phone: '02 0000 0002', abn: '', address: '', logo_data_url: '', brand_colour: '', referral_credit_cents: 5000, sms_name: 'SecondPest', sms_name_approved: 'SecondPest', test_mode_on: false, test_emails: '', test_numbers: '', order_alerts_on: true, office_copy_email: '' };
+
+  test('(v246 fix PROD-1) each business sends as itself: its own name on the From line, its own email to reply to (none: a plain refusal), its own text sender and its own test mode; the old server settings apply only to the first business', async () => {
+    // On v245 business.js has no fromLine, cleanSmsName or readOk, and the
+    // test lists are one server setting for every business: this fails there.
+    const B = await v246Fresh('business.js');
+    assert(typeof B.fromLine === 'function' && typeof B.cleanSmsName === 'function', 'business.js says who an email is from and what a text sender may be');
+    assertEqual(B.fromLine({ name: 'Smith Pest Control' }, 'Scope <reports@mail.example.au>'), 'Smith Pest Control <reports@mail.example.au>', 'the business\'s own name in front of the platform\'s address');
+    assertEqual(B.fromLine({ name: 'Smith & Sons Pty. Ltd.' }, 'reports@mail.example.au'), '"Smith & Sons Pty. Ltd." <reports@mail.example.au>', 'a name with other characters is quoted');
+    assertEqual(B.fromLine({ name: 'Evil"\r\nBcc: x@y.z <a>' }, 'Scope <reports@mail.example.au>'), '"Evil Bcc: x@y.z a" <reports@mail.example.au>', 'nothing can break out of the header');
+    assertEqual(B.fromLine({ name: 'X' }, 'not an address'), '', 'no address: nothing to send from');
+    for (const ok of ['SmithPest', 'Smith Pest', 'ABC123', 'A']) assertEqual(B.cleanSmsName(ok), ok, `"${ok}" is a text sender name`);
+    for (const bad of ['Smith Pest Co', 'Smith-Pest', '12345', '', 'Pest!']) assertEqual(B.cleanSmsName(bad), '', `"${bad}" is not`);
+    assert(/clients to reply to/.test(B.NO_BUSINESS_EMAIL) && /Settings > Business details/.test(B.NO_BUSINESS_EMAIL), `the refusal says what to do: ${B.NO_BUSINESS_EMAIL}`);
+
+    // The first business on the project: the old settings fill its blanks, as before.
+    const admin = v246Admin([V246_SECOND, V246_FIRST]);
+    const first = await B.loadBusiness(admin, 'org-first', V246_ENV);
+    assert(first.readOk && first.first, 'the earliest business is found and read');
+    assertEqual(first.name, 'First Pest', 'its own name');
+    assertEqual(first.replyTo, 'old-secret@first.test', 'its blank email is filled from the old setting, as before');
+    assertEqual(first.smsFrom, 'FirstBiz', 'and its text sender (SMS_SENDER_ID)');
+    // Any other business: itself alone.
+    const second = await B.loadBusiness(admin, 'org-second', V246_ENV);
+    assert(second.readOk && !second.first, 'another business is read, and is not the first');
+    assertEqual(second.name, 'Second Pest Control', 'its own name');
+    assertEqual(second.replyTo, 'office@second.test', 'its own email to reply to');
+    assertEqual(second.smsFrom, 'SecondPest', 'its own text sender name');
+    assertEqual(second.smsName, 'Second Pest Control', 'the name inside its texts is its own, never the old secret');
+    const bare = await B.loadBusiness(admin, 'org-second', V246_ENV).then(() => B.loadBusiness(v246Admin([V246_FIRST, { ...V246_SECOND, email: '', sms_name: '' }]), 'org-second', V246_ENV));
+    assertEqual(bare.replyTo, '', 'a second business with no email gets none from the old setting');
+    assertEqual(bare.smsFrom, '', 'nor the first business\'s text sender');
+    assert(!JSON.stringify(bare).includes('old-secret') && !JSON.stringify(bare).includes('Old Secret'), 'nothing of the first business\'s settings');
+    // Cannot tell which is first: read for show, never sent from.
+    const unsure = await (await v246Fresh('business.js')).loadBusiness(v246Admin([V246_FIRST, V246_SECOND], { earliestFails: true }), 'org-first', V246_ENV);
+    assertEqual(unsure.readOk, false, 'could not tell which business is first: not sent from');
+    // A database without 085: the details still come, with no test mode of its own.
+    const strip = (row) => { const c = { ...row }; for (const k of ['sms_name', 'sms_name_approved', 'test_mode_on', 'test_emails', 'test_numbers', 'order_alerts_on', 'office_copy_email']) delete c[k]; return c; };
+    const old = await (await v246Fresh('business.js')).loadBusiness(v246Admin([strip(V246_FIRST), strip(V246_SECOND)], { noSendingColumns: true }), 'org-second', V246_ENV);
+    assert(old.readOk && old.name === 'Second Pest Control' && old.testModeOn === false, 'before migration 085 the business is read as before');
+
+    // Test mode, per business.
+    const A = await v246Fresh('allow-list.js');
+    const tFirst = A.testListsFor(first, V246_ENV);
+    assert(tFirst.on && !A.emailAllowed('client@home.test', tFirst.email) && A.emailAllowed('tal-test@first.test', tFirst.email), 'the first business keeps the old test list');
+    assert(A.numberAllowed('0400 111 222', tFirst.sms) && !A.numberAllowed('0499 999 999', tFirst.sms), 'and the old test mobiles');
+    // v246 review (R1-5): the old server-wide lists still hold every business
+    // whose own test mode is off, exactly as v245 did.
+    const tSecond = A.testListsFor(second, V246_ENV);
+    assert(tSecond.on && !tSecond.own && !A.emailAllowed('client@home.test', tSecond.email) && !A.numberAllowed('0499 999 999', tSecond.sms), 'another business with its own test mode off is still held by the server-wide lists');
+    const tNoEnv = A.testListsFor(second, {});
+    assert(!tNoEnv.on && tNoEnv.email === null && tNoEnv.sms === null, 'with no server-wide lists, normal running');
+    const own = A.testListsFor({ ...second, testModeOn: true, testEmails: 'me@second.test', testNumbers: '' }, V246_ENV);
+    assert(own.on && own.own && A.emailAllowed('me@second.test', own.email) && !A.emailAllowed('tal-test@first.test', own.email), 'its own test mode: only its own list');
+    assert(!A.numberAllowed('0400 111 222', own.sms), 'an empty test mobile list lets no text through');
+    const unread = A.testListsFor({ readOk: false }, V246_ENV);
+    assert(unread.on && !A.emailAllowed('a@b.test', unread.email), 'a business that could not be read: nothing goes');
+
+    // Every function that sends uses it. Read as it will be deployed.
+    for (const name of ['send-report-email', 'send-client-message', 'notify-technician', 'client-portal']) {
+      const fn = v246Ts(await v246Text(`supabase/functions/${name}/index.ts`));
+      assert(!/from:\s*RESEND_FROM_ADDRESS/.test(fn), `${name}: never sends from the one shared name`);
+      assert(fn.includes('fromLine(biz, RESEND_FROM_ADDRESS)'), `${name}: from the business itself`);
+      assert(!/parse(Email|Number)List\(Deno\.env/.test(fn) && !/SMS_SENDER_ID'\) \|\| ''\)\.slice/.test(fn), `${name}: no server-wide test list or text sender`);
+    }
+    const sre = v246Ts(await v246Text('supabase/functions/send-report-email/index.ts'));
+    const noEmailAt = sre.indexOf('if (!biz.replyTo) return json({ error: NO_BUSINESS_EMAIL }, 400);');
+    assert(noEmailAt > 0 && sre.indexOf('if (!biz.readOk) return json({ error: BUSINESS_UNREAD }, 503);') > 0, 'report emails: no email of its own, or not read: refused in a sentence');
+    assert(noEmailAt < sre.indexOf('const sent = await sendEach(people'), 'before anything is sent');
+    assert(/from,\s+to: \[r\.email\],/.test(sre) && sre.includes('reply_to: biz.replyTo'), 'from the business, replies to the business');
+    const scm = v246Ts(await v246Text('supabase/functions/send-client-message/index.ts'));
+    assert(scm.includes('if (biz.smsFrom) message.from = biz.smsFrom;'), 'texts show the business\'s own sender name');
+    assert(/if \(!sms && !biz\.replyTo\) return 'no-business-email';/.test(scm) && scm.includes("if (!biz.readOk) return 'business-unread';"), 'client messages: refused for the business, not put on a call list');
+    assert(/const unsendable = businessRefusal\(biz, isSmsKind\(kind\)\);\s+if \(unsendable\) return json\(\{ sent: false, reason: unsendable \}\);/.test(scm), 'a single send says why');
+    const nt = v246Ts(await v246Text('supabase/functions/notify-technician/index.ts'));
+    assert(nt.includes('await sendSms(biz.smsFrom, mobile, msg.sms, jobId)') && nt.includes("skipped.push('email-no-business-email')"), 'job alerts too');
+    const chat = v246Ts(await v246Text('supabase/functions/portal-chat/index.ts'));
+    assert(!/businessFrom\(\w+(\.\w+)?, BUSINESS_ENV\)/.test(chat) && (chat.match(/envFor\(admin, /g) || []).length === 2, 'the client page assistant fills blanks from the old settings for the first business only');
+
+    // The database: the columns and the sender name's rule.
+    const sql = await v246Sql();
+    assert(/add column if not exists sms_name text not null default ''/.test(sql) && /add column if not exists test_mode_on boolean not null default false/.test(sql), 'migration 085 adds the sender name and test mode, off');
+    assert(sql.includes("check (sms_name = '' or (sms_name ~ '^[A-Za-z0-9 ]{1,11}$' and sms_name ~ '[A-Za-z]' and sms_name = btrim(sms_name)))"), 'the database holds the same sender name rule');
+    assert(/check \(length\(test_emails\) <= 2000 and length\(test_numbers\) <= 1000\)/.test(sql), 'and keeps the test lists short');
+
+    // What the app says: no server setting named.
+    const C = frame.contentWindow.CommsMessages;
+    assert(!/ALLOWED|Supabase/.test(C.refusalText('not-on-test-list')) && /Settings > Business details/.test(C.refusalText('not-on-test-list')), `test mode refusal: ${C.refusalText('not-on-test-list')}`);
+    assert(/no email address for clients to reply to/.test(C.refusalText('no-business-email')), 'and the no-email refusal');
+  });
+
+  test('(v246 fix PROD-1) Settings: the owner sets the name texts come from and the business\'s own test mode; a bad name or list is refused in a sentence, at 320 px too', async () => {
+    // On v245 there is no #business-sending part: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { name: 'Smith Pest Pty Ltd', tradingName: 'Smith Pest', abn: '', licenceNumber: '', phone: '', email: 'office@smith.test', address: '', website: '', sendingSupported: true, smsName: '', testModeOn: false, testEmails: '', testNumbers: '', orderAlertsOn: true };
+    let saved = null;
+    const saveBtn = () => Array.from(doc.querySelectorAll('#business-panel button')).find((b) => b.textContent === 'Save');
+    const toastSays = async (re, what) => {
+      await waitFor(() => re.test(doc.getElementById('toast').textContent), `${what}: ${doc.getElementById('toast').textContent}`);
+    };
+    const clearToast = () => { doc.getElementById('toast').textContent = ''; };
+    try {
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; return c; };
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-sending'), 'Settings has the sending part');
+      const name = doc.getElementById('business-smsName');
+      const testTick = doc.getElementById('business-testModeOn');
+      const lists = doc.getElementById('business-test-lists');
+      assertEqual(name.maxLength, 11, 'at most 11 characters');
+      assert(!testTick.checked && win.getComputedStyle(lists).display === 'none', 'test mode off, its lists out of the way');
+      setTextInput(win, name, 'Smith-Pest!');
+      clearToast();
+      saveBtn().click();
+      await toastSays(/can be up to 11 letters, digits and spaces, with at least one letter/, 'a bad sender name is refused');
+      assertEqual(saved, null, 'nothing saved');
+      setTextInput(win, name, 'SmithPest');
+      // The checkbox itself, tapped where it is drawn.
+      testTick.scrollIntoView({ block: 'center' });
+      const tr = testTick.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(tr.left + tr.width / 2, tr.top + tr.height / 2), testTick, 'the test mode tick is on top where it is drawn');
+      testTick.click();
+      assert(win.getComputedStyle(lists).display !== 'none', 'test mode on: its lists show');
+      const emails = doc.getElementById('business-testEmails');
+      const numbers = doc.getElementById('business-testNumbers');
+      emails.scrollIntoView({ block: 'center' });
+      const er = emails.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(er.left + er.width / 2, er.top + er.height / 2), emails, 'the test email box can be typed in');
+      clearToast();
+      saveBtn().click();
+      await toastSays(/Add at least one test email address or mobile, or turn test mode off\./, 'test mode with nobody on the list is refused');
+      setTextInput(win, emails, 'me@smith.test,  office@smith.test');
+      setTextInput(win, numbers, '0400 111 222, 02 9999 0000');
+      clearToast();
+      saveBtn().click();
+      await toastSays(/"02 9999 0000" in the test mobiles is not an Australian mobile number\./, 'a landline on the test list is refused');
+      assertEqual(saved, null, 'still nothing saved');
+      setTextInput(win, numbers, '0400 111 222');
+      saveBtn().click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.smsName, 'SmithPest', 'the sender name');
+      assertEqual(saved.testModeOn, true, 'test mode on');
+      assertEqual(saved.testEmails, 'me@smith.test, office@smith.test', 'its addresses, tidied');
+      assertEqual(saved.testNumbers, '0400 111 222', 'its mobile');
+      assertEqual(saved.orderAlertsOn, true, 'order alerts left on');
+      // At 320 px wide with text at 125%: nothing runs off the side.
+      saved = null;
+      const was = frame.style.width;
+      frame.style.width = '320px';
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        await win.openBusinessDetails();
+        await waitFor(() => doc.getElementById('business-sending'), 'Settings again, on a narrow phone');
+        await wait(150);
+        const sec = doc.getElementById('business-sending');
+        const r = sec.getBoundingClientRect();
+        assert(r.right <= doc.documentElement.clientWidth + 1, `the part fits the screen (${Math.round(r.right)} of ${doc.documentElement.clientWidth})`);
+        for (const id of ['business-orderAlertsOn', 'business-testModeOn']) {
+          const label = doc.getElementById(id).closest('label');
+          assert(label.getBoundingClientRect().height >= 44, `${id}: the line to tap is ${Math.round(label.getBoundingClientRect().height)} px tall`);
+        }
+      } finally {
+        frame.style.width = was;
+        doc.documentElement.style.fontSize = '';
+      }
+      // org.js writes them only to a database that has them.
+      const org = await v246Text('org.js');
+      assert(org.includes("sendingSupported: Object.prototype.hasOwnProperty.call(orgRow, 'sms_name'),") && /if \(org\.sendingSupported && 'smsName' in changes\) \{\s*row\.sms_name = /.test(org), 'org.js reads and writes them only once the database has them');
+      const app = await v246Text('app.js');
+      assert(app.includes('if (window.SendSheet && window.SendSheet.sendingSection && isAdminUser() && !isSubUser() && (current.sendingSupported || window.IS_DEMO)) {'), 'only the owner sees it');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('(v246 fix SEC-8) every email and text the server sends is recorded first and kept inside a daily limit per person and per business; refused in a plain sentence; the owner reads the record, nobody can write it', async () => {
+    // On v245 there is no send-log.js, no send_log table and no take_send: this fails there.
+    const L = await v246Fresh('send-log.js');
+    assertEqual(L.SEND_CAPS.perUser, 200, '200 people a day for one person');
+    assertEqual(L.SEND_CAPS.perBusiness, 600, '600 a day for a business');
+    const calls = [];
+    const admin = (answer) => ({
+      rpc: async (fn, args) => { calls.push({ fn, args }); return answer; },
+      from: () => ({ update: (row) => ({ eq: async (k, v) => { calls.push({ update: row, [k]: v }); return { error: null }; } }) }),
+    });
+    let r = await L.takeSend(admin({ data: { allowed: true, id: 7 }, error: null }), { orgId: 'o1', userId: 'u1', kind: 'report', channel: 'email', count: 3 });
+    assert(r.ok && r.id === 7, 'allowed: goes ahead with its record');
+    assertEqual(JSON.stringify(calls[0]), JSON.stringify({ fn: 'take_send', args: { p_org: 'o1', p_user: 'u1', p_kind: 'report', p_channel: 'email', p_count: 3, p_job: null, p_automatic: false, p_gap_minutes: 0 } }), 'asks the database with the business, the person, the kind and how many people');
+    assert(!JSON.stringify(calls[0]).includes('@'), 'never an address');
+    r = await L.takeSend(admin({ data: { allowed: false, reason: 'user', limit: 200 }, error: null }), { orgId: 'o1', userId: 'u1', kind: 'report', count: 1 });
+    assert(!r.ok && r.message === 'Not sent. You have sent 200 emails and texts in the last 24 hours, the most one person can send in a day. Try again tomorrow.', `one person's limit: ${r.message}`);
+    r = await L.takeSend(admin({ data: { allowed: false, reason: 'business', limit: 600 }, error: null }), { orgId: 'o1', kind: 'day_before', channel: 'sms', automatic: true });
+    assert(!r.ok && /Your business has sent 600 emails and texts in the last 24 hours/.test(r.message), `the business's limit: ${r.message}`);
+    r = await L.takeSend(admin({ data: null, error: { code: '57014', message: 'timeout' } }), { orgId: 'o1', kind: 'report' });
+    assert(!r.ok && /could not check its sending limit/.test(r.message), 'could not be checked: not sent');
+    r = await L.takeSend(admin({ data: null, error: { code: 'PGRST202', message: 'not found' } }), { orgId: 'o1', kind: 'report' });
+    assert(r.ok && r.unlogged, 'before migration 085 is run: sent as before');
+    r = await L.takeSend(null, { orgId: 'o1', kind: 'report' });
+    assert(!r.ok, 'no server key: not sent');
+    calls.length = 0;
+    await L.sendDone(admin({}), 7, 'sent');
+    assertEqual(JSON.stringify(calls[0]), JSON.stringify({ update: { outcome: 'sent' }, id: 7 }), 'how it went is written afterwards');
+
+    // The database: a log the server writes, the owner reads, nobody changes.
+    const sql = await v246Sql();
+    assert(/create table if not exists public\.send_log \(/.test(sql), 'migration 085 makes the send log');
+    const table = sql.slice(sql.indexOf('create table if not exists public.send_log ('), sql.indexOf(');', sql.indexOf('create table if not exists public.send_log (')));
+    assert(!/email|phone|address|body|subject|recipient\b/i.test(table.replace(/'email', 'sms'/, '').replace(/recipients/, '')), 'no address, number or words are kept');
+    assert(sql.includes('revoke all on public.send_log from public, anon, authenticated, service_role;') && sql.includes('grant select on public.send_log to authenticated;') && sql.includes('grant update (outcome) on public.send_log to service_role;'), 'signed-in people only read it; the server only writes how it went');
+    assert(/create policy "owners read their business's send log" on public\.send_log\s+for select to authenticated\s+using \(public\.is_admin\(\) and org_id = public\.my_org_id\(\)\);/.test(sql), 'the owner reads their own business\'s');
+    const take = sql.slice(sql.indexOf('create or replace function public.take_send('), sql.indexOf('$$;', sql.indexOf('create or replace function public.take_send(')));
+    assert(/per_user\s+constant integer := 200;/.test(take) && /per_org\s+constant integer := 600;/.test(take), 'the limits are held by the database');
+    assert(take.indexOf("pg_advisory_xact_lock(hashtextextended('take_send:' || p_org::text, 0))") > 0 && take.indexOf('pg_advisory_xact_lock') < take.indexOf('insert into public.send_log'), 'one at a time per business, checked before it is recorded');
+    assert(/if p_user is not null and not coalesce\(p_automatic, false\) then/.test(take), 'an automatic send counts against the business only');
+    assert(/security definer\s+set search_path = public, pg_temp/.test(take), 'its search path is pinned');
+    assert(sql.includes('revoke execute on function public.take_send(uuid, uuid, text, text, integer, text, boolean, integer) from public, anon, authenticated;') && sql.includes('grant execute on function public.take_send(uuid, uuid, text, text, integer, text, boolean, integer) to service_role;'), 'only the server runs it');
+
+    // Every send goes through it, before it goes.
+    const before = (src, take0, send0, what) => {
+      const a = src.indexOf(take0);
+      const b = src.indexOf(send0, a);
+      assert(a > 0 && b > a, `${what}: recorded and checked before it goes`);
+    };
+    const sre = v246Ts(await v246Text('supabase/functions/send-report-email/index.ts'));
+    before(sre, 'const took = await takeSend(admin, {', 'const sent = await sendEach(people, sendTo([]));', 'report and invoice emails');
+    assert(sre.includes('count: plan.recipients.length') && /if \(!took\.ok\) return json\(\{ error: took\.message/.test(sre), 'counted by everyone it goes to, refused in the sentence');
+    const scm = v246Ts(await v246Text('supabase/functions/send-client-message/index.ts'));
+    const sms = scm.slice(scm.indexOf('async function sendSmsOne('), scm.indexOf('async function sweepOneOrg('));
+    before(sms, "const took = await takeSend(admin, { orgId: job.org_id, userId: triggeredBy, kind, channel: 'sms'", "fetch('https://rest.clicksend.com/v3/sms/send'", 'client texts');
+    const one = scm.slice(scm.indexOf('async function sendOne('), scm.indexOf('const JOB_COLUMNS'));
+    before(one, "const took = await takeSend(admin, { orgId: job.org_id, userId: triggeredBy, kind, channel: 'email'", "fetch('https://api.resend.com/emails'", 'client emails');
+    assert(/sendOne\(kind, j, triggeredBy, biz, '', null, true\)/.test(scm) && /sendOne\(kind, j, triggeredBy, biz, '', due, true\)/.test(scm), 'the daily runs count as automatic');
+    assert((scm.match(/halted = 'The daily sending limit was reached, so the rest were not sent\. They go on the next run\.';/g) || []).length === 2, 'a daily run stops at the limit');
+    const nt = v246Ts(await v246Text('supabase/functions/notify-technician/index.ts'));
+    before(nt, "kind: 'tech_alert', channel: 'email'", 'await sendEmail(from, assignee', 'job alert emails');
+    before(nt, "kind: 'tech_alert', channel: 'sms'", 'await sendSms(biz.smsFrom', 'job alert texts');
+    const cp = v246Ts(await v246Text('supabase/functions/client-portal/index.ts'));
+    before(cp, "kind: 'order_alert'", "fetch('https://api.resend.com/emails'", 'new-order alerts');
+
+    // What the app says.
+    const C = frame.contentWindow.CommsMessages;
+    assert(/one person can send in a day \(200\)/.test(C.refusalText('send-limit-user')) && /for one business in a day \(600\)/.test(C.refusalText('send-limit-business')), 'the app says which limit, in plain words');
+    assert(/could not check its sending limit/.test(C.refusalText('send-limit-unchecked')), 'and when it could not be checked');
+  });
+
+  test('(v246 fix OPS-7) a new online order emails the business\'s own office one line with no client details, at most every 5 minutes; the owner\'s switch starts on', async () => {
+    // On v245 there is no order-alert.js and client-portal sends nothing: this fails there.
+    const O = await v246Fresh('order-alert.js');
+    const A = await v246Fresh('allow-list.js');
+    const biz = { readOk: true, orderAlertsOn: true, officeEmail: 'Office@Second.test', name: 'Second Pest Control' };
+    assertEqual(JSON.stringify(O.orderAlertPlan({ biz, tests: A.testListsFor({ ...biz, first: false }, {}), configured: true })), JSON.stringify({ send: true, to: 'office@second.test' }), 'to the business\'s own office address');
+    assertEqual(O.orderAlertPlan({ biz: { ...biz, orderAlertsOn: false }, configured: true }).reason, 'switched-off', 'not when the owner switched it off');
+    assertEqual(O.orderAlertPlan({ biz: { ...biz, officeEmail: '' }, configured: true }).reason, 'no-office-address', 'not with no office address');
+    assertEqual(O.orderAlertPlan({ biz: { ...biz, readOk: false }, configured: true }).reason, 'business-unread', 'not for a business that could not be read');
+    assertEqual(O.orderAlertPlan({ biz, configured: false }).reason, 'not-set-up', 'not with no mail service');
+    const testing = A.testListsFor({ ...biz, testModeOn: true, testEmails: 'me@second.test' }, {});
+    assertEqual(O.orderAlertPlan({ biz, tests: testing, configured: true }).reason, 'not-on-test-list', 'in test mode only to an address on the test list');
+    assertEqual(O.GAP_MINUTES, 5, 'at most one every 5 minutes');
+    const one = O.orderAlertWords(1);
+    assertEqual(one.subject, 'New order waiting in Scope', 'subject');
+    assert(one.text.startsWith('A new order is waiting in Scope. Open Scope to book it or decline it.'), `the line: ${one.text}`);
+    const three = O.orderAlertWords(3);
+    assert(three.subject === '3 orders waiting in Scope' && three.text.includes('3 orders are waiting in all.'), 'with how many are waiting');
+    assert(!/@|\bSt\b|Street|Road|inspection|agent/i.test(three.text + three.html), 'nothing about who ordered, where or what');
+
+    const cp = v246Ts(await v246Text('supabase/functions/client-portal/index.ts'));
+    const fnAt = cp.indexOf('async function alertOfficeOfOrder(orgId: string) {');
+    const fn = cp.slice(fnAt, cp.indexOf('\n}\n', fnAt));
+    assert(fnAt > 0 && fn.includes('to: [plan.to]') && fn.includes('orderAlertPlan({ biz, tests: testListsFor(biz, TEST_ENV)'), 'the alert goes only where the plan says: the office');
+    assert(!/\blink\b|\bbody\b|client_id|\.address|service/.test(fn.replace(/bodyHtml|body: JSON\.stringify/g, '')), 'and is built from nothing about the order');
+    assert(/kind: 'order_alert', channel: 'email', count: 1, automatic: true, gapMinutes: ORDER_ALERT_GAP/.test(fn), 'counted in the send log against the business, with the gap');
+    assert(/if \(out\.status === 200 && out\.body && \(out\.body as Row\)\.again === false\) \{\s+const alerting = alertOfficeOfOrder\(org\);/.test(cp), 'only for a new order, not a retry');
+    const sql = await v246Sql();
+    assert(sql.includes('add column if not exists order_alerts_on boolean not null default true;'), 'the switch starts on for every business');
+    const org = await v246Text('org.js');
+    assert(org.includes("orderAlertsOn: orgRow.order_alerts_on !== false,"), 'the app reads it as on unless switched off');
+
+    // Settings: the switch, on to start with, and saved off when unticked.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { name: 'Alert Co Pty Ltd', tradingName: 'Alert Co', abn: '', licenceNumber: '', phone: '', email: 'office@alert.test', address: '', website: '', sendingSupported: true, orderAlertsOn: true };
+    let saved = null;
+    try {
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.get = () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; return c; };
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-orderAlertsOn'), 'Settings has the new-order alert switch');
+      const tick = doc.getElementById('business-orderAlertsOn');
+      assert(tick.checked, 'on to start with');
+      assertEqual(tick.closest('label').textContent.trim(), 'Email the office when a client orders online', 'said plainly');
+      assert(/No client details are in it\./.test(doc.getElementById('business-orderAlerts-hint').textContent), 'and what is in it');
+      tick.scrollIntoView({ block: 'center' });
+      const r = tick.getBoundingClientRect();
+      assertEqual(doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2), tick, 'the tick is on top where it is drawn');
+      tick.click();
+      Array.from(doc.querySelectorAll('#business-panel button')).find((b) => b.textContent === 'Save').click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.orderAlertsOn, false, 'switched off');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('(v246 fix PROD-8) "Ask for a review" ends with the opt-out line the law asks for ("Reply STOP to opt out." by text, the email line by email), says what to do with a STOP reply, and is refused for a client on the STOP list or with no business name', async () => {
+    // On v245 the words open with no opt-out line and there is no #quick-text-stop: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RR = win.ReviewRequests;
+    const SR = win.ServiceReminders;
+    const drafts = await import('../supabase/functions/_shared/followup-drafts.js');
+    assertEqual(RR.STOP_SMS, drafts.STOP_SMS, 'the same text line as Follow-up drafts');
+    assertEqual(RR.STOP_EMAIL, drafts.STOP_EMAIL, 'and the same email line');
+    assert(drafts.isMarketing('review'), 'which call a review request marketing');
+    const realName = win.Org.businessName;
+    const realOptOut = win.numberOptOutFor;
+    win.Org.businessName = () => 'Sample Pest Co';
+    win.localStorage.setItem('scope.reviews.v1:test', JSON.stringify({ on: true, link: 'https://g.page/r/probe246/review' }));
+    const job = await win.DB.addJob({ name: 'Stella Stop', address: '9 Optout Rd, Camden', clientPhone: '0412 000 246', clientEmail: 'stella@example.com' });
+    const panel = () => doc.getElementById('quick-text-panel');
+    const clearToast = () => { doc.getElementById('toast').textContent = ''; };
+    try {
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      await win.DB.saveReport({ jobId: job.id, sections: {}, finalizedAt: Date.now() - 86400000, emailedAt: Date.now() - 86400000 });
+      let before = SR.opened.length;
+      const asked = RR.compose(job.id);
+      await waitFor(() => panel(), 'the review request opens');
+      const note = doc.getElementById('quick-text-stop');
+      assert(note && /Reply STOP to opt out\./.test(note.textContent), 'it says the opt-out line is added');
+      assert(/If they ask to stop \(or reply STOP\), open their job and turn automated messages off/.test(note.textContent), 'and what to do when someone replies STOP to your phone');
+      assert(!doc.getElementById('quick-text-words').value.includes('STOP'), 'the line is Scope\'s, not in the box to be typed away');
+      doc.getElementById('quick-text-sms').click();
+      await waitFor(() => SR.opened.length === before + 1, 'Messages opens');
+      await asked;
+      let text = decodeURIComponent(SR.opened[SR.opened.length - 1]);
+      assert(text.includes('https://g.page/r/probe246/review Thank you! Reply STOP to opt out.'), `the text ends with the opt-out line: ${text.slice(-80)}`);
+      // By email: the email line.
+      before = SR.opened.length;
+      const again = RR.compose(job.id);
+      await waitFor(() => panel(), 'opens again');
+      doc.getElementById('quick-text-email').click();
+      await waitFor(() => SR.opened.length === before + 1, 'email opens');
+      await again;
+      text = decodeURIComponent(SR.opened[SR.opened.length - 1]);
+      assert(text.includes(drafts.STOP_EMAIL) && !text.includes('Reply STOP'), `the email has the email line: ${text.slice(-120)}`);
+      // A client whose number is on the STOP list: refused.
+      win.numberOptOutFor = async () => ({ id: 'stop-246' });
+      clearToast();
+      assertEqual(await RR.compose(job.id), null, 'not opened for a client who texted STOP');
+      assert(!panel(), 'nothing opens');
+      await waitFor(() => /asked not to get messages/.test(doc.getElementById('toast').textContent), 'and it says why');
+      win.numberOptOutFor = realOptOut;
+      // No business name: who is asking would be left out. Refused.
+      win.Org.businessName = () => '';
+      clearToast();
+      assertEqual(await RR.compose(job.id), null, 'not opened with no business name');
+      await waitFor(() => /Add your business name in Settings > Business details first/.test(doc.getElementById('toast').textContent), 'and it says what to do');
+    } finally {
+      win.Org.businessName = realName;
+      win.numberOptOutFor = realOptOut;
+      RR._clearDevice();
+      const p = panel();
+      if (p) p.remove();
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+
+  // ---------- v246 batch 2a, the business (audit of v244: PROD-2, PROD-7, PROD-13, PROD-14) ----------
+  // Tal, 22 Dec 2026: "Audit this app", then "yes go ahead with batch 1 and 2".
+  // The app parts drive the real screens with a made-up business profile;
+  // the server parts load the shared module the Edge Functions import and
+  // read the functions and migration 085 as they will be deployed. The
+  // database rules are also played against the live database in the
+  // rollback-only trial (m085/dryrun.mjs, section B).
+  const V246B_ABN = '51 824 753 556'; // passes the ATO's check
+  function v246bProfile(win, over) {
+    return {
+      ...win.Org.get(), id: 'org-v246b', name: 'Smith Pest Pty Ltd', tradingName: 'Smith Pest', abn: '', email: 'office@smith.test',
+      paymentSupported: true, gstRegistered: true, partsSupported: true, partsOff: [],
+      payBsb: '062-000', payAccountName: 'Smith Pest Pty Ltd', payAccountNumber: '12345678', payNote: 'PayID: accounts@smith.test', payTermsDays: 7,
+      ...(over || {}),
+    };
+  }
+  async function v246bWithProfile(win, profile, fn) {
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save, businessName: win.Org.businessName };
+    win.Org.get = () => ({ ...profile });
+    win.Org.refresh = async () => ({ ...profile });
+    win.Org.businessName = () => profile.tradingName || profile.name || '';
+    try { return await fn(profile); } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save; win.Org.businessName = real.businessName;
+      if (win.Parts && win.Parts.apply) win.Parts.apply();
+    }
+  }
+
+  test('(v246 fix PROD-2) a new invoice starts with the business\'s own GST setting and days to pay; with no real ABN it is an "Invoice" with no GST line and says to add the ABN; with one it is a "Tax Invoice"; the printed invoice says how to pay', async () => {
+    // On v245 there is no PaymentDetails, every new invoice is a "Tax
+    // Invoice" due in 14 days with GST, and nothing says how to pay: this
+    // fails there at the first check.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    assert(win.PaymentDetails && typeof win.PaymentDetails.taxOk === 'function', 'payment-details.js is loaded');
+    const job = await win.DB.addJob({ name: 'v246 PROD-2 job', address: '3 Pay St' });
+    try {
+      await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: 'Pat Payer', clientEmail: 'pat@example.com', propertyAddress: '3 Pay St' } }, finalizedAt: Date.now() });
+      const profile = v246bProfile(win);
+      await v246bWithProfile(win, profile, async () => {
+        // Registered for GST, no ABN typed: not a tax invoice.
+        await win.InvoiceUI.open(job.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden') && doc.getElementById('invoice-client-name').value === 'Pat Payer', 'the invoice screen');
+        const tick = doc.getElementById('invoice-gst-registered');
+        assertEqual(tick.checked, false, 'no GST without the ABN');
+        assertEqual(tick.disabled, true, 'and GST cannot be ticked on');
+        const note = doc.getElementById('invoice-abn-note');
+        assert(note && win.getComputedStyle(note).display !== 'none', 'a line says why');
+        assert(/This is an Invoice with no GST\. A Tax Invoice needs your ABN/.test(note.textContent), `in plain words: ${note.textContent}`);
+        const go = doc.getElementById('invoice-abn-go');
+        go.scrollIntoView({ block: 'center' });
+        const gr = go.getBoundingClientRect();
+        assert(gr.height >= 44, `"Add the ABN" is big enough to tap (${Math.round(gr.height)} px)`);
+        assertEqual(doc.elementFromPoint(gr.left + gr.width / 2, gr.top + gr.height / 2), go, 'and on top where it is drawn');
+        assert(doc.getElementById('invoice-gst-row').classList.contains('hidden'), 'no GST line in the totals');
+        const issue = doc.getElementById('invoice-issue-date').value;
+        assertEqual(doc.getElementById('invoice-due-date').value, win.Invoicing.addDaysISO(issue, 7), 'due in the business\'s own 7 days, not 14');
+        let html = win.InvoiceUI.printableHtml();
+        assert(/<h1>Invoice<\/h1>/.test(html) && !/GST \(10%\)/.test(html) && !/Tax Invoice/.test(html), 'printed: "Invoice", no GST line');
+        assert(/How to pay/.test(html) && /062-000/.test(html) && /12345678/.test(html) && /PayID: accounts@smith\.test/.test(html), 'printed: how to pay');
+        // The ABN goes in (Settings saved it): a tax invoice, by itself.
+        profile.abn = V246B_ABN;
+        doc.dispatchEvent(new win.Event('scope-org'));
+        await waitFor(() => tick.checked && !tick.disabled, 'GST comes back on once the ABN is in');
+        assert(win.getComputedStyle(note).display === 'none', 'the line goes');
+        assert(!doc.getElementById('invoice-gst-row').classList.contains('hidden'), 'the GST line is back');
+        html = win.InvoiceUI.printableHtml();
+        assert(/<h1>Tax Invoice<\/h1>/.test(html) && /GST \(10%\)/.test(html) && /ABN 51 824 753 556/.test(html), 'printed: a Tax Invoice with the ABN and GST');
+        assert(/Please use <strong>[^<]*<\/strong> as the reference/.test(html), 'and the reference to quote');
+        // A mistyped ABN is no ABN.
+        profile.abn = '51 824 753 557';
+        doc.dispatchEvent(new win.Event('scope-org'));
+        await waitFor(() => !tick.checked && tick.disabled, 'a mistyped ABN: no GST again');
+        assert(/<h1>Invoice<\/h1>/.test(win.InvoiceUI.printableHtml()), 'and not a tax invoice');
+        win.showJobListView();
+      });
+      // A technician is told to ask the owner (no button).
+      await v246bWithProfile(win, v246bProfile(win), async () => {
+        await asTechnician(win, 'tech@example.com', async () => {
+          await win.InvoiceUI.open(job.id);
+          await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice, as a technician');
+          const note = doc.getElementById('invoice-abn-note');
+          if (note && win.getComputedStyle(note).display !== 'none') {
+            assert(/ask the owner to add it in Settings > Business details/.test(note.textContent), `a technician is told who: ${note.textContent}`);
+            assert(!doc.getElementById('invoice-abn-go'), 'and has no button for a screen they cannot change');
+          }
+          win.showJobListView();
+        });
+      });
+      // Not registered for GST: a new invoice has no GST and nothing to nag about.
+      for (const inv of await win.DB.getInvoicesForJob(job.id)) await win.DB.deleteInvoiceLocalOnly(inv.id).catch(() => {});
+      await v246bWithProfile(win, v246bProfile(win, { gstRegistered: false, abn: V246B_ABN }), async () => {
+        const draft = win.Invoicing.buildDraftInvoice(job, null, []);
+        assertEqual(draft.gstRegistered, false, 'not registered: a new invoice has no GST');
+        assertEqual(draft.dueDate, win.Invoicing.addDaysISO(draft.issueDate, 7), 'and the business\'s days to pay');
+        const q = win.Quotes.blank({ clientName: 'Pat' });
+        assertEqual(q.gstRegistered, false, 'a new quote too');
+        assertEqual(q.terms, win.Quotes.DEFAULT_TERMS_NO_GST, 'with the no-GST wording');
+      });
+      await v246bWithProfile(win, v246bProfile(win, { gstRegistered: true, abn: V246B_ABN }), async () => {
+        assertEqual(win.Invoicing.buildDraftInvoice(job, null, []).gstRegistered, true, 'registered with a real ABN: GST');
+        assertEqual(win.Quotes.blank({}).gstRegistered, true, 'and on a new quote');
+      });
+      // A sent invoice keeps what it was sent with.
+      await v246bWithProfile(win, v246bProfile(win, { abn: '' }), async () => {
+        assertEqual(win.Invoicing.gstAllowed({ number: 'INV-1', status: 'sent', gstRegistered: true }), true, 'a sent tax invoice is left as it was sent');
+        assertEqual(win.Invoicing.gstAllowed({ number: '', status: 'draft', gstRegistered: true }), false, 'a draft is not');
+      });
+    } finally {
+      for (const inv of await win.DB.getInvoicesForJob(job.id).catch(() => [])) await win.DB.deleteInvoiceLocalOnly(inv.id).catch(() => {});
+      await win.DB.deleteJobLocalOnly(job.id).catch(() => {});
+      if (!doc.getElementById('view-invoice').classList.contains('hidden')) win.showJobListView();
+    }
+  });
+
+  test('(v246 fix PROD-2) Settings: the owner says whether the business is registered for GST and how clients pay (a bank account and/or their own words, and the days to pay); a bad BSB or account number is refused without repeating it; at 320 px too', async () => {
+    // On v245 there is no #business-payment part: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const saveBtn = () => Array.from(doc.querySelectorAll('#business-panel button')).find((b) => b.textContent === 'Save');
+    const clearToast = () => { doc.getElementById('toast').textContent = ''; };
+    const toastSays = (re, what) => waitFor(() => re.test(doc.getElementById('toast').textContent), `${what}: ${doc.getElementById('toast').textContent}`);
+    const profile = v246bProfile(win, { abn: '', gstRegistered: false, payBsb: '', payAccountName: '', payAccountNumber: '', payNote: '', payTermsDays: 14 });
+    let saved = null;
+    await v246bWithProfile(win, profile, async () => {
+      win.Org.save = async (c) => { saved = c; return c; };
+      try {
+        await win.openBusinessDetails();
+        await waitFor(() => doc.getElementById('business-payment'), 'Settings has GST and how clients pay');
+        const sec = doc.getElementById('business-payment');
+        const abnBox = doc.getElementById('business-abn');
+        assert(abnBox.compareDocumentPosition(sec) & win.Node.DOCUMENT_POSITION_FOLLOWING, 'below the ABN');
+        const gst = doc.getElementById('business-gstRegistered');
+        assertEqual(gst.checked, false, 'not registered, as saved');
+        assert(/no GST, and print as an Invoice/.test(doc.getElementById('business-gst-hint').textContent), 'says what that means');
+        gst.scrollIntoView({ block: 'center' });
+        const r = gst.getBoundingClientRect();
+        assertEqual(doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2), gst, 'the GST tick is on top where it is drawn');
+        gst.click();
+        assert(/only a Tax Invoice once your ABN above is filled in and correct/.test(doc.getElementById('business-gst-hint').textContent), 'registered, no ABN: says the ABN is needed');
+        setTextInput(win, abnBox, V246B_ABN);
+        assert(/print as a Tax Invoice/.test(doc.getElementById('business-gst-hint').textContent), 'with the ABN typed: a Tax Invoice');
+        const bsb = doc.getElementById('business-payBsb');
+        const acct = doc.getElementById('business-payAccountNumber');
+        setTextInput(win, bsb, '06200');
+        clearToast();
+        saveBtn().click();
+        await toastSays(/^A BSB is 6 numbers, like 062-000\.$/, 'a short BSB is refused');
+        assert(!doc.getElementById('toast').textContent.includes('06200'), 'without repeating what was typed');
+        setTextInput(win, bsb, '062 000');
+        clearToast();
+        saveBtn().click();
+        await toastSays(/Fill in both the BSB and the account number, or neither\./, 'a BSB with no account number');
+        setTextInput(win, acct, '1234-56AB');
+        clearToast();
+        saveBtn().click();
+        await toastSays(/An account number is 5 to 10 numbers\./, 'letters in the account number');
+        setTextInput(win, acct, '1234 5678');
+        setTextInput(win, doc.getElementById('business-payTermsDays'), '200');
+        clearToast();
+        saveBtn().click();
+        await toastSays(/Days clients have to pay must be a whole number from 0 to 120\./, 'too many days');
+        assertEqual(saved, null, 'nothing saved yet');
+        setTextInput(win, doc.getElementById('business-payTermsDays'), '30');
+        setTextInput(win, doc.getElementById('business-payAccountName'), 'Smith Pest Pty Ltd');
+        setTextInput(win, doc.getElementById('business-payNote'), 'Or call the office to pay by card');
+        saveBtn().click();
+        await waitFor(() => saved, 'saved');
+        assertEqual(saved.gstRegistered, true, 'registered for GST');
+        assertEqual(saved.payBsb, '062-000', 'the BSB, tidied');
+        assertEqual(saved.payAccountNumber, '12345678', 'the account number, digits only');
+        assertEqual(saved.payAccountName, 'Smith Pest Pty Ltd');
+        assertEqual(saved.payNote, 'Or call the office to pay by card');
+        assertEqual(saved.payTermsDays, 30, 'the days to pay');
+        assertEqual(saved.abn, V246B_ABN, 'and the ABN');
+        // At 320 px wide with text at 125%: nothing runs off the side.
+        const was = frame.style.width;
+        frame.style.width = '320px';
+        doc.documentElement.style.fontSize = '125%';
+        try {
+          await win.openBusinessDetails();
+          await waitFor(() => doc.getElementById('business-payment'), 'Settings on a narrow phone');
+          await wait(150);
+          const s2 = doc.getElementById('business-payment');
+          assert(s2.getBoundingClientRect().right <= doc.documentElement.clientWidth + 1, 'the part fits the screen');
+          const label = doc.getElementById('business-gstRegistered').closest('label');
+          assert(label.getBoundingClientRect().height >= 44, `the GST line to tap is ${Math.round(label.getBoundingClientRect().height)} px tall`);
+        } finally {
+          frame.style.width = was;
+          doc.documentElement.style.fontSize = '';
+        }
+        // org.js writes them only to a database that has them; a technician sees none of it.
+        const org = await v246Text('org.js');
+        assert(org.includes("paymentSupported: Object.prototype.hasOwnProperty.call(orgRow, 'gst_registered'),") && /if \(org\.paymentSupported && 'gstRegistered' in changes\) \{/.test(org), 'org.js reads and writes them only once the database has them');
+        const app = await v246Text('app.js');
+        assert(app.includes('if (window.PaymentDetails && isAdminUser() && !isSubUser() && (current.paymentSupported || window.IS_DEMO)) {'), 'only the owner sees it');
+        const pd = await v246Text('payment-details.js');
+        assert(!/console\.|ErrorLog/.test(pd), 'payment details are never logged');
+      } finally {
+        const left = doc.getElementById('business-panel');
+        if (left) left.remove();
+      }
+    });
+  });
+
+  test('(v246 fix PROD-2) the server: "Tax Invoice" only with GST and a real ABN; the invoice email and the client page say how to pay, from the business\'s own record, only for an invoice that is owed; migration 085 adds the columns (existing businesses keep GST, new ones start without), and never logs them', async () => {
+    // On v245 there is no _shared/payment-details.js: this fails there.
+    const S = await v246Fresh('payment-details.js');
+    const A = frame.contentWindow.PaymentDetails;
+    for (const abn of [V246B_ABN, '51824753556', '51 824 753 557', '00 000 000 000', '', '5182475355', '51 824 753 55a', ' 53 004 085 616 ']) {
+      assertEqual(S.abnOk(abn), A.abnOk(abn), `the server and the app agree on "${abn}"`);
+    }
+    assertEqual(S.abnOk(V246B_ABN), true, 'a real ABN');
+    assertEqual(S.abnOk('00 000 000 000'), false, 'all zeros is not one (the demo\'s, outside the demo)');
+    assertEqual(S.invoiceWord({ gst: true, abn: V246B_ABN }), 'Tax Invoice');
+    assertEqual(S.invoiceWord({ gst: true, abn: '' }), 'Invoice', 'no ABN: an Invoice');
+    assertEqual(S.invoiceWord({ gst: false, abn: V246B_ABN }), 'Invoice', 'no GST: an Invoice');
+    const row = { pay_bsb: '062000', pay_account_number: '1234 5678', pay_account_name: 'Smith <Pest>', pay_note: 'PayID: a@b.test', pay_terms_days: 30 };
+    const pay = S.paymentFrom(row);
+    assertEqual(JSON.stringify(pay), JSON.stringify({ bsb: '062-000', accountNumber: '12345678', accountName: 'Smith <Pest>', note: 'PayID: a@b.test', termsDays: 30 }), 'read from the business row, tidied');
+    const appPay = A.fromOrg({ payBsb: row.pay_bsb, payAccountNumber: row.pay_account_number, payAccountName: row.pay_account_name, payNote: row.pay_note, payTermsDays: 30 });
+    assertEqual(JSON.stringify(S.paymentLines(pay)), JSON.stringify(A.lines(appPay)), 'the same lines as the app prints');
+    const html = S.paymentHtml(pay, 'INV-2026-0001');
+    assert(/How to pay/.test(html) && /BSB: <strong>062-000<\/strong>/.test(html) && /Smith &lt;Pest&gt;/.test(html) && /Please use <strong>INV-2026-0001<\/strong> as the reference/.test(html), `the email part: ${html}`);
+    assertEqual(S.paymentHtml(S.paymentFrom({}), 'INV-1'), '', 'no details: nothing');
+    assertEqual(JSON.stringify(S.paymentFrom({ pay_bsb: '062-000', pay_account_number: '' })), JSON.stringify({ bsb: '', accountNumber: '', accountName: '', note: '', termsDays: 14 }), 'half an account is no account');
+    assertEqual(S.paymentView(S.paymentFrom({ pay_note: 'Call to pay by card' })).lines[0].value, 'Call to pay by card', 'their own words alone');
+    const admin = { from() { const q = { select() { return q; }, eq() { return q; }, async maybeSingle() { return { data: row, error: null }; } }; return q; } };
+    assertEqual((await S.loadPayment(admin, 'org-1')).bsb, '062-000', 'loadPayment reads the row');
+    const broken = { from() { const q = { select() { return q; }, eq() { return q; }, async maybeSingle() { return { data: null, error: { message: 'column organisations.pay_bsb does not exist' } }; } }; return q; } };
+    assertEqual(await S.loadPayment(broken, 'org-1'), null, 'before 085: nothing, no error');
+    const shared = await v246Text('supabase/functions/_shared/payment-details.js');
+    assert(!/console\./.test(shared), 'never logged');
+
+    const sre = v246Ts(await v246Text('supabase/functions/send-report-email/index.ts'));
+    assert(sre.includes('const invoiceWord = invoiceWordFor({ gst: taxInvoice, abn: biz.abn, row: invoiceRow });'), 'the email\'s word follows the ABN too');
+    assert(/howToPay = paid \? '' : paymentHtml\(pay, String\(jobName \|\| ''\)\);/.test(sre) && /\.from\('invoices'\)\.select\('paid_at, xero_status'\)/.test(sre), 'how to pay, unless it is paid');
+    assert((sre.match(/\$\{howToPay\}/g) || []).length === 2, 'in the client\'s email and a copy sent to someone else');
+    const cp = v246Ts(await v246Text('supabase/functions/client-portal/index.ts'));
+    assert(/pay: invoice && \(invoice\.state === 'due' \|\| invoice\.state === 'overdue'\) \? paymentView\(await loadPayment\(admin, job\.org_id\)\) : null,/.test(cp), 'a job\'s page: only beside an owed invoice');
+    assert(/const pay = owed \? paymentView\(await loadPayment\(admin, org\)\) : null;/.test(cp) && cp.includes('return json({ ...view, pay, ordering, orders, times });'), 'the client page: only when one is owed');
+
+    // The client page draws them, escaped; and still says where to look with none.
+    const now = Date.now();
+    const page = {
+      business: { name: 'Smith Pest', phone: '0400 111 222', email: 'office@smith.test', logo: '', colour: '' },
+      jobs: [], quotes: [], visits: [], expiresAt: now + 365 * v232cDay,
+      invoices: [{ number: 'INV-9', date: '2026-12-10', totalCents: 22000, gstRegistered: true, state: 'due', dueDate: '2026-12-24', payUrl: '', address: '' }],
+      pay: { lines: [{ label: 'BSB', value: '062-000' }, { label: 'Account number', value: '12345678' }, { label: '', value: '<b>PayID</b> a@b.test' }] },
+    };
+    let f = await v232cPortal(async () => ({ body: page }));
+    try {
+      const pd = f.contentDocument;
+      await waitFor(() => pd.getElementById('client-pay'), 'the client page says how to pay');
+      const card = pd.getElementById('client-pay');
+      assert(/BSB: 062-000/.test(card.innerText) && /Account number: 12345678/.test(card.innerText), `the lines: ${card.innerText}`);
+      assert(!card.querySelector('b') && /<b>PayID<\/b>/.test(card.innerText), 'their words escaped, never read as markup');
+      assertEqual(pd.querySelector('#client-invoices .chow').textContent, 'How to pay is below.', 'the invoice points to it');
+      for (const [w, fs] of [[375, ''], [320, '125%']]) {
+        f.style.width = `${w}px`;
+        pd.documentElement.style.fontSize = fs;
+        await waitFor(() => f.contentWindow.innerWidth === w, `${w} px`);
+        assert(pd.documentElement.scrollWidth <= pd.documentElement.clientWidth + 1, `nothing runs off the side at ${w} px`);
+      }
+      f.remove();
+      f = await v232cPortal(async () => ({ body: { ...page, pay: null } }));
+      await waitFor(() => f.contentDocument.getElementById('client-invoices'), 'with no details');
+      assertEqual(f.contentDocument.querySelector('#client-invoices .chow').textContent, 'How to pay is on the invoice we emailed you.', 'no details: as before');
+      assert(!f.contentDocument.getElementById('client-pay'), 'and no empty box');
+      f.remove();
+      // A job's own page.
+      const tok = v232cTok('e');
+      f = await v232cPortal(async () => ({ body: {
+        business: page.business, client: { name: 'Pat', address: '1 Pay St' },
+        visit: { jobType: 'termite', prePurchase: false, date: '2026-11-20', completedAt: null, nextDueAt: null, scheduledAt: null },
+        report: null, acceptance: null, agreement: null, expiresAt: now + 90 * v232cDay,
+        invoice: { number: 'INV-2026-0014', totalCents: 22000, paid: false, state: 'due', dueDate: '2026-12-24', payUrl: '' },
+        pay: { lines: [{ label: 'BSB', value: '062-000' }, { label: 'Account number', value: '12345678' }] },
+      } }), `?t=${tok}`);
+      await waitFor(() => f.contentDocument.getElementById('portal-pay-how'), 'the job\'s page says how to pay');
+      const how = f.contentDocument.getElementById('portal-pay-how').innerText;
+      assert(/How to pay/.test(how) && /BSB: 062-000/.test(how) && /Please use INV-2026-0014 as the reference/.test(how), `under the invoice, a line each, each label with its value: ${how.replace(/\s+/g, " ")}`);
+    } finally { f.remove(); }
+
+    // The database.
+    const sql = await v246Sql();
+    assert(/add column gst_registered boolean not null default true;[\s\S]*alter table public\.organisations alter column gst_registered set default false;/.test(sql), 'existing businesses keep GST; a new one starts without it');
+    assert(/add column if not exists pay_terms_days integer not null default 14;/.test(sql) && /pay_bsb ~ '\^\[0-9\]\{3\}-\[0-9\]\{3\}\$'/.test(sql) && /\(\(pay_bsb = ''\) = \(pay_account_number = ''\)\)/.test(sql), 'the payment columns and their rule');
+    assert(/grant update \(gst_registered, pay_bsb, pay_account_name, pay_account_number, pay_note, pay_terms_days\) on public\.organisations to authenticated;/.test(sql), 'granted column by column');
+    assert(!/revoke all on public\.organisations/.test(sql), 'no grant on the business row taken away');
+  });
+
+  test('(v246 fix PROD-7) a new business starts with Invoices, Enquiries and Follow-ups on and the rest off; the welcome card says which are on and opens Settings at "What you use"; a business there now is unchanged', async () => {
+    // On v245 there is no Parts.NEW_BUSINESS_OFF, the default still hides
+    // invoices, and the welcome card has no parts step: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const P = win.Parts;
+    assert(Array.isArray(P.NEW_BUSINESS_OFF), 'the app knows what a new business starts with');
+    assertEqual(P.NEW_BUSINESS_OFF.join(','), 'referrals,swms,sops,stations,figures,assistant', 'the niche parts off');
+    for (const on of ['invoices', 'enquiries', 'followups']) assert(!P.NEW_BUSINESS_OFF.includes(on), `${on} on`);
+    const sql = await v246Sql();
+    const m = /alter table public\.organisations alter column parts_off\s+set default array\[([^\]]*)\]::text\[\];/.exec(sql);
+    assert(m, 'migration 085 changes the column\'s default');
+    assertEqual(m[1].replace(/['\s]/g, ''), P.NEW_BUSINESS_OFF.join(','), 'to the same list as the app');
+    assert(!/update public\.organisations set parts_off/.test(sql), 'and touches no business there now');
+
+    const H = win.HelpUI;
+    H._reset();
+    win.WELCOME_IN_TEST = true;
+    const profile = v246bProfile(win, { partsOff: P.NEW_BUSINESS_OFF.slice(), payBsb: '', payAccountNumber: '', payAccountName: '', payNote: '', abn: V246B_ABN });
+    try {
+      await v246bWithProfile(win, profile, async () => {
+        const steps = await H.welcomeSteps();
+        assertEqual(steps.map((s) => s.id).join(','), 'details,pay,parts,brand,team,job,sample', 'two more steps for a new business');
+        const parts = steps.find((s) => s.id === 'parts');
+        assertEqual(parts.label, 'Choose the parts of Scope you use. On now: Invoices and Xero, Enquiries and Follow-ups. Switch others on in Settings > What you use.', 'says which are on and where the rest are');
+        assertEqual(parts.done, false, 'not done for a business that has not chosen');
+        assertEqual(steps.find((s) => s.id === 'pay').done, false, 'nor how clients pay');
+        await win.showJobListView();
+        await H.renderWelcome();
+        await waitFor(() => doc.querySelector('#welcome-card [data-step="parts"]'), 'the step on the card');
+        const btn = doc.querySelector('#welcome-card [data-step="parts"]');
+        btn.scrollIntoView({ block: 'center' });
+        const r = btn.getBoundingClientRect();
+        assertEqual(doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2), btn, 'the step is on top where it is drawn');
+        btn.click();
+        await waitFor(() => doc.querySelector('#business-panel .parts-settings'), 'Settings opens at What you use');
+        const sec = doc.querySelector('#business-panel .parts-settings');
+        await waitFor(() => { const b = sec.getBoundingClientRect(); return b.top >= -2 && b.top < win.innerHeight; }, 'scrolled to it');
+        assertEqual(doc.getElementById('part-invoices').checked, true, 'Invoices is on');
+        assertEqual(doc.getElementById('part-referrals').checked, false, 'Referrals is off, to switch on here');
+        doc.getElementById('business-panel').remove();
+        assertEqual((await H.welcomeSteps()).find((s) => s.id === 'parts').done, true, 'looked at: ticked off');
+        // A business there now (everything on) has nothing new to do.
+        H._reset();
+        profile.partsOff = [];
+        profile.payBsb = '062-000'; profile.payAccountNumber = '12345678';
+        const now = await H.welcomeSteps();
+        assert(now.find((s) => s.id === 'parts').done && now.find((s) => s.id === 'pay').done, 'a business that has chosen, and set how to pay, has both ticked');
+      });
+    } finally {
+      win.WELCOME_IN_TEST = false;
+      H._reset();
+      for (const id of ['welcome-card', 'business-panel']) { const left = doc.getElementById(id); if (left) left.remove(); }
+    }
+  });
+
+  test('(v246 fix PROD-13) "Looked after by us" names the business writing the report, never another one; calendar events made from 2027 carry a neutral address while every event already issued keeps its own, and both are known as Scope\'s', async () => {
+    // On v245 the comment says "Arcadian Pest Solutions" for every business
+    // and the feed has only Arcadian's address: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    for (const list of Object.values(win.CommentTemplates.all)) for (const t of list) assert(!/arcadian/i.test(t.text), `no business named in "${t.label}"`);
+    const profile = v246bProfile(win, { tradingName: 'Smith Pest' });
+    await v246bWithProfile(win, profile, async () => {
+      const host = doc.createElement('div');
+      doc.body.appendChild(host);
+      try {
+        const values = { priorTreatmentComments: '' };
+        const r = win.FormRender.create({ values, container: host, commentTemplates: (f) => win.CommentTemplates.forField(f.id) });
+        r.renderSection({ id: 'findings', fields: [{ id: 'priorTreatmentComments', label: 'Comments', type: 'textarea' }] });
+        host.querySelector('.comment-templates-toggle').click();
+        const pick = Array.from(host.querySelectorAll('.comment-template')).find((b) => /Looked after by us/.test(b.textContent));
+        assert(pick, 'the comment is offered');
+        pick.click();
+        assertEqual(host.querySelector('textarea').value, 'Termite management system in place and looked after by Smith Pest.', 'the business\'s own name, as tapped in');
+      } finally { host.remove(); }
+      profile.tradingName = ''; profile.name = '';
+      const t = win.CommentTemplates.forField('priorTreatmentComments').find((x) => x.label === 'Looked after by us');
+      assertEqual(t.text, 'Termite management system in place and looked after by [business name].', 'no name set: a bracket to fill, never someone else\'s');
+    });
+
+    const feed = v246Ts(await v246Text('supabase/functions/calendar-feed/index.ts'));
+    assert(feed.includes("lines.push(foldLine(`UID:${eventUid(job)}`));") && /updated_at, created_at'\)/.test(feed), 'the feed picks each event\'s UID from when its job was made');
+    assert(feed.includes('const UID_CUTOVER_MS = Date.UTC(2026, 11, 31, 13, 0, 0);'), 'from 1 Jan 2027, Sydney time');
+    assert(/made >= UID_CUTOVER_MS\s*\?\s*`\$\{job\.id\}@scope-bookings\.calendar`\s*:\s*`\$\{job\.id\}@field-inspect\.arcadianpestsolutions`/.test(feed), 'new jobs a neutral address; older ones keep theirs, so a calendar updates the event it has');
+    const CI = win.CalendarImport;
+    const p = CI.parseIcs(c242Ics([
+      ...c242Ev('UID:old-job@field-inspect.arcadianpestsolutions', 'DTSTART:20270115T230000Z', 'SUMMARY:Old'),
+      ...c242Ev('UID:new-job@scope-bookings.calendar', 'DTSTART:20270116T230000Z', 'SUMMARY:New'),
+      ...c242Ev('UID:someone@else.example', 'DTSTART:20270117T230000Z', 'SUMMARY:Theirs'),
+    ]));
+    const occ = CI.occurrences(p, { now: c242Now });
+    const st = (uid) => occ.find((o) => o.uid === uid).status;
+    assertEqual(st('old-job@field-inspect.arcadianpestsolutions'), 'scope', 'an event Scope issued before is known as Scope\'s');
+    assertEqual(st('new-job@scope-bookings.calendar'), 'scope', 'and one issued from now on');
+    assertEqual(st('someone@else.example'), 'ok', 'anyone else\'s is read as before');
+  });
+
+  test('(v246 fix PROD-14) the terms of an inspection report keep clauses 1, 2, 2a, 5 and 6: the owner can add words to them but the screen will not save one taken out or changed, the database refuses it too, and a stored text missing one prints it back', async () => {
+    // On v245 any clause can be deleted and saved: this fails there at the
+    // first check (no ReportTerms.lockedClauses).
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTerms;
+    assert(typeof T.lockedClauses === 'function', 'report-terms.js knows the clauses that stay');
+    for (const key of ['inspection_4349', 'inspection_3660']) {
+      const locked = T.lockedClauses(key);
+      assertEqual(locked.map((c) => c.no).join(','), '1,2,2a,5,6', `${key}: five clauses stay`);
+      assert(locked.find((c) => c.no === '2a').text.startsWith('2a. Non-invasive limitation.'), 'the non-invasive limitation');
+      assert(/artificial intelligence/.test(locked.find((c) => c.no === '6').text), 'the notice about photos and software');
+    }
+    for (const key of ['general_pest', 'certificate', 'action_plan', 'monitoring']) assertEqual(T.lockedClauses(key).length, 0, `${key}: the owner's to write`);
+    // The database holds the same clauses, word for word.
+    const raw = await v246Text(V246_MIG);
+    for (const key of ['inspection_4349', 'inspection_3660']) {
+      for (const c of T.lockedClauses(key)) {
+        const lit = `('${key}', '${c.no}', '${c.text.replace(/'/g, "''")}')`;
+        assert(raw.includes(lit), `migration 085 has ${key} clause ${c.no} exactly as the app prints it`);
+      }
+    }
+    const sql = await v246Sql();
+    assert(/raise exception 'report terms: a locked clause is missing \(% clause %\)', c\.kind, c\.num\s+using errcode = '23514';/.test(sql), 'the database refuses one taken out');
+    assert(/before insert or update of report_terms on public\.organisations/.test(sql) && /revoke execute on function public\.organisations_terms_keep\(\) from public, anon, authenticated;/.test(sql), 'whenever the terms change, and nobody runs the rule directly');
+    assert(/if tg_op = 'UPDATE' and new\.report_terms is not distinct from old\.report_terms then\s+return new;/.test(sql), 'other business details still save');
+
+    const scope = T.scopeText('inspection_4349');
+    const clause2a = T.lockedClauses('inspection_4349').find((c) => c.no === '2a').text;
+    assertEqual(T.missingLocked('inspection_4349', `Our opening words.\n\n${scope}\n\nAnd our closing words.`).length, 0, 'words added before and after: fine');
+    assertEqual(T.missingLocked('inspection_4349', scope.replace(clause2a, `${clause2a} We can also lift a floorboard if you ask.`)).length, 0, 'words added to the end of a clause: fine');
+    assertEqual(T.missingLocked('inspection_4349', scope.replace(clause2a + '\n\n', '')).map((c) => c.no).join(','), '2a', 'clause 2a taken out: found');
+    assertEqual(T.missingLocked('inspection_4349', scope.replace('artificial intelligence', 'clever tools')).map((c) => c.no).join(','), '6', 'a word of clause 6 changed: found');
+    assertEqual(T.missingLocked('inspection_4349', '').length, 0, 'blank is Scope\'s wording');
+
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { ...real.get(), id: 'org-v246-terms', name: 'Terms Co Pty Ltd', termsSupported: true, reportTerms: null };
+    let saved = null;
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; Object.assign(profile, c); return { ...profile }; };
+      await T.openEditor();
+      await waitFor(() => doc.getElementById('terms-panel'), 'the terms screen');
+      const box = doc.getElementById('terms-text');
+      const note = doc.getElementById('terms-locked-clauses');
+      assert(note && win.getComputedStyle(note).display !== 'none' && /Clauses 1, 2, 2a, 5 and 6 stay in these terms/.test(note.textContent), `the screen says which stay: ${note && note.textContent}`);
+      setTextInput(win, box, scope.replace(clause2a + '\n\n', ''));
+      assert(/Clause 2a \(Non-invasive limitation\) has been changed or taken out/.test(doc.getElementById('terms-state').textContent), 'taken out: said at once');
+      doc.getElementById('toast').textContent = '';
+      doc.getElementById('terms-save').click();
+      await waitFor(() => /must keep clause 2a \(Non-invasive limitation\) word for word\. Put your own words before or after it, not inside it\./.test(doc.getElementById('toast').textContent), `Save refuses: ${doc.getElementById('toast').textContent}`);
+      assertEqual(saved, null, 'nothing saved');
+      assert(doc.getElementById('terms-panel'), 'the screen stays open');
+      // Not on the pest report: that one is the owner's.
+      const pick = doc.getElementById('terms-kind');
+      setTextInput(win, box, `${scope}\n\nInspections are booked Monday to Friday.`);
+      pick.value = 'general_pest';
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert(win.getComputedStyle(note).display === 'none', 'no clauses held on the pest report');
+      setTextInput(win, box, 'Our own pest terms.');
+      doc.getElementById('terms-save').click();
+      await waitFor(() => saved, 'words added: saved');
+      assert(saved.reportTerms.texts.inspection_4349.endsWith('Inspections are booked Monday to Friday.'), 'with the words added');
+      assertEqual(saved.reportTerms.texts.general_pest, 'Our own pest terms.');
+      // The server's refusal, in words.
+      win.Org.save = async () => { const e = new Error('report terms: a locked clause is missing (inspection_4349 clause 5)'); e.code = '23514'; throw e; };
+      let err = null;
+      try { await T.save({ inspection_4349: `${scope}\n\nMore.` }, {}); } catch (e) { err = e; }
+      assert(err && /missing a clause that must stay/.test(err.message) && !/too long/.test(err.message), `the server's refusal is not called "too long": ${err && err.message}`);
+      // A text stored before this (or by an older app) prints them back.
+      profile.reportTerms = { v: 1, texts: { inspection_4349: 'Our short terms.' } };
+      const html = T.termsHtml({ documentType: 'timber_pest_inspection', sections: { clientDetails: { inspectionClassification: 'Pre-purchase' } } }, { jobType: 'termite' }, '');
+      assert(/Our short terms\./.test(html) && /2a\. Non-invasive limitation\./.test(html) && /6\. Photographs, records and software\./.test(html), 'printed with the clauses that stay added back');
+      const frozen = T.snapshot({ documentType: 'timber_pest_inspection', sections: { clientDetails: { inspectionClassification: 'Pre-purchase' } } }, { jobType: 'termite' });
+      assert(frozen.text.includes(clause2a), 'and frozen into a report signed with them');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('terms-panel');
+      if (left) left.remove();
+    }
+  });
+
+  // ---------- v246 batch 2a, support (audit of v244: PROD-5, PROD-15, PROD-6, SEC-9) ----------
+  // Tal, 22 Dec 2026: "Audit this app", then "yes go ahead with batch 1 and 2".
+  // Report a problem drives the real Help screen; what reaches the server is
+  // caught by ErrorLog's stand-in sender. Nothing is sent anywhere.
+  test('(v246 fix PROD-5) Help > Report a problem: the person\'s words and what the app can say about the phone go to Scope support as one row, scrubbed of contact details and never with a client\'s name; with no way to send it waits on the phone; a support email shows when one is set; at 320 px and 125% text too', async () => {
+    // On v245 Help has no Report a problem and ErrorLog has no support():
+    // this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const H = win.HelpUI;
+    const E = win.ErrorLog;
+    assert(E && typeof E.support === 'function' && H && typeof H.supportDiagnostics === 'function', 'Help can report a problem');
+    const keptLog = win.localStorage.getItem(E.KEY);
+    const job = await win.DB.addJob({ name: 'Zebedee Quill', address: '9 Hidden Lane Camden' });
+    const sent = [];
+    const result = () => (doc.getElementById('support-result') || {}).textContent || '';
+    try {
+      await atJobList(win, doc);
+      // What the sync bar knows: things waiting, and a refusal sentence that
+      // names a client (it must never travel).
+      win.SyncState.setTestInput({
+        online: true,
+        status: { state: 'partial', lastSyncedAt: Date.now() - 4 * 60000, error: 'Zebedee Quill is Sam\'s job now: it was changed on another phone first.' },
+        pending: 3, copies: 1,
+        records: { jobs: 2, reports: 1, invoices: 0, clients: 0, refused: 1, total: 3 },
+      });
+      H.open('jobs');
+      const report = doc.getElementById('help-report');
+      assert(report, 'Help has Report a problem');
+      assertEqual(report.textContent, 'Report a problem', 'it says what it does');
+      report.scrollIntoView({ block: 'center' });
+      const rr = report.getBoundingClientRect();
+      assert(rr.height >= 44, `a 44 px tap (${Math.round(rr.height)})`);
+      assertEqual(doc.elementFromPoint(rr.left + rr.width / 2, rr.top + rr.height / 2), report, 'on top where it is drawn');
+      report.click();
+      await waitFor(() => doc.getElementById('support-card'), 'the form opens inside Help');
+      const card = doc.getElementById('support-card');
+      const words = doc.getElementById('support-words');
+      assert(/Leave out client names, addresses and phone numbers/.test(card.textContent), 'it asks for no client details');
+      const withIt = doc.getElementById('support-sent-with').textContent;
+      assert(/app version/.test(withIt) && /No client details/.test(withIt), `it says what goes with it: ${withIt}`);
+      assert(!doc.getElementById('support-email'), 'no support email set: none shown');
+
+      doc.getElementById('support-send').click();
+      await waitFor(() => result() === H.SUPPORT_WORDS.empty, 'nothing typed: it asks for the words first');
+
+      // Sent, through the stand-in for the server.
+      E._testSender(async (rows) => { sent.push(...rows); return { error: null }; });
+      words.value = 'Sync stuck since lunch. Rang 0412 345 678 and emailed office@client.example about 12 Smith Street.';
+      doc.getElementById('support-send').click();
+      await waitFor(() => result() === H.SUPPORT_WORDS.sent, `it says it went to Scope support (${result()})`);
+      const rows = sent.filter((x) => x.kind === 'support');
+      assertEqual(rows.length, 1, 'one support row');
+      const row = rows[0];
+      assertEqual(row.source, 'help', 'from Help');
+      assert(/^Sync stuck since lunch\./.test(row.message), 'the person\'s own words');
+      assert(!/0412|office@client|12 Smith Street/.test(row.message) && /\[phone\]/.test(row.message) && /\[email\]/.test(row.message) && /\[address\]/.test(row.message), `contact details taken out: ${row.message}`);
+      assert(row.stack.includes(`App version: ${win.APP_VERSION}`), `the app version: ${row.stack}`);
+      for (const line of ['Device: ', 'Signal: online', 'Signed in as: ',
+        'Waiting to send: 3 photos, 1 signed copy, 2 jobs, 1 report, 0 invoices, 0 clients (1 refused by the server)',
+        'Last sync: finished with a problem shown on the sync bar (last finished ']) {
+        assert(row.stack.includes(line), `sent with "${line}": ${row.stack}`);
+      }
+      assert(!/Zebedee|Quill|Hidden Lane/.test(`${row.stack} ${row.message} ${row.screen}`), 'never a client\'s name or address, nor the sync bar\'s own sentence');
+      assertEqual(words.value, '', 'the box is cleared');
+
+      // With no way to send: kept on the phone, and it says so.
+      E._testSender(null);
+      words.value = 'Photos not uploading in the shed.';
+      doc.getElementById('support-send').click();
+      await waitFor(() => result() === H.SUPPORT_WORDS.queued, `saved on this phone, to go later (${result()})`);
+      assert(E.list().some((x) => x.kind === 'support' && !x.sent && /Photos not uploading/.test(x.message)), 'it waits in the problem log');
+
+      // A narrow phone with big text.
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        await waitFor(() => card.scrollWidth <= card.clientWidth + 1, `fits 320 px at 125% text: ${card.scrollWidth} in ${card.clientWidth}`);
+        for (const id of ['support-words', 'support-send', 'support-back']) {
+          const b = doc.getElementById(id);
+          b.scrollIntoView({ block: 'center' });
+          const br = b.getBoundingClientRect();
+          assert(br.height >= 44, `${id} is ${Math.round(br.height)} px tall`);
+          assert(br.right <= win.innerWidth + 1, `${id} is inside the screen`);
+          const hit = doc.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+          assert(hit === b || b.contains(hit), `${id} is on top where it is drawn (${hit && (hit.id || hit.className)})`);
+        }
+      } finally {
+        doc.documentElement.style.fontSize = '';
+        frame.style.width = '';
+      }
+
+      // Back to Help; a support email shows once one is set.
+      doc.getElementById('support-back').click();
+      await waitFor(() => doc.getElementById('help-report') && !doc.getElementById('support-card'), 'Back to Help');
+      H._setSupportEmail('help@scope-support.example');
+      doc.getElementById('help-report').click();
+      await waitFor(() => doc.getElementById('support-email'), 'the support address shows');
+      assertEqual(doc.getElementById('support-email').getAttribute('href').split('?')[0], 'mailto:help@scope-support.example', 'and opens an email to it');
+      H._setSupportEmail('not an address');
+      assertEqual(H.supportEmail(), '', 'a setting that is not an email address is not shown');
+    } finally {
+      E._testSender(null);
+      H._setSupportEmail(null);
+      win.SyncState.setTestInput(null);
+      const left = doc.getElementById('help-panel');
+      if (left) left.remove();
+      doc.documentElement.style.fontSize = '';
+      frame.style.width = '';
+      if (keptLog === null) E.clear(); else win.localStorage.setItem(E.KEY, keptLog);
+      await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  test('(v246 fix PROD-5) sync failures, uploads that failed and saves refused by the server or by the phone reach the problem log with their kind, and the kind goes to the server with the row', async () => {
+    // On v245 ErrorLog has no categoryOf or rowFor, and a save the phone
+    // refused is shown but never logged: this fails there.
+    const win = frame.contentWindow;
+    const E = win.ErrorLog;
+    assert(typeof E.categoryOf === 'function' && typeof E.rowFor === 'function', 'the problem log knows kinds of failure');
+    const keptLog = win.localStorage.getItem(E.KEY);
+    const stamp = Date.now().toString(36);
+    const last = () => { const l = E.list(); return l[l.length - 1] || null; };
+    const sent = [];
+    try {
+      // The app's own tagged warnings, as sync.js, media.js and kept-copies.js write them.
+      const cases = [
+        [`[sync] push job failed, will retry on next sync (${stamp}):`, 'sync'],
+        [`[media] upload failed for org/job/${stamp}.jpg -`, 'upload'],
+        [`[sync] job ${stamp} refused: it is somebody else's on the server now.`, 'refused'],
+        [`[sync] the server would not record the deletion of jobs ${stamp}; it is coming back.`, 'refused'],
+        [`[kept copies] could not keep a copy (${stamp}):`, 'kept copies'],
+      ];
+      for (const [line, kind] of cases) {
+        win.console.warn(line, new win.Error(`boom ${stamp}`));
+        const entry = last();
+        assert(entry && entry.message.startsWith(line), `on the log: ${line}`);
+        assertEqual(entry.category, kind, `"${line.slice(0, 30)}" is a ${kind} failure`);
+        assertEqual(E.rowFor(entry, { id: 'u1' }).source, kind, 'and the server\'s row says so');
+      }
+      // The sync's own photo note (sync.js uploadWaits) is an upload failure.
+      E.note(new win.Error(`Photo ${stamp} has not uploaded after 3 tries: timeout`), 'sync: photo upload');
+      assertEqual(last().category, 'upload', 'a photo that will not upload');
+
+      // A save this phone refused: plain words for the person, and on the log.
+      const quota = new win.DOMException(`The quota has been exceeded ${stamp}.`, 'QuotaExceededError');
+      const said = win.DB.describeSaveFailure(quota, 'That photo');
+      assert(/NOT saved/.test(said) && /out of storage/.test(said), `the person is told: ${said}`);
+      const saved = last();
+      assert(/^save on this phone: That photo: /.test(saved.message), `on the log: ${saved.message}`);
+      assertEqual(saved.category, 'save', 'as a save on this phone');
+      assertEqual(E.rowFor(saved, {}).source, 'save', 'and the server\'s row says so');
+      // A deleted job's refusal is the rule working, not a fault.
+      const before = `${last().id}:${last().count}`;
+      win.DB.describeSaveFailure(Object.assign(new win.Error('This job was deleted, so that change was not saved.'), { code: 'JOB_DELETED' }), 'That');
+      assertEqual(`${last().id}:${last().count}`, before, 'a deleted job\'s refusal is not logged');
+
+      // An uncaught error keeps its file name where the kind would go.
+      assertEqual(E.rowFor({ id: 'x', at: 1, kind: 'error', message: 'm', source: 'app.js', category: '' }, { id: 'u' }).source, 'app.js', 'an uncaught error keeps its file');
+
+      // The rows that go to the server carry the kinds.
+      E._testSender(async (rows) => { sent.push(...rows); return { error: null }; });
+      await waitFor(async () => { await E.flush(); return sent.some((r) => r.source === 'save'); }, 'the log is sent');
+      for (const kind of ['sync', 'upload', 'refused', 'save']) {
+        assert(sent.some((r) => r.kind === 'handled' && r.source === kind && r.message.includes(stamp)), `a ${kind} failure reached the server with its kind`);
+      }
+      assert(E.list().filter((x) => String(x.message).includes(stamp)).every((x) => x.sent), 'and each is marked sent');
+      // The words alone (pure).
+      assertEqual(E.categoryOf('[geo] lookup failed'), 'geo', 'any other tag is its own kind');
+      assertEqual(E.categoryOf('client link: make: boom'), '', 'and untagged words have none');
+    } finally {
+      E._testSender(null);
+      if (keptLog === null) E.clear(); else win.localStorage.setItem(E.KEY, keptLog);
+    }
+  });
+
+  test('(v246 fix PROD-15) no message on screen names Tal, a server setting, a migration file or "deployed": each says it in plain words and who to tell, and the setting names go to the server\'s own log', async () => {
+    // On v245 client-page-link.js says "Ask Tal to switch them on." and
+    // calendar-feed.js says "run supabase-migration-010-...": this fails there.
+    const win = frame.contentWindow;
+    // Each file as it will run, without its comments and log lines.
+    const strip = (src) => src.split('\n')
+      .filter((l) => { const t = l.trim(); return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*') || /console\.(warn|error|info|log)\(/.test(l)); })
+      .map((l) => l.replace(/\s\/\/\s.*$/, '')).join('\n');
+    const BAD = /\bTal\b|Arcadian|supabase-migration-\d|\(migration \d{3}\)|been deployed|not be deployed|these secrets are not set|SQUARE_LOCATION_ID in|SQUARE_ACCESS_TOKEN in|RESEND_FROM_ADDRESS is not|Microsoft permission and secret key|renew the Anthropic key|stolen password is not enough/;
+    for (const path of ['client-page-link.js', 'client-link.js', 'calendar-feed.js', 'comment-templates.js', 'comms.js', 'ai.js', 'app.js', 'two-step.js', 'help-ui.js',
+      'supabase/functions/_shared/square-invoice.js', 'supabase/functions/send-report-email/index.ts', 'supabase/functions/send-client-message/index.ts',
+      'supabase/functions/analyze-inspection/index.ts', 'supabase/functions/check-email-status/index.ts', 'supabase/functions/xero/index.ts', 'supabase/functions/sharepoint-files/index.ts']) {
+      const src = strip(await v246Text(path));
+      const m = BAD.exec(src);
+      assert(!m, `${path} says: "${m ? src.slice(Math.max(0, m.index - 50), m.index + 60) : ''}"`);
+    }
+
+    // What each one says now: plain words, and who to tell.
+    const told = /Scope support/;
+    const page = win.ClientPageLink.problemOf({ code: '42P01', message: 'relation "client_links" does not exist' });
+    assert(/not ready on Scope's server yet/.test(page) && told.test(page) && /Help > Report a problem/.test(page), `client page: ${page}`);
+    const feed = win.CalendarFeedMessages.feedErrorText(new win.Error('Could not find the table public.calendar_feed in the schema cache'));
+    assert(!/migration|\.sql/.test(feed) && told.test(feed), `calendar link: ${feed}`);
+    for (const e of [new win.Error('column client_acceptances.signed_at does not exist'), new win.Error('relation "client_access" does not exist')]) {
+      const t = win.ClientLink.errorText(e);
+      assert(!/migration|\.sql/.test(t) && told.test(t), `job link: ${t}`);
+    }
+    const comms = win.CommsMessages.failureText('Requested function was not found (404)');
+    assert(!/deployed|send-client-message/.test(comms) && told.test(comms) && /job is saved/.test(comms), `messages: ${comms}`);
+    const ai = win.AIMessages.humanError(new win.Error('Requested function was not found (404)'));
+    assert(!/deployed/.test(ai) && told.test(ai) && /photos are saved/.test(ai), `AI: ${ai}`);
+
+    // The server: plain words to the person, the setting names to its log.
+    const SQ = await v246Fresh('square-invoice.js');
+    for (const w of [SQ.WORDS.badToken, SQ.WORDS.needsUpdate]) assert(!/[A-Z]{3,}_[A-Z_]{3,}|Supabase|migration/.test(w), `Square: ${w}`);
+    for (const name of ['send-report-email', 'send-client-message', 'analyze-inspection', 'check-email-status']) {
+      const fn = v246Ts(await v246Text(`supabase/functions/${name}/index.ts`));
+      assert(!fn.includes('these secrets are not set'), `${name}: the person is not told setting names`);
+      assert(fn.includes(`console.error(\`[${name}] not set up: \${missing.join(', ')} not set\`);`), `${name}: the missing settings go to its own log`);
+    }
+    const sre = v246Ts(await v246Text('supabase/functions/send-report-email/index.ts'));
+    assert(/const EMAIL_NOT_SET_UP = 'Email is not set up on Scope\\'s server yet, so nothing was sent\./.test(sre) && (sre.match(/json\(\{ error: EMAIL_NOT_SET_UP \}, 500\)/g) || []).length === 2, 'report emails: one plain sentence for both');
+    const sp = v246Ts(await v246Text('supabase/functions/sharepoint-files/index.ts'));
+    assert(sp.includes("msg = 'SharePoint refused access. The SharePoint site has not been shared with Scope yet.';"), 'SharePoint names no business\'s site');
+  });
+
+  test('(v246 fix PROD-6) the admin SQL scripts, the handover and the internal notes are out of the app\'s folder (kept in .claude/internal, never published); the numbered migrations stay, and nothing the app or the suite loads points at what moved', async () => {
+    // On v245 kill-the-junk.sql and docs/AUDIT.md are served from the
+    // app's folder: this fails there.
+    for (const path of ['kill-the-junk.sql', 'RUN-IN-SUPABASE-now.sql', 'SCOPE-HANDOVER.md', 'scope-qr.html',
+      'docs/AUDIT.md', 'docs/ARCHITECTURE.md', 'docs/LAUNCH-ROADMAP.md', 'docs/BACKUP-RUNBOOK.md', 'docs/UI-REVIEW.md', 'docs/AI-CONNECTION-PLAN.md', 'docs/product/PRD.md']) {
+      const res = await fetch(`../${path}?cb=${Date.now()}`, { cache: 'reload' });
+      assertEqual(res.status, 404, `${path} is not in the published folder`);
+    }
+    for (const path of ['supabase-migration-002-ai-features.sql', 'supabase-migration-068-technician-photo-delete.sql', V246_MIG, 'supabase-schema.sql', 'THIRD-PARTY-NOTICES.md']) {
+      assert((await fetch(`../${path}`, { cache: 'reload' })).ok, `${path} stays: the suite reads it`);
+    }
+    const moved = /kill-the-junk|RUN-IN-SUPABASE|SCOPE-HANDOVER|scope-qr\.html|`docs\/|"docs\/|'docs\/|\(docs\//;
+    for (const path of ['sw.js', 'index.html', 'README.md', 'app.js', 'report.js', 'tests/run-tests.html']) {
+      const src = await v246Text(path);
+      const m = moved.exec(src);
+      assert(!m, `${path} points at a moved file: "${m ? src.slice(Math.max(0, m.index - 40), m.index + 40) : ''}"`);
+    }
+  });
+
+  test('(v246 fix SEC-9) Settings says only what two-step login does today: the app asks for a code; it no longer promises that a stolen password is not enough', async () => {
+    // On v245 the hint says "so a stolen password is not enough", which the
+    // server does not enforce yet (audit SEC-4): this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TwoStep;
+    T._useClient(v228Client({ factors: [] }));
+    try {
+      await win.openBusinessDetails();
+      const state = () => (doc.getElementById('business-two-step-state') || {}).textContent || '';
+      await waitFor(() => /^Off\./.test(state()), 'Two-step login says it is off');
+      assert(/asks for a code from your phone/.test(state()), `it says what it does: ${state()}`);
+      assert(!/stolen password|not enough/.test(state()), `and promises nothing the server does not do yet: ${state()}`);
+    } finally {
+      T._useClient(null);
+      for (const id of ['two-step-panel', 'business-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
+    }
+  });
+
+  // ---------- v246 review fixes, round 2 (R1-1 ... R1-5, R2-1 ... R2-7) ----------
+  // Tal, 22 Dec 2026: "Audit this app", then "yes go ahead with batch 1 and 2".
+  // The review of the first fixers' work found these; each test fails on the
+  // code before its fix. Database rules are read from migration 085 here and
+  // played against the live database in the rollback-only trial
+  // (m085/dryrun.mjs, section C). Nothing is sent anywhere.
+  test('(v246 fix R1-1) no owner can make their business "the first one": when a business was made never changes, so the old server settings and SharePoint stay with the business they were set for', async () => {
+    // Before this fix an owner could rewrite created_at on their own row
+    // (the owner-only row rule covers every column) and nothing in 085
+    // stopped it: there was no organisations_keep_fixed. This fails there.
+    const sql = await v246Sql();
+    const fnAt = sql.indexOf('create or replace function public.organisations_keep_fixed()');
+    assert(fnAt > 0, 'migration 085 has the rule that keeps a business row\'s fixed parts');
+    const fn = sql.slice(fnAt, sql.indexOf('$$;', sql.indexOf('as $$', fnAt)));
+    assert(/if tg_op = 'UPDATE' then\s+-?-?[^\n]*\n?\s*new\.created_at := old\.created_at;/.test(fn), 'every update keeps when the business was made, whoever sends it');
+    assert(/security definer\s+set search_path = public, pg_temp/.test(sql.slice(fnAt, fnAt + 400)), 'it keeps its search path');
+    assert(/revoke execute on function public\.organisations_keep_fixed\(\) from public, anon, authenticated;/.test(sql), 'nobody runs it directly');
+    assert(/create trigger organisations_keep_fixed\s+before insert or update on public\.organisations\s+for each row execute function public\.organisations_keep_fixed\(\);/.test(sql), 'on every insert and update of a business row');
+    assert(/as c_row_kept,/.test(sql), 'and the check at the end says so');
+    // The Edge Functions still find the first business by when it was made
+    // (now fixed), with the id to break a tie.
+    const biz = await v246Text('supabase/functions/_shared/business.js');
+    assert(biz.includes(".order('created_at', { ascending: true }).order('id', { ascending: true }).limit(1);"), 'the first business: the earliest made, then the lowest id');
+  });
+
+  test('(v246 fix R1-2) the name a business\'s texts come from is used only once Scope has approved it, an owner cannot approve their own, and no business can take another\'s name; Settings says whether the name is approved, at 320 px too', async () => {
+    // Before this fix any name typed in Settings went straight onto the
+    // shared text account as the sender (another business's, or one the
+    // carriers refuse): there was no smsFromRow and no sms_name_approved.
+    const B = await v246Fresh('business.js');
+    assert(typeof B.smsFromRow === 'function', 'business.js knows which sender a business may use');
+    assertEqual(B.smsFromRow({ sms_name: 'SmithPest', sms_name_approved: '' }), '', 'asked for, not approved: not used');
+    assertEqual(B.smsFromRow({ sms_name: 'SmithPest', sms_name_approved: 'SmithPest' }), 'SmithPest', 'approved: used');
+    assertEqual(B.smsFromRow({ sms_name: 'OtherName', sms_name_approved: 'SmithPest' }), '', 'changed since it was approved: not used until approved again');
+    assertEqual(B.smsFromRow({ sms_name: '', sms_name_approved: 'SmithPest' }), '', 'cleared by the owner: not used');
+    // Through loadBusiness, as the senders read it.
+    const second = { ...V246_SECOND, sms_name: 'FirstBiz', sms_name_approved: '' };
+    const asked = await B.loadBusiness(v246Admin([V246_FIRST, second]), 'org-second', V246_ENV);
+    assertEqual(asked.smsFrom, '', 'another business asking for the first business\'s sender name sends with none');
+    assertEqual(asked.smsNameApproved, false, 'and is told it is not approved');
+    const firstAsks = await (await v246Fresh('business.js')).loadBusiness(v246Admin([{ ...V246_FIRST, sms_name: 'NewName' }, V246_SECOND]), 'org-first', V246_ENV);
+    assertEqual(firstAsks.smsFrom, 'FirstBiz', 'the first business keeps its sender until a new name is approved');
+    const approved = await (await v246Fresh('business.js')).loadBusiness(v246Admin([V246_FIRST, V246_SECOND]), 'org-second', V246_ENV);
+    assertEqual(approved.smsFrom, 'SecondPest', 'an approved name is used');
+    // The database: the approval is the server side's alone; one business per name.
+    const sql = await v246Sql();
+    assert(/add column if not exists sms_name_approved text not null default '';/.test(sql), 'an approved name, blank for every business');
+    assert(/create unique index if not exists organisations_sms_name_approved_once\s+on public\.organisations \(lower\(sms_name_approved\)\) where sms_name_approved <> '';/.test(sql), 'no name approved for two businesses');
+    assert(/if via_app then\s+new\.sms_name_approved := old\.sms_name_approved;\s+end if;/.test(sql), 'a person through the app cannot change it');
+    assert(/raise exception 'business name: another business on Scope uses that name'\s+using errcode = '23505';/.test(sql), 'a name another business uses is refused');
+    assert(!/grant update \([^)]*sms_name_approved[^)]*\) on public\.organisations to authenticated/.test(sql), 'never granted to signed-in people');
+    const org = await v246Text('org.js');
+    assert(org.includes("if (error && String(error.code) === '23505' && /business name/.test(String(error.message || ''))) {") && org.includes('throw new Error(NAME_TAKEN);'), 'the app says the refusal in words');
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    assert(/^Not saved\. Another business on Scope already uses that name\./.test(win.Org.NAME_TAKEN), `in plain words: ${win.Org.NAME_TAKEN}`);
+
+    // Settings: what the owner sees.
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { ...real.get(), name: 'Smith Pest Pty Ltd', tradingName: 'Smith Pest', email: 'office@smith.test', sendingSupported: true, smsName: 'SmithPest', smsNameApproved: '', testModeOn: false, testEmails: '', testNumbers: '', orderAlertsOn: true };
+    const state = () => doc.getElementById('business-smsName-status');
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      await win.openBusinessDetails();
+      await waitFor(() => state(), 'the sender name says whether it is approved');
+      const box = doc.getElementById('business-smsName');
+      assert(/^Not approved yet\. Ask Scope support in Help > Report a problem\./.test(state().textContent), `not approved: ${state().textContent}`);
+      assert(win.getComputedStyle(state()).display !== 'none', 'and it shows');
+      const hint = box.parentElement.querySelector('.business-hint').textContent;
+      assert(/Scope support registers the name before your texts show it/.test(hint) && !/Your text provider has to register it/.test(hint), `the hint says who approves it: ${hint}`);
+      setTextInput(win, box, '');
+      assert(win.getComputedStyle(state()).display === 'none', 'blank: nothing to approve');
+      doc.getElementById('business-panel').remove();
+      profile.smsNameApproved = 'SmithPest';
+      await win.openBusinessDetails();
+      await waitFor(() => state() && /^Approved\. Your texts show this name\.$/.test(state().textContent), `approved: ${state() && state().textContent}`);
+      setTextInput(win, doc.getElementById('business-smsName'), 'SmithPest2');
+      assert(/^Not approved yet/.test(state().textContent), 'a different name typed: not approved');
+      // A narrow phone with big text: the line fits.
+      const was = frame.style.width;
+      frame.style.width = '320px';
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        await wait(150);
+        state().scrollIntoView({ block: 'center' });
+        assert(state().getBoundingClientRect().right <= doc.documentElement.clientWidth + 1, 'the line fits at 320 px');
+      } finally {
+        frame.style.width = was;
+        doc.documentElement.style.fontSize = '';
+      }
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('(v246 fix R1-3) a business in its own test mode is never read without it: only a missing 085 column reads it again, any other failure sends nothing', async () => {
+    // Before this fix any failed first read (a timeout, a dropped
+    // connection) was read again without the test mode columns and counted
+    // as read: test mode off, real clients messaged. This fails there.
+    const B = await v246Fresh('business.js');
+    assert(typeof B.missingSendingColumn === 'function', 'business.js tells a missing column from any other failure');
+    assert(B.missingSendingColumn({ code: '42703', message: 'column organisations.test_mode_on does not exist' }), 'Postgres: no such column');
+    assert(B.missingSendingColumn({ code: 'PGRST204', message: "Could not find the 'sms_name_approved' column of 'organisations'" }), 'PostgREST naming one');
+    for (const e of [{ code: '57014', message: 'canceling statement due to statement timeout' }, { code: '42501', message: 'permission denied for column test_mode_on' }, { message: 'fetch failed' }, { code: 'PGRST100', message: 'parse error' }]) {
+      assert(!B.missingSendingColumn(e), `not a missing column: ${e.code || e.message}`);
+    }
+    // A stand-in whose first read (with the test mode columns) fails.
+    const testing = { ...V246_SECOND, test_mode_on: true, test_emails: 'me@second.test', test_numbers: '' };
+    const flaky = (firstError) => ({
+      from() {
+        const q = {
+          cols: '',
+          select(c) { q.cols = c; return q; },
+          eq() { return q; },
+          order() { return q; },
+          async limit() { return { data: [{ id: 'org-first' }], error: null }; },
+          async maybeSingle() {
+            if (q.cols.includes('test_mode_on')) return { data: null, error: firstError };
+            const out = {};
+            for (const c of q.cols.split(',').map((s) => s.trim())) out[c] = testing[c];
+            return { data: out, error: null };
+          },
+        };
+        return q;
+      },
+    });
+    const timedOut = await (await v246Fresh('business.js')).loadBusiness(flaky({ code: '57014', message: 'canceling statement due to statement timeout' }), 'org-second', {});
+    assertEqual(timedOut.readOk, false, 'a timeout: not read, so nothing is sent');
+    const A = await v246Fresh('allow-list.js');
+    const lists = A.testListsFor(timedOut, {});
+    assert(!A.emailAllowed('client@home.test', lists.email) && !A.emailAllowed('me@second.test', lists.email) && !A.numberAllowed('0412 000 000', lists.sms), 'and every address and mobile is held back');
+    const before085 = await (await v246Fresh('business.js')).loadBusiness(flaky({ code: '42703', message: 'column organisations.sms_name does not exist' }), 'org-second', {});
+    assert(before085.readOk && before085.name === 'Second Pest Control', 'a database without 085: read again, as before');
+  });
+
+  test('(v246 fix R1-4) a business\'s own inspection terms follow the report\'s answers as Scope\'s do: invasive work recorded, the terms say so in clauses 1 and 2a, on screen and frozen at signing; the owner\'s own words stay', async () => {
+    // Before this fix the business's own terms printed "Non-Invasive" and
+    // "No part of the Inspection involved cutting into" beside the invasive
+    // work the report records (there was no ReportTerms.fitToAnswers).
+    const win = frame.contentWindow;
+    const T = win.ReportTerms;
+    assert(typeof T.fitToAnswers === 'function', 'report-terms.js fits the business\'s terms to the answers');
+    const real = win.Org.get;
+    const extra = 'Our inspectors are fully insured.';
+    const own = {
+      inspection_4349: `${T.scopeText('inspection_4349')}\n\n${extra}`,
+      inspection_3660: `Our opening words.\n\n${T.scopeText('inspection_3660')}`,
+    };
+    const drawn = (html) => { const d = win.document.createElement('div'); d.innerHTML = html; return d.textContent.replace(/\s+/g, ' '); };
+    const report = (pre, invasive) => ({ documentType: 'timber_pest_inspection', sections: { clientDetails: { inspectionClassification: pre ? 'Pre-purchase' : 'Annual inspection' }, access: { invasivePerformed: invasive } } });
+    try {
+      win.Org.get = () => ({ ...real(), termsSupported: true, reportTerms: { v: 1, texts: own } });
+      for (const pre of [true, false]) {
+        const key = T.keyFor(report(pre, 'Yes'), { jobType: 'termite' });
+        assertEqual(key, pre ? 'inspection_4349' : 'inspection_3660', 'the Standard the report is written to');
+        const yes = drawn(T.termsHtml(report(pre, 'Yes'), { jobType: 'termite' }, ''));
+        assert(/2a\. Invasive work\. Invasive work was carried out only where this Report says/.test(yes), `${key}, invasive: clause 2a says so (${yes.slice(0, 120)})`);
+        assert(!/No part of the Inspection involved cutting into/.test(yes) && !/Non-Invasive, visual/.test(yes), `${key}, invasive: never "non-invasive"`);
+        assert(/with the invasive work this Report describes/.test(yes), `${key}: clause 1 too`);
+        assert(pre ? yes.includes(extra) : yes.includes('Our opening words.'), `${key}: the owner's own words stay`);
+        const frozen = T.snapshot(report(pre, 'Yes'), { jobType: 'termite' });
+        assert(frozen.source === 'business' && /2a\. Invasive work\./.test(frozen.text) && !/2a\. Non-invasive limitation\./.test(frozen.text), `${key}: and frozen that way at signing`);
+        const no = drawn(T.termsHtml(report(pre, 'No'), { jobType: 'termite' }, ''));
+        assert(/2a\. Non-invasive limitation\. No part of the Inspection involved cutting into/.test(no) && !/2a\. Invasive work/.test(no), `${key}, no invasive work: the non-invasive limitation, word for word`);
+      }
+      // Line breaks moved about inside the owner's copy of a clause: still fitted.
+      own.inspection_4349 = `${T.scopeText('inspection_4349').replace('cutting into, dismantling,', 'cutting into,\n dismantling,')}\n\n${extra}`;
+      const moved = drawn(T.termsHtml(report(true, 'Yes'), { jobType: 'termite' }, ''));
+      assert(/2a\. Invasive work\./.test(moved) && !/2a\. Non-invasive limitation\./.test(moved), 'spacing aside, the clause is found and fitted');
+    } finally {
+      win.Org.get = real;
+    }
+  });
+
+  test('(v246 fix R1-5) the server-wide test lists still hold every business whose own test mode is off, as before this release, so no business\'s held-back messages reach real clients the day it is deployed', async () => {
+    // Before this fix testListsFor applied the old EMAIL_ALLOWED_ADDRESSES /
+    // SMS_ALLOWED_NUMBERS only to the earliest business: every other
+    // business was let through to anyone. This fails there.
+    const A = await v246Fresh('allow-list.js');
+    const env = { EMAIL_ALLOWED_ADDRESSES: 'owner@first.test', SMS_ALLOWED_NUMBERS: '0400 111 222' };
+    const other = A.testListsFor({ readOk: true, first: false, testModeOn: false }, env);
+    assert(other.on && !other.own, 'another business, its own test mode off: still in the server-wide test mode');
+    assert(!A.emailAllowed('client@home.test', other.email) && A.emailAllowed('owner@first.test', other.email), 'only the listed address');
+    assert(!A.numberAllowed('0499 999 999', other.sms) && A.numberAllowed('0400 111 222', other.sms), 'only the listed mobile');
+    const first = A.testListsFor({ readOk: true, first: true, testModeOn: false }, env);
+    assert(first.on && !A.emailAllowed('client@home.test', first.email), 'the first business the same');
+    const own = A.testListsFor({ readOk: true, first: false, testModeOn: true, testEmails: 'me@other.test', testNumbers: '' }, env);
+    assert(own.own && A.emailAllowed('me@other.test', own.email) && !A.emailAllowed('owner@first.test', own.email), 'its own test mode on: its own list');
+    const none = A.testListsFor({ readOk: true, first: false, testModeOn: false }, {});
+    assert(!none.on && none.email === null && none.sms === null, 'no server-wide lists, own test mode off: normal running');
+    for (const name of ['send-report-email', 'send-client-message', 'notify-technician', 'client-portal']) {
+      const fn = v246Ts(await v246Text(`supabase/functions/${name}/index.ts`));
+      assert(/testListsFor\(biz, TEST_ENV\)|testListsFor\(b, TEST_ENV\)/.test(fn) && /const TEST_ENV = \{[^}]*EMAIL_ALLOWED_ADDRESSES: Deno\.env\.get\('EMAIL_ALLOWED_ADDRESSES'\)/.test(fn), `${name}: the server-wide lists go to every business`);
+    }
+    const words = frame.contentWindow.CommsMessages.refusalText('not-on-test-list');
+    assert(/Settings > Business details/.test(words) && /if it is off there, Scope support has it on/.test(words) && !/ALLOWED|Supabase/.test(words), `the refusal says who has it on: ${words}`);
+  });
+
+  test('(v246 fix R2-1) a locked clause\'s refusal says where the owner\'s words can go (before or after it, not inside it), and words put there save', async () => {
+    // Before this fix the refusal said "You can add your own words to it",
+    // and adding words inside the clause was refused with that same advice.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.ReportTerms;
+    const scope = T.scopeText('inspection_4349');
+    const clause5 = T.lockedClauses('inspection_4349').find((c) => c.no === '5').text;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { ...real.get(), id: 'org-v246-r21', name: 'Terms Co Pty Ltd', termsSupported: true, reportTerms: null };
+    let saved = null;
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; Object.assign(profile, c); return { ...profile }; };
+      await T.openEditor();
+      await waitFor(() => doc.getElementById('terms-panel'), 'the terms screen');
+      const note = doc.getElementById('terms-locked-clauses');
+      assert(/stay in these terms, word for word/.test(note.textContent) && /Put your own words before or after them, not inside them\./.test(note.textContent) && !/You can add your own words to them/.test(note.textContent), `the screen says where words can go: ${note.textContent}`);
+      const box = doc.getElementById('terms-text');
+      // Inside the clause, nothing taken out: refused, and the words say why.
+      setTextInput(win, box, scope.replace('5. Limitations.', '5. Limitations. Our inspectors are fully insured.'));
+      doc.getElementById('toast').textContent = '';
+      doc.getElementById('terms-save').click();
+      await waitFor(() => /must keep clause 5 \(Limitations\) word for word\. Put your own words before or after it, not inside it\./.test(doc.getElementById('toast').textContent), `the refusal: ${doc.getElementById('toast').textContent}`);
+      assert(!/You can add your own words to it/.test(doc.getElementById('toast').textContent), 'not the advice that led here');
+      assertEqual(saved, null, 'nothing saved');
+      // Where the words say: after the clause. Saved.
+      setTextInput(win, box, scope.replace(clause5, `${clause5} Our inspectors are fully insured.`));
+      doc.getElementById('terms-save').click();
+      await waitFor(() => saved, 'saved');
+      assert(saved.reportTerms.texts.inspection_4349.includes(`${clause5} Our inspectors are fully insured.`), 'with the words after the clause');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('terms-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('(v246 fix R2-2) an invoice already sent is emailed under the word its PDF prints: a "Tax Invoice" stays one in the email even with the ABN since cleared; one not sent yet follows the ABN; the server and the demo agree', async () => {
+    // Before this fix the app told the server only "GST on" and the server
+    // re-checked the ABN, so a re-sent tax invoice went out as "your
+    // invoice" over a "Tax Invoice" attachment. This fails there.
+    const S = await v246Fresh('payment-details.js');
+    const sent = { number: 'INV-2026-0049', status: 'sent', emailed_at: '2026-12-01T00:00:00Z', gst_registered: true };
+    assertEqual(S.invoiceWord({ gst: true, abn: '', row: sent }), 'Tax Invoice', 'sent as a tax invoice: still one, with no ABN now');
+    assertEqual(S.invoiceWord({ gst: true, abn: '', row: { ...sent, gst_registered: false } }), 'Invoice', 'sent with no GST: an invoice');
+    assertEqual(S.invoiceWord({ gst: true, abn: '', row: { ...sent, status: 'draft', emailed_at: null } }), 'Invoice', 'not sent yet: the ABN decides');
+    assertEqual(S.invoiceWord({ gst: true, abn: V246B_ABN, row: { number: '', status: 'draft', gst_registered: true } }), 'Tax Invoice', 'not sent yet, with a real ABN: a tax invoice');
+    const sre = await v246Text('supabase/functions/send-report-email/index.ts');
+    assert(sre.includes(".select('number, status, emailed_at, xero_invoice_id, paid_at, xero_status, gst_registered').eq('id', id).maybeSingle();"), 'the server reads whether the invoice was sent');
+    const demo = await v246Text('demo-send.js');
+    assert(demo.includes("const word = typeof taxInvoice === 'boolean' ? (taxInvoice ? 'Tax Invoice' : 'Invoice')"), 'the demo\'s sample email takes the invoice screen\'s word');
+    const ui = await v246Text('invoice-ui.js');
+    assert(ui.includes('taxInvoice: isTaxInvoice(current, I.computeTotals(current)) });'), 'and the screen hands it over');
+
+    // The app: a sent tax invoice, the ABN since cleared. The PDF and what the server is told agree.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const stub = v212Stub(win, (args) => v212Answer(args));
+    let job = null;
+    try {
+      job = await win.DB.addJob({ name: 'R22 Client', address: '49 Word St', clientEmail: 'r22@home.test' });
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: 'R22 Client', clientEmail: 'r22@home.test' } } });
+      await win.DB.saveInvoice({
+        id: `r22-${job.id}`, jobId: job.id, number: 'INV-2026-0849', clientName: 'R22 Client', clientEmail: 'r22@home.test',
+        lineItems: [{ description: 'Inspection', quantity: 1, unitAmountCents: 20000, taxExempt: false }], gstRegistered: true,
+        status: 'sent', emailedAt: Date.now() - 86400000, issueDate: '2026-12-01', dueDate: '2026-12-15', createdAt: Date.now() - 86400000,
+      });
+      await v246bWithProfile(win, v246bProfile(win, { abn: '' }), async () => {
+        await win.InvoiceUI.open(job.id);
+        await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden') && /INV-2026-0849/.test(win.InvoiceUI.printableHtml()), 'the sent invoice opens');
+        assert(/<h1>Tax Invoice<\/h1>/.test(win.InvoiceUI.printableHtml()), 'its PDF: a Tax Invoice, as it was sent');
+        doc.getElementById('invoice-email-btn').click();
+        await waitFor(() => v212Sheet(doc), 'the send sheet').catch((e) => { throw new Error(`${e.message}: ${doc.getElementById('toast').textContent}`); });
+        doc.getElementById('send-sheet-send').click();
+        await waitFor(() => stub.calls.length === 1, 'sent (to the stand-in)');
+        assertEqual(stub.calls[0].taxInvoice, true, 'the server is told it is a tax invoice, as its PDF says');
+      });
+    } finally {
+      stub.restore();
+      await v212Done(win, doc, [job && job.id]);
+    }
+  });
+
+  test('(v246 fix R2-3) with no business email Settings says nothing can be emailed, and the order alert line says there is no address; with one it names where the alert goes', async () => {
+    // Before this fix a blank business email saved with no word, and the
+    // order alert line promised an email to an office address there was
+    // not (no #business-email-none). This fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    const profile = { ...real.get(), name: 'Blank Mail Pty Ltd', tradingName: '', email: '', officeCopySupported: true, officeCopyOn: false, officeCopyEmail: '', sendingSupported: true, smsName: '', smsNameApproved: '', testModeOn: false, testEmails: '', testNumbers: '', orderAlertsOn: true };
+    const shown = (el) => !!el && win.getComputedStyle(el).display !== 'none';
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-orderAlerts-hint'), 'Settings');
+      const none = doc.getElementById('business-email-none');
+      const alert = doc.getElementById('business-orderAlerts-hint');
+      assert(shown(none) && /Without a business email, Scope cannot email your reports, invoices or order alerts\./.test(none.textContent), 'under the blank email box: what it means');
+      const emailBox = doc.getElementById('business-email');
+      assert(emailBox.closest('label').nextElementSibling === none, 'right under the box');
+      assert(/There is no business email yet, so no alert can go\. Add the business email above\./.test(alert.textContent), `the alert line: ${alert.textContent}`);
+      setTextInput(win, emailBox, 'office@blank.test');
+      assert(!shown(none), 'an email typed: the line goes');
+      assert(/One short email to office@blank\.test:/.test(alert.textContent), `the alert names the address: ${alert.textContent}`);
+      setTextInput(win, doc.getElementById('business-officeCopyEmail'), 'desk@blank.test');
+      assert(/One short email to desk@blank\.test:/.test(alert.textContent), `the office address, when one is set: ${alert.textContent}`);
+      // At 320 px with text at 125%: the lines fit.
+      const was = frame.style.width;
+      frame.style.width = '320px';
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        setTextInput(win, emailBox, '');
+        await wait(150);
+        for (const el of [none, alert]) assert(el.getBoundingClientRect().right <= doc.documentElement.clientWidth + 1, `${el.id} fits at 320 px`);
+      } finally {
+        frame.style.width = was;
+        doc.documentElement.style.fontSize = '';
+      }
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('(v246 fix R2-4) the demo\'s sample client pages show the demo business\'s own payment lines, the same on both, never another business\'s bank account; nothing goes in the link', async () => {
+    // Before this fix the client page always showed "Sample Pest Co, BSB
+    // 000-000" under the demo business's own name, and the job page none
+    // (no PaymentDetails.keepForDemo). This fails there.
+    const win = frame.contentWindow;
+    const P = win.PaymentDetails;
+    assert(typeof P.keepForDemo === 'function', 'the app hands the demo\'s payment lines to its sample pages');
+    for (const f of ['client-link.js', 'client-page-link.js']) {
+      const src = await v246Text(f);
+      assert(src.includes('window.PaymentDetails.keepForDemo();'), `${f}: before a sample page opens`);
+    }
+    const kept = win.localStorage.getItem(P.DEMO_PAY_KEY);
+    const real = win.Org.get;
+    const wasDemo = win.IS_DEMO;
+    let f = null;
+    try {
+      win.Org.get = () => ({ ...real(), payBsb: '062-111', payAccountName: 'Smith Pest Pty Ltd', payAccountNumber: '98765432', payNote: 'PayID: pay@smith.test' });
+      win.IS_DEMO = false;
+      assertEqual(P.keepForDemo(), false, 'only in the demo');
+      win.IS_DEMO = true;
+      assert(P.keepForDemo(), 'kept for the sample pages');
+      for (const q of ['?demo=1&kind=client&n=Smith%20Pest', '?demo=1&n=Smith%20Pest']) {
+        f = await v232cPortal(async () => ({ body: {} }), q);
+        const pd = f.contentDocument;
+        await waitFor(() => pd.getElementById('client-pay') || pd.getElementById('portal-pay-how'), `${q}: says how to pay`);
+        const how = (pd.getElementById('client-pay') || pd.getElementById('portal-pay-how')).innerText.replace(/\s+/g, ' ');
+        assert(/Account name: Smith Pest Pty Ltd/.test(how) && /BSB: 062-111/.test(how) && /Account number: 98765432/.test(how) && /PayID: pay@smith\.test/.test(how), `${q}: the demo business's own lines (${how})`);
+        assert(!/Sample Pest Co|000-000/.test(how), `${q}: no other business's account`);
+        f.remove(); f = null;
+      }
+      // No payment details set: both pages say where to find how to pay.
+      win.Org.get = () => ({ ...real(), payBsb: '', payAccountName: '', payAccountNumber: '', payNote: '' });
+      P.keepForDemo();
+      f = await v232cPortal(async () => ({ body: {} }), '?demo=1&n=Smith%20Pest');
+      await waitFor(() => f.contentDocument.getElementById('portal-pay-how'), 'the job page');
+      assertEqual(f.contentDocument.getElementById('portal-pay-how').textContent, 'How to pay is on the invoice we emailed you.', 'none set: the job page says where to look');
+      f.remove(); f = null;
+      f = await v232cPortal(async () => ({ body: {} }), '?demo=1&kind=client&n=Smith%20Pest');
+      await waitFor(() => f.contentDocument.querySelector('#client-invoices .chow'), 'the client page');
+      assert(!f.contentDocument.getElementById('client-pay'), 'and the client page has no box');
+      // The link itself carries no payment details.
+      const links = await v246Text('client-page-link.js');
+      assert(!/q\.set\('(?:bsb|pay|acct|account)/i.test(links), 'nothing about payment in the sample page\'s link');
+    } finally {
+      if (f) f.remove();
+      win.Org.get = real;
+      win.IS_DEMO = wasDemo;
+      if (kept === null) win.localStorage.removeItem(P.DEMO_PAY_KEY); else win.localStorage.setItem(P.DEMO_PAY_KEY, kept);
+    }
+  });
+
+  test('(v246 fix R2-5) Report a problem takes out a street address however it is typed: "12 smith street" in lower case goes as [address]', async () => {
+    // Before this fix only a street name with a capital was taken out, so
+    // an address typed the usual way on a phone reached the server as typed.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const E = win.ErrorLog;
+    const H = win.HelpUI;
+    const out = E.scrub('Mrs Okafor at 12 smith street; 12 Smith St; 4/7 kendall place; 30 old hume hwy');
+    assert(!/smith street|Smith St|kendall place|old hume hwy/i.test(out), `every address taken out: ${out}`);
+    assertEqual((out.match(/\[address\]/g) || []).length, 4, 'four addresses, four [address]');
+    assertEqual(E.scrub('3 photos did not upload after 2 tries'), '3 photos did not upload after 2 tries', 'ordinary words with numbers stay');
+    // Through Help > Report a problem, as a person types it.
+    const keptLog = win.localStorage.getItem(E.KEY);
+    const sent = [];
+    try {
+      await atJobList(win, doc);
+      H.open('jobs');
+      await waitFor(() => doc.getElementById('help-report'), 'Help');
+      doc.getElementById('help-report').click();
+      await waitFor(() => doc.getElementById('support-card'), 'the form');
+      E._testSender(async (rows) => { sent.push(...rows); return { error: null }; });
+      doc.getElementById('support-words').value = 'Photos stuck on the job at 12 smith street since lunch.';
+      doc.getElementById('support-send').click();
+      await waitFor(() => sent.some((x) => x.kind === 'support'), 'sent to the stand-in');
+      const row = sent.find((x) => x.kind === 'support');
+      assert(!/smith street/i.test(row.message) && /\[address\]/.test(row.message), `the address is taken out: ${row.message}`);
+    } finally {
+      E._testSender(null);
+      const left = doc.getElementById('help-panel');
+      if (left) left.remove();
+      if (keptLog === null) E.clear(); else win.localStorage.setItem(E.KEY, keptLog);
+    }
+  });
+
+  test('(v246 fix R2-6) "Ask for a review" says the opt-out line for each way it can go: both lines for a client with a mobile and an email, the email line for an email-only client, and "if they ask to stop"', async () => {
+    // Before this fix the note quoted the text line for any client with a
+    // mobile, though Open in email adds the email line, and told an
+    // email-only client's sender "If they reply STOP".
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const RR = win.ReviewRequests;
+    const realName = win.Org.businessName;
+    win.Org.businessName = () => 'Sample Pest Co';
+    win.localStorage.setItem('scope.reviews.v1:test', JSON.stringify({ on: true, link: 'https://g.page/r/probe246r26/review' }));
+    const jobs = [];
+    const panel = () => doc.getElementById('quick-text-panel');
+    const noteFor = async (over) => {
+      const job = await win.DB.addJob({ name: 'Rita Review', address: '6 Optout Rd, Camden', ...over });
+      jobs.push(job);
+      await win.DB.updateJob(job.id, { status: 'completed' });
+      await win.DB.saveReport({ jobId: job.id, sections: {}, finalizedAt: Date.now() - 86400000, emailedAt: Date.now() - 86400000 });
+      const asked = RR.compose(job.id);
+      await waitFor(() => panel(), 'the review request opens');
+      const text = doc.getElementById('quick-text-stop').textContent;
+      doc.getElementById('quick-text-cancel').click();
+      await Promise.race([asked, wait(500)]);
+      if (panel()) panel().remove();
+      return text;
+    };
+    try {
+      const both = await noteFor({ clientPhone: '0412 000 262', clientEmail: 'rita@example.com' });
+      assert(both.includes(`By text: "${RR.STOP_SMS}"`) && both.includes(`By email: "${RR.STOP_EMAIL}"`), `both ways named: ${both}`);
+      assert(/If they ask to stop \(or reply STOP\), open their job and turn automated messages off/.test(both), 'and what to do');
+      const emailOnly = await noteFor({ clientEmail: 'rita.email@example.com' });
+      assert(emailOnly.includes(`"${RR.STOP_EMAIL}"`) && !emailOnly.includes(RR.STOP_SMS) && !/reply STOP/.test(emailOnly), `email only: the email line, no STOP: ${emailOnly}`);
+      assert(/If they ask to stop, open their job/.test(emailOnly), 'if they ask to stop');
+      const textOnly = await noteFor({ clientPhone: '0412 000 263' });
+      assert(textOnly.includes(`"${RR.STOP_SMS}"`) && !textOnly.includes(RR.STOP_EMAIL), `mobile only: the text line: ${textOnly}`);
+    } finally {
+      win.Org.businessName = realName;
+      RR._clearDevice();
+      if (panel()) panel().remove();
+      for (const j of jobs) await win.DB.deleteJob(j.id).catch(() => {});
+    }
+  });
+
+  test('(v246 fix R2-7) "Add the ABN" on an invoice opens Business details at the ABN box', async () => {
+    // Before this fix it opened with the business name box in focus, and on
+    // a phone the ABN box was off the screen.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'v246 R2-7 job', address: '7 Abn St' });
+    try {
+      await win.DB.saveReport({ jobId: job.id, sections: { clientDetails: { clientName: 'Abe Abn', clientEmail: 'abe@example.com', propertyAddress: '7 Abn St' } }, finalizedAt: Date.now() });
+      await v246bWithProfile(win, v246bProfile(win, { abn: '' }), async () => {
+        await win.InvoiceUI.open(job.id);
+        await waitFor(() => doc.getElementById('invoice-abn-go'), 'the invoice says to add the ABN');
+        const go = doc.getElementById('invoice-abn-go');
+        go.scrollIntoView({ block: 'center' });
+        const gr = go.getBoundingClientRect();
+        assertEqual(doc.elementFromPoint(gr.left + gr.width / 2, gr.top + gr.height / 2), go, 'tapped where it is drawn');
+        go.click();
+        await waitFor(() => doc.getElementById('business-panel') && doc.activeElement && doc.activeElement.id === 'business-abn', `Business details opens at the ABN (${doc.activeElement && doc.activeElement.id})`);
+        const abn = doc.getElementById('business-abn');
+        const r = abn.getBoundingClientRect();
+        assert(r.top >= 0 && r.bottom <= win.innerHeight, 'and the ABN box is on the screen');
+        doc.getElementById('business-panel').remove();
+        win.showJobListView();
+      });
+    } finally {
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
       await win.DB.deleteJob(job.id).catch(() => {});
     }
   });

@@ -4438,6 +4438,13 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .help-topic summary { font-weight: 700; padding: 12px 0; cursor: pointer; min-height: 44px; display: flex; align-items: center; }
 .help-topic ul { margin: 0 0 12px; padding-left: 18px; }
 .help-topic li { margin: 0 0 6px; line-height: 1.45; font-size: 0.92rem; }
+/* v246 (audit PROD-5): Help > Report a problem. */
+#help-report { margin-bottom: 8px; }
+.support-card .support-label { display: block; margin: 10px 0 6px; font-weight: 600; }
+.support-card .support-words { display: block; width: 100%; min-height: 120px; box-sizing: border-box; font-family: inherit; line-height: 1.4; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); color: var(--text); resize: vertical; }
+.support-card .support-result { min-height: 1.4em; margin: 8px 0; font-weight: 600; overflow-wrap: anywhere; }
+.support-card .support-email-line a { display: inline-block; min-height: 44px; line-height: 44px; overflow-wrap: anywhere; }
+.support-card #support-send { margin-bottom: 8px; }
 .welcome-card { padding: 14px 16px; margin-bottom: 12px; border-left: 4px solid var(--accent, #2bb673); }
 .welcome-title { font-size: 1rem; margin: 0 0 4px; }
 .welcome-hint { margin: 0 0 8px; color: var(--text-dim); font-size: 0.85rem; }
@@ -5890,6 +5897,12 @@ body.desk #home-orders { margin: 0; }
   .plan-markup .plan-actions { grid-column: 2; grid-row: 3 / span 2; align-content: flex-start; border-left: 1px solid var(--border); padding: 0 8px calc(8px + var(--safe-bottom)); }
   .plan-markup .plan-tool, .plan-markup .plan-action { flex: 1 1 calc(50% - 6px); min-width: 0; padding: 6px 8px; }
 }
+
+/* v246 (audit PROD-2): a draft that cannot be a tax invoice yet says why,
+   under the GST tick, with the way to fix it. */
+.invoice-abn-note { margin: 8px 0 4px; padding: 10px 12px; border-left: 3px solid var(--warning); background: var(--bg); border-radius: 8px; font-size: 0.88rem; line-height: 1.45; overflow-wrap: anywhere; }
+.invoice-abn-note .btn { display: block; margin-top: 8px; min-height: 44px; width: 100%; white-space: normal; }
+.payment-settings .business-toggle { min-height: 44px; }
 
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a

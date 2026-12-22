@@ -6,7 +6,7 @@
 .DESCRIPTION
   Why this exists: Scope's cloud is on Supabase's free plan, which takes no
   automatic backups, and no Supabase plan backs up the photo files. See
-  docs/BACKUP-RUNBOOK.md for the full explanation and how to restore.
+  .claude/internal/docs/BACKUP-RUNBOOK.md for the full explanation and how to restore.
 
   What it does, in order:
     1. Checks everything it needs is in place. With -Check it stops here.
@@ -512,12 +512,12 @@ if (-not $PhotosOnly) {
     if ($serverMajor -and $localMajor -lt $serverMajor) {
       # Both arguments parenthesised: unparenthesised, PowerShell reads each + as a
       # separate argument and the message comes out as a list of fragments.
-      Write-Fix ('pg_dump is version ' + $localMajor + ' but the database is version ' + $serverMajor + '.') ('Install PostgreSQL ' + $serverMajor + ' or newer (command line tools only). See docs/BACKUP-RUNBOOK.md, step 1.')
+      Write-Fix ('pg_dump is version ' + $localMajor + ' but the database is version ' + $serverMajor + '.') ('Install PostgreSQL ' + $serverMajor + ' or newer (command line tools only). See .claude/internal/docs/BACKUP-RUNBOOK.md, step 1.')
     } else {
       Write-Ok ('pg_dump and pg_restore found (version ' + $localMajor + ', database is ' + $serverMajor + ')')
     }
   } else {
-    Write-Fix 'pg_dump / pg_restore are not installed.' 'See docs/BACKUP-RUNBOOK.md, step 1. It is a one-off install of the PostgreSQL command line tools.'
+    Write-Fix 'pg_dump / pg_restore are not installed.' 'See .claude/internal/docs/BACKUP-RUNBOOK.md, step 1. It is a one-off install of the PostgreSQL command line tools.'
   }
 
   # Connection details, minus the password (which is never stored anywhere).
@@ -913,7 +913,7 @@ try {
     ('  ' + $Bucket + '\          every photo and PDF file, in the same folders as online.'),
     ('  ' + $SignedBucket + '\             the signed copy of every report, in the same folders as online.'),
     '',
-    'To restore: see docs/BACKUP-RUNBOOK.md, "Getting it back". In short, create a NEW Supabase',
+    'To restore: see .claude/internal/docs/BACKUP-RUNBOOK.md, "Getting it back". In short, create a NEW Supabase',
     'project, restore the .dump file into it with pg_restore, and upload both folders of files',
     'back, each into a bucket of the same name.',
     '',

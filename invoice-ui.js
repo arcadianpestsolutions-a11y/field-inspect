@@ -553,6 +553,7 @@
       .concat(Array.from(linesWrap.querySelectorAll('input, button, select, textarea')));
     for (const f of fields) if (f) f.disabled = locked;
     view.classList.toggle('invoice-locked', locked);
+    drawGstRule();
     let note = el('invoice-locked-note');
     if (!note && paidRow && paidRow.parentNode) {
       note = document.createElement('p');
@@ -1104,8 +1105,19 @@
   dueDateInput.addEventListener('input', () => { if (open()) current.dueDate = dueDateInput.value; });
   gstCheckbox.addEventListener('change', () => {
     if (!open()) { gstCheckbox.checked = current ? current.gstRegistered !== false : gstCheckbox.checked; return; }
+    // v246 (audit PROD-2): no GST on a draft until the business's ABN is in.
+    if (gstCheckbox.checked && I.gstAllowed && !I.gstAllowed(current)) {
+      gstCheckbox.checked = false;
+      drawGstRule();
+      return;
+    }
+    gstHeld = false;
+    applyGst(gstCheckbox.checked);
+  });
+  function applyGst(on) {
     const gstBefore = current.gstRegistered !== false;
-    current.gstRegistered = gstCheckbox.checked;
+    current.gstRegistered = on;
+    gstCheckbox.checked = on;
     // A referral credit is $50 off the bill either way, so its line is
     // re-worked for the new GST setting rather than left at the old one.
     if (window.Referrals) {
@@ -1131,6 +1143,72 @@
       renderLines();
     }
     renderTotals();
+  }
+
+  // ---------- a tax invoice needs the ABN (v246, audit PROD-2) ----------
+  // A draft of a business registered for GST, with no ABN or one that fails
+  // the ATO's check, is an Invoice with no GST line: the tick is held off
+  // and the screen says why and what to do. Once the ABN is in, the tick
+  // comes back on by itself. A sent invoice keeps what it was sent with.
+  let gstHeld = false;
+  function abnNote() {
+    let note = el('invoice-abn-note');
+    const anchor = gstCheckbox.closest('label');
+    if (!note && anchor && anchor.parentNode) {
+      note = document.createElement('div');
+      note.id = 'invoice-abn-note';
+      note.className = 'invoice-abn-note hidden';
+      note.setAttribute('role', 'status');
+      anchor.parentNode.insertBefore(note, anchor.nextSibling);
+    }
+    return note;
+  }
+  const registered = () => !window.Org || typeof window.Org.gstDefault !== 'function' || window.Org.gstDefault();
+  let drawingGst = false;
+  function drawGstRule() {
+    if (!current || drawingGst) return;
+    drawingGst = true;
+    try {
+      const allowed = !I.gstAllowed || I.gstAllowed(current);
+      if (!allowed && current.gstRegistered !== false && !isLocked(current)) {
+        applyGst(false);
+        gstHeld = true;
+      } else if (allowed && gstHeld && !isLocked(current)) {
+        gstHeld = false;
+        if (current.gstRegistered === false && registered()) applyGst(true);
+      }
+      gstCheckbox.checked = current.gstRegistered !== false;
+      if (!allowed) gstCheckbox.disabled = true;
+      const note = abnNote();
+      if (!note) return;
+      const show = !allowed && !isLocked(current) && (gstHeld || registered());
+      note.classList.toggle('hidden', !show);
+      note.innerHTML = '';
+      if (!show) return;
+      gstHeld = true; // ticked again by itself once the ABN is in
+      const owner = !I.access || I.access().admin;
+      const words = document.createElement('span');
+      words.textContent = owner
+        ? 'This is an Invoice with no GST. A Tax Invoice needs your ABN, and it is not filled in yet (or one number is wrong).'
+        : 'This is an Invoice with no GST. A Tax Invoice needs the business\'s ABN: ask the owner to add it in Settings > Business details.';
+      note.appendChild(words);
+      if (owner && typeof window.openBusinessDetails === 'function') {
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'btn btn-outline';
+        go.id = 'invoice-abn-go';
+        go.textContent = 'Add the ABN';
+        // v246 review (R2-7): straight to the ABN box.
+        go.addEventListener('click', () => { window.openBusinessDetails({ focus: 'abn' }); });
+        note.appendChild(go);
+      }
+    } finally {
+      drawingGst = false;
+    }
+  }
+  // The ABN saved in Settings while an invoice is open: the rule is drawn again.
+  document.addEventListener('scope-org', () => {
+    if (current && !view.classList.contains('hidden')) drawGstRule();
   });
 
   // v199: drag to reorder the lines (motion.js). Not on a paid invoice,
@@ -1449,6 +1527,11 @@
     return yes ? { to, extras: [], officeCopy: false, officeAddress: '', job } : null;
   }
 
+  // v246 review (R2-2): whether this invoice is a tax invoice, decided once
+  // and used for the PDF, the email's own words and what the server is
+  // told: GST on it, and the ABN check for one not sent yet (a sent one
+  // keeps what it was sent as, I.gstAllowed).
+  const isTaxInvoice = (inv, totals) => !!(totals && totals.gstRegistered) && (!I.gstAllowed || I.gstAllowed(inv));
   let invoiceSending = false;
   emailBtn.addEventListener('click', async () => {
     if (invoiceSending) return;
@@ -1463,7 +1546,7 @@
           if (!who) return;
           if (who.job) await window.SendSheet.rememberOnJob(who.job, who).catch(() => null);
         }
-        await window.DemoSend.invoiceEmail({ invoice: current, gstRegistered: current.gstRegistered, who });
+        await window.DemoSend.invoiceEmail({ invoice: current, gstRegistered: current.gstRegistered, who, taxInvoice: isTaxInvoice(current, I.computeTotals(current)) });
       } catch (e) { toast('The sample email could not be shown.'); }
       return;
     }
@@ -1513,7 +1596,7 @@
         jobName: `${inv.number}`,
         documentKind: 'invoice',
         invoiceId: inv.id,
-        taxInvoice: totals.gstRegistered,
+        taxInvoice: isTaxInvoice(inv, totals),
         pdfBlob,
         extras,
         // v212: the others, and the office copy (to the address the server
@@ -1592,6 +1675,8 @@
     .paid-stamp{display:inline-block;margin:10px 0 2px;padding:4px 14px;border:3px solid #1e7a3c;color:#1e7a3c;font-weight:bold;font-size:22px;letter-spacing:.12em;border-radius:6px;transform:rotate(-4deg);}
     .paid-line{color:#1e7a3c;font-size:14px;font-weight:bold;}
     .totals .balance{font-weight:bold;font-size:15px;}
+    .how-to-pay{margin-top:22px;padding:12px 14px;border:1px solid #ddd;border-radius:8px;font-size:14px;line-height:1.6;max-width:420px;}
+    .how-to-pay-title{font-weight:bold;margin-bottom:4px;}
     .invoice-body table{table-layout:fixed;}
     .invoice-body th.num{width:17%;}
     .invoice-body th.num.qty{width:10%;}
@@ -1639,11 +1724,17 @@
     // The business's logo and colour (v196), the same way the reports carry them.
     const logo = window.Org && window.Org.logo && window.HtmlSafe ? window.HtmlSafe.imageSrc(window.Org.logo()) : '';
     const brandVars = window.Org && window.Org.brandVars ? window.Org.brandVars() : '';
+    // v246 (audit PROD-2): "Tax Invoice" only with GST and the business's
+    // real ABN (a sent one keeps what it was sent as); how to pay, from
+    // Settings > Business details, on one not paid yet.
+    const P = window.PaymentDetails;
+    const taxWord = isTaxInvoice(current, totals);
+    const howToPay = !paid && P ? P.printHtml(P.fromOrg(), current.number || '') : '';
     return `<div class="invoice-body" style="${brandVars}">
       ${logo ? `<img class="brand-logo" src="${logo}" alt="">` : ''}
       <div class="brand">${escapeHtml((window.Org && window.Org.businessName()) || "")}</div>
       ${issuer}
-      <h1>${totals.gstRegistered ? 'Tax Invoice' : 'Invoice'}</h1>
+      <h1>${taxWord ? 'Tax Invoice' : 'Invoice'}</h1>
       <div class="muted">${escapeHtml(I.numberLabel(current))}</div>
       ${paid ? `<div class="paid-stamp">PAID</div><div class="paid-line">${escapeHtml(paidLine)}</div>` : ''}
       <div class="meta">
@@ -1671,6 +1762,7 @@
         ${paid ? `<div><span>Amount paid</span><span>${I.formatMoney(totals.totalCents)}</span></div>
         <div class="balance"><span>Balance due</span><span>${I.formatMoney(0)}</span></div>` : ''}
       </div>
+      ${howToPay}
     </div>`;
   }
 
@@ -1799,6 +1891,7 @@
   function showView() {
     changing = null; // v218 (B02): a change to a sent invoice is for the one it was started on
     base = copyOf(current); // what was read, for takeStored (v211)
+    gstHeld = false; // v246: the ABN rule starts again for this invoice
     renderAll();
     if (window.hideAllAppViews) window.hideAllAppViews();
     else document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));

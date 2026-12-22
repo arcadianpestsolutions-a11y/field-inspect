@@ -331,7 +331,9 @@ Deno.serve(async (req) => {
     if (authError || !user) return json({ error: 'Not authenticated' }, 401);
 
     if (!XERO_CLIENT_ID || !XERO_CLIENT_SECRET || !XERO_REDIRECT_URI) {
-      return json({ error: 'Xero is not configured on the server yet (missing client id, secret or redirect URI).' }, 503);
+      // v246 (audit PROD-15): which setting is missing goes to the log only.
+      console.error('[xero] not set up: XERO_CLIENT_ID, XERO_CLIENT_SECRET or XERO_REDIRECT_URI not set');
+      return json({ error: 'Xero is not configured on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.' }, 503);
     }
 
     const body = await req.json();

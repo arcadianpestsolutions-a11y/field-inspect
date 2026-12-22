@@ -48,8 +48,12 @@
 // Required only for SMS. Absent, day_before quietly stays on email:
 //   CLICKSEND_USERNAME, CLICKSEND_API_KEY
 // Optional, for SMS:
-//   SMS_SENDER_ID      up to 11 characters, shown as the sender (ArcadianPst)
-// Optional, test mode (see _shared/allow-list.js): when set, ONLY these get messages.
+//   SMS_SENDER_ID      up to 11 characters, shown as the sender. v246 (audit
+//                      PROD-1): the earliest business's only; every business
+//                      sets its own in Settings > Business details (sms_name).
+// Optional, test mode (see _shared/allow-list.js): when set, ONLY these get
+// messages. v246: every business also has its own test mode in Settings >
+// Business details; while that is off, these still apply (testListsFor).
 //   SMS_ALLOWED_NUMBERS      comma-separated mobiles
 //   EMAIL_ALLOWED_ADDRESSES  comma-separated email addresses
 // Optional, the portal page for the agreement link in sweeps (v120):
@@ -59,7 +63,8 @@
 // you edit under Business in the app) — name, ABN, address, phone and email —
 // read per job by _shared/business.js. There is nothing to set for it.
 // These secrets still work, but ONLY to fill a field the record leaves blank,
-// and the record wins whenever it says something:
+// the record wins whenever it says something, and (v246) only for the
+// earliest business on the project, the one they were set for:
 //   BUSINESS_NAME, BUSINESS_SMS_NAME, BUSINESS_ABN, BUSINESS_PHONE,
 //   BUSINESS_ADDRESS, BUSINESS_REPLY_TO
 
@@ -72,7 +77,10 @@ import { composeReminder } from '../_shared/reminder-sms.js';
 import { isNumberOptedOut } from '../_shared/sms-inbound.js';
 // The timing rules for the annual re-inspection reminder, which used to live
 // in a second function of their own. See _shared/due-reminder.js.
-import { loadBusiness } from '../_shared/business.js';
+import { BUSINESS_UNREAD, NO_BUSINESS_EMAIL, fromLine, loadBusiness } from '../_shared/business.js';
+// v246 (audit SEC-8): every send is counted and recorded first, inside the
+// daily limits (migration 085 send_log / take_send).
+import { sendDone, takeSend } from '../_shared/send-log.js';
 // The frame every client email shares (v196): colour bar, name, contact line.
 import { emailShell } from '../_shared/email-shell.js';
 // v220: two emails, at 9 and 11 months, for general pest and termite
@@ -83,11 +91,14 @@ import {
 } from '../_shared/due-reminder.js';
 // Which jobs start with the inspection agreement (migration 034).
 import { needsAgreement } from '../_shared/agreement.js';
-// Test mode: the only numbers and addresses messages may go to, when set
-// (SMS_ALLOWED_NUMBERS, EMAIL_ALLOWED_ADDRESSES). See _shared/allow-list.js.
-import { emailAllowed, numberAllowed, parseEmailList, parseNumberList } from '../_shared/allow-list.js';
-const SMS_ALLOWED = parseNumberList(Deno.env.get('SMS_ALLOWED_NUMBERS'));
-const EMAIL_ALLOWED = parseEmailList(Deno.env.get('EMAIL_ALLOWED_ADDRESSES'));
+// Test mode: the only numbers and addresses messages may go to, when on.
+// v246 (audit PROD-1): each business's own (biz.tests, from testListsFor);
+// the old secrets below hold every business whose own test mode is off.
+import { emailAllowed, numberAllowed, testListsFor } from '../_shared/allow-list.js';
+const TEST_ENV = {
+  SMS_ALLOWED_NUMBERS: Deno.env.get('SMS_ALLOWED_NUMBERS') || '',
+  EMAIL_ALLOWED_ADDRESSES: Deno.env.get('EMAIL_ALLOWED_ADDRESSES') || '',
+};
 
 // Reasons a job was skipped that are NOT something for a person to act on.
 // The skipped list is a call list — a landline, a missing mobile, a typo in an
@@ -138,7 +149,8 @@ const CLICKSEND_API_KEY = Deno.env.get('CLICKSEND_API_KEY') || '';
 // and the provider uses a working number of its own. The message names the
 // business in its first three words either way, so nothing is lost while
 // this is blank.
-const SMS_SENDER_ID = (Deno.env.get('SMS_SENDER_ID') || '').slice(0, 11);
+// v246 (audit PROD-1): read per business (biz.smsFrom): the business's own
+// sender name, or this secret for the earliest business only.
 // The name inside the message. Separate from BUSINESS_NAME because every
 // character is paid for: "Arcadian Pest Solutions" is 23 of the 306 a
 // two-part message gets, and "Arcadian Pest" says the same thing.
@@ -163,13 +175,34 @@ const BUSINESS_ENV = {
   BUSINESS_PHONE: Deno.env.get('BUSINESS_PHONE') || '',
   BUSINESS_ADDRESS: Deno.env.get('BUSINESS_ADDRESS') || '',
   BUSINESS_REPLY_TO: Deno.env.get('BUSINESS_REPLY_TO') || '',
+  SMS_SENDER_ID: Deno.env.get('SMS_SENDER_ID') || '',
 };
 
 type Biz = {
   name: string; smsName: string; abn: string; phone: string;
   email: string; replyTo: string; address: string; fromRecord: boolean;
   logo: string; colour: string;
+  // v246 (audit PROD-1): who texts show as from, whether the row was read,
+  // and this business's test lists (testListsFor).
+  smsFrom: string; readOk: boolean; first: boolean;
+  tests: { on: boolean; email: Set<string> | null; sms: Set<string> | null };
 };
+
+// The business a message is sent for, with its own test lists (v246).
+async function businessFor(orgId: string | null): Promise<Biz> {
+  const b = await loadBusiness(admin, orgId, BUSINESS_ENV) as unknown as Biz;
+  b.tests = testListsFor(b, TEST_ENV);
+  return b;
+}
+
+// v246: the reasons a whole send is refused for the business rather than for
+// one client. Said to the person (comms.js REFUSALS), never put on a call list.
+function businessRefusal(biz: Biz, sms: boolean): string | null {
+  if (!biz.readOk) return 'business-unread';
+  if (!sms && !biz.replyTo) return 'no-business-email';
+  return null;
+}
+const LIMIT_REASON: Record<string, string> = { user: 'send-limit-user', business: 'send-limit-business' };
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -441,12 +474,12 @@ function refuse(kind: string, job: JobRow, now: number, biz: Biz, optedOut: Set<
     // fixable, the other is a client who will always need a phone call.
     const composed = composeReminder({ businessName: biz.smsName, job });
     if (!composed.sendable) return composed.reason as string;
-    if (!numberAllowed(composed.to, SMS_ALLOWED)) return 'not-on-test-list';
+    if (!numberAllowed(composed.to, biz.tests.sms)) return 'not-on-test-list';
   } else {
     const to = (job.client_email || '').trim();
     if (!to) return 'no-email-on-file';
     if (!EMAIL_PATTERN.test(to)) return 'email-not-valid';
-    if (!emailAllowed(to, EMAIL_ALLOWED)) return 'not-on-test-list';
+    if (!emailAllowed(to, biz.tests.email)) return 'not-on-test-list';
   }
 
   const col = alreadySentColumn(kind);
@@ -541,7 +574,7 @@ async function lastReportFor(job: JobRow): Promise<Record<string, unknown> | nul
   return (data && data[0]) || null;
 }
 
-async function sendSmsOne(kind: string, job: JobRow, triggeredBy: string | null, biz: Biz) {
+async function sendSmsOne(kind: string, job: JobRow, triggeredBy: string | null, biz: Biz, automatic = false) {
   const lastReport = await lastReportFor(job);
   const composed = composeReminder({ businessName: biz.smsName, job, lastReport });
   if (!composed.sendable) {
@@ -559,20 +592,26 @@ async function sendSmsOne(kind: string, job: JobRow, triggeredBy: string | null,
   // Only sent when one has actually been registered. An unregistered sender
   // ID is refused outright by the carrier, so an empty string here would be
   // worse than no field at all.
-  if (SMS_SENDER_ID) message.from = SMS_SENDER_ID;
+  // v246 (audit PROD-1): the business's own sender name (Settings > Business
+  // details), or for the earliest business the old SMS_SENDER_ID secret.
+  if (biz.smsFrom) message.from = biz.smsFrom;
   // Checked again at the last moment, in case anything ever reaches here
   // without going through refuse() first.
-  if (!numberAllowed(composed.to, SMS_ALLOWED)) return { jobId: job.id, kind, sent: false, reason: 'not-on-test-list' };
+  if (!numberAllowed(composed.to, biz.tests.sms)) return { jobId: job.id, kind, sent: false, reason: 'not-on-test-list' };
+  // v246 (audit SEC-8): counted and recorded before it goes.
+  const took = await takeSend(admin, { orgId: job.org_id, userId: triggeredBy, kind, channel: 'sms', count: 1, jobId: job.id, automatic });
+  if (!took.ok) return { jobId: job.id, kind, sent: false, reason: LIMIT_REASON[took.reason] || 'send-limit-unchecked' };
 
   const auth = btoa(`${CLICKSEND_USERNAME}:${CLICKSEND_API_KEY}`);
   const res = await fetch('https://rest.clicksend.com/v3/sms/send', {
     method: 'POST',
     headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ messages: [message] }),
-  });
+  }).catch(async (e) => { await sendDone(admin, took.id, 'failed'); throw e; });
 
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
+    await sendDone(admin, took.id, 'failed');
     throw new Error(`The SMS provider refused the message (${res.status}). `
       + String(JSON.stringify(payload)).slice(0, 300));
   }
@@ -584,6 +623,7 @@ async function sendSmsOne(kind: string, job: JobRow, triggeredBy: string | null,
   const envelope = payload as { data?: { messages?: Array<Record<string, unknown>> } };
   const first = (envelope.data && envelope.data.messages && envelope.data.messages[0]) || {};
   const status = String(first.status || '').toUpperCase();
+  await sendDone(admin, took.id, status === 'SUCCESS' ? 'sent' : 'failed');
   if (status !== 'SUCCESS') {
     throw new Error(`The SMS was not accepted: ${first.status || 'no status returned'} `
       + `${first.error_text || ''}`.trim());
@@ -624,7 +664,15 @@ async function sweepOneOrg(
   if (kind === 'due_reminder') return sweepDueReminders(orgId, dryRun, triggeredBy, now);
   // Once per business per sweep, not once per client. Every message in this
   // sweep is sent on behalf of the same business.
-  const biz = await loadBusiness(admin, orgId, BUSINESS_ENV) as Biz;
+  const biz = await businessFor(orgId);
+  // v246: a business that could not be read, or (by email) has no email of
+  // its own to reply to, sends nothing this run, and says why.
+  const unsendable = businessRefusal(biz, isSmsKind(kind));
+  if (unsendable) {
+    return { sweep: kind, dryRun, channel: isSmsKind(kind) ? 'sms' : 'email', skipped: unsendable,
+      message: unsendable === 'no-business-email' ? NO_BUSINESS_EMAIL : BUSINESS_UNREAD,
+      checked: 0, results: [], wouldSend: [], needsAPhoneCall: [], stillDue: [] };
+  }
   // Once per sweep, and before the first job is looked at.
   const optedOut = await optedOutNumbers(orgId);
 
@@ -701,8 +749,14 @@ async function sweepOneOrg(
   let halted: string | null = null;
   for (const j of sendable) {
     try {
-      const r = await sendOne(kind, j, triggeredBy, biz) as { stamped?: boolean };
+      const r = await sendOne(kind, j, triggeredBy, biz, '', null, true) as { stamped?: boolean; reason?: string };
       results.push(r);
+      // v246 (audit SEC-8): the day's limit is reached. The rest wait for
+      // tomorrow's run rather than each being refused in turn.
+      if (r.reason && /^send-limit/.test(r.reason)) {
+        halted = 'The daily sending limit was reached, so the rest were not sent. They go on the next run.';
+        break;
+      }
       // A message that went out but could not be recorded as sent would be sent
       // AGAIN by tomorrow's sweep. If one stamp fails the next will too (same
       // cause: a missing grant, a database that is down), so stop here rather
@@ -811,7 +865,8 @@ async function reportTypesFor(ids: string[]): Promise<Map<string, string>> {
 
 // jobEmails: the email typed on each in-window job, kept when the client
 // record's current email replaced it for sending (see sweepDueReminders).
-type DueContext = { reportTypes: Map<string, string>; everyJob: Record<string, unknown>[]; jobEmails: Map<string, string> };
+// emailList: this business's test list (v246), null when test mode is off.
+type DueContext = { reportTypes: Map<string, string>; everyJob: Record<string, unknown>[]; jobEmails: Map<string, string>; emailList: Set<string> | null };
 
 // v220 review: the client's CURRENT email (the client record wins, as the app
 // does for a rebooking and for service reminders), by client id. Only valid
@@ -857,7 +912,7 @@ function refuseDue(job: JobRow, now: number, optedOut: Set<string>, ctx: DueCont
   const to = (job.client_email || '').trim();
   if (!to) return 'no-email-on-file';
   if (!EMAIL_PATTERN.test(to)) return 'email-not-valid';
-  if (!emailAllowed(to, EMAIL_ALLOWED)) return 'not-on-test-list';
+  if (!emailAllowed(to, ctx.emailList)) return 'not-on-test-list';
   return null;
 }
 
@@ -933,7 +988,15 @@ async function sweepDueReminders(orgId: string, dryRun: boolean, triggeredBy: st
     const skipped = await claimTodaysRun(orgId, now);
     if (skipped) return { sweep: kind, dryRun: false, channel: 'email', skipped, checked: 0, results: [], needsAPhoneCall: [], stillDue: [] };
   }
-  const biz = await loadBusiness(admin, orgId, BUSINESS_ENV) as Biz;
+  const biz = await businessFor(orgId);
+  // v246: no email of its own to reply to (and to unsubscribe at), or not
+  // read: nothing goes, and the preview says why.
+  const unsendable = businessRefusal(biz, false);
+  if (unsendable) {
+    return { sweep: kind, dryRun, channel: 'email', skipped: unsendable,
+      message: unsendable === 'no-business-email' ? NO_BUSINESS_EMAIL : BUSINESS_UNREAD,
+      checked: 0, results: [], wouldSend: [], needsAPhoneCall: [], stillDue: [] };
+  }
   const optedOut = await optedOutNumbers(orgId);
 
   // Every job of this business with a due date, and every job at all for
@@ -959,7 +1022,7 @@ async function sweepDueReminders(orgId: string, dryRun: boolean, triggeredBy: st
     const current = j.client_id ? currentEmails.get(String(j.client_id)) : undefined;
     if (current) j.client_email = current;
   }
-  const ctx: DueContext = { reportTypes, everyJob, jobEmails };
+  const ctx: DueContext = { reportTypes, everyJob, jobEmails, emailList: biz.tests.email };
 
   const verdicts = inWindow.map((j) => ({ job: j, reason: refuseDue(j, now, optedOut, ctx) }));
   // What the owner reads before turning it on: "N would get one now. M have
@@ -1005,15 +1068,23 @@ async function sweepDueReminders(orgId: string, dryRun: boolean, triggeredBy: st
     const due = dueEmailOf(j);
     const claim = await claimReminder(j, due.step, now);
     if (claim === 'error') {
+      // v246 (audit PROD-15): the cause goes to the log; the words say who to tell.
+      console.error('[send-client-message] reminder claim failed: check the reminder stamp grants (migration 069)');
       halted = 'A reminder email could not be recorded before sending, so none of the rest were sent. '
-        + 'Nothing was sent twice. Fix the database permissions (migration 069) before the next run.';
+        + 'Nothing was sent twice. Tell Scope support in Help > Report a problem before the next run.';
       break;
     }
     if (claim === 'taken') { results.push({ jobId: j.id, kind, sent: false, reason: 'claimed-elsewhere' }); continue; }
     try {
-      const r = await sendOne(kind, j, triggeredBy, biz, '', due) as { sent?: boolean };
+      const r = await sendOne(kind, j, triggeredBy, biz, '', due, true) as { sent?: boolean; reason?: string };
       if (!r.sent) await releaseClaim(j, due.step, now);
       results.push({ ...r, step: due.step });
+      // v246 (audit SEC-8): the day's limit is reached; the rest go tomorrow
+      // (their claims were never taken).
+      if (r.reason && /^send-limit/.test(r.reason)) {
+        halted = 'The daily sending limit was reached, so the rest were not sent. They go on the next run.';
+        break;
+      }
     } catch (err) {
       // The mail service said no: certainly not sent, so the claim is given
       // back. Anything else (the connection dropped mid-send) may have gone,
@@ -1093,11 +1164,17 @@ function agreementBlock(url: string): string {
       text-decoration:none;font-weight:600;padding:10px 18px;border-radius:8px">Read and sign the agreement</a></p>`;
 }
 
-async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, biz: Biz, portalUrl = '', due: DueEmail | null = null) {
-  if (isSmsKind(kind)) return sendSmsOne(kind, job, triggeredBy, biz);
+// automatic (v246): a sweep's send, counted against the business's daily
+// limit only, never the person whose open app set the run off.
+async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, biz: Biz, portalUrl = '', due: DueEmail | null = null, automatic = false) {
+  if (isSmsKind(kind)) return sendSmsOne(kind, job, triggeredBy, biz, automatic);
 
   const to = (job.client_email || '').trim();
-  if (!emailAllowed(to, EMAIL_ALLOWED)) return { jobId: job.id, kind, sent: false, reason: 'not-on-test-list' };
+  if (!emailAllowed(to, biz.tests.email)) return { jobId: job.id, kind, sent: false, reason: 'not-on-test-list' };
+  // v246 (audit PROD-1): sent as this business: its name on the From line,
+  // its own email to reply to. Without one, nothing goes.
+  const from = fromLine(biz, RESEND_FROM_ADDRESS);
+  if (!biz.replyTo || !from) return { jobId: job.id, kind, sent: false, reason: biz.replyTo ? 'not-configured' : 'no-business-email' };
   const composed = compose(kind, job, biz, due);
   const subject = composed.subject;
   let body = composed.body;
@@ -1141,7 +1218,7 @@ async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, bi
   });
 
   const payload: Record<string, unknown> = {
-    from: RESEND_FROM_ADDRESS,
+    from,
     to: [to],
     subject,
     html,
@@ -1152,6 +1229,10 @@ async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, bi
   // looking like you comply.
   if (isCommercial) payload.headers = { 'List-Unsubscribe': `<${unsubMailto}>` };
 
+  // v246 (audit SEC-8): counted and recorded before it goes.
+  const took = await takeSend(admin, { orgId: job.org_id, userId: triggeredBy, kind, channel: 'email', count: 1, jobId: job.id, automatic });
+  if (!took.ok) return { jobId: job.id, kind, sent: false, reason: LIMIT_REASON[took.reason] || 'send-limit-unchecked' };
+
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
@@ -1159,7 +1240,8 @@ async function sendOne(kind: string, job: JobRow, triggeredBy: string | null, bi
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
-  });
+  }).catch(async (e) => { await sendDone(admin, took.id, 'failed'); throw e; });
+  await sendDone(admin, took.id, res.ok ? 'sent' : 'failed');
   if (!res.ok) {
     const refused = new Error(`Resend API error (${res.status}): ${await res.text()}`);
     // The mail service answered no: this email certainly did not go (v220:
@@ -1195,9 +1277,12 @@ Deno.serve(async (req) => {
   // Checked before anything else, so a missing secret is reported as the
   // setup problem it is rather than as a runtime error from wherever it
   // first gets used.
+  // v246 (audit PROD-15): the setting names go to the function's own log,
+  // never to the person sending.
   const missing = missingSecrets();
   if (missing.length) {
-    return json({ error: `Not configured — these secrets are not set: ${missing.join(', ')}` }, 500);
+    console.error(`[send-client-message] not set up: ${missing.join(', ')} not set`);
+    return json({ error: 'Messages to clients are not set up on Scope\'s server yet, so nothing was sent. Try again later, or tell Scope support in Help > Report a problem.' }, 500);
   }
 
   try {
@@ -1310,7 +1395,9 @@ Deno.serve(async (req) => {
     // technician as plain sentences, so they stay machine-readable here.
     // Looked up from the JOB's own business, not the caller's: whoever it is
     // sent on behalf of is a property of the job.
-    const biz = await loadBusiness(admin, job.org_id, BUSINESS_ENV) as Biz;
+    const biz = await businessFor(job.org_id);
+    const unsendable = businessRefusal(biz, isSmsKind(kind));
+    if (unsendable) return json({ sent: false, reason: unsendable });
     const reason = refuse(kind, job, Date.now(), biz, await optedOutNumbers(job.org_id));
     if (reason) return json({ sent: false, reason });
 
@@ -1333,8 +1420,8 @@ Deno.serve(async (req) => {
 //      and online ({ "sweep": "due_reminder", "dryRun": false }). The day is
 //      claimed here (due_reminders_last_run), so several devices open at
 //      once, or a schedule as well, still run it once a day per business.
-//   4. Test mode first, if wanted: set EMAIL_ALLOWED_ADDRESSES to your own
-//      address and only that address gets one.
+//   4. Test mode first, if wanted: Settings > Business details > Test mode,
+//      with your own address on the list, and only that address gets one.
 //
 // TO TURN ON THE DAY-BEFORE REMINDER, once this is deployed:
 //

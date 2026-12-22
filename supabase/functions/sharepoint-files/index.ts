@@ -92,7 +92,11 @@ async function graph(path: string, init: RequestInit = {}) {
     const text = await res.text().catch(() => '');
     let msg = text.slice(0, 300);
     try { msg = JSON.parse(text).error.message || msg; } catch { /* keep text */ }
-    if (res.status === 403) msg = `SharePoint refused access (${msg}). Has the Arcadian Clients site been granted to the Scope app?`;
+    // v246 (audit PROD-15): no business's site named to whoever reads it.
+    if (res.status === 403) {
+      console.error(`[sharepoint-files] SharePoint refused access: ${msg}`);
+      msg = 'SharePoint refused access. The SharePoint site has not been shared with Scope yet.';
+    }
     throw new Error(`SharePoint ${res.status}: ${msg}`);
   }
   return res;

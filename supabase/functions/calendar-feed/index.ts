@@ -143,7 +143,7 @@ Deno.serve(async (req) => {
       // v245 (audit SEC-5): no client phone and no notes. A calendar link is a
       // password nobody types, often on a phone's shared calendar; the diary
       // needs who, where and when, and Scope has the rest.
-      .select('id, name, job_type, address, status, scheduled_at, scheduled_duration_mins, updated_at')
+      .select('id, name, job_type, address, status, scheduled_at, scheduled_duration_mins, updated_at, created_at')
       .eq('org_id', feed.org_id)
       .not('scheduled_at', 'is', null)
       .gte('scheduled_at', now - windowMs)
@@ -173,6 +173,20 @@ Deno.serve(async (req) => {
     'X-WR-TIMEZONE:UTC',
   ];
 
+  // v246 (audit PROD-13): event UIDs carried one business's web address
+  // for every business. A job made from 1 Jan 2027 (Sydney) gets a neutral
+  // one; a job made before keeps the UID it was issued with, so a calendar
+  // that already has its event updates that event and never adds a second.
+  // A job with no creation time is treated as old (keeps its UID).
+  const UID_CUTOVER_MS = Date.UTC(2026, 11, 31, 13, 0, 0); // 2027-01-01 00:00 Sydney
+  // deno-lint-ignore no-explicit-any
+  const eventUid = (job: any) => {
+    const made = Number(job.created_at);
+    return Number.isFinite(made) && made >= UID_CUTOVER_MS
+      ? `${job.id}@scope-bookings.calendar`
+      : `${job.id}@field-inspect.arcadianpestsolutions`;
+  };
+
   for (const job of jobs || []) {
     const start = job.scheduled_at as number;
     const durationMins = (job.scheduled_duration_mins as number) || 60;
@@ -187,7 +201,7 @@ Deno.serve(async (req) => {
     // A stable UID tied to the job id — not to this feed generation — so a
     // calendar app updates the existing event in place when a job is moved
     // or renamed, instead of creating a duplicate on every refresh.
-    lines.push(foldLine(`UID:${job.id}@field-inspect.arcadianpestsolutions`));
+    lines.push(foldLine(`UID:${eventUid(job)}`));
     lines.push(foldLine(`DTSTAMP:${icsDate(job.updated_at || now)}`));
     lines.push(foldLine(`DTSTART:${icsDate(start)}`));
     lines.push(foldLine(`DTEND:${icsDate(end)}`));

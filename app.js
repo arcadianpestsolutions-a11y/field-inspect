@@ -36,7 +36,7 @@
 //   aliased to escapeHtml in this file. Use textContent where possible.
 // TESTS: tests/run-tests.js exercises this through the iframe (?test=1).
 // KNOWN DEBT: 2,500 lines in one closure; toast/askConfirm/el/pad helpers are
-//   duplicated across UI files. See docs/AUDIT.md "Known debt".
+//   duplicated across UI files (the internal audit notes, not published).
 // ===========================================================================
 (() => {
   'use strict';
@@ -5293,7 +5293,9 @@
     { key: 'website', label: 'Website' },
   ];
 
-  async function openBusinessDetails() {
+  // opts.focus: the key of the box to start in (v246 review R2-7: the
+  // invoice's "Add the ABN" opens straight at the ABN).
+  async function openBusinessDetails(opts) {
     // A subcontractor has no business details to edit here: the business is
     // their host's. The same button opens their own details instead (v166).
     if (isSubUser()) { window.Subcontractor.openMyDetails(); return; }
@@ -5350,6 +5352,31 @@
       inputs[f.key] = input;
       wrap.appendChild(input);
       card.appendChild(wrap);
+    }
+    // v246 review (R2-3): with no business email nothing can be emailed for
+    // the business (reports, invoices, reminders, the new-order alert: the
+    // server refuses or skips them). Said under the box while it is blank.
+    if (inputs.email) {
+      const none = document.createElement('p');
+      none.className = 'business-hint field-note-warn';
+      none.id = 'business-email-none';
+      none.textContent = 'Without a business email, Scope cannot email your reports, invoices or order alerts.';
+      const drawNone = () => none.classList.toggle('hidden', !!inputs.email.value.trim());
+      inputs.email.addEventListener('input', drawNone);
+      drawNone();
+      inputs.email.closest('label').after(none);
+    }
+
+    // v246 (migration 085, audit PROD-2, payment-details.js): registered for
+    // GST or not (what new invoices and quotes start with), and how clients
+    // pay: printed on invoices, in the invoice email and on the client page.
+    // The owner's alone, once the server has the columns. Right under the
+    // ABN, which a tax invoice needs.
+    let paymentSection = null;
+    if (window.PaymentDetails && isAdminUser() && !isSubUser() && (current.paymentSupported || window.IS_DEMO)) {
+      paymentSection = window.PaymentDetails.settingsSection(current, () => (inputs.abn ? inputs.abn.value : current.abn));
+      if (inputs.abn) inputs.abn.addEventListener('input', paymentSection.redraw);
+      card.appendChild(paymentSection.node);
     }
 
     // The logo that heads every report (v166, migration 048). Only offered
@@ -5586,6 +5613,25 @@
       if (emailBox && officeSection.redraw) emailBox.addEventListener('input', officeSection.redraw);
       card.appendChild(officeSection.node);
     }
+    // v246 (migration 085, audit PROD-1 and OPS-7, send-sheet.js): the name
+    // texts come from, the new-order alert to the office, and the business's
+    // own test mode. The owner's alone, once the server has the columns.
+    let sendingSection = null;
+    if (window.SendSheet && window.SendSheet.sendingSection && isAdminUser() && !isSubUser() && (current.sendingSupported || window.IS_DEMO)) {
+      // v246 review (R2-3): where the new-order alert would go as the form
+      // stands (the office copy address, else the business email).
+      const alertTo = () => {
+        const office = officeSection ? officeSection.value().officeCopyEmail : String(current.officeCopyEmail || '');
+        return String(office || (inputs.email ? inputs.email.value : current.email) || '').trim();
+      };
+      sendingSection = window.SendSheet.sendingSection(current, alertTo);
+      if (sendingSection.redraw) {
+        if (inputs.email) inputs.email.addEventListener('input', sendingSection.redraw);
+        const officeBox = officeSection ? officeSection.node.querySelector('#business-officeCopyEmail') : null;
+        if (officeBox) officeBox.addEventListener('input', sendingSection.redraw);
+      }
+      card.appendChild(sendingSection.node);
+    }
 
     // The client page assistant (migration 037, portal-chat). Only offered
     // once the server has somewhere to keep the setting.
@@ -5706,7 +5752,8 @@
         } else if (s.error) {
           state.textContent = `Not working yet: ${s.error}`;
         } else {
-          state.textContent = 'Not set up yet. Once the Microsoft permission and secret key are in place, files are copied automatically.';
+          // v246 (audit PROD-15): no server settings named.
+          state.textContent = 'Not set up yet. Once Scope support connects your SharePoint, files are copied automatically.';
         }
       });
     }
@@ -5789,6 +5836,18 @@
         if (officeProblem) { toast(officeProblem); save.disabled = false; return; }
         Object.assign(changes, officeSection.value());
       }
+      // v246 (PROD-2): GST and how clients pay (payment-details.js).
+      if (paymentSection) {
+        const payProblem = paymentSection.problem();
+        if (payProblem) { toast(payProblem); save.disabled = false; return; }
+        Object.assign(changes, paymentSection.value());
+      }
+      // v246: the sending settings (send-sheet.js sendingSection).
+      if (sendingSection) {
+        const sendingProblem = sendingSection.problem();
+        if (sendingProblem) { toast(sendingProblem); save.disabled = false; return; }
+        Object.assign(changes, sendingSection.value());
+      }
       if (reviewSection) {
         const reviewProblem = reviewSection.problem();
         if (reviewProblem) { toast(reviewProblem); save.disabled = false; const box = document.getElementById('business-review-link'); if (box) box.focus(); return; }
@@ -5832,7 +5891,9 @@
     }
     const settingsAtOpen = settingsNow();
     document.body.appendChild(panel);
-    inputs.name.focus();
+    const start = opts && typeof opts.focus === 'string' && inputs[opts.focus] ? inputs[opts.focus] : inputs.name;
+    start.focus();
+    if (start !== inputs.name) start.scrollIntoView({ block: 'center' });
   }
 
   if (businessDetailsBtn) businessDetailsBtn.addEventListener('click', openBusinessDetails);

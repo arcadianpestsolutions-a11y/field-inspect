@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v245';
+const CACHE_NAME = 'field-inspect-v246';
 // v245 (audit OPS-1): files that are not part of the shell (pdf.js, fetched
 // the first time a PDF plan is opened) are kept in a cache of their own. It
 // carries this version's name, so the next version clears it as it clears
@@ -71,6 +71,7 @@ const APP_SHELL = [
   './two-step.js',
   './sync.js',
   './org.js',
+  './payment-details.js',
   './working-hours.js',
   './services.js',
   './service-reminders.js',
@@ -149,6 +150,9 @@ const APP_SHELL = [
   './supabase/functions/_shared/report-email-names.js',
   './supabase/functions/_shared/sharepoint-names.js',
   './supabase/functions/_shared/quote-portal.js',
+  // v246 (audit PROD-2): the demo's invoice email shows how to pay, in the
+  // server's own words (demo-send.js imports it).
+  './supabase/functions/_shared/payment-details.js',
   './send-sheet.js',
   // The send sheet's address rules (v212), shared with send-report-email.
   // Loaded by send-sheet.js with import(), so cached here for no signal.
@@ -236,7 +240,7 @@ self.addEventListener('activate', (event) => {
 // shell from this function meant EVERY in-scope navigation that wasn't already
 // cached was answered with the app's own login screen and never even tried the
 // network. So tests/run-tests.html opened as the app with 33 missing scripts,
-// scope-qr.html was unreachable, and any page added to the app in future would
+// a printable page outside the app was unreachable, and any page added to the app in future would
 // have been invisible on every device that had ever loaded it. A fallback
 // belongs where the network has actually failed, not ahead of it.
 async function findCached(request) {

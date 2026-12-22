@@ -118,7 +118,7 @@ if ($PhotosOnly) {
 
   if ($DryRun) { Write-Host 'Dry run: nothing was created.' -ForegroundColor Yellow; exit 0 }
 
-  Register-ScheduledTask -TaskName $PhotoTask -Action $photoAction -Trigger $photoTrigger -Settings $photoSettings -Principal $photoPrincipal -Description 'Daily copy of new Scope photos to this computer. Only downloads; never changes anything online. See docs/BACKUP-RUNBOOK.md.' -Force | Out-Null
+  Register-ScheduledTask -TaskName $PhotoTask -Action $photoAction -Trigger $photoTrigger -Settings $photoSettings -Principal $photoPrincipal -Description 'Daily copy of new Scope photos to this computer. Only downloads; never changes anything online. See .claude/internal/docs/BACKUP-RUNBOOK.md.' -Force | Out-Null
   Write-Host ('Scheduled. Next run: ' + (Get-ScheduledTaskInfo -TaskName $PhotoTask).NextRunTime) -ForegroundColor Green
   Write-Host ('To check later: look for LAST-PHOTO-BACKUP-OK.txt (good) or PHOTO-BACKUP-FAILED.txt (bad) in ' + $Folder)
   Write-Host 'To remove it:   powershell -ExecutionPolicy Bypass -File tools\install-backup-schedule.ps1 -Remove -PhotosOnly'
@@ -159,7 +159,7 @@ Write-Host ''
 
 if ($DryRun) { Write-Host 'Dry run: nothing was created.' -ForegroundColor Yellow; exit 0 }
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Weekly copy of Scope''s database and photos to this computer. See docs/BACKUP-RUNBOOK.md.' -Force | Out-Null
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Weekly copy of Scope''s database and photos to this computer. See .claude/internal/docs/BACKUP-RUNBOOK.md.' -Force | Out-Null
 $t = Get-ScheduledTask -TaskName $TaskName
 Write-Host ('Scheduled. Next run: ' + (Get-ScheduledTaskInfo -TaskName $TaskName).NextRunTime) -ForegroundColor Green
 Write-Host 'To check later: look for LAST-BACKUP-OK.txt (good) or BACKUP-FAILED.txt (bad) in Documents\Scope-Backups.'

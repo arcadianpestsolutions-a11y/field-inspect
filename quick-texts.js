@@ -34,7 +34,7 @@
 //           lastToday, CHOICES }
 //           window.ReviewRequests = { settings, isOn, supported, cleanLink,
 //           linkProblem, settingsSection, finishedAt, items, words, compose,
-//           skip, isAsked, DAYS }
+//           skip, isAsked, DAYS, STOP_SMS, STOP_EMAIL }
 // DEPENDS   DB, ServiceReminders (contact, greeting, linkFor, openLink,
 //           copyWords, optedOut), Org, Today (timeLabel), Availability
 //           (travelMinutesBetween, optional), Common, VoiceTyping (optional).
@@ -50,6 +50,14 @@
   const ROW_ID = 'job-quick-texts';
   const PANEL_ID = 'quick-text-panel';
   const MAX_WORDS = 640;
+  // v246 (audit PROD-8): a review request asks a client for something, so
+  // it is a marketing message under the Spam Act and must carry a way to opt
+  // out, exactly as Follow-up drafts does for the same message. The same
+  // words as supabase/functions/_shared/followup-drafts.js STOP_SMS and
+  // STOP_EMAIL (the suite checks they match). Added by Scope when the
+  // message opens, never left to the box, so it cannot be typed away.
+  const STOP_SMS = 'Reply STOP to opt out.';
+  const STOP_EMAIL = 'If you would rather not get these messages, reply and let us know and we will stop.';
 
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const fu = (job) => (job && job.followUp && typeof job.followUp === 'object' ? job.followUp : {});
@@ -253,6 +261,20 @@
       card.appendChild(field);
       card.appendChild(box);
       if (window.VoiceTyping) window.VoiceTyping.attach(box);
+      // v246 (audit PROD-8): the opt-out line, said under the box (it is
+      // added when the message opens), with what to do when a client
+      // replies STOP to the person's own phone.
+      if (o.stopLines) {
+        // v246 review (R2-6): the line for each way it can go (a client
+        // with a mobile and an email gets either, by the button tapped).
+        const added = o.mobile && o.email
+          ? `Scope adds a line at the end. By text: "${o.stopLines.text}" By email: "${o.stopLines.email}"`
+          : `Scope adds this at the end: "${o.mobile ? o.stopLines.text : o.stopLines.email}"`;
+        const stopNote = make('p', 'business-hint quick-text-stop',
+          `${added} If they ask to stop${o.mobile ? ' (or reply STOP)' : ''}, open their job and turn automated messages off, so Scope does not message them again.`);
+        stopNote.id = 'quick-text-stop';
+        card.appendChild(stopNote);
+      }
       const how = make('p', 'business-hint quick-text-how', o.how || 'Your Messages app opens with this filled in. Nothing is sent until you press send there.');
       card.appendChild(how);
       const err = make('p', 'two-step-error hidden');
@@ -270,10 +292,20 @@
         return t;
       };
       const S = SR();
+      // v246 (audit PROD-8): the opt-out line for the way it goes: a text
+      // gets "Reply STOP", an email the reply-to-stop line, a copy the one
+      // for the client's mobile (or email when there is none).
+      const withStop = (t, via) => {
+        if (!o.stopLines) return t;
+        const line = via === 'email' || (via === 'copy' && !o.mobile) ? o.stopLines.email : o.stopLines.text;
+        if (t.includes(line)) return t;
+        return via === 'email' || (via === 'copy' && !o.mobile) ? `${t}\n\n${line}` : `${t} ${line}`;
+      };
       const go = async (via) => {
         if (busy) return;
-        const text = words();
-        if (!text) return;
+        const typed = words();
+        if (!typed) return;
+        const text = withStop(typed, via);
         busy = true;
         try {
           let result = '';
@@ -689,6 +721,8 @@
       const who = contactOf(job, client);
       if (!who.mobile && !who.email) { toast('There is no mobile or email for this client.'); return null; }
       const biz = bizName();
+      // v246 (audit PROD-8): a marketing message must say who it is from.
+      if (!biz) { toast('Add your business name in Settings > Business details first, so the client knows who is asking.'); return null; }
       composingReview = false; // as for On my way: the panel is up now
       return await openComposer({
         title: 'Ask for a review',
@@ -697,6 +731,7 @@
         email: who.email,
         text: reviewWords(job, client, s.link),
         subject: biz ? `A quick favour from ${biz}` : 'A quick favour',
+        stopLines: { text: STOP_SMS, email: STOP_EMAIL },
         how: `Your ${who.mobile ? 'Messages' : 'email'} app opens with this filled in, and it is marked as asked. Nothing is sent until you press send there.`,
         onOpened: async (how, text, result) => {
           await record(job.id, { kind: 'review', via: how });
@@ -812,7 +847,7 @@
   window.OnMyWay = { canOffer, defaultMins, words, etaAt, open: openOnMyWay, lastToday, CHOICES };
   window.ReviewRequests = {
     settings, isOn, supported, cleanLink, linkProblem, settingsSection, finishedAt, items,
-    words: reviewWords, compose, skip, isAsked, DAYS,
+    words: reviewWords, compose, skip, isAsked, DAYS, STOP_SMS, STOP_EMAIL,
     // The suite only: forget this device's copy.
     _clearDevice() { keepOnDevice(null); },
   };

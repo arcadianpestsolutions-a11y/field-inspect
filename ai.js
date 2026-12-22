@@ -35,7 +35,8 @@
     // sign-in case below, because it also carries a 401 and used to tell the
     // technician to log out and in again, which could never fix it.
     if (/authentication_error|invalid x-api-key/i.test(raw)) {
-      return 'The AI service is not accepting Scope’s key, so AI features are off for now. Nothing you did wrong: the business owner needs to renew the Anthropic key.';
+      // v246 (audit PROD-15): the key is Scope's, not the business's.
+      return 'The AI service is not accepting Scope’s key, so AI features are off for now. Nothing you did wrong: Scope support needs to renew the key. Tell them in Help > Report a problem.';
     }
     if (/not authenticated|jwt|\b401\b/i.test(raw)) {
       return 'You have been signed out. Log out and back in, then try again.';
@@ -45,7 +46,8 @@
       return 'No connection. Your photos are saved on this device — try again once you have signal.';
     }
     if (/\b404\b|not found/i.test(raw)) {
-      return 'The AI service could not be reached. It may not be deployed yet.';
+      // v246 (audit PROD-15): no "deployed"; the problem log has the detail.
+      return 'The AI could not be reached on Scope\'s server. Your photos are saved on this device. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/timeout|timed out|\b504\b|deadline/i.test(raw)) {
       return 'The AI took too long to answer. Try again, or with fewer photos at once.';

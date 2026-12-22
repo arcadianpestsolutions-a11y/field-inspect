@@ -520,6 +520,126 @@
     };
   }
 
+  // ---------- Settings > Business details: how Scope sends (v246) ----------
+  // Audit PROD-1 and OPS-7 (migration 085). The owner's alone, saved with the
+  // rest of Settings:
+  //   - the name the business's texts show as from (organisations.sms_name):
+  //     up to 11 letters, digits and spaces with a letter, the rule the
+  //     carriers and the database's check use (_shared/business.js
+  //     cleanSmsName). Used only once Scope has approved it (review R1-2).
+  //     Blank: the text provider's own number, as before.
+  //   - email the office when a client orders online (order_alerts_on, on
+  //     unless switched off): one line, no client details.
+  //   - the business's own test mode: while it is on, only the addresses and
+  //     mobiles listed get anything from Scope (allow-list.js testListsFor).
+  //     It used to be one server setting for every business.
+  const SMS_NAME_MAX = 11;
+  const smsNameOk = (v) => v.length <= SMS_NAME_MAX && /^[A-Za-z0-9 ]+$/.test(v) && /[A-Za-z]/.test(v);
+  const listItems = (v) => String(v || '').split(/[,;\n]/).map((x) => x.trim()).filter(Boolean);
+  const mobileOk = (v) => /^(?:\+?61|0)4\d{8}$/.test(String(v).replace(/[\s()-]/g, ''));
+  // officeAddress: () => where the new-order alert would go as the form
+  // stands now (the office copy address, else the business email), or ''.
+  function sendingSection(current, officeAddress) {
+    const c = current || {};
+    const node = el('div', { class: 'send-sending-settings', id: 'business-sending' });
+    node.appendChild(el('h3', { class: 'business-subhead', text: 'Texts, order alerts and test mode' }));
+
+    const nameWrap = el('label', { class: 'business-field', for: 'business-smsName' });
+    nameWrap.appendChild(el('span', { class: 'business-label', text: 'Name your texts come from' }));
+    const nameBox = el('input', { type: 'text', id: 'business-smsName', maxlength: String(SMS_NAME_MAX), autocomplete: 'off', placeholder: 'SmithPest' });
+    nameBox.value = String(c.smsName || '');
+    nameWrap.appendChild(nameBox);
+    nameWrap.appendChild(el('span', {
+      class: 'business-hint',
+      text: 'Up to 11 letters, digits and spaces. Scope support registers the name before your texts show it. Until then, and with this blank, your texts come from the sender they use now.',
+    }));
+    // v246 review (R1-2): whether the name typed is the one Scope approved
+    // (organisations.sms_name_approved, which only Scope can set). Texts
+    // show it only then (_shared/business.js smsFromRow).
+    const approved = String(c.smsNameApproved || '').trim();
+    const nameState = el('span', { class: 'business-hint', id: 'business-smsName-status' });
+    const drawNameState = () => {
+      const v = nameBox.value.trim();
+      nameState.textContent = !v ? ''
+        : v === approved ? 'Approved. Your texts show this name.'
+          : 'Not approved yet. Ask Scope support in Help > Report a problem. Until it is, your texts come from the sender they use now.';
+      nameState.classList.toggle('hidden', !v);
+    };
+    nameBox.addEventListener('input', drawNameState);
+    drawNameState();
+    nameWrap.appendChild(nameState);
+    node.appendChild(nameWrap);
+
+    const alertTick = el('input', { type: 'checkbox', id: 'business-orderAlertsOn' });
+    alertTick.checked = c.orderAlertsOn !== false;
+    const alertToggle = el('label', { class: 'business-toggle', for: 'business-orderAlertsOn' }, [alertTick]);
+    alertToggle.appendChild(document.createTextNode(' Email the office when a client orders online'));
+    node.appendChild(alertToggle);
+    // v246 review (R2-3): it names the address the alert goes to, or says
+    // there is none (the server skips the alert then, without a word).
+    const alertHint = el('p', { class: 'business-hint', id: 'business-orderAlerts-hint' });
+    const drawAlertHint = () => {
+      const to = String((typeof officeAddress === 'function' ? officeAddress() : (c.officeCopyEmail || c.email)) || '').trim();
+      alertHint.textContent = to
+        ? `One short email to ${to}: \u201cA new order is waiting in Scope.\u201d No client details are in it.`
+        : 'There is no business email yet, so no alert can go. Add the business email above.';
+      alertHint.classList.toggle('field-note-warn', !to && alertTick.checked);
+    };
+    alertTick.addEventListener('change', drawAlertHint);
+    drawAlertHint();
+    node.appendChild(alertHint);
+
+    const testTick = el('input', { type: 'checkbox', id: 'business-testModeOn' });
+    testTick.checked = c.testModeOn === true;
+    const testToggle = el('label', { class: 'business-toggle', for: 'business-testModeOn' }, [testTick]);
+    testToggle.appendChild(document.createTextNode(' Test mode: only send to the addresses and mobiles below'));
+    node.appendChild(testToggle);
+    const lists = el('div', { class: 'send-test-lists', id: 'business-test-lists' });
+    const listBox = (id, label, value, hint) => {
+      const wrap = el('label', { class: 'business-field', for: id });
+      wrap.appendChild(el('span', { class: 'business-label', text: label }));
+      const box = el('textarea', { id, rows: '2', autocapitalize: 'none', autocomplete: 'off', spellcheck: 'false' });
+      box.value = String(value || '');
+      wrap.appendChild(box);
+      wrap.appendChild(el('span', { class: 'business-hint', text: hint }));
+      lists.appendChild(wrap);
+      return box;
+    };
+    const emailsBox = listBox('business-testEmails', 'Test email addresses', c.testEmails, 'Separate them with commas. Clients get nothing while test mode is on.');
+    const numbersBox = listBox('business-testNumbers', 'Test mobiles', c.testNumbers, 'Australian mobiles, separated with commas.');
+    node.appendChild(lists);
+    const drawLists = () => lists.classList.toggle('hidden', !testTick.checked);
+    testTick.addEventListener('change', drawLists);
+    drawLists();
+
+    return {
+      node,
+      redraw: drawAlertHint,
+      value: () => ({
+        smsName: nameBox.value.trim(),
+        orderAlertsOn: alertTick.checked,
+        testModeOn: testTick.checked,
+        testEmails: listItems(emailsBox.value).join(', '),
+        testNumbers: listItems(numbersBox.value).join(', '),
+      }),
+      // A sentence when it cannot be saved as it is, or ''.
+      problem: () => {
+        const name = nameBox.value.trim();
+        if (name && !smsNameOk(name)) return 'The name your texts come from can be up to 11 letters, digits and spaces, with at least one letter.';
+        const okEmail = (e) => (rules ? rules.isEmail(e) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+        const emails = listItems(emailsBox.value);
+        const numbers = listItems(numbersBox.value);
+        const badEmail = emails.find((e) => !okEmail(e));
+        if (badEmail) return `"${badEmail}" in the test email addresses does not look like an email address.`;
+        const badNumber = numbers.find((n) => !mobileOk(n));
+        if (badNumber) return `"${badNumber}" in the test mobiles is not an Australian mobile number.`;
+        if (emails.join(', ').length > 2000 || numbers.join(', ').length > 1000) return 'The test lists are too long. Keep them to a few of your own.';
+        if (testTick.checked && !emails.length && !numbers.length) return 'Add at least one test email address or mobile, or turn test mode off.';
+        return '';
+      },
+    };
+  }
+
   // v212 review: the list of who a record's email went to, only while it is
   // about the latest send (one of its lines is the client email the record
   // names). Sent again from another device, the old list is not shown or
@@ -546,5 +666,7 @@
   window.SendSheet = {
     ready, rules: () => rules, open, outcome, tell, rememberedFor, rememberOnJob, officeFor,
     drawSends, checkSends, settingsSection, isOpen, onDesk, currentSends, statusHeadline,
+    // v246: Settings > Business details, the sending settings.
+    sendingSection,
   };
 })();

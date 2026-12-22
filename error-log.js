@@ -18,6 +18,10 @@
 //      phone. Offline, the queue just waits.
 //   4. Lets a person copy the log as text (Archive screen), as a fallback for
 //      when none of that worked.
+//   5. v246 (audit PROD-5): says what kind each handled failure is (sync,
+//      upload, refused by the server, a save on this phone) in the row's
+//      source, and carries Help > Report a problem (support()) to the same
+//      table as kind 'support'.
 //
 // LOADED FIRST, before every other script, on purpose: a failure while the
 // rest of the app is still loading is exactly the kind that otherwise leaves a
@@ -100,7 +104,9 @@
     [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]'],
     [/(?:\+61[ -]?|\b0)[2-478]\)?(?:[ -]?\d){8}\b/g, '[phone]'],
     [/\b1[38]00(?:[ -]?\d){6}\b/g, '[phone]'],
-    [/\b\d{1,5}[A-Za-z]?(?:\/\d{1,5})?\s+(?:[A-Z][A-Za-z'’-]+\s+){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Drive|Dr|Court|Ct|Place|Pl|Crescent|Cres|Close|Cl|Parade|Pde|Lane|Ln|Way|Highway|Hwy|Terrace|Tce|Boulevard|Blvd|Circuit|Cct|Grove|Gr)\b/g, '[address]'],
+    // v246 review (R2-5): any capitals ("12 smith street" is how most
+    // people type an address on a phone, and it was let through).
+    [/\b\d{1,5}[A-Za-z]?(?:\/\d{1,5})?\s+(?:[A-Za-z][A-Za-z'’-]+\s+){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Drive|Dr|Court|Ct|Place|Pl|Crescent|Cres|Close|Cl|Parade|Pde|Lane|Ln|Way|Highway|Hwy|Terrace|Tce|Boulevard|Blvd|Circuit|Cct|Grove|Gr)\b/gi, '[address]'],
   ];
   function scrub(value) {
     try {
@@ -145,8 +151,25 @@
     return /failed to fetch|networkerror|load failed|network request failed/i.test(String(message || ''));
   }
 
+  // v246 (audit PROD-5): what kind of failure a handled entry is, by a word,
+  // so the server's copy can be read by kind: a change the server refused,
+  // a photo or file that did not upload, a sync that failed, a save on this
+  // phone that failed. It travels in the row's `source`, which is empty for
+  // a handled entry (an uncaught error keeps its file name there).
+  function categoryOf(text) {
+    try {
+      const t = String(text || '');
+      if (/^save on this phone\b/i.test(t)) return 'save';
+      if (/refused|would not (?:take|record|delete)|was not stored|row-level/i.test(t)) return 'refused';
+      if (/upload/i.test(t) || /^\[media\]/i.test(t)) return 'upload';
+      if (/^\[sync\]|^sync\b/i.test(t)) return 'sync';
+      const tag = /^\[([a-z][a-z0-9 ._-]*)\]/i.exec(t);
+      return tag ? tag[1].toLowerCase().slice(0, 40) : '';
+    } catch (e) { return ''; }
+  }
+
   // ---- recording -----------------------------------------------------------
-  function record(kind, message, source, line, col, stack, reasonName) {
+  function record(kind, message, source, line, col, stack, reasonName, category) {
     try {
       if (isNoise(message, kind, reasonName)) return null;
       // A failure that is only the phone having no signal is the expected state
@@ -187,6 +210,7 @@
         version: clip(window.APP_VERSION || '', 20),
         screen: currentScreen(),
         online: typeof navigator !== 'undefined' ? navigator.onLine !== false : null,
+        category: clip(category || '', 40),
         sent: false,
       };
       entries.push(entry);
@@ -275,7 +299,7 @@
             const text = Array.prototype.map.call(arguments, textOf).join(' ');
             if (!INFORMATIONAL.test(text) && !((IS_TEST || IS_DEMO) && QUIET_WHEN_OFFLINE_BY_DESIGN.test(text))) {
               const withStack = Array.prototype.find.call(arguments, (a) => a && a.stack);
-              record('handled', text, '', null, null, withStack && withStack.stack, withStack && withStack.name);
+              record('handled', text, '', null, null, withStack && withStack.stack, withStack && withStack.name, categoryOf(text));
             }
           }
         } catch (e) { /* the logger never throws */ }
@@ -290,8 +314,11 @@
   // Only with a real session. The insert is allowed for any signed-in user of
   // a business and for nobody else, so a signed-out device simply keeps its
   // queue until somebody signs in.
+  // The suite's stand-in for the server (v246): rows go to it instead.
+  let testSender = null;
   function canSend() {
     try {
+      if (testSender) return true;
       if (IS_TEST || IS_DEMO) return false;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
       if (!window.supabaseClient) return false;
@@ -307,6 +334,28 @@
     } catch (e) { /* swallowed */ }
   }
 
+  // One entry as the server's row. Pure. A handled entry has no file name,
+  // so its kind of failure (categoryOf) goes in `source` instead (v246).
+  function rowFor(e, user) {
+    return {
+      id: e.id,
+      occurred_at: e.at,
+      kind: e.kind,
+      // Again on the way out: entries kept before v203 were never scrubbed.
+      message: scrub(e.message),
+      source: scrub(e.source) || clip(e.category || '', 40),
+      line: e.line,
+      col: e.col,
+      stack: scrub(e.stack),
+      app_version: e.version,
+      screen: e.screen,
+      online: e.online,
+      occurrences: e.count || 1,
+      user_id: (user && user.id) || null,
+      user_agent: clip(typeof navigator !== 'undefined' ? navigator.userAgent : '', 300),
+    };
+  }
+
   async function flush() {
     // Re-entrancy guard. A failure inside the send must not start another
     // send, and two overlapping flushes would insert the same row twice.
@@ -318,29 +367,14 @@
       const pending = entries.filter((e) => !e.sent);
       if (!pending.length) return;
 
-      const user = window.Sync.currentUser();
-      const rows = pending.map((e) => ({
-        id: e.id,
-        occurred_at: e.at,
-        kind: e.kind,
-        // Again on the way out: entries kept before v203 were never scrubbed.
-        message: scrub(e.message),
-        source: scrub(e.source),
-        line: e.line,
-        col: e.col,
-        stack: scrub(e.stack),
-        app_version: e.version,
-        screen: e.screen,
-        online: e.online,
-        occurrences: e.count || 1,
-        user_id: user.id || null,
-        user_agent: clip(navigator.userAgent, 300),
-      }));
+      const user = (window.Sync && typeof window.Sync.currentUser === 'function' && window.Sync.currentUser()) || {};
+      const rows = pending.map((e) => rowFor(e, user));
 
       // "On conflict do nothing", so a retry after a half-finished send cannot
       // duplicate a row — and the table never needs UPDATE granted (031).
-      const { error } = await window.supabaseClient.from('client_errors')
-        .upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
+      const { error } = testSender ? (await testSender(rows)) || {}
+        : await window.supabaseClient.from('client_errors')
+          .upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
       if (error) return; // a table not yet created, or no signal: try again next time, say nothing
 
       const sentIds = new Set(pending.map((e) => e.id));
@@ -360,6 +394,52 @@
     window.addEventListener('load', () => scheduleFlush(6000));
   } catch (e) { /* swallowed */ }
 
+  // ---- "Report a problem" (Help, v246, audit PROD-5) -----------------------
+  // The person's own words, with what the app can say about the phone
+  // (help-ui.js builds that: version, device, signal, what waits, the last
+  // sync; never client details). One row in client_errors with kind
+  // 'support', queued like every other entry: a report typed with no signal
+  // waits on the phone and goes when it can. Scrubbed here and again by the
+  // server (scrub_personal, migration 055). Never in the demo: its entries
+  // share this device's log with the real app and would be sent later.
+  const MAX_SUPPORT = 1000;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function support(words, diagnostics) {
+    try {
+      const text = String(words == null ? '' : words).trim();
+      if (!text) return { ok: false, empty: true, sent: false };
+      if (IS_DEMO) return { ok: true, demo: true, sent: false };
+      const now = Date.now();
+      const entry = {
+        id: newId(),
+        at: now,
+        lastAt: now,
+        count: 1,
+        kind: 'support',
+        message: clip(scrub(text), MAX_SUPPORT),
+        source: 'help',
+        line: null,
+        col: null,
+        stack: clip(scrub(diagnostics), MAX_STACK),
+        version: clip(window.APP_VERSION || '', 20),
+        screen: currentScreen(),
+        online: typeof navigator !== 'undefined' ? navigator.onLine !== false : null,
+        category: 'support',
+        sent: false,
+      };
+      save(load().concat([entry]));
+      // A send already on its way read the list before this entry: wait for
+      // it, then send.
+      for (let i = 0; i < 6 && flushing; i++) await sleep(250);
+      await flush();
+      const kept = load().find((e) => e.id === entry.id);
+      if (!(kept && kept.sent)) scheduleFlush(30000);
+      return { ok: true, sent: !!(kept && kept.sent), id: entry.id };
+    } catch (e) {
+      return { ok: false, sent: false };
+    }
+  }
+
   // ---- reading it back -----------------------------------------------------
   function asText() {
     const entries = load();
@@ -367,7 +447,7 @@
     const lines = ['Scope problem log — ' + (window.APP_VERSION || 'unknown build'), ''];
     for (const e of entries.slice().reverse()) {
       lines.push(new Date(e.at).toISOString() + (e.count > 1 ? '  (x' + e.count + ')' : ''));
-      lines.push('  ' + e.kind + ': ' + scrub(e.message));
+      lines.push('  ' + e.kind + (e.category && e.category !== e.kind ? ' (' + e.category + ')' : '') + ': ' + scrub(e.message));
       if (e.source || e.line) lines.push('  at ' + (scrub(e.source) || '?') + ':' + (e.line || '?') + ':' + (e.col || '?'));
       lines.push('  build ' + (e.version || '?') + ' · screen ' + (e.screen || '?') + ' · ' + (e.online === false ? 'offline' : 'online'));
       if (e.stack) lines.push('  ' + scrub(e.stack).split('\n').slice(0, 6).join('\n  '));
@@ -432,18 +512,26 @@
     scrub,
     // Exposed for a handler that catches an error itself and still wants it on
     // the record — a try/catch that shows "could not save" should say why too.
-    note(err, where) {
+    // v246: an optional kind of failure; otherwise worked out from the words.
+    note(err, where, category) {
       try {
         const message = err && err.message ? err.message : String(err);
-        return record('handled', (where ? where + ': ' : '') + message, '', null, null, err && err.stack, err && err.name);
+        const text = (where ? where + ': ' : '') + message;
+        return record('handled', text, '', null, null, err && err.stack, err && err.name, category || categoryOf(text));
       } catch (e) { return null; }
     },
+    // v246 (audit PROD-5): Help > Report a problem.
+    support,
+    categoryOf,
+    rowFor,
     list: load,
     count: () => load().length,
     unsent: () => load().filter((e) => !e.sent).length,
     asText,
     flush,
     clear() { memory = []; try { localStorage.removeItem(KEY); } catch (e) { /* nothing to clear */ } },
-    KEY, MAX_ENTRIES, MAX_MESSAGE, MAX_STACK, DEDUPE_MS,
+    // For the suite: rows go to fn(rows) -> { error } instead of the server.
+    _testSender(fn) { testSender = typeof fn === 'function' ? fn : null; },
+    KEY, MAX_ENTRIES, MAX_MESSAGE, MAX_STACK, DEDUPE_MS, MAX_SUPPORT,
   };
 })();

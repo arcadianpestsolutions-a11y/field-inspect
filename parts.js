@@ -13,16 +13,22 @@
 //           of the profile (org.js), so it holds with no signal. Here it
 //           becomes classes on <body> ("part-off-referrals"), and styles.css
 //           hides that part's way in. Nothing else in the app has to know.
-//           A business that exists already has nothing switched off. A new
-//           one starts with all of these off: that is the column's default.
+//           A business that exists already has nothing switched off.
+// v246:     (audit PROD-7, migration 085) A new business starts with
+//           Invoices, Enquiries and Follow-ups ON and the rest off
+//           (NEW_BUSINESS_OFF, the column's default). It used to start with
+//           all of them off, and a new owner found no Invoice button and
+//           thought Scope could not invoice. The welcome card (help-ui.js)
+//           says which are on and where to switch on the others.
 // v225:     "Help improve Scope's AI" (Data Agreement clause 8.3) is offered
 //           here too, but kept in its own column (organisations.
 //           ai_learning_off, migration 071), never in this list: an older
 //           app saving this list could otherwise switch it back on. Anything
 //           that ever gathers photos or findings to teach Scope's AI must
 //           skip a business that has it off.
-// EXPOSES   window.Parts = { PARTS, off, isOn, apply, settingsSection,
-//           aiLearningOn, aiLearningSection }
+// EXPOSES   window.Parts = { PARTS, NEW_BUSINESS_OFF, off, isOn, apply,
+//           settingsSection, aiLearningOn, aiLearningSection, onNames,
+//           isNewBusinessChoice }
 // DEPENDS   Org (org.js) for the list; styles.css for the hiding.
 // TESTS     tests/run-tests.js - "Quiet mode" group.
 // ---------------------------------------------------------------------------
@@ -43,6 +49,9 @@
     { id: 'assistant', label: 'Booking assistant', blurb: 'The chat box in the Diary that books and moves jobs when you ask it to.', hides: ['#agent-open'] },
   ];
   const KNOWN = new Set(PARTS.map((p) => p.id));
+  // v246 (audit PROD-7): what a new business starts with switched off, the
+  // same list as organisations.parts_off's default (migration 085).
+  const NEW_BUSINESS_OFF = ['referrals', 'swms', 'sops', 'stations', 'figures', 'assistant'];
 
   // The ids switched off for this business. Anything unknown is ignored: an
   // older app meeting a newer list must not hide the wrong thing.
@@ -53,6 +62,15 @@
   }
 
   function isOn(id) { return !off().includes(id); }
+
+  // v246 (PROD-7): the names of the parts switched on, in menu order.
+  const onNames = () => PARTS.filter((p) => isOn(p.id)).map((p) => p.label);
+  // Whether the business still has exactly what a new business starts with
+  // (nobody has chosen yet).
+  function isNewBusinessChoice() {
+    const now = off().slice().sort().join(',');
+    return now === NEW_BUSINESS_OFF.slice().sort().join(',');
+  }
 
   function apply() {
     if (!document.body) return;
@@ -152,5 +170,5 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply);
   else apply();
 
-  window.Parts = { PARTS, off, isOn, apply, settingsSection, aiLearningOn, aiLearningSection };
+  window.Parts = { PARTS, NEW_BUSINESS_OFF, off, isOn, apply, settingsSection, aiLearningOn, aiLearningSection, onNames, isNewBusinessChoice };
 })();

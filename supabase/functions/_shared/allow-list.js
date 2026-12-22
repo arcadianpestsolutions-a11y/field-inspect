@@ -12,8 +12,9 @@
 //
 // The point is a test period: the owner sets the list to their own phone and
 // email, books test jobs against real-looking data, and no real client can be
-// texted or emailed by accident. Set and cleared by the owner in Supabase
-// secrets; never from the app.
+// texted or emailed by accident. v246: each business has its own (Settings >
+// Business details, testListsFor below); the secrets above still hold every
+// business whose own test mode is off, as before (review R1-5).
 //
 // Shared with the browser test suite, which covers it.
 
@@ -48,4 +49,34 @@ export function numberAllowed(rawPhone, list) {
 export function emailAllowed(rawEmail, list) {
   if (list === null || list === undefined) return true;
   return list.has(String(rawEmail == null ? '' : rawEmail).trim().toLowerCase());
+}
+
+// v246 (audit PROD-1): test mode is each business's own (Settings > Business
+// details, migration 085), not one shared set of secrets. `biz` is what
+// business.js loadBusiness gives (testModeOn, testEmails, testNumbers,
+// first, readOk); `env` holds the old secrets EMAIL_ALLOWED_ADDRESSES and
+// SMS_ALLOWED_NUMBERS.
+//   - The business's own test mode on: only its own lists. A list left empty
+//     lets nothing through that way, the safe way round.
+//   - Off: the old secrets, exactly as before, for EVERY business (review
+//     R1-5). They were set as a safety net for the whole server, and v245
+//     held every business to them. Applying them only to the earliest
+//     business would have let another business's held-back texts reach its
+//     real clients the moment this was deployed, and would have tied
+//     the first business's protection to which row is the earliest (review R1-1).
+//     Once each business uses its own switch, the two secrets can be
+//     deleted and every business is on its own.
+//   - The business could not be read: nothing goes (an empty list each).
+// { on, own, email, sms } where email and sms are what emailAllowed and
+// numberAllowed take (null = anyone).
+export function testListsFor(biz, env) {
+  const b = biz || {};
+  const e = env || {};
+  if (b.readOk === false) return { on: true, own: false, email: new Set(), sms: new Set() };
+  if (b.testModeOn === true) {
+    return { on: true, own: true, email: parseEmailList(b.testEmails) || new Set(), sms: parseNumberList(b.testNumbers) || new Set() };
+  }
+  const email = parseEmailList(e.EMAIL_ALLOWED_ADDRESSES);
+  const sms = parseNumberList(e.SMS_ALLOWED_NUMBERS);
+  return { on: !!(email || sms), own: false, email, sms };
 }

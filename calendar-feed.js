@@ -53,7 +53,8 @@
   function feedErrorText(err) {
     const raw = String((err && err.message) || err || '');
     if (/relation .* does not exist|could not find the table|schema cache/i.test(raw)) {
-      return 'Calendar feed isn’t set up on the server yet — run supabase-migration-010-calendar-feed.sql, then try again.';
+      // v246 (audit PROD-15): plain words; the detail goes to the problem log.
+      return 'The calendar link is not ready on Scope’s server yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/not authenticated|jwt|permission denied|42501/i.test(raw)) {
       return 'Sign in again, then try generating the link.';
@@ -187,6 +188,7 @@
       render(token);
       toast('Calendar link created');
     } catch (e) {
+      if (window.ErrorLog) window.ErrorLog.note(e, 'calendar link: create');
       toast(feedErrorText(e));
     } finally {
       generateBtn.disabled = false;
@@ -205,6 +207,7 @@
       render(token);
       toast('New calendar link created — the old one no longer works');
     } catch (e) {
+      if (window.ErrorLog) window.ErrorLog.note(e, 'calendar link: replace');
       toast(feedErrorText(e));
     } finally {
       regenerateBtn.disabled = false;

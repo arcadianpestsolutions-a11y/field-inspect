@@ -47,9 +47,10 @@ export const WORDS = {
   notCopied: 'This invoice has not been copied to Square.',
   unreachable: 'Could not reach Square. Try again shortly.',
   busy: 'Square is busy. Try again in a minute.',
-  badToken: "Square would not accept Scope's access token. Check SQUARE_ACCESS_TOKEN in Supabase.",
+  // v246 (audit PROD-15): plain words, no setting or update named.
+  badToken: "Square would not accept Scope's access to your Square account. Ask Scope support to connect it again.",
   scopes: "Square's access token is missing a permission Scope needs (customers, orders and invoices).",
-  needsUpdate: "Scope's database needs the Square update (migration 058) first.",
+  needsUpdate: "Square is not ready on Scope's server yet. Try again later, or ask Scope support.",
   // v209 review: one Square account, one business (SQUARE_ORG_ID).
   notThisBusiness: "Square isn't set up for this business.",
   // Square took the money for a copy, but Scope's invoice already says paid
@@ -569,10 +570,11 @@ export async function findLocation(square, wanted) {
   let loc = null;
   if (wanted) {
     loc = active.find((l) => l.id === wanted) || null;
-    if (!loc) return { error: 'The Square location in SQUARE_LOCATION_ID was not found, or is not active.', state: 'not-found' };
+    // v246 (audit PROD-15): plain words; the state says which setting it is.
+    if (!loc) return { error: 'The Square location Scope was set to use was not found, or is not active. Ask Scope support to check it.', state: 'not-found' };
   } else if (active.length === 1) loc = active[0];
   else if (!active.length) return { error: 'Square has no active location.', state: 'none' };
-  else return { error: 'Square has more than one location. Set SQUARE_LOCATION_ID in Supabase to the one to use.', state: 'several' };
+  else return { error: 'Square has more than one location, and Scope has not been told which one to use. Ask Scope support to choose it.', state: 'several' };
   if (loc.currency && loc.currency !== 'AUD') return { error: 'That Square location does not take Australian dollars.', state: 'currency' };
   return { id: loc.id, state: 'found' };
 }
@@ -914,7 +916,7 @@ export async function statusReport({ env, square }) {
   const loc = await findLocation(square, env.locationId);
   out.location = loc.state || (loc.id ? 'found' : 'error');
   out.locationFound = !!loc.id;
-  out.problem = loc.error || (out.webhookKeySet ? '' : 'Square payments will not come back to Scope until SQUARE_WEBHOOK_SIGNATURE_KEY is set.');
+  out.problem = loc.error || (out.webhookKeySet ? '' : 'Square payments will not come back to Scope until Scope support finishes setting it up.');
   return out;
 }
 

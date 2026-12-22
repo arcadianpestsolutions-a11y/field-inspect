@@ -4,7 +4,9 @@
 //
 // Required secrets (supabase secrets set ...):
 //   RESEND_API_KEY       — from resend.com dashboard
-//   RESEND_FROM_ADDRESS  — e.g. "Arcadian Pest Solutions <reports@arcadianpestsolutions.com.au>"
+//   RESEND_FROM_ADDRESS  — e.g. "Scope <reports@example.com.au>". v246 (audit PROD-1): only the
+//     address is used. The name in front is the sending business's own
+//     (business.js fromLine), and replies go to that business's email.
 //     Must be on a domain verified with Resend (Domains -> Add Domain, add
 //     the DNS records they give you). Resend's default onboarding@resend.dev
 //     sender only delivers to the account owner's own email, not real
@@ -25,12 +27,17 @@
 // the v212 app: the v211 app keeps working against it unchanged.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
-import { escapeHtml, loadBusiness, orgIdForUser } from '../_shared/business.js';
+import { BUSINESS_UNREAD, NO_BUSINESS_EMAIL, escapeHtml, fromLine, loadBusiness, orgIdForUser } from '../_shared/business.js';
 // The frame every client email shares (v196): the business's colour bar,
 // its name, its contact details.
 import { emailShell } from '../_shared/email-shell.js';
-// Test mode (v124): when EMAIL_ALLOWED_ADDRESSES is set, only those addresses.
-import { emailAllowed, parseEmailList } from '../_shared/allow-list.js';
+// Test mode (v124): only the addresses on the test list. v246 (audit PROD-1):
+// each business's own (Settings > Business details); while that is off, the
+// old secret EMAIL_ALLOWED_ADDRESSES still applies, as before.
+import { emailAllowed, testListsFor } from '../_shared/allow-list.js';
+// v246 (audit SEC-8): every send is counted and recorded first, inside the
+// daily limits (migration 085 send_log / take_send).
+import { sendDone, takeSend } from '../_shared/send-log.js';
 // Signed in is not enough (v166): only a business's own people send a client
 // their report. A subcontractor hands theirs to the host to review and send.
 import { ACCESS_REFUSAL, callerAccess, mayUse } from '../_shared/access.js';
@@ -50,11 +57,16 @@ import { payButtonHtml, refreshLink, safePayUrl, squareApi } from '../_shared/sq
 // The rules for that list (split, one of each, checked, at most three, test
 // mode) are shared with the app's send sheet and the browser test suite.
 import { officeAddressFrom, officeLineFor, planRecipients, planWords, readSendRequest, sendEach } from '../_shared/send-recipients.js';
-const EMAIL_ALLOWED = parseEmailList(Deno.env.get('EMAIL_ALLOWED_ADDRESSES'));
+// v246 (audit PROD-2): "Tax Invoice" only with GST and a real ABN, and how
+// to pay (the business's own details, Settings > Business details) in every
+// invoice email that is not for a paid invoice. Never logged.
+import { invoiceWord as invoiceWordFor, loadPayment, paymentHtml } from '../_shared/payment-details.js';
+const TEST_ENV = { EMAIL_ALLOWED_ADDRESSES: Deno.env.get('EMAIL_ALLOWED_ADDRESSES') || '' };
 
 // Who the email is signed as comes from the signed-in user's own business
 // record, not from a name typed into this file. These secrets are only a
-// fallback for a field the record leaves blank — see _shared/business.js.
+// fallback for a field the record leaves blank, and (v246) only for the
+// earliest business on the project — see _shared/business.js.
 const BUSINESS_ENV = {
   BUSINESS_NAME: Deno.env.get('BUSINESS_NAME') || '',
   BUSINESS_REPLY_TO: Deno.env.get('BUSINESS_REPLY_TO') || '',
@@ -135,6 +147,8 @@ function missingSecrets(): string[] {
   return Object.entries({ RESEND_API_KEY, RESEND_FROM_ADDRESS, SUPABASE_URL, SUPABASE_ANON_KEY })
     .filter(([, v]) => !v).map(([k]) => k);
 }
+// What the person sending is told (v246, audit PROD-15): no setting names.
+const EMAIL_NOT_SET_UP = 'Email is not set up on Scope\'s server yet, so nothing was sent. Try again later, or tell Scope support in Help > Report a problem.';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -208,9 +222,12 @@ async function officeAddress(admin: any, userClient: any, orgId: string): Promis
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
+  // v246 (audit PROD-15): which setting is missing goes to the function's
+  // own log for whoever runs Scope; the person sending reads plain words.
   const missing = missingSecrets();
   if (missing.length) {
-    return json({ error: `Not configured — these secrets are not set: ${missing.join(', ')}` }, 500);
+    console.error(`[send-report-email] not set up: ${missing.join(', ')} not set`);
+    return json({ error: EMAIL_NOT_SET_UP }, 500);
   }
 
   try {
@@ -233,6 +250,17 @@ Deno.serve(async (req) => {
     const orgId = await orgIdForUser(admin, user.id);
     const biz = await loadBusiness(admin, orgId, BUSINESS_ENV);
     const bizHtml = escapeHtml(biz.name);
+    // v246 (audit PROD-1): sent as this business and no other. Its own name
+    // on the From line, its own email to reply to (none: nothing is sent),
+    // its own test mode. A business that could not be read is not sent for.
+    if (!biz.readOk) return json({ error: BUSINESS_UNREAD }, 503);
+    if (!biz.replyTo) return json({ error: NO_BUSINESS_EMAIL }, 400);
+    const from = fromLine(biz, RESEND_FROM_ADDRESS);
+    if (!from) {
+      console.error('[send-report-email] not set up: RESEND_FROM_ADDRESS is not an email address');
+      return json({ error: EMAIL_NOT_SET_UP }, 500);
+    }
+    const testLists = testListsFor(biz, TEST_ENV);
 
     const body = await req.json();
     const { recipientEmail, recipientName, jobName, jobType, documentKind, documentTitle, taxInvoice, propertyAddress, serviceDate, pdfBase64 } = body;
@@ -240,8 +268,8 @@ Deno.serve(async (req) => {
     if (!recipientEmail || !EMAIL_PATTERN.test(recipientEmail)) {
       return json({ error: 'A valid recipientEmail is required' }, 400);
     }
-    if (!emailAllowed(recipientEmail, EMAIL_ALLOWED)) {
-      return json({ error: 'Not sent: test mode is on (EMAIL_ALLOWED_ADDRESSES) and that address is not on the test list.' }, 403);
+    if (!emailAllowed(recipientEmail, testLists.email)) {
+      return json({ error: 'Not sent: test mode is on and that address is not on the test list.' }, 403);
     }
     if (!pdfBase64) return json({ error: 'pdfBase64 is required' }, 400);
 
@@ -259,7 +287,7 @@ Deno.serve(async (req) => {
       extras: wanted.extras,
       office,
       officeWanted: wanted.officeWanted,
-      allowList: EMAIL_ALLOWED,
+      allowList: testLists.email,
     });
     if (plan.problems.length) return json({ error: planWords(plan), problems: plan.problems }, 400);
     if (plan.refused.length) return json({ error: planWords(plan), refused: plan.refused }, 403);
@@ -292,8 +320,36 @@ Deno.serve(async (req) => {
     const givenTitle = typeof documentTitle === 'string'
       ? documentTitle.replace(/[^A-Za-z0-9 &()'.,-]/g, '').trim().slice(0, 80) : '';
     const reportLabel = givenTitle || (isPestTreatment ? 'General Pest Treatment Report' : 'Termite Inspection Report');
+    // v246 (PROD-2): how to pay, from the business's own record, for an
+    // invoice that is not paid (read as the caller: only one they may see).
+    // v246 review (R2-2): the same row says whether it has been sent.
+    let howToPay = '';
+    let invoiceRow: Record<string, unknown> | null = null;
+    if (isInvoice) {
+      try {
+        const pay = await loadPayment(admin, access.orgId || orgId);
+        const id = invoiceIdOf(body);
+        let paid = false;
+        if (id) {
+          const full = await supabaseClient.from('invoices')
+            .select('number, status, emailed_at, xero_invoice_id, paid_at, xero_status, gst_registered').eq('id', id).maybeSingle();
+          // deno-lint-ignore no-explicit-any
+          const paidRow: any = full.error
+            ? (await supabaseClient.from('invoices').select('paid_at, xero_status').eq('id', id).maybeSingle()).data
+            : full.data;
+          invoiceRow = paidRow || null;
+          paid = !!(paidRow && (paidRow.paid_at || String(paidRow.xero_status || '').toUpperCase() === 'PAID'));
+        }
+        howToPay = paid ? '' : paymentHtml(pay, String(jobName || ''));
+      } catch (_e) { howToPay = ''; }
+    }
     // Not registered for GST: not a tax invoice, and must not be called one.
-    const invoiceWord = taxInvoice === false ? 'Invoice' : 'Tax Invoice';
+    // v246 (audit PROD-2): nor without the business's ABN (the ATO's check).
+    // v246 review (R2-2): an invoice already sent keeps what it was sent as
+    // (its own gst_registered), as its PDF does, so a re-send or a reminder
+    // never says "Invoice" over a "Tax Invoice" attachment. The ABN check is
+    // for one not sent yet.
+    const invoiceWord = invoiceWordFor({ gst: taxInvoice, abn: biz.abn, row: invoiceRow });
     // v207 (Formitize comparison): a report's subject says who, which
     // property and which day: "General Pest Treatment Report - Jo Citizen -
     // 12 Example St Camden - 2 Dec 2026". The PDF name is the title, the
@@ -321,7 +377,7 @@ Deno.serve(async (req) => {
     // the office copy can have the same words without it (v212).
     const invoiceBodyWith = (payHtml: string) => `
       <p>Hi${recipientName ? ' ' + escapeHtml(String(recipientName)) : ''},</p>
-      <p>Please find attached your ${invoiceWord.toLowerCase()} from ${bizHtml}.</p>${payHtml}
+      <p>Please find attached your ${invoiceWord.toLowerCase()} from ${bizHtml}.</p>${payHtml}${howToPay}
       <p>If you have any questions about this invoice, please get in touch.</p>
       <p>Kind regards,<br>${bizHtml}</p>
     `;
@@ -346,7 +402,7 @@ Deno.serve(async (req) => {
     const extraBodyWith = (pay: string) => (isInvoice
       ? `
       <p>Hello,</p>
-      <p>${bizHtml} has sent you a copy of ${invoiceWord.toLowerCase()} ${escapeHtml(String(jobName || ''))}. It is attached.</p>${pay}
+      <p>${bizHtml} has sent you a copy of ${invoiceWord.toLowerCase()} ${escapeHtml(String(jobName || ''))}. It is attached.</p>${pay}${howToPay}
       <p>If you have any questions about this invoice, please get in touch.</p>
       <p>Kind regards,<br>${bizHtml}</p>
     `
@@ -388,7 +444,7 @@ Deno.serve(async (req) => {
     const sendTo = (done: any[]) => async (r: { email: string; role: string }) => {
       const m = messageFor(r.role, done);
       return await resendSend({
-        from: RESEND_FROM_ADDRESS,
+        from,
         to: [r.email],
         // A client who replies to their report should reach a person. Without
         // this a reply went to the sending address, which on a sandbox sender
@@ -400,6 +456,14 @@ Deno.serve(async (req) => {
         attachments: [{ filename: attachmentFilename, content: pdfBase64 }],
       });
     };
+    // v246 (audit SEC-8): counted and recorded before anything goes, one
+    // per person it goes to, inside the day's limits for this person and
+    // this business. Refused: nothing is sent, and the sentence says why.
+    const took = await takeSend(admin, {
+      orgId: access.orgId || orgId, userId: user.id, channel: 'email', count: plan.recipients.length,
+      kind: isQuote ? 'quote' : isInvoice ? 'invoice' : 'report',
+    });
+    if (!took.ok) return json({ error: took.message, limit: took.reason }, took.reason === 'unavailable' ? 503 : 429);
     const people = plan.recipients.filter((r: { role: string }) => r.role !== 'office');
     const officeCopyTo = plan.recipients.filter((r: { role: string }) => r.role === 'office');
     const sent = await sendEach(people, sendTo([]));
@@ -415,6 +479,7 @@ Deno.serve(async (req) => {
     if (plan.officeMissing) {
       results.push({ email: '', role: 'office', error: 'No office address is set. Add one in Settings > Business details.' });
     }
+    await sendDone(admin, took.id, sent.clientError ? 'failed' : results.some((r) => !!r.error) ? 'partial' : 'sent');
     // The client's failed: the same answer as before v212 (an error), with
     // what happened to each address beside it.
     if (sent.clientError) return json({ error: sent.clientError, results }, 500);

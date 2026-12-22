@@ -25,14 +25,19 @@
 // Required secrets: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
 // For email: RESEND_API_KEY, RESEND_FROM_ADDRESS (as for reports).
 // For texts: CLICKSEND_USERNAME, CLICKSEND_API_KEY; optional SMS_SENDER_ID.
-// Test mode (see _shared/allow-list.js): SMS_ALLOWED_NUMBERS,
-// EMAIL_ALLOWED_ADDRESSES - when set, ONLY these get anything.
+// Test mode (see _shared/allow-list.js): the business's own (Settings >
+// Business details, v246), or, while that is off, the old server-wide
+// SMS_ALLOWED_NUMBERS / EMAIL_ALLOWED_ADDRESSES - when on, ONLY these get
+// anything. v246 (audit PROD-1): sent as the business (its name on the From
+// line, its email to reply to, its own text sender name). v246 (audit
+// SEC-8): every send counted and recorded first (send-log.js).
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
-import { loadBusiness } from '../_shared/business.js';
+import { fromLine, loadBusiness } from '../_shared/business.js';
 import { emailShell } from '../_shared/email-shell.js';
 import { ACCESS_REFUSAL, callerAccess, mayUse } from '../_shared/access.js';
-import { emailAllowed, numberAllowed, parseEmailList, parseNumberList } from '../_shared/allow-list.js';
+import { emailAllowed, numberAllowed, testListsFor } from '../_shared/allow-list.js';
+import { sendDone, takeSend } from '../_shared/send-log.js';
 import { composeTechAlert, mobileFor } from '../_shared/tech-alert.js';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
@@ -42,12 +47,17 @@ const RESEND_API_KEY = Deno.env.get('RESEND_API_KEY') || '';
 const RESEND_FROM_ADDRESS = Deno.env.get('RESEND_FROM_ADDRESS') || '';
 const CLICKSEND_USERNAME = Deno.env.get('CLICKSEND_USERNAME') || '';
 const CLICKSEND_API_KEY = Deno.env.get('CLICKSEND_API_KEY') || '';
-const SMS_SENDER_ID = (Deno.env.get('SMS_SENDER_ID') || '').slice(0, 11);
-const SMS_ALLOWED = parseNumberList(Deno.env.get('SMS_ALLOWED_NUMBERS'));
-const EMAIL_ALLOWED = parseEmailList(Deno.env.get('EMAIL_ALLOWED_ADDRESSES'));
+// The old server-wide test lists: every business whose own test mode is
+// off (allow-list.js testListsFor, review R1-5).
+const TEST_ENV = {
+  SMS_ALLOWED_NUMBERS: Deno.env.get('SMS_ALLOWED_NUMBERS') || '',
+  EMAIL_ALLOWED_ADDRESSES: Deno.env.get('EMAIL_ALLOWED_ADDRESSES') || '',
+};
 const BUSINESS_ENV = {
   BUSINESS_NAME: Deno.env.get('BUSINESS_NAME') || '',
   BUSINESS_SMS_NAME: Deno.env.get('BUSINESS_SMS_NAME') || '',
+  BUSINESS_REPLY_TO: Deno.env.get('BUSINESS_REPLY_TO') || '',
+  SMS_SENDER_ID: Deno.env.get('SMS_SENDER_ID') || '',
 };
 
 const CORS_HEADERS = {
@@ -92,20 +102,20 @@ async function record(orgId: string, jobId: string, email: string, channel: stri
   if (error && String((error as Row).code) !== '23505') console.error('[notify-technician] not recorded:', jobId, channel, error.message);
 }
 
-async function sendEmail(to: string, subject: string, html: string, replyTo: string) {
+async function sendEmail(from: string, to: string, subject: string, html: string, replyTo: string) {
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: RESEND_FROM_ADDRESS, to: [to], subject, html, ...(replyTo ? { reply_to: replyTo } : {}) }),
+    body: JSON.stringify({ from, to: [to], subject, html, ...(replyTo ? { reply_to: replyTo } : {}) }),
   });
   if (!res.ok) throw new Error(`email refused (${res.status})`);
   const out = await res.json().catch(() => ({}));
   return (out && out.id) || null;
 }
 
-async function sendSms(to: string, body: string, jobId: string) {
+async function sendSms(senderName: string, to: string, body: string, jobId: string) {
   const message: Row = { source: 'scope', to, body, custom_string: `job:${jobId}` };
-  if (SMS_SENDER_ID) message.from = SMS_SENDER_ID;
+  if (senderName) message.from = senderName;
   const res = await fetch('https://rest.clicksend.com/v3/sms/send', {
     method: 'POST',
     headers: { Authorization: `Basic ${btoa(`${CLICKSEND_USERNAME}:${CLICKSEND_API_KEY}`)}`, 'Content-Type': 'application/json' },
@@ -157,6 +167,11 @@ Deno.serve(async (req) => {
     if (!member) return json({ sent: false, reason: 'not-on-team' });
 
     const biz = await loadBusiness(admin, orgId, BUSINESS_ENV);
+    // v246: a business that could not be read sends nothing (its test mode
+    // is not known).
+    if (!biz.readOk) return json({ sent: false, reason: 'business-unread' });
+    const tests = testListsFor(biz, TEST_ENV);
+    const from = fromLine(biz, RESEND_FROM_ADDRESS);
     const msg = composeTechAlert({
       job, businessName: biz.name, smsName: biz.smsName, recipientName: member.name,
       assignedBy: (role && role.display_name) || '', appUrl: body.appUrl,
@@ -167,27 +182,38 @@ Deno.serve(async (req) => {
     const skipped: string[] = [];
 
     if (done.has('email')) skipped.push('email-already-sent');
-    else if (!RESEND_API_KEY || !RESEND_FROM_ADDRESS) skipped.push('email-not-set-up');
-    else if (!emailAllowed(assignee, EMAIL_ALLOWED)) skipped.push('email-not-on-test-list');
+    else if (!RESEND_API_KEY || !from) skipped.push('email-not-set-up');
+    else if (!biz.replyTo) skipped.push('email-no-business-email');
+    else if (!emailAllowed(assignee, tests.email)) skipped.push('email-not-on-test-list');
     else {
-      try {
-        const id = await sendEmail(assignee, msg.subject, emailShell({ business: biz, bodyHtml: msg.html }), biz.replyTo);
-        await record(orgId, jobId, assignee, 'email', id, user.id);
-        channels.push('email');
-      } catch (e) { console.error('[notify-technician] email', jobId, e instanceof Error ? e.message : e); skipped.push('email-failed'); }
+      const took = await takeSend(admin, { orgId, userId: user.id, kind: 'tech_alert', channel: 'email', count: 1, jobId });
+      if (!took.ok) skipped.push('email-send-limit');
+      else {
+        try {
+          const id = await sendEmail(from, assignee, msg.subject, emailShell({ business: biz, bodyHtml: msg.html }), biz.replyTo);
+          await sendDone(admin, took.id, 'sent');
+          await record(orgId, jobId, assignee, 'email', id, user.id);
+          channels.push('email');
+        } catch (e) { await sendDone(admin, took.id, 'failed'); console.error('[notify-technician] email', jobId, e instanceof Error ? e.message : e); skipped.push('email-failed'); }
+      }
     }
 
     const mobile = mobileFor(member.phone);
     if (done.has('sms')) skipped.push('sms-already-sent');
     else if (!CLICKSEND_USERNAME || !CLICKSEND_API_KEY) skipped.push('sms-not-set-up');
     else if (!mobile) skipped.push('no-mobile');
-    else if (!numberAllowed(mobile, SMS_ALLOWED)) skipped.push('sms-not-on-test-list');
+    else if (!numberAllowed(mobile, tests.sms)) skipped.push('sms-not-on-test-list');
     else {
-      try {
-        const id = await sendSms(mobile, msg.sms, jobId);
-        await record(orgId, jobId, assignee, 'sms', id, user.id);
-        channels.push('sms');
-      } catch (e) { console.error('[notify-technician] sms', jobId, e instanceof Error ? e.message : e); skipped.push('sms-failed'); }
+      const took = await takeSend(admin, { orgId, userId: user.id, kind: 'tech_alert', channel: 'sms', count: 1, jobId });
+      if (!took.ok) skipped.push('sms-send-limit');
+      else {
+        try {
+          const id = await sendSms(biz.smsFrom, mobile, msg.sms, jobId);
+          await sendDone(admin, took.id, 'sent');
+          await record(orgId, jobId, assignee, 'sms', id, user.id);
+          channels.push('sms');
+        } catch (e) { await sendDone(admin, took.id, 'failed'); console.error('[notify-technician] sms', jobId, e instanceof Error ? e.message : e); skipped.push('sms-failed'); }
+      }
     }
 
     const already = done.size > 0 && !channels.length;

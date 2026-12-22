@@ -22,10 +22,30 @@
   // should not go, and said why. Each of these tells the technician what
   // happened and what, if anything, to do about it.
   const REFUSALS = {
+    // v246 (audit PROD-1): test mode is the business's own, in Settings.
+    // It used to name two server settings nobody in a business can change.
+    // v246 review (R1-5): Scope's own server-wide test mode still holds a
+    // business whose own is off, so both are named.
     'not-on-test-list':
       'Not sent: test mode is on, and this client is not on the test list. The job is saved. '
-      + 'To reach them now, phone them; to message clients again, remove SMS_ALLOWED_NUMBERS / '
-      + 'EMAIL_ALLOWED_ADDRESSES in Supabase.',
+      + 'To reach them now, phone them. The owner turns test mode off in Settings > Business details; '
+      + 'if it is off there, Scope support has it on.',
+    // v246 (audit PROD-1): every email goes out as the business, with its
+    // own email to reply to.
+    'no-business-email':
+      'Not sent. Your business has no email address for clients to reply to. The job is saved. '
+      + 'To reach them now, phone them. The owner can add one in Settings > Business details.',
+    'business-unread':
+      'Not sent. Scope could not read your business details just now. The job is saved. Try again shortly, or phone them.',
+    // v246 (audit SEC-8): the daily sending limits.
+    'send-limit-user':
+      'Not sent. You have sent the most emails and texts one person can send in a day (200). '
+      + 'The job is saved. Try again tomorrow, or phone them.',
+    'send-limit-business':
+      'Not sent. Your business has sent the most emails and texts Scope sends for one business in a day (600). '
+      + 'The job is saved. Try again tomorrow, or phone them.',
+    'send-limit-unchecked':
+      'Not sent. Scope could not check its sending limit just now. The job is saved. Try again shortly, or phone them.',
     'opted-out':
       'Not sent. This client has asked not to receive automated email. '
       + 'You can still phone them, or send a report yourself from the report screen.',
@@ -85,8 +105,9 @@
   function failureText(detail) {
     const text = String(detail || '');
     if (/not\s*found|404/i.test(text)) {
-      return 'Automated email is not switched on yet. The send-client-message '
-        + 'function has not been deployed. Nothing was lost — the job is saved.';
+      // v246 (audit PROD-15): no server part named; the problem log has it.
+      return 'Automated email is not switched on yet on Scope\'s server. '
+        + 'Nothing was lost — the job is saved. Tell Scope support in Help > Report a problem.';
     }
     if (/not authenticated|401|jwt/i.test(text)) {
       return 'The job is saved. Your login has expired, so the confirmation '
@@ -212,6 +233,8 @@
         // be turned on against it.
         if (r && !r.ok && /unknown kind/i.test(String(r.message || ''))) { count.textContent = REMINDER_WORDS.needsServer; return null; }
         if (!r || !r.ok) { count.textContent = REMINDER_WORDS.failed; return null; }
+        // v246: the business has no email of its own (or was not read): said.
+        if (r.skipped === 'no-business-email' || r.skipped === 'business-unread') { count.textContent = refusalText(r.skipped); return null; }
         const counts = r.counts && typeof r.counts === 'object' ? r.counts : null;
         if (!counts) { count.textContent = REMINDER_WORDS.needsServer; return null; }
         count.textContent = remindersCountText(counts);
@@ -383,6 +406,9 @@
         // v220: the reminder emails' preview counts ({ wouldSend,
         // noEmailOrOptedOut, rebooked, pastDue, notOnTestList }).
         counts: (data && data.counts) || null,
+        // v246: why nothing could be counted for this business (no email of
+        // its own, or not read).
+        skipped: (data && data.skipped) || null,
       };
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'messages: preview reminders');

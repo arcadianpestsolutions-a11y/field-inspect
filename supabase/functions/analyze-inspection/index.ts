@@ -673,9 +673,11 @@ const KNOWN_ACTIONS = ['draft-report', 'trace-building', 'identify-pest', 'ident
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
+  // v246 (audit PROD-15): the setting names go to the function's own log.
   const missing = missingSecrets();
   if (missing.length) {
-    return json({ error: `Not configured — these secrets are not set: ${missing.join(', ')}` }, 500);
+    console.error(`[analyze-inspection] not set up: ${missing.join(', ')} not set`);
+    return json({ error: 'The AI is not set up on Scope\'s server yet. Your photos are saved on this device. Try again later, or tell Scope support in Help > Report a problem.' }, 500);
   }
 
   try {

@@ -89,6 +89,8 @@
   // `orders`: the sample of an agent's page with ordering switched on (v240).
   function demoUrl(off, orders) {
     const o = window.Org && window.Org.get ? window.Org.get() : {};
+    // v246 review (R2-4): the sample page shows the demo's own payment lines.
+    if (window.PaymentDetails && window.PaymentDetails.keepForDemo) window.PaymentDetails.keepForDemo();
     const name = (window.Org && window.Org.businessName && window.Org.businessName()) || '';
     const q = new URLSearchParams({ demo: '1', kind: 'client' });
     if (off) q.set('off', '1');
@@ -115,7 +117,8 @@
     const raw = String((err && (err.message || err.details)) || err || '');
     const code = String((err && err.code) || '');
     if (code === '42P01' || code === 'PGRST205' || /relation .*client_links.* does not exist|could not find the table|schema cache/i.test(raw)) {
-      return 'Client pages are not switched on on Scope\'s server yet. Ask Tal to switch them on.';
+      // v246 (audit PROD-15): nobody named; the detail is in the problem log.
+      return 'Client pages are not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (code === '23503' || /client_links_client_id_fkey/i.test(raw)) {
       return 'This client has not reached Scope\'s server yet. Wait a minute for it to sync, then try again.';

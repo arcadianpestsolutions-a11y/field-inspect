@@ -157,6 +157,10 @@
   }
   /* v235: Pay online on a job's own page, under its invoice. */
   #portal-pay { margin-top: 12px; box-sizing: border-box; min-height: 44px; }
+  /* v246 (audit PROD-2): the business's own payment details, a line each. */
+  .paylines { display: block; margin: 4px 0 0; }
+  .payline { display: block; overflow-wrap: anywhere; line-height: 1.5; }
+  .portal-pay-how > strong:first-child { display: block; }
   /* v240: an agent orders an inspection from their client page. */
   .ofs { border: 0; margin: 14px 0 0; padding: 0; min-width: 0; }
   .ofs legend { font-size: .82rem; color: var(--dim); padding: 0; margin: 0 0 4px; }
@@ -222,6 +226,28 @@
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
+  // v246 (audit PROD-2): how to pay, as the business set it in Scope
+  // (Settings > Business details). The server sends it only beside an
+  // invoice that is owed; '' when there is none. Every word escaped.
+  function payLinesHtml(pay) {
+    const lines = pay && Array.isArray(pay.lines) ? pay.lines.filter((l) => l && typeof l.value === 'string' && l.value.trim()).slice(0, 6) : [];
+    if (!lines.length) return '';
+    return lines.map((l) => `<span class="payline">${l.label ? `${esc(String(l.label))}: <strong>${esc(l.value)}</strong>` : esc(l.value)}</span>`).join('');
+  }
+  const payHasBank = (pay) => !!(pay && Array.isArray(pay.lines) && pay.lines.some((l) => l && l.label === 'BSB'));
+  // v246 review (R2-4): the demo's payment lines, as the demo business set
+  // them in its Settings (the app leaves them on this device as it opens a
+  // sample page: payment-details.js keepForDemo). Opened any other way: a
+  // made-up sample account. Both sample pages use the same.
+  function demoPay() {
+    try {
+      const kept = JSON.parse(localStorage.getItem('scope.demo.pay.v1') || 'null');
+      if (kept && Array.isArray(kept.lines)) {
+        return { lines: kept.lines.filter((l) => l && typeof l.label === 'string' && typeof l.value === 'string').slice(0, 6) };
+      }
+    } catch (e) { /* the sample below */ }
+    return { lines: [{ label: 'Account name', value: 'Sample Pest Co' }, { label: 'BSB', value: '000-000' }, { label: 'Account number', value: '00000000' }] };
+  }
   const money = (cents) => '$' + ((cents || 0) / 100).toLocaleString('en-AU', {
     minimumFractionDigits: 2, maximumFractionDigits: 2,
   });
@@ -260,6 +286,7 @@
       visit: { jobType: 'termite', prePurchase: false, completedAt: now, nextDueAt: now + 365 * day },
       report: { url: '', urlMinutes: 0, finalizedAt: now },
       invoice: { number: 'INV-2026-0001', totalCents: 22000, paid: false, state: 'due', dueDate: now + 14 * day },
+      pay: demoPay(),
     }, 'demo');
   }
 
@@ -434,13 +461,21 @@
         const pay = st !== 'paid' && st !== 'nothing' && PAY_URL.test(String(i.payUrl || ''))
           ? `<a class="cpay" href="${esc(i.payUrl)}" target="_blank" rel="noopener noreferrer">Pay online</a>` : '';
         // v234 review (R3-5): owing with no pay link here: where to find how.
-        const how = !pay && (st === 'due' || st === 'overdue') ? '<span class="csub chow">How to pay is on the invoice we emailed you.</span>' : '';
+        // v246 (PROD-2): below, when the business has said how.
+        const how = !pay && (st === 'due' || st === 'overdue')
+          ? `<span class="csub chow">${payLinesHtml(d.pay) ? 'How to pay is below.' : 'How to pay is on the invoice we emailed you.'}</span>` : '';
         return `<li class="cinvoice">
           <span class="cmain"><span class="ctitle">Invoice ${esc(i.number.trim())} · ${esc(money(i.totalCents))}</span>
           <span class="csub">${i.gstRegistered === false ? 'Total' : 'Total including GST'}${sub ? ` · ${esc(sub)}` : ''}</span>
           <span class="cstate ${INVOICE_STATE[st]}">${esc(words)}</span>${how}</span>${pay}</li>`;
       }).join('');
       parts.push(`<div class="card" id="client-invoices"><h2>Invoices</h2><ul class="clist">${rows}</ul></div>`);
+      // v246 (PROD-2): how to pay, once, under the invoices.
+      const payHtml = payLinesHtml(d.pay);
+      if (payHtml) {
+        parts.push(`<div class="card" id="client-pay"><h2>How to pay</h2><p class="paylines">${payHtml}</p>`
+          + `${payHasBank(d.pay) ? '<p class="note">Please use the invoice number as the reference.</p>' : ''}</div>`);
+      }
     }
 
     // v234 review (R3-1): a coming visit is something shared too; "Nothing
@@ -1093,6 +1128,9 @@
         { number: 'INV-2026-0014', date: ymd(now - 18 * day), totalCents: 22000, gstRegistered: true, state: 'due', dueDate: ymd(now + 10 * day), payUrl: '', address: '9 Kendall Place, Glen Alpine NSW 2560' },
         { number: 'INV-2026-0006', date: ymd(now - 88 * day), totalCents: 18700, gstRegistered: true, state: 'paid', dueDate: ymd(now - 74 * day), payUrl: '', address: '14 Banksia Road, Camden NSW 2570' },
       ],
+      // v246 (audit PROD-2): how to pay, as a business sets it in Settings:
+      // the demo business's own lines (demoPay).
+      pay: demoPay(),
       expiresAt: now + 365 * day,
     }, 'demo', (kind) => sample(kind));
   }
@@ -1653,7 +1691,14 @@
         : st === 'nothing' ? 'Nothing to pay'
         : st === 'overdue' ? (inv.dueDate ? `Overdue: was due ${fmtDate(inv.dueDate)}` : 'Overdue')
         : 'Unpaid';
-      const how = !payUrl && (st === 'due' || st === 'overdue') ? '<p class="note" id="portal-pay-how">How to pay is on the invoice we emailed you.</p>' : '';
+      // v246 (audit PROD-2): the business's own payment details when it has
+      // set them, with the invoice number to quote.
+      const payHtml = payLinesHtml(d.pay);
+      const how = payUrl || !(st === 'due' || st === 'overdue') ? ''
+        : payHtml
+          ? `<div class="note portal-pay-how" id="portal-pay-how"><strong>How to pay</strong><span class="paylines">${payHtml}</span>`
+            + `${payHasBank(d.pay) && inv.number ? `<span class="payline">Please use <strong>${esc(inv.number)}</strong> as the reference.</span>` : ''}</div>`
+          : '<p class="note" id="portal-pay-how">How to pay is on the invoice we emailed you.</p>';
       parts.push(`<div class="card" id="portal-invoice">
         <h2>Invoice</h2>
         <dl>

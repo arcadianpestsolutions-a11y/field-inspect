@@ -31,6 +31,17 @@
 // saving needs a server update, and every report prints Scope's wording.
 // The pre-visit agreement is Scope's server's and is not changed here.
 //
+// v246 (audit PROD-14): CLAUSES THAT STAY. On the two inspection reports
+// (AS 4349.3 and AS 3660.2) clauses 1, 2, 2a, 5 and 6 are locked: the
+// nature of the inspection, its scope, the non-invasive limitation, the
+// limitations and the notice about photos and software. Those are the limits
+// that protect the business in a dispute, and the report still prints
+// "Checked against" the Standard. The owner can add words to them (before,
+// after, or at the end of a clause) but cannot take a word out: the editor
+// will not save, the database refuses it too (migration 085,
+// organisations_terms_keep), and a stored text missing one prints with the
+// missing clause added back.
+//
 // SECURITY: the owner's text is printed through escapeHtml, one <p> per
 // paragraph and <br> for a single line break. Nothing the owner types is
 // ever read as HTML.
@@ -56,6 +67,11 @@
     { key: 'monitoring', label: 'Monitoring and service records', about: 'Monitoring station visits and service records.' },
   ];
   const KEYS = new Set(KINDS.map((k) => k.key));
+  // v246 (audit PROD-14): the clauses that stay, by kind.
+  const LOCKED = {
+    inspection_4349: ['1', '2', '2a', '5', '6'],
+    inspection_3660: ['1', '2', '2a', '5', '6'],
+  };
   const kindOf = (key) => KINDS.find((k) => k.key === key) || null;
 
   const BAIT = 'Termite baiting system';
@@ -108,6 +124,61 @@
   function scopeText(key) {
     if (key === 'certificate_bait') return '';
     return plainFromHtml(builtinHtml(key));
+  }
+
+  // ---------- Clauses that stay (v246, audit PROD-14) ----------
+  // Scope's clauses for a kind: [{ no: '2a', title: 'Non-invasive
+  // limitation', text }], from its wording ("2a. Non-invasive limitation. ...").
+  function clausesOf(key) {
+    return scopeText(key).split(/\n\n/).map((p) => {
+      const m = /^(\d+a?)\.\s+([^.]+)\./.exec(p);
+      return m ? { no: m[1], title: m[2].trim(), text: p } : null;
+    }).filter(Boolean);
+  }
+  function lockedClauses(key) {
+    const nos = LOCKED[key] || [];
+    return clausesOf(key).filter((c) => nos.includes(c.no));
+  }
+  // The locked clauses this text no longer has word for word (more words
+  // around them are fine). Blank text is Scope's wording, so none.
+  function missingLocked(key, text) {
+    const t = squash(text);
+    if (!t) return [];
+    return lockedClauses(key).filter((c) => !t.includes(squash(c.text)));
+  }
+  // A stored text that lacks one (saved before v246, or by an older app)
+  // prints with it added back at the end.
+  function withLocked(key, text) {
+    const missing = missingLocked(key, text);
+    return missing.length ? `${normalise(text)}\n\n${missing.map((c) => c.text).join('\n\n')}` : text;
+  }
+  // v246 review (R2-1): the rule is "the whole clause, word for word", so
+  // the words say where the owner's own words can go: around it, not in it.
+  const lockedWords = (kind, c) => `The ${kind ? kind.label : 'inspection'} terms must keep clause ${c.no} (${c.title}) word for word. Put your own words before or after it, not inside it.`;
+
+  // v246 review (R1-4): Scope's own wording follows the report's answers
+  // (report-print.js fitTermsToAnswers): an inspection that recorded
+  // invasive work, with the owner's permission, does not say it was
+  // non-invasive. The business's own terms must carry clauses 1 and 2a word
+  // for word, so the same fitting is done to them: each locked clause is
+  // swapped for Scope's fitted wording of it when that differs. Nothing
+  // else in the owner's text is touched. Only for the Standard the report
+  // is written to (clause 2 of that Standard is in the fitted wording).
+  function fitToAnswers(key, text, report) {
+    const locked = lockedClauses(key);
+    const P = window.ReportPrint;
+    if (!locked.length || !report || !P || typeof P.termsHtmlFor !== 'function') return text;
+    const fitted = plainFromHtml(P.termsHtmlFor(report)).split(/\n\n/);
+    const two = locked.find((c) => c.no === '2');
+    if (two && !fitted.some((p) => squash(p) === squash(two.text))) return text;
+    let out = String(text == null ? '' : text);
+    for (const c of locked) {
+      const f = fitted.find((p) => p.startsWith(`${c.no}. `));
+      if (!f || squash(f) === squash(c.text)) continue;
+      const words = c.text.trim().split(/\s+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      out = out.replace(new RegExp(words.join('\\s+')), () => f);
+    }
+    return out;
   }
 
   // Plain text as HTML: a blank line starts a paragraph, a single line
@@ -199,8 +270,9 @@
       if (frozen.source === 'scope' && squash(frozen.text) === squash(plainFromHtml(fallback))) return fallback;
       return paragraphs(frozen.text);
     }
-    const own = ownText(keyFor(report, job));
-    return own ? paragraphs(own) : fallback;
+    const key = keyFor(report, job);
+    const own = ownText(key);
+    return own ? paragraphs(fitToAnswers(key, withLocked(key, own), report)) : fallback;
   }
 
   // Frozen into report.sections.signedTerms at signing (report.js). Kept
@@ -217,7 +289,7 @@
     const pest = key === 'general_pest';
     const fitted = !pest && P && typeof P.termsHtmlFor === 'function' ? plainFromHtml(P.termsHtmlFor(report)) : '';
     return own
-      ? { key, source: 'business', text: own, at: Date.now() }
+      ? { key, source: 'business', text: fitToAnswers(key, withLocked(key, own), report), at: Date.now() }
       : { key, source: 'scope', text: fitted || scopeText(key), at: Date.now() };
   }
 
@@ -261,12 +333,16 @@
       if (mine === started) merged[key] = Object.prototype.hasOwnProperty.call(theirs, key) ? theirs[key] : '';
       else merged[key] = mine;
       if (merged[key].length > MAX_CHARS) throw new Error(`The ${kind.label} terms are too long. Keep them under ${MAX_CHARS.toLocaleString('en-AU')} characters.`);
+      // v246 (PROD-14): never saved without a clause that stays.
+      const gone = missingLocked(key, merged[key]);
+      if (gone.length) throw new Error(lockedWords(kind, gone[0]));
     }
     const value = clean({ texts: merged });
     if (value && bytesOf(value) > MAX_SAVED_BYTES) throw new Error(TOO_LONG);
     try {
       await window.Org.save({ reportTerms: value });
     } catch (e) {
+      if (e && /locked clause/i.test(String(e.message || ''))) throw new Error('Your terms are missing a clause that must stay (1, 2, 2a, 5 or 6 on an inspection report). Put it back and save again.');
       if (e && (e.code === '23514' || /23514|check constraint/i.test(String(e.message || '')))) throw new Error(TOO_LONG);
       throw e;
     }
@@ -353,6 +429,10 @@
     const count = el('p', 'terms-count');
     count.id = 'terms-count';
     card.appendChild(count);
+    // v246 (PROD-14): on an inspection report, which clauses stay.
+    const lockedNote = el('p', 'business-hint terms-locked-clauses');
+    lockedNote.id = 'terms-locked-clauses';
+    card.appendChild(lockedNote);
 
     const tools = el('div', 'terms-tools');
     const reset = el('button', 'btn btn-outline', 'Put back Scope\'s wording');
@@ -371,6 +451,8 @@
 
     function statusOf(key, text) {
       const t = normalise(text);
+      const gone = missingLocked(key, t);
+      if (gone.length) return `Clause ${gone[0].no} (${gone[0].title}) has been changed or taken out. It must stay as it is: put it back, or tap Put back Scope's wording.`;
       if (key === 'certificate_bait') return t ? 'Your own wording.' : 'Blank: certificates for a baiting system print the certificate text.';
       if (!t) return 'Empty. Write your terms, or put back Scope\'s wording.';
       return squash(t) === squash(scopeText(key)) ? 'Scope\'s wording.' : 'Your own wording.';
@@ -391,6 +473,11 @@
       const kind = kindOf(current);
       pick.value = current;
       about.textContent = kind ? kind.about : '';
+      const locked = lockedClauses(current);
+      lockedNote.textContent = locked.length
+        ? `Clauses ${locked.map((c) => c.no).join(', ').replace(/, ([^,]*)$/, ' and $1')} stay in these terms, word for word: they set out what the inspection could and could not find, and the notice about photos and software. Put your own words before or after them, not inside them.`
+        : '';
+      lockedNote.classList.toggle('hidden', !locked.length);
       box.value = working[current];
       state.textContent = statusOf(current, box.value);
       count.textContent = `${box.value.length.toLocaleString('en-AU')} of ${MAX_CHARS.toLocaleString('en-AU')} characters`;
@@ -472,6 +559,14 @@
           toast(`The ${empty.label} terms are empty. Write them, or tap Put back Scope's wording.`);
           return;
         }
+        // v246 (PROD-14): a clause that stays was changed or taken out.
+        const broken = KINDS.find((k) => missingLocked(k.key, working[k.key]).length);
+        if (broken) {
+          current = broken.key;
+          draw();
+          toast(lockedWords(broken, missingLocked(broken.key, working[broken.key])[0]));
+          return;
+        }
         saveBtn.disabled = true;
         try {
           await save(working, startedAs);
@@ -497,6 +592,7 @@
     KINDS, MAX_CHARS,
     normalise, plainFromHtml, scopeText, paragraphs,
     businessTexts, ownText, ownCount, supported, clean, canEdit,
+    LOCKED, clausesOf, lockedClauses, missingLocked, withLocked, fitToAnswers,
     isBaitOnly, keyFor, termsHtml, snapshot,
     save, openEditor,
   };

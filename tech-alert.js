@@ -48,6 +48,9 @@
     if (r.reason === 'not-on-team') return `${name} is not on your team in Scope, so they were not sent anything.`;
     if ((r.skipped || []).includes('email-not-set-up')) return `${name} was not told: email sending is not set up yet.`;
     if ((r.skipped || []).includes('email-not-on-test-list')) return `${name} was not told: test mode is on and they are not on the test list.`;
+    // v246 (audit PROD-1, SEC-8): the business's own email, and the day's limit.
+    if ((r.skipped || []).includes('email-no-business-email')) return `${name} was not told: your business has no email address. The owner adds one in Settings > Business details.`;
+    if ((r.skipped || []).includes('email-send-limit')) return `${name} was not told: today's limit of emails and texts has been reached.`;
     return '';
   }
 

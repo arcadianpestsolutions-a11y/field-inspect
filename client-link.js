@@ -79,10 +79,11 @@
   function errorText(err) {
     const raw = String((err && err.message) || err || '');
     if (/client_acceptances|acceptance_requested_at/i.test(raw)) {
-      return 'Client acceptance is not set up on the server yet — run supabase-migration-030-client-acceptance.sql, then try again.';
+      // v246 (audit PROD-15): plain words; the detail is in the problem log.
+      return 'Client acceptance is not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/relation .* does not exist|could not find the table|schema cache/i.test(raw)) {
-      return 'Client links are not set up on the server yet — run supabase-migration-027-client-portal.sql, then try again.';
+      return 'Client links are not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/not authenticated|jwt|permission denied|42501/i.test(raw)) return 'Sign in again, then try creating the link.';
     if (/failed to fetch|networkerror|load failed/i.test(raw) || navigator.onLine === false) {
@@ -232,6 +233,8 @@
   // business's own name and colour, with nothing created or sent.
   function demoUrl() {
     const base = location.href.replace(/[^/]*(\?.*)?$/, '');
+    // v246 review (R2-4): the sample page shows the demo's own payment lines.
+    if (window.PaymentDetails && window.PaymentDetails.keepForDemo) window.PaymentDetails.keepForDemo();
     const o = window.Org && window.Org.get ? window.Org.get() : {};
     const name = (window.Org && window.Org.businessName && window.Org.businessName()) || '';
     const q = new URLSearchParams({ demo: '1' });
@@ -325,7 +328,7 @@
       liveRow.agreement_requested_at = was;
       if (agreeBox) agreeBox.checked = !!was;
       hintEl.textContent = /agreement_requested_at|kind/i.test(String((e && e.message) || ''))
-        ? 'The inspection agreement is not set up on the server yet: run supabase-migration-034-inspection-agreement.sql, then try again.'
+        ? 'The inspection agreement is not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.'
         : errorText(e);
     }
   }

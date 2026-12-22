@@ -47,7 +47,15 @@
 // Required secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
-import { loadBusiness } from '../_shared/business.js';
+import { fromLine, loadBusiness } from '../_shared/business.js';
+// v246 (audit OPS-7): a new online order emails the business's own office.
+import { GAP_MINUTES as ORDER_ALERT_GAP, orderAlertPlan, orderAlertWords } from '../_shared/order-alert.js';
+import { testListsFor } from '../_shared/allow-list.js';
+import { sendDone, takeSend } from '../_shared/send-log.js';
+import { emailShell } from '../_shared/email-shell.js';
+// v246 (audit PROD-2): how to pay, the business's own words (Settings >
+// Business details), shown beside an invoice that is due. Never logged.
+import { loadPayment, paymentView } from '../_shared/payment-details.js';
 // Shared with the browser test suite, which is where the rules below are
 // actually covered — see _shared/acceptance.js.
 import {
@@ -98,6 +106,11 @@ const BUSINESS_ENV = {
   BUSINESS_PHONE: Deno.env.get('BUSINESS_PHONE') || '',
   BUSINESS_REPLY_TO: Deno.env.get('BUSINESS_REPLY_TO') || '',
 };
+// v246 (audit OPS-7): the new-order alert to the office. The mail service,
+// and the old test list (every business whose own test mode is off, testListsFor).
+const RESEND_API_KEY = Deno.env.get('RESEND_API_KEY') || '';
+const RESEND_FROM_ADDRESS = Deno.env.get('RESEND_FROM_ADDRESS') || '';
+const TEST_ENV = { EMAIL_ALLOWED_ADDRESSES: Deno.env.get('EMAIL_ALLOWED_ADDRESSES') || '' };
 
 const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
@@ -369,6 +382,8 @@ async function handleGet(req: Request) {
     // Plus the brand (v196): the page draws itself in the business's colour
     // with its logo at the top. Both are the business's own, nothing private.
     business: { name: biz.name, phone: biz.phone, email: biz.email, logo: biz.logo || '', colour: biz.colour || '' },
+    // v246 (PROD-2): how to pay, only beside an invoice that is owed.
+    pay: invoice && (invoice.state === 'due' || invoice.state === 'overdue') ? paymentView(await loadPayment(admin, job.org_id)) : null,
     client: { name: job.name || '', address: job.address || '' },
     visit: {
       jobType: job.job_type === 'pest_treatment' ? 'pest_treatment' : 'termite',
@@ -906,8 +921,9 @@ function timesCheckFor(link: Row, ordering: Row | null, now: number) {
 // per client.
 //
 // THE ONE THING IT WRITES: one row in client_orders (insert only; 081 grants
-// this role nothing else on it). It never makes a job, holds a time or sends
-// anything: the office books the order as a normal job, or declines it. (v241:
+// this role nothing else on it). It never makes a job or holds a time, and
+// the only thing it sends is the office's own new-order alert (v246, below):
+// the office books the order as a normal job, or declines it. (v241:
 // a time the agent picked is kept on the order as a request, checked free.)
 // Nothing about the order is logged: only the database's own error message.
 // The limits are held by the database too, in the same step as the insert
@@ -968,6 +984,40 @@ async function ordersFor(link: Row, now: number) {
     return [];
   }
   return ordersView({ link, rows: await withJobsChecked(String(link.org_id), (data || []) as Row[]), nowMs: now });
+}
+
+// v246 (audit OPS-7): a new order (or online booking request) emails the
+// business's OWN office address one line, "A new order is waiting in
+// Scope", with how many are waiting: no client, address or service in it.
+// Only while the owner's switch is on, at most one every few minutes, inside
+// the business's test mode and daily limit, and recorded in the send log
+// (see _shared/order-alert.js). Never a client. Anything that goes wrong
+// costs the alert, never the order: the agent's answer is already decided.
+async function alertOfficeOfOrder(orgId: string) {
+  try {
+    const biz = await loadBusiness(admin, orgId, BUSINESS_ENV);
+    const from = fromLine(biz, RESEND_FROM_ADDRESS);
+    const plan = orderAlertPlan({ biz, tests: testListsFor(biz, TEST_ENV), configured: !!(RESEND_API_KEY && from) });
+    if (!plan.send) return;
+    const { count, error: countError } = await admin.from('client_orders').select('id', { count: 'exact', head: true })
+      .eq('org_id', orgId).eq('status', 'waiting');
+    const took = await takeSend(admin, { orgId, userId: null, kind: 'order_alert', channel: 'email', count: 1, automatic: true, gapMinutes: ORDER_ALERT_GAP });
+    if (!took.ok) return;
+    const words = orderAlertWords(countError ? null : count);
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from, to: [plan.to], subject: words.subject, text: words.text,
+        html: emailShell({ business: biz, bodyHtml: words.html }),
+        ...(biz.replyTo ? { reply_to: biz.replyTo } : {}),
+      }),
+    }).catch(() => null);
+    await sendDone(admin, took.id, res && res.ok ? 'sent' : 'failed');
+    if (!res || !res.ok) console.error('[client-portal] new-order alert refused by Resend', res ? res.status : 'no answer');
+  } catch (_e) {
+    console.error('[client-portal] new-order alert failed');
+  }
 }
 
 async function handleClientOrder(req: Request) {
@@ -1039,6 +1089,16 @@ async function handleClientOrder(req: Request) {
       // v241: a picked time, checked again (diaryFor above).
       times: timesCheckFor(link as Row, ordering, now),
     });
+    // v246 (audit OPS-7): a NEW order tells the office. A retry of one
+    // already taken (again) does not. Sent after the answer is decided, and
+    // kept going past it where the server allows.
+    if (out.status === 200 && out.body && (out.body as Row).again === false) {
+      const alerting = alertOfficeOfOrder(org);
+      // deno-lint-ignore no-explicit-any
+      const runtime = (globalThis as any).EdgeRuntime;
+      if (runtime && typeof runtime.waitUntil === 'function') runtime.waitUntil(alerting);
+      else await alerting;
+    }
     return json(out.body, out.status);
   } catch (e) {
     console.error('[client-portal] order failed', (e as Error).message || 'unknown');
@@ -1183,7 +1243,12 @@ async function handleClientGet(req: Request) {
     .eq('id', link.id)
     .then(() => {}, (e: unknown) => console.warn('[client-portal] could not stamp client link view', e));
 
-  return json({ ...view, ordering, orders, times });
+  // v246 (audit PROD-2): how to pay, only when an invoice listed is owed.
+  // deno-lint-ignore no-explicit-any
+  const owed = (view.invoices || []).some((i: any) => i && (i.state === 'due' || i.state === 'overdue'));
+  const pay = owed ? paymentView(await loadPayment(admin, org)) : null;
+
+  return json({ ...view, pay, ordering, orders, times });
 }
 
 Deno.serve(async (req) => {

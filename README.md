@@ -5,8 +5,8 @@ compliance reports (timber pest, termite certificates, SWMS), invoicing, client
 messaging and a client portal. Vanilla JavaScript, **no build step**; Supabase
 back end; hosted on GitHub Pages.
 
-Start with `docs/ARCHITECTURE.md`. Findings and open debt are in `docs/AUDIT.md`.
-`SCOPE-HANDOVER.md` is the plain-English handover (refreshed for v106).
+Internal notes (architecture, audit, handover, runbooks) are kept in `.claude/internal/`,
+which is never published.
 
 ## Run locally
 Serve the folder over HTTP (service workers and camera need http://localhost):
@@ -50,6 +50,6 @@ site too: `tools/check-live.ps1 -Version vNNN` requests every file in the live
 any that is missing.
 
 ## Backups
-See `docs/BACKUP-RUNBOOK.md` and `tools/backup-scope.ps1` (`-Check` first).
+See `.claude/internal/docs/BACKUP-RUNBOOK.md` (not published) and `tools/backup-scope.ps1` (`-Check` first).
 
 Third-party code: `THIRD-PARTY-NOTICES.md`.

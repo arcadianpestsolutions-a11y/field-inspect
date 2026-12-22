@@ -680,8 +680,9 @@
   // The ref a job keeps: one booking is its UID; one visit of a repeating
   // booking is its UID and the time that visit was first set for.
   const refFor = (uid, firstAt) => (firstAt == null ? `cal:${hash(uid)}` : `cal:${hash(uid)}:${stamp(firstAt)}`);
-  // Scope's own calendar link (calendar-feed): UID "<job id>@field-inspect...".
-  const SCOPE_UID = /@field-inspect\.arcadianpestsolutions$/i;
+  // Scope's own calendar link (calendar-feed): UID "<job id>@field-inspect...",
+  // or (v246, audit PROD-13: jobs made from 1 Jan 2027) "<job id>@scope-bookings.calendar".
+  const SCOPE_UID = /@(field-inspect\.arcadianpestsolutions|scope-bookings\.calendar)$/i;
 
   const PHONE_RE = /(?:\+?61[\s-]?|\(?0)\(?[2-478]\)?(?:[\s-]?\d){8}\b/g;
   const EMAIL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;

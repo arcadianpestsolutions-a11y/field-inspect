@@ -138,10 +138,14 @@
   }
 
   // ---------- The record ----------
+  // v246 (audit PROD-2): a new quote adds GST when the business is
+  // registered for it (Settings > Business details), as before until it says.
+  const gstDefault = () => !window.Org || typeof window.Org.gstDefault !== 'function' || window.Org.gstDefault();
   function blank(fields) {
     const f = fields || {};
     const now = Date.now();
     const issue = todayISO(now);
+    const gst = f.gstRegistered != null ? f.gstRegistered !== false : gstDefault();
     return {
       id: uid(),
       number: '',
@@ -158,11 +162,11 @@
       // Every line: a copy keeps them all (v230 review R3-2). The editor
       // stops at MAX_LINES (quotes-ui.js), the server at 64 KB.
       lineItems: (Array.isArray(f.lineItems) ? f.lineItems : []).map(cleanLine),
-      gstRegistered: f.gstRegistered !== false,
+      gstRegistered: gst,
       issueDate: issue,
       validUntil: addDays(issue, VALID_DAYS),
       notes: String(f.notes == null ? '' : f.notes).slice(0, MAX_NOTES),
-      terms: f.terms != null ? String(f.terms).slice(0, MAX_NOTES) : termsFor(f.gstRegistered !== false),
+      terms: f.terms != null ? String(f.terms).slice(0, MAX_NOTES) : termsFor(gst),
       sentCopies: [],
       linkToken: '',
       linkExpiresAt: null,

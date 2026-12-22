@@ -14,7 +14,7 @@
 //   - every address must look like an email address; a bad one is named
 //   - the same address twice is sent once (capitals do not matter)
 //   - at most three addresses besides the client's
-//   - test mode (EMAIL_ALLOWED_ADDRESSES): if ANY address is not on the list,
+//   - test mode (the business's own, allow-list.js testListsFor): if ANY address is not on the list,
 //     nothing is sent and the refused ones are named
 //
 // The office's address is never taken from the app. The server reads it from
@@ -268,7 +268,7 @@ export function planWords(plan) {
   if (plan.problems && plan.problems.length) return plan.problems[0].words;
   if (plan.refused && plan.refused.length) {
     const names = plan.refused.map((r) => (r.role === 'office' ? `${r.email} (the office copy)` : r.email));
-    return `Nothing was sent: test mode is on (EMAIL_ALLOWED_ADDRESSES) and ${list(names)} ${names.length === 1 ? 'is' : 'are'} not on the test list.`;
+    return `Nothing was sent: test mode is on and ${list(names)} ${names.length === 1 ? 'is' : 'are'} not on the test list.`;
   }
   return '';
 }

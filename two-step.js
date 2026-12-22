@@ -502,8 +502,10 @@
       hint.textContent = on
         ? 'On. Scope asks for a code from your authenticator app each time you sign in.'
         : (o.owner
-          ? 'Off. Recommended for owners: signing in also needs a code from your phone, so a stolen password is not enough.'
-          : 'Off. Signing in can also ask for a code from your phone, so a stolen password is not enough.');
+          // v246 (audit SEC-9): only what is true today. The app asks for
+          // the code; the server does not insist on it yet (SEC-4).
+          ? 'Off. Recommended for owners: signing in to Scope also asks for a code from your phone.'
+          : 'Off. Signing in to Scope can also ask for a code from your phone.');
       open.textContent = on ? 'Change two-step login' : 'Set up two-step login';
     };
     drawn(false);

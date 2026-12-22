@@ -25,8 +25,8 @@
 //                               printed document and the emailed PDF (v127)
 //
 // EXPOSES (window): ReportUI. DEPENDS ON: DB, HtmlSafe, FormRender, Dialog,
-//   Sync, Org, AI, Media, EmailService, Backup, QrScan, schemas (see facts in
-//   docs/ARCHITECTURE.md).
+//   Sync, Org, AI, Media, EmailService, Backup, QrScan, schemas (the
+//   internal architecture notes, not published, have the facts).
 // STORAGE: IndexedDB through DB.* (reports, section drafts, captures, jobs).
 // SECURITY: all interpolated text goes through HtmlSafe.escape; stored images
 //   (signature, sketch) go through HtmlSafe.imageSrc, which only accepts a
@@ -38,7 +38,7 @@
 // KNOWN DEBT: still 3,600 lines in one closure. The print view
 //   (report-print.js, v127) and the site sketch pad (report-sketch.js, v128)
 //   are out; the rest of the form renderer shares the editor's state and
-//   would need it passed in. See docs/AUDIT.md.
+//   would need it passed in (internal audit notes, not published).
 // ===========================================================================
 (() => {
   'use strict';

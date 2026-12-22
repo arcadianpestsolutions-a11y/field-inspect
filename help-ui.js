@@ -12,9 +12,20 @@
 //   five things that make Scope theirs (details, logo, team mobiles, a first
 //   job, a look at a sample report). Each ticks itself off when done, and
 //   "Hide this" puts it away for good on this phone.
+//   v246 (audit PROD-7, PROD-2): two more for a new business. Which parts of
+//   Scope are on (a new business starts with Invoices, Enquiries and
+//   Follow-ups) and where to switch on the others; and GST and how clients
+//   pay. Each opens Settings at its part. A business that has already chosen
+//   its parts, or set how clients pay, has them ticked off already.
 //
+//   v246 (audit PROD-5): Help ends with "Report a problem": the person's
+//   words and what the app can say about the phone (version, device,
+//   signal, what waits, the last sync; never client details) go to Scope
+//   support through ErrorLog.support, queued with no signal.
 // EXPOSES   window.HelpUI = { open, topicFor, TOPICS, welcomeSteps,
-//           renderWelcome, _reset }
+//           renderWelcome, supportDiagnostics, gatherDiagnostics,
+//           deviceWords, SUPPORT_WORDS, supportEmail, _setSupportEmail,
+//           _reset }
 // DEPENDS   Common (toast), Org (business details), Sync (signed in, admin),
 //           DB (jobs), TeamUI (Team). Works with any of them missing.
 (() => {
@@ -128,16 +139,179 @@
       list.appendChild(d);
     }
     const close = el('button', { type: 'button', class: 'btn btn-secondary full', id: 'help-close', text: 'Close' });
+    // v246 (audit PROD-5): somewhere to say something is wrong. Not for a
+    // subcontractor, who has no business of their own to file it under.
+    const report = isSub() ? null
+      : el('button', { type: 'button', class: 'btn btn-outline full', id: 'help-report', text: 'Report a problem' });
     const card = el('div', { class: 'business-card help-card' }, [
       el('h2', { text: 'Help' }),
       el('p', { class: 'business-hint', text: 'Short answers for the screen you were on, and the rest below.' }),
       list,
+      report,
       close,
     ]);
     const panel = el('section', { id: 'help-panel', class: 'modal' }, [card]);
     document.body.appendChild(panel);
     close.addEventListener('click', () => panel.remove());
+    if (report) report.addEventListener('click', () => { card.replaceWith(supportCard(panel, want)); });
     return panel;
+  }
+
+  // ---------- Report a problem (v246, audit PROD-5) ----------
+  // The person's words, with what the app can say about this phone, go to
+  // Scope support (client_errors, kind "support", through ErrorLog: queued
+  // with no signal). Never client details: the form asks for none, and the
+  // words are scrubbed of emails, phone numbers and street addresses.
+  // Scope support's email address, shown on the form when it is set.
+  const SUPPORT_EMAIL = '';
+  let supportEmailForTest = null;
+  const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+  const supportEmail = () => {
+    const a = String(supportEmailForTest !== null ? supportEmailForTest : SUPPORT_EMAIL).trim();
+    return EMAIL_RE.test(a) ? a : '';
+  };
+  const isSub = () => {
+    try { return !!(window.Subcontractor && window.Subcontractor.isSub && window.Subcontractor.isSub()); } catch (e) { return false; }
+  };
+  const SUPPORT_WORDS = {
+    title: 'Report a problem',
+    hint: 'Say what you were doing and what went wrong. Leave out client names, addresses and phone numbers.',
+    label: 'What went wrong?',
+    sentWith: 'Sent with it: the app version, the kind of phone or computer, whether it had signal, what is still waiting to send and how the last sync went. No client details.',
+    empty: 'Write what went wrong first.',
+    demo: 'This is the demo, so nothing was sent.',
+    sent: 'Sent to Scope support. Thank you.',
+    queued: 'Saved on this phone. It goes to Scope support once this phone has signal and you are signed in.',
+    failed: 'Could not save it. Try again.',
+  };
+
+  // "Android, Chrome, installed app, screen 412 x 915". Pure.
+  function deviceWords(ua, o) {
+    const u = String(ua || '');
+    const opt = o || {};
+    const os = /iPhone/.test(u) ? 'iPhone'
+      : (/iPad/.test(u) || (/Macintosh/.test(u) && opt.touch)) ? 'iPad'
+        : /Android/.test(u) ? 'Android'
+          : /Windows/.test(u) ? 'Windows'
+            : /Mac OS X|Macintosh/.test(u) ? 'Mac'
+              : /CrOS/.test(u) ? 'Chromebook'
+                : /Linux/.test(u) ? 'Linux' : 'unknown system';
+    const browser = /Edg(?:e|A|iOS)?\//.test(u) ? 'Edge'
+      : /SamsungBrowser/.test(u) ? 'Samsung Internet'
+        : /CriOS|Chrome\//.test(u) ? 'Chrome'
+          : /FxiOS|Firefox\//.test(u) ? 'Firefox'
+            : /Safari\//.test(u) ? 'Safari' : 'unknown browser';
+    const size = opt.width && opt.height ? `, screen ${Math.round(opt.width)} x ${Math.round(opt.height)}` : '';
+    return `${os}, ${browser}${opt.installed ? ', installed app' : ''}${size}`;
+  }
+
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || `${one}s`)}`;
+  // What goes with the words, as lines of text. Pure. Counts and states
+  // only: never a client's name, the sync bar's own sentence (it can name a
+  // client), or anything typed.
+  function supportDiagnostics(s) {
+    const i = s || {};
+    const rec = i.records || {};
+    const status = i.status || {};
+    const ago = i.agoLabel || ((t) => new Date(t).toISOString());
+    const waiting = [
+      plural(Number(i.pending) || 0, 'photo'),
+      plural(Number(i.copies) || 0, 'signed copy', 'signed copies'),
+      plural(Number(rec.jobs) || 0, 'job'),
+      plural(Number(rec.reports) || 0, 'report'),
+      plural(Number(rec.invoices) || 0, 'invoice'),
+      plural(Number(rec.clients) || 0, 'client'),
+    ].join(', ') + (Number(rec.refused) ? ` (${plural(Number(rec.refused), 'refused by the server', 'refused by the server')})` : '');
+    const when = status.lastSyncedAt ? ago(status.lastSyncedAt, i.now || Date.now()) : '';
+    const STATES = { synced: 'finished', partial: 'finished with a problem shown on the sync bar', syncing: 'running now', error: 'failed', idle: 'not run yet' };
+    const state = STATES[status.state] || String(status.state || 'not run yet').replace(/[^a-z -]/gi, '').slice(0, 30);
+    return [
+      `App version: ${i.version || 'unknown'}`,
+      `Device: ${i.device || 'unknown'}`,
+      `Signal: ${i.online === false ? 'none (offline)' : 'online'}`,
+      `Signed in as: ${i.role || 'unknown'}`,
+      `Waiting to send: ${waiting}`,
+      `Last sync: ${state}${when ? ` (last finished ${when})` : ''}`,
+    ].join('\n');
+  }
+
+  // The live values for supportDiagnostics.
+  async function gatherDiagnostics() {
+    const SS = window.SyncState;
+    try { if (SS && typeof SS.refreshPending === 'function') await Promise.race([SS.refreshPending(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) { /* the last counts stand */ }
+    let input = {};
+    try { input = SS && typeof SS.input === 'function' ? (SS.input() || {}) : {}; } catch (e) { input = {}; }
+    const S = window.Sync;
+    let role = 'unknown';
+    try {
+      if (isSub()) role = 'subcontractor';
+      else if (window.IS_DEMO) role = 'demo';
+      else if (S && typeof S.currentUser === 'function' && !S.currentUser()) role = 'not signed in';
+      else if (S && typeof S.isAdmin === 'function') role = S.isAdmin() ? 'owner' : 'staff';
+    } catch (e) { role = 'unknown'; }
+    let installed = false;
+    try { installed = !!((window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone); } catch (e) { installed = false; }
+    return supportDiagnostics({
+      version: window.APP_VERSION || '',
+      device: deviceWords(navigator.userAgent, { installed, touch: (navigator.maxTouchPoints || 0) > 1, width: window.innerWidth, height: window.innerHeight }),
+      online: navigator.onLine !== false,
+      role,
+      pending: input.pending,
+      copies: input.copies,
+      records: input.records,
+      status: input.status,
+      now: Date.now(),
+      agoLabel: SS && SS.agoLabel,
+    });
+  }
+
+  function supportCard(panel, want) {
+    const W = SUPPORT_WORDS;
+    const words = el('textarea', { id: 'support-words', class: 'support-words', rows: '5', maxlength: String((window.ErrorLog && window.ErrorLog.MAX_SUPPORT) || 1000) });
+    const label = el('label', { class: 'support-label', for: 'support-words', text: W.label });
+    const result = el('p', { id: 'support-result', class: 'support-result', role: 'status', 'aria-live': 'polite' });
+    const send = el('button', { type: 'button', class: 'btn btn-primary full', id: 'support-send', text: 'Send' });
+    const back = el('button', { type: 'button', class: 'btn btn-secondary full', id: 'support-back', text: 'Back to Help' });
+    const mail = supportEmail();
+    let mailLine = null;
+    if (mail) {
+      const a = el('a', { id: 'support-email', href: `mailto:${mail}?subject=${encodeURIComponent('Scope: a problem')}`, text: mail });
+      mailLine = el('p', { class: 'business-hint support-email-line' }, [document.createTextNode('You can also email Scope support: '), a]);
+    }
+    const card = el('div', { class: 'business-card help-card support-card', id: 'support-card' }, [
+      el('h2', { text: W.title }),
+      el('p', { class: 'business-hint', text: W.hint }),
+      label,
+      words,
+      el('p', { class: 'business-hint', id: 'support-sent-with', text: W.sentWith }),
+      mailLine,
+      result,
+      send,
+      back,
+    ]);
+    let busy = false;
+    send.addEventListener('click', async () => {
+      if (busy) return;
+      const text = words.value.trim();
+      if (!text) { result.textContent = W.empty; words.focus(); return; }
+      busy = true;
+      send.disabled = true;
+      send.textContent = 'Sending…';
+      let r = { ok: false };
+      try {
+        r = window.ErrorLog && typeof window.ErrorLog.support === 'function'
+          ? await window.ErrorLog.support(text, await gatherDiagnostics()) : { ok: false };
+      } catch (e) { r = { ok: false }; }
+      busy = false;
+      send.disabled = false;
+      send.textContent = 'Send';
+      if (!r.ok) { result.textContent = W.failed; return; }
+      result.textContent = r.demo ? W.demo : (r.sent ? W.sent : W.queued);
+      if (!r.demo) words.value = '';
+    });
+    back.addEventListener('click', () => { if (panel.isConnected) { panel.remove(); open(want); } });
+    setTimeout(() => { try { words.focus(); } catch (e) { /* not drawn */ } }, 0);
+    return card;
   }
 
   // ---------- Welcome ----------
@@ -164,10 +338,28 @@
     let jobs = 0;
     try { jobs = window.DB ? (await window.DB.getJobs()).length : 0; } catch (e) { jobs = 0; }
     const details = !!(org.name && org.abn && org.licenceNumber && org.phone && org.email);
+    // v246 (PROD-7): the parts switched on, by name, while the business still
+    // has what a new one starts with. (PROD-2): GST and how clients pay.
+    const P = window.Parts;
+    const parts = org.partsSupported && P && P.onNames ? {
+      id: 'parts',
+      label: `Choose the parts of Scope you use. On now: ${listWords(P.onNames())}. Switch others on in Settings > What you use.`,
+      done: !!m.parts || !P.isNewBusinessChoice(),
+      go: () => { mark('parts'); openSettingsAt('.parts-settings'); },
+    } : null;
+    const PD = window.PaymentDetails;
+    const pay = org.paymentSupported && PD ? {
+      id: 'pay',
+      label: 'Say whether you are registered for GST, and how clients pay you',
+      done: !!m.pay || PD.has(PD.fromOrg(org)) || org.squareOn === true,
+      go: () => { mark('pay'); openSettingsAt('#business-payment'); },
+    } : null;
     let mobiles = false;
     try { mobiles = !!(window.TeamUI && window.TeamUI.mobilesDone && await window.TeamUI.mobilesDone()); } catch (e) { mobiles = false; }
     return [
       { id: 'details', label: 'Add your business details (name, ABN, licence, phone, email)', done: details, go: () => clickId('open-settings-btn') },
+      ...(pay ? [pay] : []),
+      ...(parts ? [parts] : []),
       { id: 'brand', label: 'Add your logo and colour, so reports and emails look like yours', done: !!(org.logoDataUrl || org.brandColour), go: () => clickId('open-settings-btn') },
       // v218 (30-user test, B31): ticked only when every technician has a
       // mobile (team-ui.js mobilesDone), never just for opening Team. An
@@ -178,6 +370,24 @@
     ];
   }
   function clickId(id) { const b = document.getElementById(id); if (b) b.click(); }
+  // "Invoices and Xero, Enquiries and Follow-ups".
+  function listWords(names) {
+    const n = (names || []).filter(Boolean);
+    if (!n.length) return 'none';
+    return n.length === 1 ? n[0] : `${n.slice(0, -1).join(', ')} and ${n[n.length - 1]}`;
+  }
+  // v246: Settings, scrolled to one of its parts once it is drawn.
+  function openSettingsAt(selector) {
+    clickId('open-settings-btn');
+    let tries = 0;
+    const look = () => {
+      const panel = document.getElementById('business-panel');
+      const target = panel && panel.querySelector(selector);
+      if (target) { target.scrollIntoView({ block: 'start' }); return; }
+      if (++tries < 30) setTimeout(look, 100);
+    };
+    setTimeout(look, 50);
+  }
 
   let rendering = false;
   async function renderWelcome() {
@@ -234,6 +444,9 @@
 
   window.HelpUI = {
     open, topicFor, TOPICS, welcomeSteps, renderWelcome,
+    // v246 (audit PROD-5): Report a problem.
+    supportDiagnostics, gatherDiagnostics, deviceWords, SUPPORT_WORDS,
+    supportEmail, _setSupportEmail: (v) => { supportEmailForTest = v == null ? null : String(v); },
     _reset: () => { try { localStorage.removeItem(HIDE_KEY); localStorage.removeItem(DONE_KEY); } catch (e) { /* ignore */ } },
   };
 })();

@@ -35,10 +35,12 @@
   }
 
   // The message, as send-report-email words it.
-  function bodyFor(kind, { recipientName, label, invoiceWord, bizName }) {
+  // v246 (audit PROD-2): howToPay, the "How to pay" part, as the server
+  // writes it (_shared/payment-details.js paymentHtml), or ''.
+  function bodyFor(kind, { recipientName, label, invoiceWord, bizName, howToPay }) {
     const hi = `<p>Hi${recipientName ? ' ' + esc(recipientName) : ''},</p>`;
     if (kind === 'invoice') {
-      return `${hi}<p>Please find attached your ${esc(invoiceWord.toLowerCase())} from ${esc(bizName)}.</p>`
+      return `${hi}<p>Please find attached your ${esc(invoiceWord.toLowerCase())} from ${esc(bizName)}.</p>${howToPay || ''}`
         + '<p>If you have any questions about this invoice, please get in touch.</p>'
         + `<p>Kind regards,<br>${esc(bizName)}</p>`;
     }
@@ -50,9 +52,9 @@
   // What an extra address (an agent, a property manager) is sent, as
   // send-report-email words it (v212): not greeted by the client's name, told
   // whose document it is.
-  function extraBodyFor(kind, { label, where, invoiceWord, number, bizName }) {
+  function extraBodyFor(kind, { label, where, invoiceWord, number, bizName, howToPay }) {
     if (kind === 'invoice') {
-      return `<p>Hello,</p><p>${esc(bizName)} has sent you a copy of ${esc(String(invoiceWord).toLowerCase())} ${esc(number)}. It is attached.</p>`
+      return `<p>Hello,</p><p>${esc(bizName)} has sent you a copy of ${esc(String(invoiceWord).toLowerCase())} ${esc(number)}. It is attached.</p>${howToPay || ''}`
         + '<p>If you have any questions about this invoice, please get in touch.</p>'
         + `<p>Kind regards,<br>${esc(bizName)}</p>`;
     }
@@ -149,12 +151,24 @@
     });
   }
 
-  async function invoiceEmail({ invoice, gstRegistered, who }) {
+  async function invoiceEmail({ invoice, gstRegistered, who, taxInvoice }) {
     const biz = business();
-    const word = gstRegistered === false ? 'Invoice' : 'Tax Invoice';
+    // v246 (audit PROD-2): a tax invoice only with GST and the ABN, and how
+    // to pay from Settings, as the server words them. v246 review (R2-2):
+    // the invoice screen says which it is (taxInvoice, the PDF's own rule:
+    // a sent invoice keeps what it was sent as), so the email and its
+    // attachment never disagree.
+    const word = typeof taxInvoice === 'boolean' ? (taxInvoice ? 'Tax Invoice' : 'Invoice')
+      : window.PaymentDetails ? window.PaymentDetails.invoiceWord(gstRegistered) : (gstRegistered === false ? 'Invoice' : 'Tax Invoice');
     const emailShell = await frame();
     const inv = invoice || {};
-    const html = emailShell({ business: biz, bodyHtml: bodyFor('invoice', { recipientName: inv.clientName, invoiceWord: word, bizName: biz.name }) });
+    let howToPay = '';
+    try {
+      const pd = await import('./supabase/functions/_shared/payment-details.js');
+      const paid = !!(inv.paidAt || String(inv.xeroStatus || '').toUpperCase() === 'PAID');
+      howToPay = paid ? '' : pd.paymentHtml(pd.paymentFrom((window.Org && window.Org.get) ? window.Org.get() : {}), inv.number || '');
+    } catch (e) { howToPay = ''; }
+    const html = emailShell({ business: biz, bodyHtml: bodyFor('invoice', { recipientName: inv.clientName, invoiceWord: word, bizName: biz.name, howToPay }) });
     const hasExtras = !!(who && Array.isArray(who.extras) && who.extras.length);
     return showPanel({
       subject: `${word}${inv.number ? ' ' + inv.number : ''} — ${biz.name}`,
@@ -162,7 +176,7 @@
       attachment: `${String(inv.number || 'invoice').replace(/[^A-Za-z0-9._-]/g, '-')}.pdf`,
       html,
       who,
-      extraHtml: hasExtras ? emailShell({ business: biz, bodyHtml: extraBodyFor('invoice', { invoiceWord: word, number: inv.number || '', bizName: biz.name }) }) : '',
+      extraHtml: hasExtras ? emailShell({ business: biz, bodyHtml: extraBodyFor('invoice', { invoiceWord: word, number: inv.number || '', bizName: biz.name, howToPay }) }) : '',
     });
   }
 

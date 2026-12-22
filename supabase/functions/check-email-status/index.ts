@@ -47,9 +47,11 @@ function json(body: unknown, status = 200) {
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: CORS_HEADERS });
+  // v246 (audit PROD-15): the setting names go to the function's own log.
   const missing = missingSecrets();
   if (missing.length) {
-    return json({ error: `Not configured — these secrets are not set: ${missing.join(', ')}` }, 500);
+    console.error(`[check-email-status] not set up: ${missing.join(', ')} not set`);
+    return json({ error: 'Checking whether emails arrived is not set up on Scope\'s server yet. Try again later.' }, 500);
   }
 
   try {

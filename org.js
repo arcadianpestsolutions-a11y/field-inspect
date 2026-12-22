@@ -86,8 +86,26 @@
     // until the owner turns it on in Settings > Online booking.
     // orderTimesSupported: whether the server has the column, as above.
     orderTimesSupported: false, orderTimesOn: false,
+    // v246 (migration 085, audit PROD-1 and OPS-7, send-sheet.js
+    // sendingSection): the name the business's texts show as from (up to 11
+    // letters, digits and spaces), its own test mode and test lists, and
+    // whether the office is emailed when a client orders online (on unless
+    // switched off). sendingSupported: whether the server has the columns.
+    sendingSupported: false, smsName: '', smsNameApproved: '', testModeOn: false, testEmails: '', testNumbers: '', orderAlertsOn: true,
+    // v246 (migration 085, audit PROD-2, payment-details.js): whether the
+    // business is registered for GST (the starting setting for new invoices
+    // and quotes; true until the server has the column, as before), and how
+    // its clients pay it: a bank account and/or its own words, and the days
+    // they have. paymentSupported: whether the server has the columns.
+    paymentSupported: false, gstRegistered: true,
+    payBsb: '', payAccountName: '', payAccountNumber: '', payNote: '', payTermsDays: 14,
   };
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
+
+  // v246 review (R1-2): what the database's refusal of a name another
+  // business on Scope uses means, in plain words.
+  const NAME_TAKEN = 'Not saved. Another business on Scope already uses that name. Use your own business name, '
+    + 'or tell Scope support in Help > Report a problem if it is yours.';
 
   function read(key, fallback) {
     try {
@@ -139,6 +157,11 @@
     // v241: the sample business offers times to pick, so the sample agent's
     // page shows them (a real business starts with this off).
     orderTimesSupported: true, orderTimesOn: true,
+    // v246: the sending settings can be changed for the session too.
+    sendingSupported: true,
+    // v246 (PROD-2): GST and how to pay, with a made-up bank account.
+    paymentSupported: true, gstRegistered: true,
+    payBsb: '000-000', payAccountName: 'Sample Pest Co', payAccountNumber: '00000000', payNote: '', payTermsDays: 14,
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -259,6 +282,12 @@
     me: () => ({ ...me }),
     businessName,
     abnProblem,
+    NAME_TAKEN,
+    // v246 (PROD-2): whether new invoices and quotes start with GST, and how
+    // clients pay (PaymentDetails.fromOrg: tidied, with the days to pay).
+    // Read through get(), so everything that reads the profile agrees.
+    gstDefault: () => (window.Org.get() || {}).gstRegistered !== false,
+    payment: () => (window.PaymentDetails ? window.PaymentDetails.fromOrg(window.Org.get()) : { bsb: '', accountNumber: '', accountName: '', note: '', termsDays: 14 }),
 
     // Never blank: an unrecognised login shows as its email address, because
     // "someone" is always more use than nothing on a shared job list.
@@ -478,6 +507,24 @@
             // v241 (migration 082): times to pick with an order, off until on.
             orderTimesSupported: Object.prototype.hasOwnProperty.call(orgRow, 'order_times_on'),
             orderTimesOn: orgRow.order_times_on === true,
+            // v246 (migration 085): the sending settings.
+            sendingSupported: Object.prototype.hasOwnProperty.call(orgRow, 'sms_name'),
+            smsName: typeof orgRow.sms_name === 'string' ? orgRow.sms_name : '',
+            // v246 review (R1-2): the name Scope approved (only the server
+            // side writes it); texts show smsName only when the two match.
+            smsNameApproved: typeof orgRow.sms_name_approved === 'string' ? orgRow.sms_name_approved : '',
+            testModeOn: orgRow.test_mode_on === true,
+            testEmails: typeof orgRow.test_emails === 'string' ? orgRow.test_emails : '',
+            testNumbers: typeof orgRow.test_numbers === 'string' ? orgRow.test_numbers : '',
+            orderAlertsOn: orgRow.order_alerts_on !== false,
+            // v246 (migration 085, PROD-2): GST and how clients pay.
+            paymentSupported: Object.prototype.hasOwnProperty.call(orgRow, 'gst_registered'),
+            gstRegistered: orgRow.gst_registered !== false,
+            payBsb: typeof orgRow.pay_bsb === 'string' ? orgRow.pay_bsb : '',
+            payAccountName: typeof orgRow.pay_account_name === 'string' ? orgRow.pay_account_name : '',
+            payAccountNumber: typeof orgRow.pay_account_number === 'string' ? orgRow.pay_account_number : '',
+            payNote: typeof orgRow.pay_note === 'string' ? orgRow.pay_note : '',
+            payTermsDays: Number.isInteger(orgRow.pay_terms_days) ? orgRow.pay_terms_days : 14,
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -659,8 +706,34 @@
       if (org.orderTimesSupported && 'orderTimesOn' in changes) {
         row.order_times_on = changes.orderTimesOn === true;
       }
+      // v246 (migration 085): the sending settings, only from Settings and
+      // only to a database that has the columns, within its limits.
+      if (org.sendingSupported && 'smsName' in changes) {
+        row.sms_name = String(changes.smsName || '').trim().slice(0, 11);
+        row.test_mode_on = changes.testModeOn === true;
+        row.test_emails = String(changes.testEmails || '').trim().slice(0, 2000);
+        row.test_numbers = String(changes.testNumbers || '').trim().slice(0, 1000);
+        row.order_alerts_on = changes.orderAlertsOn !== false;
+      }
+      // v246 (migration 085, PROD-2): GST and how clients pay, only from
+      // Settings and only to a database that has the columns.
+      if (org.paymentSupported && 'gstRegistered' in changes) {
+        const P = window.PaymentDetails;
+        const days = Number(changes.payTermsDays);
+        row.gst_registered = changes.gstRegistered !== false;
+        row.pay_bsb = P ? P.cleanBsb(changes.payBsb) : String(changes.payBsb || '').trim();
+        row.pay_account_number = P ? P.cleanAccount(changes.payAccountNumber) : String(changes.payAccountNumber || '').trim();
+        row.pay_account_name = row.pay_bsb ? String(changes.payAccountName || '').trim().slice(0, 100) : '';
+        row.pay_note = String(changes.payNote || '').trim().slice(0, 200);
+        row.pay_terms_days = Number.isInteger(days) && days >= 0 && days <= 120 ? days : 14;
+      }
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');
+      // v246 review (R1-2, migration 085 section C): a name another
+      // business on Scope uses is refused by the database, in its words.
+      if (error && String(error.code) === '23505' && /business name/.test(String(error.message || ''))) {
+        throw new Error(NAME_TAKEN);
+      }
       if (error) throw error;
       // A row-level policy that refuses an update raises no error — Postgres
       // updates nothing and PostgREST reports success. Same silent shape the

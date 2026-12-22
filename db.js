@@ -1045,10 +1045,14 @@ const DB = {
   // recreates a report/invoice/photo for a job that no longer exists, and sync
   // then pushes the orphan to a server that has no job for it, every time.
   // What to tell the technician when a save to this phone fails. Plain words, says
-  // whether anything was kept, and what to do next. Pure, so it is unit-tested.
+  // whether anything was kept, and what to do next. Unit-tested.
+  // v246 (audit PROD-5): every save this phone refused is also put on the
+  // problem log (kind "save"), so it reaches the server and support can see
+  // it. Not a deleted job's: that refusal is the rule working.
   describeSaveFailure(err, what) {
     const label = what || 'That';
     if (err && err.code === 'JOB_DELETED') return err.message;
+    try { if (window.ErrorLog) window.ErrorLog.note(err, `save on this phone: ${label}`, 'save'); } catch (e) { /* the words still come */ }
     const name = err && err.name;
     const text = String((err && err.message) || err || '');
     if (name === 'QuotaExceededError' || /quota/i.test(text)) {

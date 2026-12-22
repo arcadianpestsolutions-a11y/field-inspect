@@ -395,6 +395,11 @@
 
     const clientDetails = (report && report.sections && report.sections.clientDetails) || {};
     const issueDate = todayISO();
+    // v246 (audit PROD-2): the business's own settings (Settings > Business
+    // details): GST only for a business registered for it whose ABN is a
+    // real one (a tax invoice needs it), and its own days to pay. Until the
+    // business says, as before: GST on, 14 days.
+    const terms = draftTerms();
 
     return {
       id: DB.uid(),
@@ -403,7 +408,7 @@
       // the counter can be asked; never from this device's own count.
       number: numberSource ? '' : nextInvoiceNumber(existingInvoices),
       issueDate,
-      dueDate: addDaysISO(issueDate, 14),
+      dueDate: addDaysISO(issueDate, terms.days),
       clientName: clientDetails.clientName || job.name || '',
       // v211: the report's Client Email only when it is an email address.
       // It is a plain text box on the report, and "not an email" there
@@ -413,13 +418,33 @@
       propertyAddress: clientDetails.propertyAddress || job.address || '',
       reference: job.name || '',
       lineItems,
-      gstRegistered: true,
+      gstRegistered: terms.gst,
       status: 'draft',
       xeroInvoiceId: null,
       xeroStatus: null,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+  }
+
+  // v246 (audit PROD-2): what a new invoice starts with. gst: the business
+  // is registered for GST and may issue a tax invoice (a real ABN); days:
+  // how long clients have to pay. Org missing (a stale page): as before.
+  function draftTerms() {
+    const O = window.Org;
+    const P = window.PaymentDetails;
+    const registered = !O || typeof O.gstDefault !== 'function' || O.gstDefault();
+    const taxOk = !P || typeof P.taxOk !== 'function' || P.taxOk();
+    const pay = O && typeof O.payment === 'function' ? O.payment() : null;
+    const days = pay && Number.isInteger(pay.termsDays) ? pay.termsDays : 14;
+    return { gst: registered && taxOk, days };
+  }
+  // Whether this invoice may still say GST: issued ones keep what they were
+  // sent with; a draft only with a real ABN (PaymentDetails.taxOk).
+  function gstAllowed(inv) {
+    if (isIssued(inv)) return true;
+    const P = window.PaymentDetails;
+    return !P || typeof P.taxOk !== 'function' || P.taxOk();
   }
 
   // Paid: marked so by hand, or Xero says so. The one rule, read by the
@@ -583,6 +608,8 @@
     lineGstCents,
     computeTotals,
     buildDraftInvoice,
+    draftTerms,
+    gstAllowed,
     nextInvoiceNumber,
     retireNumbers,
     withRetired,

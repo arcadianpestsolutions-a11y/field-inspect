@@ -24,7 +24,9 @@
 // Required secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, ANTHROPIC_API_KEY
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
-import { businessFrom } from '../_shared/business.js';
+// v246 (audit PROD-1): the old BUSINESS_* secrets fill blanks for the
+// earliest business only (envFor); every other business is itself alone.
+import { businessFrom, envFor } from '../_shared/business.js';
 import { quoteFrom } from '../_shared/acceptance.js';
 import { needsAgreement, agreementSignedOnSite } from '../_shared/agreement.js';
 import {
@@ -156,7 +158,7 @@ async function countSince(table: string, filter: Record<string, string>, since: 
 // What the page already shows its holder, put into the shape factsFor() reads.
 async function contextFor(g: Gate) {
   const { job, access, org } = g;
-  const biz = businessFrom(org, BUSINESS_ENV);
+  const biz = businessFrom(org, await envFor(admin, job.org_id, BUSINESS_ENV));
   const { data: report } = await admin
     .from('reports')
     .select('document_type, finalized_at, sections')
@@ -271,7 +273,7 @@ async function handleGet(req: Request) {
   const g = await gate(req);
   if (g.fail) return g.fail;
   if (!enabled(g.org)) return json(OFF);
-  const biz = businessFrom(g.org, BUSINESS_ENV);
+  const biz = businessFrom(g.org, await envFor(admin, g.job.org_id, BUSINESS_ENV));
   return json({
     enabled: true,
     business: { name: biz.name, phone: biz.phone },
