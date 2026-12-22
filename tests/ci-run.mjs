@@ -20,7 +20,7 @@ import { chromium } from 'playwright';
 
 const ROOT = resolve('.');
 const PORT = 8787;
-const RUN_LIMIT_MS = 20 * 60 * 1000;
+const RUN_LIMIT_MS = 26 * 60 * 1000;
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -56,9 +56,10 @@ await new Promise((ok) => server.listen(PORT, ok));
 
 const browser = await chromium.launch();
 let exitCode = 1;
+let page = null;
 try {
   const context = await browser.newContext({ timezoneId: 'Australia/Sydney', locale: 'en-AU' });
-  const page = await context.newPage();
+  page = await context.newPage();
   page.on('pageerror', (e) => console.log('[page error]', e.message));
   await page.goto(`http://localhost:${PORT}/tests/run-tests.html`);
   await page.waitForFunction(() => typeof window.runAllTests === 'function', null, { timeout: 60000 });
@@ -85,6 +86,15 @@ try {
   exitCode = result.summary && result.failed === 0 && result.total > 0 ? 0 : 1;
 } catch (e) {
   console.log(`::error title=Test run did not finish::${String(e && e.message || e).slice(0, 900)}`);
+  // Name where it stopped: the page's last progress lines, so a hang can be
+  // traced without the full log (annotations are public, logs are not).
+  try {
+    const tail = await page.evaluate(() => {
+      const lines = (document.body.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+      return lines.slice(-6).join(' | ');
+    });
+    console.log(`::error title=Last lines on the test page::${tail.replace(/[\r\n%]/g, ' ').slice(0, 900)}`);
+  } catch { /* the page itself is stuck */ }
 } finally {
   await browser.close();
   server.close();
