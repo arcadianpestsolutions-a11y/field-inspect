@@ -1,7 +1,12 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v244';
+const CACHE_NAME = 'field-inspect-v245';
+// v245 (audit OPS-1): files that are not part of the shell (pdf.js, fetched
+// the first time a PDF plan is opened) are kept in a cache of their own. It
+// carries this version's name, so the next version clears it as it clears
+// the shell. The shell's cache is written only at install, all together.
+const RUNTIME_CACHE = `${CACHE_NAME}-runtime`;
 const APP_SHELL = [
   './',
   './index.html',
@@ -136,6 +141,14 @@ const APP_SHELL = [
   './ai.js',
   './email.js',
   './demo-send.js',
+  // v245 (audit OPS-9): the demo's send preview loads these with import()
+  // (demo-send.js), and two of them import brand.js and sharepoint-names.js.
+  // Kept here so the preview opens with no signal, as the send sheet does.
+  './supabase/functions/_shared/email-shell.js',
+  './supabase/functions/_shared/brand.js',
+  './supabase/functions/_shared/report-email-names.js',
+  './supabase/functions/_shared/sharepoint-names.js',
+  './supabase/functions/_shared/quote-portal.js',
   './send-sheet.js',
   // The send sheet's address rules (v212), shared with send-report-email.
   // Loaded by send-sheet.js with import(), so cached here for no signal.
@@ -202,7 +215,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((names) =>
-      Promise.all(names.filter((n) => n !== CACHE_NAME).map((n) => caches.delete(n)))
+      Promise.all(names.filter((n) => n !== CACHE_NAME && n !== RUNTIME_CACHE).map((n) => caches.delete(n)))
     ).then(() => self.clients.claim())
   );
 });
@@ -243,13 +256,35 @@ async function navigationFallback() {
   return (await caches.match('./index.html')) || (await caches.match('./'));
 }
 
-// Cache-first for same-origin GET requests, falling back to network then cache update.
+// The shell's files by path (a query string does not make one a different
+// file here: app.js?x=1 is still app.js, and is never kept at runtime).
+const SHELL_PATHS = new Set(APP_SHELL.map((url) => new URL(url, self.location.href).pathname));
+function isShellFile(url) {
+  return SHELL_PATHS.has(new URL(url).pathname);
+}
+
+// Cache-first for same-origin GET requests. Files outside the shell fall back
+// to the network and are kept in the runtime cache.
+//
+// v245 (audit OPS-1): a shell file is NEVER written into a cache at runtime.
+// It used to be: every file fetched was written back into the running
+// version's cache. After a release that only half downloaded (weak signal,
+// so the new version's all-or-nothing install failed), the old version's
+// cache was quietly filled with the NEW version.js, app.js and the rest, one
+// file at a time, and the next open ran new code inside the old screen:
+// buttons that do nothing, screens that fail to draw. Now the shell comes
+// from the cache the install wrote, whole, until a new version installs
+// whole. The network is asked for a shell file only when the cache has none,
+// and that answer is used once, not kept.
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET' || new URL(request.url).origin !== self.location.origin) return;
 
   event.respondWith((async () => {
     const cached = await findCached(request);
+    // Navigations count as shell: the page is index.html whatever its query.
+    const shell = request.mode === 'navigate' || isShellFile(request.url);
+    if (cached && shell) return cached;
     const fromNetwork = fetch(request)
       .then((networkResponse) => {
         // Navigations are deliberately not written back. caches.put() keys on
@@ -259,9 +294,9 @@ self.addEventListener('fetch', (event) => {
         // The shell is precached at install, which is what actually makes the
         // app open with no signal, so runtime-caching a navigation buys
         // nothing.
-        if (networkResponse && networkResponse.ok && request.mode !== 'navigate') {
+        if (networkResponse && networkResponse.ok && !shell) {
           const clone = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          caches.open(RUNTIME_CACHE).then((cache) => cache.put(request, clone));
         }
         return networkResponse;
       })

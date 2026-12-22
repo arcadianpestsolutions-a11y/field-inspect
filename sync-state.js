@@ -7,13 +7,16 @@
 //           how many photos had not left the phone. This works out one honest
 //           state (backed up / uploading / waiting / offline / problem), draws it
 //           as a coloured dot and a sentence, counts photos still on the phone
-//           only, gives "Sync now" a visible working state, shows placeholder
+//           only (v245: and jobs, reports, invoices and clients the server has
+//           not taken, from SyncWaiting in sync.js), gives "Sync now" a
+//           visible working state, shows placeholder
 //           cards instead of "No jobs yet" while the first sync is still
 //           fetching, and lets you pull the list down to sync.
 // EXPOSES   window.SyncState = { describe, agoLabel, countPending, pending,
 //           update, input, isFirstSync, skeletonCards, installPullToRefresh,
-//           setTestInput }
-// DEPENDS   DB.getAllCaptures; optionally window.Sync (status, pullAll).
+//           setTestInput, refreshPending, refreshRecords, countRecords }
+// DEPENDS   DB.getAllCaptures; optionally window.Sync (status, pullAll) and
+//           window.SyncWaiting (records the server has not taken).
 // TESTS     tests/run-tests.js - "Sync state" group.
 //
 // Wording rule shared with the rest of the app: say what is true, say the work is
@@ -24,6 +27,11 @@
   'use strict';
 
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + 's'}`;
+  // "a", "a and b", "a, b and c".
+  const andList = (parts) => (parts.length <= 1 ? parts.join('')
+    : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`);
+  // v245 (audit DATA-2): records the server has not taken, by their own name.
+  const RECORD_NAMES = [['jobs', 'job'], ['reports', 'report'], ['invoices', 'invoice'], ['clients', 'client']];
 
   // "just now", "4 min ago", "3:15 pm", "yesterday 3:15 pm", "8 Oct". Pure.
   function agoLabel(ts, now) {
@@ -52,10 +60,15 @@
     // counted too, after the photos, by their own name.
     const photoCount = Math.max(0, i.pending || 0);
     const copies = Math.max(0, i.copies || 0);
-    const pending = photoCount + copies;
+    // v245 (audit DATA-2): jobs, reports, invoices and clients the server has
+    // not taken (failed, refused, or never sent) wait the same way, first.
+    const rec = i.records || {};
+    const recordParts = RECORD_NAMES.map(([k, one]) => (Number(rec[k]) > 0 ? plural(Number(rec[k]), one) : ''));
+    const recordCount = RECORD_NAMES.reduce((n, [k]) => n + Math.max(0, Number(rec[k]) || 0), 0);
+    const pending = photoCount + copies + recordCount;
     const now = i.now || Date.now();
-    const photos = [photoCount ? plural(photoCount, 'photo') : '', copies ? plural(copies, 'signed copy', 'signed copies') : '']
-      .filter(Boolean).join(' and ');
+    const photos = andList(recordParts.concat([photoCount ? plural(photoCount, 'photo') : '', copies ? plural(copies, 'signed copy', 'signed copies') : ''])
+      .filter(Boolean));
 
     if (i.online === false) {
       return {
@@ -79,7 +92,10 @@
     if (status.state === 'partial') {
       return {
         level: 'problem',
-        text: 'Some items are not backed up yet. They are safe on this phone',
+        // v245: how many, when it is known.
+        text: pending
+          ? `${photos} not backed up yet. ${pending === 1 ? 'It is' : 'They are'} safe on this phone`
+          : 'Some items are not backed up yet. They are safe on this phone',
         detail: status.error || '',
       };
     }
@@ -125,6 +141,16 @@
     return n;
   }
   const pending = () => pendingCount;
+  // v245 (audit DATA-2): jobs, reports, invoices and clients waiting on this
+  // phone for the server (sync.js keeps the list, SyncWaiting).
+  const NO_RECORDS = { jobs: 0, reports: 0, invoices: 0, clients: 0, refused: 0, total: 0 };
+  let recordsCount = NO_RECORDS;
+  async function countRecords() {
+    try {
+      return window.SyncWaiting && typeof window.SyncWaiting.records === 'function'
+        ? await window.SyncWaiting.records() : NO_RECORDS;
+    } catch (e) { return NO_RECORDS; }
+  }
   // v234: signed copies of reports waiting on this device (kept-copies.js).
   let copiesCount = 0;
   async function countCopies() {
@@ -136,12 +162,14 @@
   function setTestInput(v) { testInput = v; return update(); }
 
   function input() {
-    if (testInput) return Object.assign({ now: Date.now() }, testInput);
+    // A test's input without records is given the real ones (v245).
+    if (testInput) return Object.assign({ now: Date.now(), records: recordsCount }, testInput);
     return {
       online: navigator.onLine !== false,
       status: window.Sync && window.Sync.getStatus ? window.Sync.getStatus() : { state: 'idle' },
       pending: pendingCount,
       copies: copiesCount,
+      records: recordsCount,
       now: Date.now(),
     };
   }
@@ -153,6 +181,7 @@
 
   // ---------- Drawing it ----------
   let lastLevel = null;
+  let lastLine = null;
   function update() {
     const view = describe(input());
     const text = document.getElementById('sync-status-text');
@@ -192,6 +221,15 @@
       lastLevel = view.level;
       document.dispatchEvent(new Event('scope-sync-state'));
     }
+    // Copies of this line elsewhere (Home, the PC's first screen) follow its
+    // words too: a second record waiting at the same level changes what it
+    // says, not its colour (review R2-1). A small event of its own, so the
+    // screens that only care about the level are not redrawn each time.
+    const line = `${view.level}|${view.text}|${view.detail}`;
+    if (line !== lastLine) {
+      lastLine = line;
+      document.dispatchEvent(new Event('scope-sync-line'));
+    }
     return view;
   }
 
@@ -210,6 +248,7 @@
           await new Promise((r) => setTimeout(r, 250));
           pendingCount = await countPending();
           copiesCount = await countCopies();
+          recordsCount = await countRecords();
         } while (pendingAgain);
         update();
       } finally {
@@ -217,6 +256,27 @@
       }
     })();
     return pendingRun;
+  }
+
+  // v245 (audit DATA-2): a push answered. Only the records are counted again
+  // (the photo count reads every report), once for a burst.
+  let recordsRun = null;
+  let recordsAgain = false;
+  function refreshRecords() {
+    if (recordsRun) { recordsAgain = true; return recordsRun; }
+    recordsRun = (async () => {
+      try {
+        do {
+          recordsAgain = false;
+          await new Promise((r) => setTimeout(r, 250));
+          recordsCount = await countRecords();
+        } while (recordsAgain);
+        update();
+      } finally {
+        recordsRun = null;
+      }
+    })();
+    return recordsRun;
   }
 
   // ---------- Placeholder cards ----------
@@ -298,5 +358,6 @@
   window.SyncState = {
     describe, agoLabel, countPending, pending, update, input, isFirstSync,
     skeletonCards, installPullToRefresh, setTestInput, refreshPending,
+    refreshRecords, countRecords,
   };
 })();

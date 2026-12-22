@@ -89,7 +89,7 @@ async function gate(req: Request): Promise<Gate> {
 
   const { data: access, error } = await admin
     .from('client_access')
-    .select('job_id, expires_at, revoked_at, acceptance_requested_at, agreement_requested_at')
+    .select('job_id, org_id, expires_at, revoked_at, acceptance_requested_at, agreement_requested_at')
     .eq('token', token)
     .maybeSingle();
   if (error) {
@@ -111,6 +111,12 @@ async function gate(req: Request): Promise<Gate> {
     .eq('id', access.job_id)
     .maybeSingle();
   if (!job) return { fail: json(REFUSAL, 404), ...empty };
+  // v245 (audit SEC-1): a link speaks only for a job of the business that
+  // made it. One naming another business's job is refused like a made-up one.
+  if (!access.org_id || String(access.org_id) !== String(job.org_id)) {
+    console.error('[portal-chat] refused a link made by a business that does not own its job');
+    return { fail: json(REFUSAL, 404), ...empty };
+  }
 
   // A missing column (migration 037 not run yet) is an error here, and an
   // error means off. The assistant is never on by accident.
@@ -126,11 +132,12 @@ async function gate(req: Request): Promise<Gate> {
 
 const enabled = (org: Row | null) => !!(org && org.portal_assistant_enabled === true && ANTHROPIC_API_KEY);
 
-async function recentMessages(jobId: string) {
+async function recentMessages(jobId: string, orgId: string) {
   const { data } = await admin
     .from('portal_messages')
     .select('role, body, created_at')
     .eq('job_id', jobId)
+    .eq('org_id', orgId)
     .order('created_at', { ascending: false })
     .limit(LIMITS.historyMessages);
   return (data || []).reverse().map((m: Row) => ({ role: m.role, body: m.body, at: m.created_at }));
@@ -154,6 +161,7 @@ async function contextFor(g: Gate) {
     .from('reports')
     .select('document_type, finalized_at, sections')
     .eq('job_id', job.id)
+    .eq('org_id', job.org_id)
     .maybeSingle();
 
   // v235: only the invoice the page shows (jobInvoice above): emailed by the
@@ -184,7 +192,7 @@ async function contextFor(g: Gate) {
   if (access.acceptance_requested_at && report && report.finalized_at) {
     const q = quoteFrom(report.sections);
     const { data: acc } = await admin.from('client_acceptances').select('id')
-      .eq('job_id', job.id).eq('kind', 'quote').is('superseded_at', null).maybeSingle();
+      .eq('job_id', job.id).eq('org_id', job.org_id).eq('kind', 'quote').is('superseded_at', null).maybeSingle();
     quote = { amount: q ? q.amount : '', accepted: !!acc };
   }
 
@@ -193,7 +201,7 @@ async function contextFor(g: Gate) {
     const doc = (report && report.document_type) || job.preferred_document_type || '';
     if (needsAgreement(job.job_type, doc) && !agreementSignedOnSite(report ? report.sections : null)) {
       const { data: ag } = await admin.from('client_acceptances').select('id')
-        .eq('job_id', job.id).eq('kind', 'agreement').is('superseded_at', null).maybeSingle();
+        .eq('job_id', job.id).eq('org_id', job.org_id).eq('kind', 'agreement').is('superseded_at', null).maybeSingle();
       agreementWaiting = !ag;
     }
   }
@@ -267,7 +275,7 @@ async function handleGet(req: Request) {
   return json({
     enabled: true,
     business: { name: biz.name, phone: biz.phone },
-    messages: await recentMessages(g.job.id),
+    messages: await recentMessages(g.job.id, g.job.org_id),
     maxChars: LIMITS.messageChars,
   });
 }
@@ -291,7 +299,7 @@ async function handlePost(req: Request) {
     return json({ reply: BUSY_REPLY, logged: [], limited: true });
   }
 
-  const history = await recentMessages(job.id);
+  const history = await recentMessages(job.id, job.org_id);
   await insertMessage(job, 'client', message);
 
   const counts = {

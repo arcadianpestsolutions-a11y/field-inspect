@@ -147,11 +147,13 @@ function callerIp(req: Request) {
   return (fwd.split(',')[0] || '').trim().slice(0, 64);
 }
 
-async function liveAcceptanceFor(jobId: string, kind = 'quote') {
+// v245 (audit SEC-2): only an acceptance filed under the job's own business.
+async function liveAcceptanceFor(jobId: string, orgId: string, kind = 'quote') {
   const { data, error } = await admin
     .from('client_acceptances')
     .select('accepted_name, accepted_at')
     .eq('job_id', jobId)
+    .eq('org_id', orgId)
     .eq('kind', kind)
     .is('superseded_at', null)
     .maybeSingle();
@@ -185,7 +187,7 @@ async function gate(req: Request): Promise<Gate> {
 
   const { data: access, error: accessError } = await admin
     .from('client_access')
-    .select('token, job_id, expires_at, revoked_at, view_count, acceptance_requested_at, agreement_requested_at')
+    .select('token, job_id, org_id, expires_at, revoked_at, view_count, acceptance_requested_at, agreement_requested_at')
     .eq('token', token)
     .maybeSingle();
 
@@ -203,7 +205,7 @@ async function gate(req: Request): Promise<Gate> {
   if (access.revoked_at || !access.expires_at || access.expires_at < Date.now()) {
     let who: { name: string; phone: string } | null = null;
     try {
-      const { data: owner } = await admin.from('jobs').select('org_id').eq('id', access.job_id).maybeSingle();
+      const { data: owner } = await admin.from('jobs').select('org_id').eq('id', access.job_id).eq('org_id', access.org_id).maybeSingle();
       if (owner && owner.org_id) {
         const b = await loadBusiness(admin, owner.org_id, BUSINESS_ENV);
         if (b && b.fromRecord) who = { name: b.name, phone: b.phone || '' };
@@ -241,6 +243,14 @@ async function gate(req: Request): Promise<Gate> {
     return refuse(json(REFUSAL, 404));
   }
 
+  // v245 (audit SEC-1): a link opens only a job of the business that made it.
+  // Before migration 084 any business's staff could make a link naming another
+  // business's job id; this refuses such a link whatever the database allowed.
+  if (!access.org_id || String(access.org_id) !== String(job.org_id)) {
+    console.error('[client-portal] refused a link made by a business that does not own its job');
+    return refuse(json(REFUSAL, 404));
+  }
+
   // Selected together with the report because both verbs need it: GET to show
   // what is being accepted, POST to refuse accepting twice. `sections` goes
   // no further than quoteFrom() and signedOnSite() in this file.
@@ -248,6 +258,7 @@ async function gate(req: Request): Promise<Gate> {
     .from('reports')
     .select('job_id, document_type, finalized_at, sections')
     .eq('job_id', access.job_id)
+    .eq('org_id', job.org_id)
     .maybeSingle();
   if (reportError) console.error('[client-portal] could not read report:', reportError.message);
 
@@ -317,7 +328,7 @@ async function handleGet(req: Request) {
     const sections = report ? (report.sections as Row) : null;
     acceptance = {
       quote: quoteFrom(sections),
-      accepted: await liveAcceptanceFor(access.job_id),
+      accepted: await liveAcceptanceFor(access.job_id, job.org_id),
       signedOnSite: signedOnSite(sections),
       // Nothing to accept until the document the client is agreeing to
       // actually exists in final form.
@@ -337,7 +348,7 @@ async function handleGet(req: Request) {
     const sections = report ? (report.sections as Row) : null;
     agreement = {
       ...agreementFrom({ sections, address: job.address, scheduledAt: nextVisitAt }),
-      accepted: await liveAcceptanceFor(access.job_id, 'agreement'),
+      accepted: await liveAcceptanceFor(access.job_id, job.org_id, 'agreement'),
       signedOnSite: agreementSignedOnSite(sections),
     };
   }
@@ -404,7 +415,7 @@ async function handleAgree(req: Request, body: Row) {
   if (agreementSignedOnSite(sections)) {
     return json({ error: 'already-signed', message: 'This has already been signed. There is nothing more to do.' }, 409);
   }
-  const existing = await liveAcceptanceFor(access.job_id, 'agreement');
+  const existing = await liveAcceptanceFor(access.job_id, job.org_id, 'agreement');
   if (existing) return json({ error: 'already-accepted', accepted: existing }, 409);
 
   const name = str(body.name).slice(0, MAX_NAME_CHARS);
@@ -446,7 +457,7 @@ async function handleAgree(req: Request, body: Row) {
   const { error } = await admin.from('client_acceptances').insert(row);
   if (error) {
     if (String((error as Row).code) === '23505') {
-      return json({ error: 'already-accepted', accepted: await liveAcceptanceFor(access.job_id, 'agreement') }, 409);
+      return json({ error: 'already-accepted', accepted: await liveAcceptanceFor(access.job_id, job.org_id, 'agreement') }, 409);
     }
     console.error('[client-portal] could not record agreement', error);
     return json({ error: 'unavailable', message: 'Something went wrong. Please try again shortly.' }, 500);
@@ -488,7 +499,7 @@ async function handleAccept(req: Request) {
   // Checked here as well as by the unique index, so the ordinary case gets a
   // sentence rather than a constraint violation. The index is what actually
   // guarantees it.
-  const existing = await liveAcceptanceFor(access.job_id);
+  const existing = await liveAcceptanceFor(access.job_id, job.org_id);
   if (existing) {
     return json({ error: 'already-accepted', accepted: existing }, 409);
   }
@@ -541,7 +552,7 @@ async function handleAccept(req: Request) {
     // tabs. The client has accepted; telling them it failed would invite them
     // to do it again.
     if (String((error as Row).code) === '23505') {
-      return json({ error: 'already-accepted', accepted: await liveAcceptanceFor(access.job_id) }, 409);
+      return json({ error: 'already-accepted', accepted: await liveAcceptanceFor(access.job_id, job.org_id) }, 409);
     }
     console.error('[client-portal] could not record acceptance', error);
     return json({ error: 'unavailable', message: 'Something went wrong. Please try again shortly.' }, 500);
@@ -1094,7 +1105,7 @@ async function handleClientGet(req: Request) {
   const reports: Row[] = [];
   const sharedIds = [...new Set(access.map((a) => String(a.job_id)))];
   for (const part of chunks(sharedIds, CLIENT_IN_CHUNK)) {
-    const { data, error: reportError } = await admin.from('reports').select('job_id, finalized_at').in('job_id', part);
+    const { data, error: reportError } = await admin.from('reports').select('job_id, finalized_at').eq('org_id', org).in('job_id', part);
     if (reportError) { console.error('[client-portal] client reports read failed', reportError.message); break; }
     reports.push(...((data || []) as Row[]));
   }

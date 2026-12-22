@@ -769,8 +769,9 @@
     // Reporting success on a sync that did not upload is how a technician
     // ends up believing a job is backed up when it is not. The detail bar
     // carries the explanation; the toast just stops short of claiming a win.
-    if (result && result.ok) toast('Sync complete');
-    else if (result && result.partial) toast('Synced, but some items stayed on this device');
+    // v245 (audit DATA-2): nor while a job, report, invoice or client waits.
+    if (result && result.ok && !result.waiting) toast('Sync complete');
+    else if (result && (result.partial || result.waiting)) toast('Synced, but some items stayed on this device');
     else toast('Could not back up — your work is safe on this device');
   });
 

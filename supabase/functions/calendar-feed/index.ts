@@ -89,6 +89,12 @@ Deno.serve(async (req) => {
   const token = url.searchParams.get('token');
 
   if (!token) return textResponse('Missing ?token= — copy the full link from Scope’s calendar feed panel.', 400);
+  // v245 (audit SEC-5): checked for shape before it is used in a query. A
+  // feed code is 64 hex characters (calendar-feed.js randomToken, and the
+  // database refuses any other since migration 084).
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    return textResponse('Invalid or revoked calendar feed link. Generate a new one in Scope.', 403);
+  }
 
   const { data: feed, error: feedError } = await admin
     .from('calendar_feed')
@@ -134,7 +140,10 @@ Deno.serve(async (req) => {
   for (let from = 0; ; from += PAGE) {
     const { data, error: jobsError } = await admin
       .from('jobs')
-      .select('id, name, job_type, address, notes, client_phone, status, scheduled_at, scheduled_duration_mins, updated_at')
+      // v245 (audit SEC-5): no client phone and no notes. A calendar link is a
+      // password nobody types, often on a phone's shared calendar; the diary
+      // needs who, where and when, and Scope has the rest.
+      .select('id, name, job_type, address, status, scheduled_at, scheduled_duration_mins, updated_at')
       .eq('org_id', feed.org_id)
       .not('scheduled_at', 'is', null)
       .gte('scheduled_at', now - windowMs)
@@ -172,8 +181,6 @@ Deno.serve(async (req) => {
     const summaryParts = [job.name, typeLabel].filter(Boolean);
     const descriptionParts = [
       job.status ? `Status: ${job.status}` : '',
-      job.client_phone ? `Phone: ${job.client_phone}` : '',
-      job.notes ? `Notes: ${job.notes}` : '',
     ].filter(Boolean);
 
     lines.push('BEGIN:VEVENT');

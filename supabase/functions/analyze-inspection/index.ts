@@ -20,12 +20,23 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 import { ACCESS_REFUSAL, callerAccess, mayUse } from '../_shared/access.js';
-import { takeAiCall } from '../_shared/ai-quota.js';
+import { aiSizeProblem, recordAiTokens, takeAiCallWithId } from '../_shared/ai-quota.js';
 
 const ANTHROPIC_API_KEY = Deno.env.get('ANTHROPIC_API_KEY') || '';
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY') || '';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
 const SUPABASE_ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY') || '';
+// v245 (084, review R1-2): only the server writes what a call used, so a
+// signed-in login cannot write 0 onto its own calls first. Supabase sets this
+// key for every function; without it the counts are simply not written (the
+// AI itself does not need it, so it is not in missingSecrets).
+const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+let tokenWriter: ReturnType<typeof createClient> | null = null;
+function serverClient() {
+  if (!SERVICE_ROLE_KEY || !SUPABASE_URL) return null;
+  if (!tokenWriter) tokenWriter = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
+  return tokenWriter;
+}
 
 // Same reasoning as the other functions: a non-null assertion checks nothing
 // at runtime, so an unset secret used to fail wherever it was first touched
@@ -154,7 +165,11 @@ function extractJson(text: string): any {
 // one reply in 190 in the October 2026 photo trial came back as broken JSON
 // (an unclosed string mid-answer); asking again almost always fixes it, and a
 // technician staring at "AI failed" for a one-off glitch is the worse outcome.
-async function callClaudeJson(systemPrompt: string, userContent: unknown[]): Promise<{ parsed: any; model: string; usage: { input: number; output: number } }> {
+// The tokens of every call this request makes, put on its ai_calls row at the
+// end (v245, audit OPS-8), whether or not the answer could be used.
+type Meter = { input: number; output: number };
+
+async function callClaudeJson(systemPrompt: string, userContent: unknown[], meter?: Meter): Promise<{ parsed: any; model: string; usage: { input: number; output: number } }> {
   let lastError: unknown = null;
   // A retried call costs both attempts, so both are counted.
   const usage = { input: 0, output: 0 };
@@ -162,6 +177,7 @@ async function callClaudeJson(systemPrompt: string, userContent: unknown[]): Pro
     const { text, model, usage: u } = await callClaude(systemPrompt, userContent);
     usage.input += u.input;
     usage.output += u.output;
+    if (meter) { meter.input += u.input; meter.output += u.output; }
     try {
       return { parsed: extractJson(text), model, usage };
     } catch (err) {
@@ -173,7 +189,7 @@ async function callClaudeJson(systemPrompt: string, userContent: unknown[]): Pro
   throw lastError;
 }
 
-async function handleDraftReport(body: any) {
+async function handleDraftReport(body: any, meter: Meter) {
   const { frames, photos, audioBase64, audioMimeType, fieldSchema, reportType } = body;
   // `photos` is the current shape: zone-labelled photographs from a
   // walkthrough. `frames` is the older one — video stills, still produced by
@@ -289,7 +305,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
     for (const frame of frames.slice(0, 12)) userContent.push(imageBlock(frame.dataUrl));
   }
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent);
+  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
 
   return json({
     transcript: transcription.text,
@@ -311,7 +327,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
 // Same rule as everything else here: this is a suggestion a licensed
 // technician reviews and applies deliberately (see identify-pest-btn in
 // report.js) — it is never written into the report on its own.
-async function handleIdentifyPest(body: any) {
+async function handleIdentifyPest(body: any, meter: Meter) {
   const images = Array.isArray(body.images) ? body.images : [];
   if (!images.length) return json({ error: 'identify-pest requires images[]' }, 400);
 
@@ -349,7 +365,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
   });
   userContent.push({ type: 'text', text: 'Identify every distinct pest or insect actually visible in these photographs.' });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent);
+  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
 
   const identifications = (Array.isArray(parsed.identifications) ? parsed.identifications : [])
     .filter((id: any) => id && typeof id.commonName === 'string' && id.commonName)
@@ -371,7 +387,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
 // of the October 2026 photo trial (not everything brown is termite mud; a
 // photo cannot prove termites) are restated here because this prompt is
 // read on its own.
-async function handleCheckShot(body: any) {
+async function handleCheckShot(body: any, meter: Meter) {
   const img = body.image;
   if (!img || !img.base64) return json({ error: 'check-shot requires image' }, 400);
   const spot = String(body.spot || '').slice(0, 80);
@@ -411,7 +427,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
     { type: 'image', source: { type: 'base64', media_type: img.mediaType || 'image/jpeg', data: img.base64 } },
     { type: 'text', text: `This is the photo for "${spot}". What do you suggest?` },
   ];
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent);
+  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
   const verdict = ['ok', 'issue', 'unsure'].includes(parsed.verdict) ? parsed.verdict : 'unsure';
   const allowed = new Set(kinds.map((k) => k.id));
   return json({
@@ -429,7 +445,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
 // close to the building is exactly the kind of conducive condition that
 // section exists to record, and a technician looking at a tree on site has
 // no fast way to know which species are actually a termite risk.
-async function handleIdentifyTree(body: any) {
+async function handleIdentifyTree(body: any, meter: Meter) {
   const images = Array.isArray(body.images) ? body.images : [];
   if (!images.length) return json({ error: 'identify-tree requires images[]' }, 400);
 
@@ -471,7 +487,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
   });
   userContent.push({ type: 'text', text: 'Identify every distinct tree or stump actually visible and assess its termite susceptibility.' });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent);
+  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
 
   const trees = (Array.isArray(parsed.trees) ? parsed.trees : [])
     .filter((t: any) => t && typeof t.species === 'string' && t.species)
@@ -498,7 +514,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
 // specific is left unassigned rather than forced into the nearest guess —
 // it stays visible in the general bucket, which is a better outcome than a
 // photo silently misfiled into the wrong section of a compliance document.
-async function handleSortPhotos(body: any) {
+async function handleSortPhotos(body: any, meter: Meter) {
   const images = Array.isArray(body.images) ? body.images : [];
   const targets = Array.isArray(body.targets) ? body.targets : [];
   if (!images.length) return json({ error: 'sort-photos requires images[]' }, 400);
@@ -530,7 +546,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
   });
   userContent.push({ type: 'text', text: 'Sort each photo into a specific field only where it clearly, specifically belongs. Leave the rest unassigned.' });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent);
+  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
 
   const targetKeys = new Set(targets.map((t: any) => `${t.sectionId}::${t.fieldId}`));
   const assignments = (Array.isArray(parsed.assignments) ? parsed.assignments : [])
@@ -571,7 +587,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
 //
 // The result is a starting shape for a licensed technician to correct on
 // site — same rule as every other AI feature here: suggest, never commit.
-async function handleTraceBuilding(body: any) {
+async function handleTraceBuilding(body: any, meter: Meter) {
   // `images` is the current shape; a lone imageBase64 is still accepted so a
   // client cached from a previous release keeps working after this deploys.
   const images = Array.isArray(body.images) && body.images.length
@@ -623,7 +639,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
     text: "Trace the main building's exterior perimeter. Use the shadow and the straight-line/right-angle rules to place any corner the tree canopy hides.",
   });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent);
+  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
 
   // The client draws this straight onto a canvas, so every vertex must be a
   // finite number inside the image before it goes back.
@@ -677,18 +693,34 @@ Deno.serve(async (req) => {
     if (!mayUse(access, 'forms')) return json({ error: ACCESS_REFUSAL.forms }, 403);
 
     const body = await req.json();
+    // v245 (audit OPS-8): the size of the call, before the allowance is
+    // asked, so a refused one costs nothing and is not counted.
+    if (KNOWN_ACTIONS.includes(body.action)) {
+      const tooBig = aiSizeProblem(body.action, body);
+      if (tooBig) return json({ error: tooBig, tooBig: true }, 413);
+    }
     // The AI allowance (v203, migration 055): asked before every call, and
     // only for an action this function knows, so a typo costs nothing.
+    let callId: number | null = null;
     if (KNOWN_ACTIONS.includes(body.action)) {
-      const refusal = await takeAiCall(supabaseClient, 'analyze-inspection', body.action);
-      if (refusal) return json({ error: refusal, limited: true }, 429);
+      const taken = await takeAiCallWithId(supabaseClient, 'analyze-inspection', body.action);
+      if (taken.refusal) return json({ error: taken.refusal, limited: true }, 429);
+      callId = taken.id;
     }
-    if (body.action === 'draft-report') return await handleDraftReport(body);
-    if (body.action === 'trace-building') return await handleTraceBuilding(body);
-    if (body.action === 'identify-pest') return await handleIdentifyPest(body);
-    if (body.action === 'identify-tree') return await handleIdentifyTree(body);
-    if (body.action === 'sort-photos') return await handleSortPhotos(body);
-    if (body.action === 'check-shot') return await handleCheckShot(body);
+    const meter: Meter = { input: 0, output: 0 };
+    try {
+      if (body.action === 'draft-report') return await handleDraftReport(body, meter);
+      if (body.action === 'trace-building') return await handleTraceBuilding(body, meter);
+      if (body.action === 'identify-pest') return await handleIdentifyPest(body, meter);
+      if (body.action === 'identify-tree') return await handleIdentifyTree(body, meter);
+      if (body.action === 'sort-photos') return await handleSortPhotos(body, meter);
+      if (body.action === 'check-shot') return await handleCheckShot(body, meter);
+    } finally {
+      // What the call used goes on its own allowance row (90 days), so the
+      // cost per business can be read. Best effort. Written with the
+      // server's key, onto the row of the person checked above.
+      if (callId != null) await recordAiTokens(serverClient(), callId, user.id, meter);
+    }
 
     return json({ error: 'Unknown action — expected "draft-report", "trace-building", "identify-pest", "identify-tree", "sort-photos", or "check-shot"' }, 400);
   } catch (err) {

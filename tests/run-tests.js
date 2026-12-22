@@ -23106,7 +23106,7 @@
     assert(src.includes("const PORTAL_DUE_KEY = 'scope-portal-due-v1';") && /onStatusChange\(\(status\) => \{ if \(status && status\.state === 'synced'\) runPortalDue\(\); \}\)/.test(src), 'a copy still due is kept on the device and tried after each sync');
     assert(/window\.addEventListener\('scope:report-pulled', \(e\) => \{[\s\S]{0,200}portalPdfSig\(d\.before\) !== portalPdfSig\(d\.after\)\) portalCopySoon\(d\.after\.jobId\);/.test(src), 'a signed report changed on another device: the office makes the copy');
     const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
-    assert(sync.includes("if (!asSub && isAdmin() && before && before.finalizedAt && rec.finalizedAt) {") && sync.includes("new CustomEvent('scope:report-pulled', { detail: { before, after: rec } })") && sync.includes('putRaw: putPulledReport, push: pushReport,'), 'sync says so, on an office device, only for a report it already had signed');
+    assert(sync.includes("if (!asSub && isAdmin() && before && before.finalizedAt && rec.finalizedAt) {") && sync.includes("new CustomEvent('scope:report-pulled', { detail: { before, after: rec } })") && /putRaw: putPulledReport, push: (pushReport|trackedPushReport),/.test(sync), 'sync says so, on an office device, only for a report it already had signed');
     const sendAt = src.indexOf('const subReviewedNow = jobIsSubcontractors(job)');
     const send = src.slice(sendAt, src.indexOf('if (window.SendSheet) await window.SendSheet.rememberOnJob(job, who)', sendAt));
     assert(send.includes('refreshPortalCopy(jobId)') && !send.includes('if (subReviewedNow) uploadReportPdf'), 'sending any report puts the version sent on the client\'s page');
@@ -23978,10 +23978,12 @@
 
     const strip = (src) => src.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
     const ai = strip(await (await fetch('../supabase/functions/analyze-inspection/index.ts', { cache: 'reload' })).text());
-    const ask = ai.indexOf("takeAiCall(supabaseClient, 'analyze-inspection', body.action)");
-    assert(ask > 0 && ask < ai.indexOf("if (body.action === 'draft-report') return await handleDraftReport(body)"), 'the photo AI asks before any action runs');
+    // v245 (OPS-8): asked through takeAiCallWithId, which also gives the row
+    // the call's tokens are put on.
+    const ask = ai.indexOf("takeAiCallWithId(supabaseClient, 'analyze-inspection', body.action)");
+    assert(ask > 0 && ask < ai.indexOf("if (body.action === 'draft-report') return await handleDraftReport(body, meter)"), 'the photo AI asks before any action runs');
     assert(ai.indexOf('mayUse(access') < ask, 'and only after checking who is asking');
-    assert(/if \(refusal\) return json\(\{ error: refusal, limited: true \}, 429\)/.test(ai), 'a refusal is a 429 with the words');
+    assert(/if \(taken\.refusal\) return json\(\{ error: taken\.refusal, limited: true \}, 429\)/.test(ai), 'a refusal is a 429 with the words');
     const agent = strip(await (await fetch('../supabase/functions/schedule-agent/index.ts', { cache: 'reload' })).text());
     assert(agent.indexOf("takeAiCall(supabaseClient, 'schedule-agent'") > 0 && agent.indexOf("takeAiCall(supabaseClient, 'schedule-agent'") < agent.indexOf('await callClaude('), 'the booking assistant asks before each turn');
 
@@ -44938,7 +44940,7 @@
     assert(/sectionsForPush\(report\.jobId, report\.sections, `reports:\$\{report\.jobId\}`, !!\(opts && opts\.noUpload\)\)/.test(src), 'a report push tells the waits how each photo went');
     assert(/sectionsForPush\(swms\.jobId \|\| swms\.id, swms\.sections, `swms:\$\{swms\.id\}`, !!\(opts && opts\.noUpload\)\)/.test(src), 'so does a safety statement');
     assert(/if \(!photoPath && capture\.photoBlob\) \{\s*photoPath = await uploadOne\(kPhoto/.test(src) && /if \(!audioPath && capture\.audioBlob\) \{\s*audioPath = await uploadOne\(kAudio/.test(src), 'and a photo or voice note push');
-    assert(/pushReport: \(rec\) => pushReport\(rec, \{ noUpload: true \}\)/.test(src) && /pushCapture: \(rec\) => pushCapture\(rec, \{ noUpload: true \}\)/.test(src) && /pushSwms: \(rec\) => pushSwms\(rec, \{ noUpload: true \}\)/.test(src), 'the pass\'s own push uploads nothing more, so its three-failures stop holds');
+    assert(/pushReport: \(rec\) => (tracked)?PushReport\(rec, \{ noUpload: true \}\)/i.test(src) && /pushCapture: \(rec\) => pushCapture\(rec, \{ noUpload: true \}\)/.test(src) && /pushSwms: \(rec\) => pushSwms\(rec, \{ noUpload: true \}\)/.test(src), 'the pass\'s own push uploads nothing more, so its three-failures stop holds');
     assert(/'online', \(\) => pushUploadWaits\.wake\(\)/.test(src), 'the signal coming back ends the waits');
     const app = await (await fetch('../app.js', { cache: 'reload' })).text();
     assert(/SyncUploadRetry\.wake\(\);\s*const result = await Sync\.pullAll\(\);/.test(app), 'and so does Sync now');
@@ -59968,7 +59970,7 @@
     // subcontractor, and starts it after each whole sync.
     const sync = await (await fetch('../sync.js', { cache: 'reload' })).text();
     assert(/const putPulledJob = async \(rec\) => \{\s*await DB\.putJobRaw\(rec\);\s*if \(!asSub\) tellWhatsNew\('jobs', jobsHere\.get\(rec\.id\) \|\| null, rec, savedBy\.get\(rec\.id\) \|\| \{ by: '', bookedBy: '' \}\);/.test(sync), 'jobs: told after storing, with who booked it, never for a subcontractor');
-    assert(/putRaw: putPulledJob, push: pushJob,/.test(sync), 'the jobs pass uses it');
+    assert(/putRaw: putPulledJob, push: (pushJob|trackedPushJob),/.test(sync), 'the jobs pass uses it');
     assert(/await DB\.putInvoiceRaw\(rec\);\s*tellWhatsNew\('invoices', invoicesHere\.get\(rec\.id\) \|\| null, rec, null\);/.test(sync), 'invoices: told after storing');
     assert(/if \(!asSub && window\.WhatsNew && window\.WhatsNew\.afterSync\) \{\s*window\.WhatsNew\.afterSync\(\)\.catch\(/.test(sync), 'after each whole sync, never holding it up');
     assert(/function tellWhatsNew\(table, before, after, extra\) \{\s*try \{/.test(sync), 'a problem there never fails a sync');
@@ -69258,6 +69260,879 @@
       if (watched) watched.restore();
       await p243Leave(win, doc);
       frame.style.width = '';
+    }
+  });
+
+  // ---------- v245 batch 1, part A: the business walls (audit of v244) ----------
+  // Tal, 22 Dec 2026: "Audit this app", then "yes go ahead with batch 1 and 2".
+  // Every name carries "(v245 fix". The database rules are proved twice: here,
+  // by reading migration 084 and the Edge Functions as they will be deployed,
+  // and by the rollback-only trial against the live database before 084 is
+  // applied (it plays each attack and each ordinary path with two made-up
+  // businesses). The app parts drive the real screens.
+  async function v245Text(path) {
+    const res = await fetch(`../${path}`, { cache: 'reload' });
+    assert(res.ok, `${path} is there`);
+    return res.text();
+  }
+  const V245_MIG = 'supabase-migration-084-business-walls-2.sql';
+  const v245Sql = async () => (await v245Text(V245_MIG)).replace(/--[^\n]*/g, '');
+  const v245Ts = (src) => src.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  function v245Fn(code, name) {
+    const a = code.indexOf(`create or replace function public.${name}(`);
+    if (a < 0) return '';
+    const start = code.indexOf('as $$', a);
+    return code.slice(a, code.indexOf('$$;', start + 5) + 3);
+  }
+  function v245Policy(code, name, table) {
+    const m = new RegExp(`create policy "${name}" on public\\.${table}[\\s\\S]*?;`).exec(code);
+    return m ? m[0] : '';
+  }
+
+  test('(v245 fix SEC-1 SEC-10) per-job client links: made only for your own job; code, job and business never change; off stays off; the end date only comes sooner, 400 days at most; the client page and its chat refuse a link whose business is not the job\'s', async () => {
+    const code = await v245Sql();
+    const keep = v245Fn(code, 'client_access_keep');
+    assert(/new\.org_id is null or new\.org_id is distinct from public\.my_org_id\(\)\s+or not exists \(select 1 from public\.jobs j where j\.id = new\.job_id and j\.org_id = new\.org_id\)/.test(keep), 'a new link must name a job of the business making it');
+    assert(/new\.created_by := auth\.uid\(\);/.test(keep) && /new\.view_count := 0;/.test(keep) && /new\.revoked_at := null;/.test(keep) && /new\.last_seen_at := null;/.test(keep), 'made by the caller, with no views, not switched off');
+    assert(/new\.expires_at > now_ms \+ 400::bigint \* 86400000/.test(keep), 'at most 400 days');
+    assert(/new\.org_id is distinct from old\.org_id\s+or new\.job_id is distinct from old\.job_id\s+or new\.token is distinct from old\.token then\s+raise exception/.test(keep), 'business, job and code never change');
+    assert(/if old\.revoked_at is not null then\s+new\.revoked_at := old\.revoked_at;/.test(keep), 'off stays off');
+    assert(/if new\.expires_at is null or new\.expires_at > old\.expires_at then\s+new\.expires_at := old\.expires_at;/.test(keep), 'the end date only comes sooner');
+    assert(/new\.view_count := old\.view_count;/.test(keep) && /new\.last_seen_at := old\.last_seen_at;/.test(keep) && /new\.created_by := old\.created_by;/.test(keep), 'a phone cannot fake the views or who made it');
+    assert(/if caller not in \('authenticated', 'anon'\) then\s+return new;/.test(keep), 'the client page (service role) still counts views');
+    assert(/create trigger client_access_keep\s+before insert or update on public\.client_access/.test(code) && code.includes('drop trigger if exists client_access_keep on public.client_access;'), 'on every write, safe to run twice');
+    assert(code.includes("add constraint client_access_token_shape check (token ~ '^[a-f0-9]{64}$')"), 'a link code looks like one');
+    assert(/create policy "org can write client access" on public\.client_access\s+for all to authenticated\s+using \(org_id = public\.my_org_id\(\)\)\s+with check \(org_id = public\.my_org_id\(\) and public\.job_in_my_org\(job_id\)\);/.test(code), 'and the row rule says the same');
+    assert(/j\.id = p_job_id and j\.org_id = public\.my_org_id\(\)/.test(v245Fn(code, 'job_in_my_org')) && code.includes('revoke execute on function public.job_in_my_org(text) from public, anon;'), 'job_in_my_org: a job of my business, for signed-in people only');
+    assert(code.includes('revoke execute on function public.client_access_keep() from public, anon, authenticated;'), 'nobody runs the trigger function directly');
+
+    for (const path of ['supabase/functions/client-portal/index.ts', 'supabase/functions/portal-chat/index.ts']) {
+      const fn = v245Ts(await v245Text(path));
+      const at = fn.indexOf('async function gate(');
+      const gate = fn.slice(at, fn.indexOf('\n}\n', at));
+      assert(/\.from\('client_access'\)\s+\.select\('[^']*\bjob_id, org_id\b[^']*'\)\s+\.eq\('token', token\)/.test(gate), `${path}: the link's business is read`);
+      const check = gate.indexOf('if (!access.org_id || String(access.org_id) !== String(job.org_id)) {');
+      const next = path.includes('client-portal') ? gate.indexOf(".from('reports')") : gate.indexOf(".from('organisations')");
+      assert(check > 0 && check < next, `${path}: a link whose business is not the job's is refused before anything else is read`);
+      assert(/String\(access\.org_id\) !== String\(job\.org_id\)\) \{\s+console\.error\('[^']*'\);\s+return (refuse\(json\(REFUSAL, 404\)\)|\{ fail: json\(REFUSAL, 404\), \.\.\.empty \});/.test(gate), `${path}: refused as a made-up link is, and the log names no client`);
+    }
+    const cp = v245Ts(await v245Text('supabase/functions/client-portal/index.ts'));
+    assert(/\.select\('job_id, document_type, finalized_at, sections'\)\s+\.eq\('job_id', access\.job_id\)\s+\.eq\('org_id', job\.org_id\)/.test(cp), 'client page: the report is read for the job\'s own business');
+    assert(cp.includes(".from('reports').select('job_id, finalized_at').eq('org_id', org).in('job_id', part)"), 'and so are the reports listed on a client page link');
+    assert(cp.includes(".from('jobs').select('org_id').eq('id', access.job_id).eq('org_id', access.org_id)"), 'an expired link names only its own business');
+    const chat = v245Ts(await v245Text('supabase/functions/portal-chat/index.ts'));
+    assert(/\.select\('document_type, finalized_at, sections'\)\s+\.eq\('job_id', job\.id\)\s+\.eq\('org_id', job\.org_id\)/.test(chat), 'chat: the report is read for the job\'s own business');
+    assert(/\.from\('portal_messages'\)\s+\.select\('role, body, created_at'\)\s+\.eq\('job_id', jobId\)\s+\.eq\('org_id', orgId\)/.test(chat) && !/recentMessages\((g\.)?job\.id\)/.test(chat), 'and so are the chat messages');
+    assert(!/\.eq\('job_id', job\.id\)\.eq\('kind'/.test(chat), 'and the acceptances');
+  });
+
+  test('(v245 fix SEC-2) nothing can be filed onto another business\'s job: reports, photo records, invoices and links need the job to be yours (owners too), a report planted under another business never freezes a job, and one live acceptance per job is per business', async () => {
+    const code = await v245Sql();
+    const rules = [
+      ['org own or admin can insert reports', 'reports'], ['org own or admin can update reports', 'reports'], ['org can insert captures', 'captures'], ['org can update captures', 'captures'],
+      ['org admin can write invoices', 'invoices'], ['org technician can add own job invoices', 'invoices'], ['org can write client access', 'client_access'],
+    ];
+    for (const [name, table] of rules) {
+      const p = v245Policy(code, name, table);
+      assert(/with check \([\s\S]*public\.job_in_my_org\(job_id\)/.test(p), `${table}: "${name}" needs the job to be in my business`);
+      assert(code.includes(`drop policy if exists "${name}" on public.${table};`), `${table}: "${name}" is dropped by its own name first`);
+    }
+    for (const [name, table] of [['org own or admin can insert reports', 'reports'], ['org can insert captures', 'captures']]) {
+      assert(/public\.job_in_my_org\(job_id\)\s+and \(public\.is_admin\(\) or exists/.test(v245Policy(code, name, table)), `${table}: the owner's way in checks the job too (before, only the row's business)`);
+    }
+    assert(/using \(org_id = public\.my_org_id\(\) and public\.is_admin\(\)\)\s+with check \(org_id = public\.my_org_id\(\) and public\.is_admin\(\) and public\.job_in_my_org\(job_id\)\)/.test(v245Policy(code, 'org admin can write invoices', 'invoices')), 'invoices: the owner rule as it was, plus the job');
+    for (const f of ['report_is_kept', 'job_report_signed']) {
+      const body = v245Fn(code, f);
+      assert(/join public\.jobs j on j\.id = r\.job_id and j\.org_id = r\.org_id/.test(body), `${f} counts only a report of the job's own business`);
+      assert(/security definer\s+set search_path = public/.test(body), `${f} keeps its pinned search path`);
+    }
+    assert(/create unique index if not exists client_acceptances_one_live_per_org_kind_idx\s+on public\.client_acceptances \(org_id, job_id, kind\) where superseded_at is null;/.test(code), 'one live acceptance per business, job and kind');
+    assert(code.includes('drop index if exists public.client_acceptances_one_live_per_kind_idx;'), 'and the old index across every business is gone');
+    const cp = v245Ts(await v245Text('supabase/functions/client-portal/index.ts'));
+    assert(/async function liveAcceptanceFor\(jobId: string, orgId: string, kind = 'quote'\) \{\s+const \{ data, error \} = await admin\s+\.from\('client_acceptances'\)\s+\.select\('accepted_name, accepted_at'\)\s+\.eq\('job_id', jobId\)\s+\.eq\('org_id', orgId\)/.test(cp), 'the client page reads only its own business\'s acceptance');
+    assertEqual((cp.match(/liveAcceptanceFor\(access\.job_id, job\.org_id/g) || []).length, 6, 'every time it asks');
+    assert(!/liveAcceptanceFor\(access\.job_id(\)|, 'agreement'\))/.test(cp), 'and never without the business');
+    const chat = v245Ts(await v245Text('supabase/functions/portal-chat/index.ts'));
+    assertEqual((chat.match(/\.eq\('job_id', job\.id\)\.eq\('org_id', job\.org_id\)\.eq\('kind', '(quote|agreement)'\)/g) || []).length, 2, 'and so does the chat, for the quote and the agreement');
+  });
+
+  test('(v245 fix SEC-3) a client\'s online signature is the client\'s: staff cannot add one, and can only stamp that it went on the report; name, signature and what was shown never change', async () => {
+    const code = await v245Sql();
+    assert(code.includes('revoke insert, update on public.client_acceptances from authenticated;'), 'staff cannot add or rewrite an acceptance');
+    assert(code.includes('grant update (applied_to_report_at, updated_at) on public.client_acceptances to authenticated;'), 'only stamp it');
+    const cols = /revoke update \(([^)]*)\)\s+on public\.client_acceptances from authenticated;/.exec(code);
+    for (const c of ['accepted_name', 'signature', 'accepted_at', 'presented', 'ip', 'user_agent', 'job_id', 'org_id', 'kind', 'token']) {
+      assert(cols && new RegExp(`\\b${c}\\b`).test(cols[1]), `no column-level way to change ${c}`);
+    }
+    assert(!/grant (insert|update)[^;]*\b(accepted_name|signature)\b[^;]*client_acceptances to authenticated/.test(code), 'and nothing grants it back');
+    const keep = v245Fn(code, 'client_acceptances_keep');
+    for (const c of ['accepted_name', 'signature', 'presented', 'ip', 'user_agent', 'accepted_at', 'job_id', 'org_id']) {
+      assert(keep.includes(`new.${c} is distinct from old.${c}`), `the trigger keeps ${c} for everyone, the server included`);
+    }
+    assert(/raise exception 'A client''s acceptance is kept exactly as they gave it\.' using errcode = '42501';/.test(keep), 'and says so');
+    assert(/if old\.applied_to_report_at is not null then\s+new\.applied_to_report_at := old\.applied_to_report_at;/.test(keep), 'once on the report, it stays recorded as on the report');
+    assert(/create trigger client_acceptances_keep\s+before update on public\.client_acceptances/.test(code), 'on every change');
+    assert(code.includes('drop policy if exists "org can write client acceptances" on public.client_acceptances;') && !v245Policy(code, 'org can write client acceptances', 'client_acceptances'), 'the old write-anything rule is gone');
+    assert(/create policy "org can mark client acceptances" on public\.client_acceptances\s+for update to authenticated/.test(code), 'in its place, a stamp-only rule');
+    // What the app really writes: only the stamp, never a new row.
+    let stamps = 0;
+    for (const file of ['client-agreement.js', 'client-link.js', 'records-pack.js', 'whats-new.js', 'report.js', 'sync.js', 'app.js']) {
+      const src = await v245Text(file);
+      const re = /from\('client_acceptances'\)([\s\S]{0,240})/g;
+      let m;
+      while ((m = re.exec(src))) {
+        assert(!/^\s*\.(insert|upsert|delete)\(/.test(m[1]), `${file}: never adds or removes an acceptance`);
+        const upd = /^\s*\.update\(\{([^}]*)\}\)/.exec(m[1]);
+        if (upd) {
+          stamps++;
+          assertEqual(upd[1].split(',').map((p) => p.split(':')[0].trim()).filter(Boolean).sort().join(','), 'applied_to_report_at,updated_at', `${file}: only stamps that it went on the report`);
+        }
+      }
+    }
+    assert(stamps >= 2, `the two stamping places were found (${stamps})`);
+  });
+
+  test('(v245 fix SEC-5) the calendar feed link is the owner\'s: a technician is not shown the Calendar button, the server agrees, the feed leaves out phones and notes, and the link is switched off when someone leaves', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const btn = doc.getElementById('calendar-feed-open');
+    const panel = doc.getElementById('calendar-feed-panel');
+    const diary = doc.getElementById('view-scheduler');
+    const wasDemo = win.IS_DEMO;
+    const openDiary = async (what) => {
+      win.showJobListView();
+      await waitFor(() => diary.classList.contains('hidden'), 'on the job list');
+      doc.getElementById('open-scheduler-btn').click();
+      await waitFor(() => !diary.classList.contains('hidden'), what);
+    };
+    try {
+      await openDiary('the diary opens for the owner');
+      w237OnTop(doc, btn, 'the owner\'s Calendar button');
+      win.IS_DEMO = false;
+      await asTechnician(win, 'tech@example.com', async () => {
+        await openDiary('the diary opens for a technician');
+        await waitFor(() => win.getComputedStyle(btn).display === 'none', 'no Calendar button for a technician');
+        const r = btn.getBoundingClientRect();
+        assert(r.width === 0 && r.height === 0, 'nothing drawn to tap');
+        btn.click();
+        await wait(150);
+        assert(panel.classList.contains('hidden'), 'and the link panel cannot be opened');
+      });
+      win.IS_DEMO = wasDemo;
+      await openDiary('the diary opens for the owner again');
+      await waitFor(() => win.getComputedStyle(btn).display !== 'none', 'the owner has it back');
+      w237OnTop(doc, btn, 'the owner\'s Calendar button, again');
+    } finally {
+      win.IS_DEMO = wasDemo;
+      panel.classList.add('hidden');
+      win.showJobListView();
+      await wait(150);
+    }
+
+    const code = await v245Sql();
+    assert(/create policy "org admin can read calendar feed" on public\.calendar_feed\s+for select to authenticated\s+using \(org_id = public\.my_org_id\(\) and public\.is_admin\(\)\);/.test(code), 'server: only an owner reads it');
+    assert(/create policy "org admin can write calendar feed" on public\.calendar_feed\s+for all to authenticated\s+using \(org_id = public\.my_org_id\(\) and public\.is_admin\(\)\)\s+with check \(org_id = public\.my_org_id\(\) and public\.is_admin\(\)\);/.test(code), 'and only an owner replaces it');
+    assert(code.includes('drop policy if exists "org can read calendar feed" on public.calendar_feed;') && code.includes('drop policy if exists "org can write calendar feed" on public.calendar_feed;'), 'the everyone rules are gone');
+    assert(code.includes("add constraint calendar_feed_token_shape check (token ~ '^[a-f0-9]{64}$')"), 'a feed code looks like one');
+    const leave = v245Fn(code, 'calendar_feed_revoke_on_leave');
+    assert(/if tg_op = 'DELETE' then\s+delete from public\.calendar_feed where org_id = old\.org_id;/.test(leave) && /new\.org_id is distinct from old\.org_id\s+or \(old\.role = 'admin' and new\.role is distinct from 'admin'\)/.test(leave), 'someone leaving, moving business or stopping being an owner switches the link off');
+    assert(/create trigger calendar_feed_revoke_on_leave\s+after delete or update of org_id, role on public\.user_roles/.test(code), 'on the team list');
+    const feed = v245Ts(await v245Text('supabase/functions/calendar-feed/index.ts'));
+    const shape = feed.indexOf('if (!/^[a-f0-9]{64}$/.test(token))');
+    assert(shape > 0 && shape < feed.indexOf(".from('calendar_feed')"), 'the feed checks the code\'s shape before looking it up');
+    assert(!/client_phone|\bnotes\b/.test(feed.slice(feed.indexOf(".from('jobs')"), feed.indexOf('END:VCALENDAR'))), 'and never reads or prints the client\'s phone or the notes');
+  });
+
+  test('(v245 fix SEC-6) photo records: changing one takes the owner or the job\'s technician; once signed only the owner changes it (a late upload may still fill in a missing file); every path sits in the job\'s folder; the SharePoint copy skips any other', async () => {
+    const code = await v245Sql();
+    const upd = v245Policy(code, 'org can update captures', 'captures');
+    assert(/using \(\s+org_id = public\.my_org_id\(\)\s+and \(public\.is_admin\(\) or exists \(\s+select 1 from public\.jobs j\s+where j\.id = captures\.job_id and j\.org_id = public\.my_org_id\(\) and public\.owns_job\(j\.assigned_to\)\)\)\s+\)/.test(upd), 'change: the owner, or the technician the job is theirs (as adding one)');
+    const guard = v245Fn(code, 'captures_guard_signed');
+    assert(/if coalesce\(public\.is_admin\(\), false\) or not public\.job_report_signed\(old\.job_id\) then\s+return new;/.test(guard), 'signed: only the owner changes it');
+    for (const c of ['zone', 'type', 'note', 'suggested_zone', 'created_at', 'created_by']) assert(guard.includes(`new.${c} := old.${c};`), `signed: ${c} kept`);
+    assert(guard.includes("if coalesce(old.photo_path, '') <> '' then new.photo_path := old.photo_path; end if;") && guard.includes("if coalesce(old.audio_path, '') <> '' then new.audio_path := old.audio_path; end if;"), 'a file already pointed to stays; a missing one may be filled in (a late upload)');
+    assert(/new\.updated_at := greatest\(coalesce\(new\.updated_at, 0\), coalesce\(old\.updated_at, 0\)\) \+ 1;/.test(guard), 'and the kept record comes back to the phone at its next sync');
+    assert(/create trigger captures_guard_signed\s+before update on public\.captures/.test(code), 'on every change');
+    assert(/left\(photo_path, char_length\(job_id\) \+ 1\) = job_id \|\| '\/' and photo_path !~ '\(\^\|\/\)\\\.\\\.\(\/\|\$\)'/.test(code)
+      && /left\(audio_path, char_length\(job_id\) \+ 1\) = job_id \|\| '\/' and audio_path !~/.test(code), 'every photo and voice note path starts in the job\'s own folder, with no step out');
+    const sp = await v245Text('supabase/functions/sharepoint-files/index.ts');
+    const m = /function inJobFolder\(jobId: string, path: unknown\) \{[\s\S]*?\n\}/.exec(sp);
+    assert(m, 'the SharePoint copy has its folder check');
+    const inJobFolder = new Function(`return (${m[0].replace('jobId: string, path: unknown', 'jobId, path')});`)();
+    assert(inJobFolder('j1', 'j1/capture/a.jpg'), 'its own photo is copied');
+    for (const bad of ['j2/capture/a.jpg', 'j10/capture/a.jpg', 'j1/../j2/capture/a.jpg', '', null, '/j1/a.jpg']) assert(!inJobFolder('j1', bad), `not ${bad}`);
+    const loop = v245Ts(sp);
+    const skip = loop.indexOf('if (!inJobFolder(job.id, c.photo_path)) { unreadable++; continue; }');
+    assert(skip > 0 && skip < loop.indexOf('await storageBytes(c.photo_path)'), 'checked before the file is read with the server key');
+  });
+
+  test('(v245 fix SEC-7) deleted-markers for clients, enquiries and SWMS: only the owner or whoever added it (or a record not on the server yet), as the delete rules already say', async () => {
+    const code = await v245Sql();
+    const mark = v245Fn(code, 'can_mark_deleted');
+    const branch = (t) => { const a = mark.indexOf(`when p_table = '${t}' then`); return mark.slice(a, mark.indexOf('when p_table', a + 10) > 0 ? mark.indexOf('when p_table', a + 10) : mark.indexOf('else false', a)); };
+    for (const [t, a] of [['clients', 'c'], ['leads', 'l'], ['swms', 's']]) {
+      const b = branch(t);
+      assert(b.includes(`not exists (select 1 from public.${t} ${a} where ${a}.id = p_record and ${a}.org_id <> public.my_org_id())`), `${t}: still inside my business`);
+      assert(b.includes('public.is_admin()') && b.includes(`not exists (select 1 from public.${t} ${a} where ${a}.id = p_record)`) && b.includes(`${a}.created_by = auth.uid()`), `${t}: the owner, whoever added it, or a record not on the server yet`);
+    }
+    assert(/else false\s+end;/.test(mark) && !/else true/.test(mark), 'an unknown table is still refused');
+    assert(mark.includes('not public.report_is_kept(p_record)') && mark.includes('public.invoice_is_paid_row(i.paid_at, i.xero_status)') && /public\.owns_job\(j\.assigned_to\)\s+and not public\.job_report_signed\(j\.id\)/.test(mark), 'the rules of 064, 068 and 070 are kept');
+    assert(/security definer\s+set search_path = public/.test(mark), 'pinned search path');
+  });
+
+  test('(v245 fix DATA-7) paid stays paid: "Mark not paid" is stamped so the server can tell it from an old copy, and the notes of changes after sending never shrink', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V245 Paid Stamp Job', address: '7 Paid St' });
+    try {
+      await win.InvoiceUI.open(job.id);
+      await waitFor(() => !doc.getElementById('view-invoice').classList.contains('hidden'), 'the invoice opens');
+      const amount = () => doc.querySelector('#invoice-lines .invoice-line input[placeholder="0.00"]');
+      await waitFor(() => amount(), 'a line to price');
+      setTextInput(win, doc.getElementById('invoice-client-name'), 'V245 Paid Client');
+      setTextInput(win, amount(), '150');
+      w237Tap(doc, doc.getElementById('invoice-paid-btn'), 'Mark as paid');
+      await waitFor(() => doc.querySelector('.paid-method-choice[data-method="Cash"]'), 'asked how it was paid');
+      doc.querySelector('.paid-method-choice[data-method="Cash"]').click();
+      await waitFor(async () => { const i = (await win.DB.getInvoicesForJob(job.id))[0]; return i && i.paidAt; }, 'marked paid');
+      const paid = (await win.DB.getInvoicesForJob(job.id))[0];
+      assert(!paid.unpaidAt, 'no stamp while it is paid');
+      const answered = expectQuestion(win, doc, 'Not paid', true);
+      w237Tap(doc, doc.getElementById('invoice-paid-btn'), 'Undo: not paid');
+      await answered();
+      await waitFor(async () => !(await win.DB.getInvoicesForJob(job.id))[0].paidAt, 'marked not paid');
+      const back = (await win.DB.getInvoicesForJob(job.id))[0];
+      assert(back.unpaidAt > paid.paidAt, `stamped, later than the payment (${back.unpaidAt} after ${paid.paidAt})`);
+    } finally {
+      win.showJobListView();
+      await wait(200);
+      await win.DB.deleteJob(job.id);
+    }
+
+    // Sync carries the stamp, and a pull keeps the later one.
+    const S = win.SyncInvoices;
+    assertEqual(S.remoteInvoiceToLocal({ id: 'i1', job_id: 'j1', unpaid_at: 500 }, { id: 'i1', unpaidAt: 900 }).unpaidAt, 900, 'a pull keeps this device\'s later stamp');
+    assertEqual(S.remoteInvoiceToLocal({ id: 'i1', job_id: 'j1', unpaid_at: 900 }, { id: 'i1', unpaidAt: 500 }).unpaidAt, 900, 'or the server\'s');
+    assert(!('unpaidAt' in S.remoteInvoiceToLocal({ id: 'i1', job_id: 'j1' }, { id: 'i1' })), 'none on either side: no field, as before');
+    const sync = await v245Text('sync.js');
+    assert(sync.includes('if (!cols.unpaidMissing && invoice.unpaidAt) row.unpaid_at = invoice.unpaidAt;'), 'the push sends the stamp when there is one');
+    const push = sync.slice(sync.indexOf('async function pushInvoiceWith('));
+    assert(push.indexOf('/unpaid_at/.test(') > 0 && push.indexOf('/unpaid_at/.test(') < push.indexOf('/paid_at/.test('), 'a database without 084 is told apart from one without paid_at (the name contains it)');
+    // Before 084: the stamp is left off and the save goes through.
+    const calls = [];
+    const client = { from: () => ({ upsert: (row) => ({ select: async () => { calls.push(row); return 'unpaid_at' in row ? { data: null, error: { code: 'PGRST204', message: "Could not find the 'unpaid_at' column of 'invoices' in the schema cache" } } : { data: [{ id: row.id }], error: null }; } }) }) };
+    const was = S.invoiceColumns.unpaidMissing;
+    try {
+      const r = await S.pushInvoiceWith(client, { id: 'v245-i', number: 'INV-2026-0001', updatedAt: 5, unpaidAt: 4 }, {
+        toRow: (inv, c) => Object.assign({ id: inv.id, number: inv.number, updated_at: inv.updatedAt }, !c.unpaidMissing && inv.unpaidAt ? { unpaid_at: inv.unpaidAt } : {}),
+        numberInvoice: async (i) => i, renumber: async (i) => i, onRefused: () => {}, onRenumbered: () => {},
+      });
+      assertEqual(r.result, 'stored', `saved without the stamp (${JSON.stringify(r)})`);
+      assertEqual(calls.length, 2, 'asked once more, without it');
+      assert(!S.invoiceColumns.paidMissing, 'and paid_at is not taken for missing');
+    } finally { S.invoiceColumns.unpaidMissing = was; }
+
+    const code = await v245Sql();
+    const keep = v245Fn(code, 'invoices_keep_paid');
+    assert(/deliberate := new\.unpaid_at is not null\s+and new\.unpaid_at is distinct from old\.unpaid_at\s+and \(old\.paid_at is null or new\.unpaid_at >= old\.paid_at\);/.test(keep), 'deliberate only with a NEW stamp, made after the payment');
+    assert(/if old\.paid_at is not null and not deliberate\s+and \(new\.paid_at is distinct from old\.paid_at or new\.paid_method is distinct from old\.paid_method\) then\s+new\.paid_at := old\.paid_at;\s+new\.paid_method := old\.paid_method;/.test(keep), 'otherwise paid and how are kept');
+    assert(/new\.unpaid_at := greatest\(old\.unpaid_at, new\.unpaid_at\);/.test(keep), 'the stamp only moves forward');
+    assert(/if current_user not in \('authenticated', 'anon'\) and caller not in \('authenticated', 'anon'\) then\s+return new;/.test(keep), 'the server\'s own functions (Square, Xero) are trusted with paid');
+    const notes = v245Fn(code, 'invoices_merge_sent_changes');
+    assert(/coalesce\(e ->> 'id', md5\(e::text\)\) as k/.test(notes) && /order by k, at_ms desc, src/.test(notes) && /limit 200/.test(notes), 'notes joined by id, the later copy wins, never more than the column takes');
+    assert(/create trigger invoices_keep_paid\s+before update on public\.invoices/.test(code) && /create trigger invoices_merge_sent_changes\s+before update on public\.invoices/.test(code), 'on every change');
+  });
+
+  test('(v245 fix OPS-8) the AI refuses a call too big for its allowance before counting it (24 photos to draft, 6 to identify or trace, 40 to sort, 10 MB of recording), the app never sends more, and each call\'s tokens are kept 90 days', async () => {
+    const Q = await import(`../supabase/functions/_shared/ai-quota.js?cb=${Date.now()}`);
+    const many = (n) => Array.from({ length: n }, () => ({ dataUrl: 'data:image/jpeg;base64,AA' }));
+    for (const [action, key, limit] of [['draft-report', 'photos', 24], ['draft-report', 'frames', 24], ['identify-pest', 'images', 6], ['identify-tree', 'images', 6], ['trace-building', 'images', 6], ['sort-photos', 'images', 40]]) {
+      assertEqual(Q.aiSizeProblem(action, { [key]: many(limit) }), '', `${action}: ${limit} is fine`);
+      const said = Q.aiSizeProblem(action, { [key]: many(limit + 1) });
+      assertEqual(said, `That is more photos than the AI reads at once (${limit + 1}, and it takes up to ${limit}). Choose fewer and try again.`, `${action}: ${limit + 1} is refused in a plain sentence`);
+      assertEqual(frame.contentWindow.AIMessages.humanError(new Error(said)), said, 'which the phone shows as it is');
+    }
+    const ok = 'A'.repeat(Math.floor((10 * 1024 * 1024 * 4) / 3));
+    assertEqual(Q.aiSizeProblem('draft-report', { photos: many(3), audioBase64: ok }), '', '10 MB of recording is fine');
+    assertEqual(Q.aiSizeProblem('draft-report', { photos: many(3), audioBase64: `${ok}AAAA` }), 'That recording is too long for the AI (over 10 MB). Record a shorter one and try again.', 'more is refused');
+    assertEqual(Q.aiSizeProblem('mystery', { images: many(500) }), '', 'an unknown action is left to the function\'s own "unknown action"');
+
+    const fake = (result) => ({ rpc: async (name, args) => { fake.calls.push({ name, args }); if (result instanceof Error) throw result; return result; } });
+    fake.calls = [];
+    assertEqual(JSON.stringify(await Q.takeAiCallWithId(fake({ data: { allowed: true, used: 1, limit: 500, id: 77 } }), 'analyze-inspection', 'sort-photos')), '{"refusal":"","id":77}', 'the allowance names the row it wrote');
+    assert(/daily allowance/.test((await Q.takeAiCallWithId(fake({ data: { allowed: false, reason: 'day', limit: 500 } }), 'x', 'y')).refusal), 'a refusal is the same sentence as before');
+    assert(/could not check its allowance/.test((await Q.takeAiCallWithId(fake(new Error('network')), 'x', 'y')).refusal), 'and a failed check is "not now"');
+    fake.calls = [];
+    assert(await Q.recordAiTokens(fake({ data: true, error: null }), 77, 'u-1', { input: 1200.4, output: 340 }), 'the tokens are recorded');
+    assertEqual(JSON.stringify(fake.calls[0]), '{"name":"record_ai_tokens","args":{"p_id":77,"p_user":"u-1","p_input":1200,"p_output":340}}', 'on that person\'s row, as whole numbers');
+    assertEqual(await Q.recordAiTokens(fake({ data: null, error: { message: 'no such function' } }), 77, 'u-1', { input: 1, output: 1 }), false, 'before 084 it quietly records nothing');
+
+    const fn = v245Ts(await v245Text('supabase/functions/analyze-inspection/index.ts'));
+    const size = fn.indexOf('const tooBig = aiSizeProblem(body.action, body);');
+    const ask = fn.indexOf("takeAiCallWithId(supabaseClient, 'analyze-inspection', body.action)");
+    assert(size > 0 && size < ask, 'the size is checked before the allowance is asked, so a refused call is not counted');
+    assert(fn.includes("if (tooBig) return json({ error: tooBig, tooBig: true }, 413);"), 'and refused with the sentence');
+    assert(/\} finally \{\s+if \(callId != null\) await recordAiTokens\(serverClient\(\), callId, user\.id, meter\);\s+\}/.test(fn), 'the tokens go on the row whatever happened');
+    assertEqual((fn.match(/await callClaudeJson\(systemPrompt, userContent, meter\)/g) || []).length, 6, 'every action counts its tokens');
+    assert(fn.includes('if (meter) { meter.input += u.input; meter.output += u.output; }'), 'a retried call counts both attempts');
+
+    // The app never sends more than the server takes.
+    const ai = await v245Text('ai.js');
+    const lit = /const AI_IMAGE_LIMITS = (\{[^}]*\});/.exec(ai);
+    assert(lit, 'ai.js has its limits');
+    const appLimits = new Function('INSPECTION_PHOTO_LIMIT', `return (${lit[1]});`)(24);
+    for (const action of ['draft-report', 'identify-pest', 'identify-tree', 'trace-building', 'sort-photos']) {
+      assertEqual(appLimits[action], Q.AI_IMAGE_LIMITS[action], `${action}: the app and the server agree`);
+    }
+    assert(ai.includes("(photoBlobs || []).slice(0, AI_IMAGE_LIMITS['draft-report']).map(") && ai.includes(".filter(Boolean).slice(0, AI_IMAGE_LIMITS['identify-pest'])")
+      && ai.includes(".filter(Boolean).slice(0, AI_IMAGE_LIMITS['identify-tree'])") && ai.includes(".filter(Boolean).slice(0, AI_IMAGE_LIMITS['sort-photos'])")
+      && ai.includes("invoke({ action: 'trace-building', images: images.slice(0, 6) })"), 'each call is cut to its limit before it is sent');
+
+    const code = await v245Sql();
+    const take = v245Fn(code, 'take_ai_call');
+    assert(/delete from public\.ai_calls where user_id = uid and at < now\(\) - interval '90 days';/.test(take) && !/8 days/.test(take), 'rows kept 90 days, not 8');
+    assert(/returning id into call_id;/.test(take) && /'id', call_id\)/.test(take), 'the allowance names its row');
+    assert(/per_hour\s+constant integer := 120;/.test(take) && /per_day\s+constant integer := 500;/.test(take) && /org_day\s+constant integer := 2000;/.test(take), 'the limits are unchanged');
+    const rec = v245Fn(code, 'record_ai_tokens');
+    assert(/where id = p_id\s+and user_id = p_user\s+and input_tokens is null and output_tokens is null\s+and at > now\(\) - interval '1 hour';/.test(rec), 'tokens only on that person\'s own fresh row, once');
+    assert(code.includes('revoke execute on function public.record_ai_tokens(bigint, uuid, integer, integer) from public, anon, authenticated;') && code.includes('grant execute on function public.record_ai_tokens(bigint, uuid, integer, integer) to service_role;'), 'the server only (review R1-2)');
+    assert(code.includes('alter table public.ai_calls add column if not exists input_tokens integer;') && code.includes('alter table public.ai_calls add column if not exists output_tokens integer;'), 'the two columns');
+  });
+
+  test('(v245 fix 084) the migration is safe to run twice and ends with its read-only check', async () => {
+    const raw = await v245Text(V245_MIG);
+    const code = raw.replace(/--[^\n]*/g, '');
+    const policies = [...code.matchAll(/create policy "([^"]+)" on (public\.\w+)/g)];
+    assert(policies.length >= 9, `${policies.length} rules`);
+    for (const [, name, table] of policies) assert(code.includes(`drop policy if exists "${name}" on ${table};`), `"${name}" is dropped first`);
+    const triggers = [...code.matchAll(/create trigger (\w+)\s+(?:before|after)[^;]*? on (public\.\w+)/g)];
+    assert(triggers.length >= 6, `${triggers.length} triggers`);
+    for (const [, name, table] of triggers) {
+      assert(code.includes(`drop trigger if exists ${name} on ${table};`), `${name} is dropped first`);
+      assert(code.includes(`revoke execute on function public.${name}() from public, anon, authenticated;`), `nobody runs ${name}() directly`);
+    }
+    assert(!/create (table|function) (?!or replace)/.test(code.replace(/create table if not exists/g, '')), 'functions are create or replace');
+    assert(!/revoke all on public\.(jobs|reports|captures|invoices|client_access|client_acceptances|calendar_feed|deletions)\b/.test(code), 'no table-wide revoke on a table the app uses');
+    assert(!/\b(insert into|update|delete from) public\.(clients|jobs|reports|captures|invoices)\b(?![^;]*(policy|trigger))/i.test(code.replace(/create or replace function[\s\S]*?\$\$;/g, '').replace(/create policy[\s\S]*?;/g, '')), 'no row is changed');
+    assert(/select\s+exists \(select 1 from pg_trigger where tgname = 'client_access_keep'[\s\S]*as acceptances_now;\s*$/.test(code), 'it ends with one read-only check');
+    assert(raw.includes('"yes go ahead with batch 1 and 2"'), 'and says who asked for it');
+  });
+
+  // ---------- v245 (audit OPS-1, OPS-9): the offline copy, in a pretend worker ----------
+  // The real service worker cannot be driven from the suite (one per origin,
+  // and the suite clears it). So sw.js itself is run with stand-ins for
+  // `self`, `caches` and `fetch`: the same code, against a server the test
+  // controls, where a release can be made to half download.
+  function v245SwLab() {
+    const BASE = new URL('../', location.href).href;
+    const basePath = new URL(BASE).pathname;
+    const abs = (u) => (u && typeof u === 'object' && u.url ? u.url : new URL(String(u), BASE).href);
+    const keyOf = (u, ignoreSearch) => { const x = new URL(abs(u)); if (ignoreSearch) x.search = ''; return x.href; };
+    const store = new Map(); // cache name -> Map(url -> Response)
+    const lab = { files: {}, offline: false, hits: [], store };
+    lab.fetch = async (req) => {
+      if (lab.offline) throw new TypeError('Failed to fetch');
+      const path = new URL(abs(req)).pathname.slice(basePath.length);
+      lab.hits.push(path);
+      const body = lab.files[path];
+      return body == null ? new Response('not found', { status: 404 }) : new Response(body, { status: 200 });
+    };
+    const cacheFor = (name) => ({
+      async match(req, opts) {
+        const m = store.get(name);
+        if (!m) return undefined;
+        const ign = !!(opts && opts.ignoreSearch);
+        const want = keyOf(req, ign);
+        for (const [k, v] of m) if ((ign ? keyOf(k, true) : k) === want) return v.clone();
+        return undefined;
+      },
+      async put(req, res) { if (!store.has(name)) store.set(name, new Map()); store.get(name).set(keyOf(req), res.clone()); },
+      // All or nothing, as the real one: one file that does not come stores none.
+      async addAll(reqs) {
+        const got = [];
+        for (const r of reqs) {
+          const res = await lab.fetch(r);
+          if (!res.ok) throw new TypeError(`addAll: ${res.status}`);
+          got.push([keyOf(r), res]);
+        }
+        if (!store.has(name)) store.set(name, new Map());
+        for (const [k, v] of got) store.get(name).set(k, v);
+      },
+    });
+    const caches = {
+      async open(name) { if (!store.has(name)) store.set(name, new Map()); return cacheFor(name); },
+      async keys() { return [...store.keys()]; },
+      async delete(name) { return store.delete(name); },
+      async match(req, opts) {
+        for (const name of store.keys()) { const hit = await cacheFor(name).match(req, opts); if (hit) return hit; }
+        return undefined;
+      },
+    };
+    class LabRequest extends Request {
+      constructor(u, o) { super(typeof u === 'string' ? new URL(u, BASE).href : u, o); }
+    }
+    const settle = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); };
+    lab.worker = (src) => {
+      const handlers = {};
+      const self = {
+        location: new URL('sw.js', BASE),
+        addEventListener: (type, fn) => { handlers[type] = fn; },
+        skipWaiting: async () => {},
+        clients: { claim: async () => {} },
+      };
+      // eslint-disable-next-line no-new-func
+      new Function('self', 'caches', 'fetch', 'Request', src)(self, caches, lab.fetch, LabRequest);
+      const run = async (type) => { let p; handlers[type]({ waitUntil: (x) => { p = x; } }); await p; };
+      return {
+        install: () => run('install'),
+        activate: () => run('activate'),
+        // What a page asking for `path` is given (null: nothing), once the
+        // worker's own writes after answering have finished.
+        async get(path, mode) {
+          let p;
+          handlers.fetch({ request: { url: new URL(path, BASE).href, method: 'GET', mode: mode || 'cors' }, respondWith: (x) => { p = x; } });
+          let text = null;
+          try { const res = await p; text = res && res.ok ? await res.text() : null; } catch (e) { text = null; }
+          await settle();
+          return text;
+        },
+      };
+    };
+    lab.cacheText = async (name, path) => { const r = await cacheFor(name).match(path); return r ? r.text() : null; };
+    return lab;
+  }
+  async function v245SwSource() {
+    const src = await v245Text('sw.js');
+    const list = src.slice(src.indexOf('const APP_SHELL = ['), src.indexOf('];', src.indexOf('const APP_SHELL = [')));
+    const shell = [...list.matchAll(/'\.\/([^']*)'/g)].map((m) => m[1]);
+    return { src, shell, as: (name) => src.replace(/field-inspect-v\d+/, name) };
+  }
+
+  test('(v245 fix OPS-1) a release that half downloads leaves the phone wholly on the old version: no shell file is written into a cache after install, other files (pdf.js) go to a cache of their own, and the next whole release replaces everything', async () => {
+    const { src, shell, as } = await v245SwSource();
+    assert(shell.length > 100 && shell.includes('version.js') && shell.includes('app.js') && shell.includes(''), `the shell list was read (${shell.length} files)`);
+    const lab = v245SwLab();
+    const serve = (ver, missing) => {
+      lab.files = {};
+      for (const p of shell) if (p !== missing) lab.files[p] = `${ver}:${p}`;
+      lab.files['vendor/pdfjs/pdf.min.mjs'] = `${ver}:pdfjs`;
+    };
+    // 1. v1 is installed and opened.
+    serve('v1');
+    const v1 = lab.worker(as('lab-v1'));
+    await v1.install();
+    await v1.activate();
+    assertEqual((await lab.store.get('lab-v1')).size, shell.length, 'every shell file is kept at install');
+    for (const p of shell) assertEqual(await v1.get(p), `v1:${p}`, `v1 opens with v1 ${p || './'}`);
+    assertEqual(await v1.get('index.html?demo=1', 'navigate'), 'v1:index.html', 'the demo link opens v1');
+
+    // 2. v2 is released, and one file of it does not come down (weak signal).
+    serve('v2', 'icons/icon-maskable.svg');
+    const v2 = lab.worker(as('lab-v2'));
+    let installed = true;
+    try { await v2.install(); } catch (e) { installed = false; }
+    assert(!installed, 'the half-downloaded v2 does not install (all or nothing)');
+
+    // 3. The phone opens the app again, twice, with the network working:
+    //    still v1 everywhere. On v244 the second open ran v2's version.js,
+    //    app.js and the rest inside v1's screen: the old worker had written
+    //    each one it fetched into v1's cache.
+    lab.hits = [];
+    for (let round = 1; round <= 2; round++) {
+      const mixed = [];
+      for (const p of shell) { const got = await v1.get(p); if (got !== `v1:${p}`) mixed.push(`${p || './'}=${got}`); }
+      assertEqual(mixed.length, 0, `open ${round}: every file is still v1 (${mixed.slice(0, 6).join(', ')})`);
+      assertEqual(await v1.get('index.html?demo=1', 'navigate'), 'v1:index.html', `open ${round}: the page is v1`);
+    }
+    assertEqual(await lab.cacheText('lab-v1', 'version.js'), 'v1:version.js', 'v1\'s cache still holds v1\'s version.js');
+    assertEqual(lab.hits.filter((p) => shell.includes(p)).length, 0, `a shell file in the cache is not fetched again (${lab.hits.slice(0, 5).join(', ')})`);
+
+    // 4. pdf.js (not in the shell) comes from the network the first time and
+    //    is kept in its own cache, never in the shell's; with no signal it is
+    //    still there, and so is the whole shell.
+    assertEqual(await v1.get('vendor/pdfjs/pdf.min.mjs'), 'v2:pdfjs', 'pdf.js is fetched when first needed');
+    assert(lab.store.has('lab-v1-runtime') && await lab.cacheText('lab-v1-runtime', 'vendor/pdfjs/pdf.min.mjs'), 'and kept in the runtime cache');
+    assertEqual(await lab.cacheText('lab-v1', 'vendor/pdfjs/pdf.min.mjs'), null, 'not in the shell\'s');
+    assertEqual(lab.store.get('lab-v1').size, shell.length, 'the shell\'s cache holds exactly what the install wrote');
+    lab.offline = true;
+    assertEqual(await v1.get('vendor/pdfjs/pdf.min.mjs'), 'v2:pdfjs', 'no signal: pdf.js still opens');
+    assertEqual(await v1.get('app.js'), 'v1:app.js', 'and the app is v1');
+    assertEqual(await v1.get('scope-qr.html?x=1', 'navigate'), 'v1:index.html', 'a page never kept falls back to the app with no signal');
+    lab.offline = false;
+
+    // 5. Signal back, the whole of v2 comes down: v2 replaces v1 entirely.
+    serve('v2');
+    const v2b = lab.worker(as('lab-v2'));
+    await v2b.install();
+    await v2b.activate();
+    assertEqual((await lab.store.keys()).filter((n) => n !== 'lab-v2').join(','), '', 'v1\'s caches (shell and runtime) are cleared');
+    const old = [];
+    for (const p of shell) { const got = await v2b.get(p); if (got !== `v2:${p}`) old.push(`${p || './'}=${got}`); }
+    assertEqual(old.length, 0, `every file is v2 now (${old.slice(0, 6).join(', ')})`);
+    assertEqual(await v2b.get('index.html?demo=1', 'navigate'), 'v2:index.html', 'the page is v2');
+
+    // The rule, in the file.
+    assert(/const RUNTIME_CACHE = `\$\{CACHE_NAME\}-runtime`;/.test(src), 'the runtime cache carries the version\'s name');
+    assert(!/caches\.open\(CACHE_NAME\)\.then\(\(cache\) => cache\.put\(/.test(src), 'nothing is put into the shell\'s cache after install');
+    assert(/n !== CACHE_NAME && n !== RUNTIME_CACHE/.test(src), 'a new version clears both of the old one\'s caches');
+  });
+
+  test('(v245 fix OPS-9) the demo\'s send preview opens with no signal: every file demo-send.js loads, and what those load, is in the offline copy', async () => {
+    const { shell, as } = await v245SwSource();
+    const demoSend = await v245Text('demo-send.js');
+    const need = new Set();
+    const queue = [...demoSend.matchAll(/import\('\.\/([^']+)'\)/g)].map((m) => m[1]);
+    assert(queue.length >= 3, `demo-send.js loads its shared files (${queue.join(', ')})`);
+    while (queue.length) {
+      const p = queue.shift();
+      if (need.has(p)) continue;
+      need.add(p);
+      const code = (await v245Text(p)).split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+      const dir = p.slice(0, p.lastIndexOf('/') + 1);
+      for (const m of code.matchAll(/(?:from|import)\s+'\.\/([^']+)'/g)) queue.push(dir + m[1]);
+    }
+    for (const f of ['supabase/functions/_shared/email-shell.js', 'supabase/functions/_shared/report-email-names.js', 'supabase/functions/_shared/quote-portal.js',
+      'supabase/functions/_shared/brand.js', 'supabase/functions/_shared/sharepoint-names.js']) {
+      assert(need.has(f), `${f} is one of them`);
+    }
+    const missing = [...need].filter((p) => !shell.includes(p));
+    assertEqual(missing.length, 0, `all in sw.js's shell list (${missing.join(', ')})`);
+    // And they really open with no signal: the worker installs, then the
+    // network goes, and each is answered from the offline copy.
+    const lab = v245SwLab();
+    for (const p of shell) lab.files[p] = `x:${p}`;
+    const w = lab.worker(as('lab-ops9'));
+    await w.install();
+    await w.activate();
+    lab.offline = true;
+    for (const p of need) assertEqual(await w.get(p), `x:${p}`, `${p} opens with no signal`);
+  });
+
+  test('(v245 fix DATA-2) the sync bar says "All backed up" only when it is true: a job, report or client the server did not take is counted as waiting, a refusal stays said after the sync, a push cut off still counts, and nothing is sent again because of it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SW = win.SyncWaiting;
+    assert(SW && typeof SW.track === 'function' && typeof SW.finishedStatus === 'function', 'sync.js keeps what the server has not taken (SyncWaiting)');
+    await atJobList(win, doc);
+    const syncBar = doc.getElementById('sync-bar');
+    const barWasHidden = syncBar.classList.contains('hidden');
+    const said = () => doc.getElementById('sync-status-text').textContent;
+    const level = () => syncBar.getAttribute('data-sync-level');
+    const detail = () => doc.getElementById('sync-detail');
+    const show = async (status) => {
+      win.SyncState.setTestInput({ online: true, status, pending: 0 });
+      await win.SyncState.refreshRecords();
+    };
+    const finish = (note) => SW.finishedStatus({ failedTables: [], refusalNote: note || null, now: Date.now() });
+    SW.reset();
+    const job = await win.DB.addJob({ name: 'V245 Waiting Job', address: '9 Waiting St' });
+    const job2 = await win.DB.addJob({ name: 'V245 Cut Off Job', address: '11 Waiting St' });
+    await win.DB.saveReport({ jobId: job.id, sections: {} });
+    const report = await win.DB.getReport(job.id);
+    const client = await win.DB.addClient({ name: 'V245 Waiting Client' });
+    let sends = 0;
+    const answer = (a) => async () => { sends += 1; return a; };
+    try {
+      syncBar.classList.remove('hidden');
+      await show(await finish());
+      assert(/^All backed up/.test(said()) && level() === 'ok', `nothing waits: "${said()}"`);
+
+      // A job whose push failed (signal dropped mid-sync, or a server fault).
+      await SW.track('jobs', job.id, job.updatedAt, answer('failed'));
+      let st = await finish();
+      assertEqual(st.state, 'synced', 'a failed send alone: the sync itself finished');
+      await show(st);
+      assertEqual(said(), 'Synced just now. 1 job still to upload', 'the bar counts it, as it counts photos');
+      assertEqual(level(), 'waiting', 'amber, not green');
+      assert(!/backed up/i.test(said()), 'never "backed up"');
+
+      // A report the server refuses, at every sync, and a client that failed.
+      const note = 'Not saved to the cloud — this job belongs to another technician. It is still on this device. Ask whoever it is assigned to, or have it reassigned to you.';
+      await SW.track('reports', job.id, report.updatedAt, answer('refused'));
+      await SW.track('clients', client.id, client.updatedAt, answer(false));
+      st = await finish(note);
+      assertEqual(st.state, 'partial', 'a refusal leaves the finished sync partial (v244 ended every sync "synced")');
+      assertEqual(st.error, note, 'with what the refusal said');
+      await show(st);
+      assertEqual(said(), '1 job, 1 report and 1 client not backed up yet. They are safe on this phone', 'how many, by name');
+      assertEqual(level(), 'problem', 'a problem, not success');
+      assert(!detail().classList.contains('hidden') && detail().textContent === note, 'the reason is shown under it');
+      assertEqual((await finish()).error, SW.REFUSED_WORDS, 'a refusal said before this sync still gets a sentence');
+      // The next sync is refused again: it stays said, and each sync sends once.
+      const before = sends;
+      await SW.track('reports', job.id, report.updatedAt, answer('refused'));
+      assertEqual(sends, before + 1, 'one send per sync, no retry inside');
+      await wait(700);
+      assertEqual(sends, before + 1, 'and nothing sends it again by itself (no retry storm)');
+      assertEqual((await finish(note)).state, 'partial', 'still partial');
+
+      // The bar at a 320 px phone with 125% text: the longer sentence wraps.
+      await frameViewport(win, 320);
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        await show(st);
+        await waitFor(() => syncBar.scrollWidth <= syncBar.clientWidth + 1, `fits 320 px at 125% text: ${syncBar.scrollWidth} in ${syncBar.clientWidth}`);
+      } finally {
+        doc.documentElement.style.fontSize = '';
+        frame.style.width = '';
+      }
+
+      // A push cut off (the app closed mid-send) is written down before it
+      // goes, so the next start counts it. While it is on its way on this
+      // page it is the "Syncing" the bar already says, not counted twice.
+      SW.track('jobs', job2.id, job2.updatedAt, () => new Promise(() => {}));
+      assertEqual((SW.saved()[`jobs|${job2.id}`] || {}).why, 'sending', 'kept on the phone before it goes');
+      assertEqual((await SW.records()).jobs, 1, 'not counted while on its way on this page');
+
+      // An older push answering late never marks what the server holds newer.
+      await SW.track('jobs', job.id, job.updatedAt + 10, answer('ok'));
+      await SW.track('jobs', job.id, job.updatedAt + 5, answer('failed'));
+      assertEqual((await SW.records()).jobs, 0, 'the server took the newer job: it no longer waits');
+
+      // The report goes through at last; the client agrees at the next pull.
+      await SW.track('reports', job.id, report.updatedAt, answer('ok'));
+      await win.SyncReconcile.reconcileTable({
+        table: 'clients', remoteRows: [{ id: client.id }], localRows: [client],
+        remoteId: (r) => r.id, localId: (l) => l.id, toLocal: () => ({ ...client }),
+        putRaw: async () => {}, push: async () => { throw new Error('nothing to send'); },
+      });
+      const left = await SW.records();
+      assertEqual(left.total, 0, `nothing waits now (${JSON.stringify(left)})`);
+      st = await finish();
+      assertEqual(st.state, 'synced', 'synced');
+      await show(st);
+      assert(/^All backed up/.test(said()) && level() === 'ok', `and only now: "${said()}"`);
+
+      // A record deleted on this phone no longer counts.
+      await SW.track('clients', client.id, client.updatedAt + 1, answer(false));
+      assertEqual((await SW.records()).clients, 1, 'waiting');
+      await win.DB.deleteClient(client.id);
+      assertEqual((await SW.records()).clients, 0, 'deleted here: dropped');
+
+      // Every push of the four goes through it, and the end of a sync uses it.
+      const sync = await v245Text('sync.js');
+      for (const [fn, table, name] of [['trackedPushJob(job)', 'jobs', 'pushJob'], ['trackedPushReport(report, opts)', 'reports', 'pushReport'], ['trackedPushInvoice(invoice)', 'invoices', 'pushInvoice'], ['trackedPushClient(client)', 'clients', 'pushClient']]) {
+        assert(new RegExp(`function ${fn.replace(/[()]/g, '\\$&')} \\{\\s+return trackPush\\('${table}'`).test(sync), `${fn} is tracked`);
+        assert(sync.includes(`    ${name}: ${fn.slice(0, fn.indexOf('('))},`), `and it is what window.Sync.${name} is`);
+      }
+      assert(sync.includes('    pushClients: trackedPushClients,') && sync.includes('    pushClientFills: trackedPushClientFills,'), 'the contact import\'s pushes too');
+      for (const p of ['push: trackedPushJob,', 'push: trackedPushReport,', 'push: trackedPushInvoice,', 'push: trackedPushClient,']) assert(sync.includes(p), `a sync pushes through it (${p})`);
+      const pull = sync.slice(sync.indexOf('  async function pullAll() {'), sync.indexOf('  // ---------- Auth ----------'));
+      assert(pull.includes('await finishedSyncStatus({ failedTables: failed, refusalNote: syncRefusalNote') && !pull.includes("setStatus({ state: 'synced'"), 'the end of a sync never says synced over a refusal');
+      assert(/settleWaiting\(table, id, local\.updatedAt\);[\s\S]{0,200}\} else if \(d\.action === 'push'\)/.test(sync), 'a pull clears what it settles');
+      const app = await v245Text('app.js');
+      assert(app.includes("if (result && result.ok && !result.waiting) toast('Sync complete');"), 'Sync now does not say "complete" while something waits');
+    } finally {
+      SW.reset();
+      win.SyncState.setTestInput(null);
+      if (barWasHidden) syncBar.classList.add('hidden');
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteJob(job2.id).catch(() => {});
+      await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  // ---------- v245 batch 1, review fixes (R1-*, R2-*) ----------
+  // The second look at batch 1 found these; each is proved here and, for the
+  // database ones, by the rollback-only trial too (M1-M17, S3h, O8b-O8e3).
+
+  test('(v245 fix R1-1) a report never moves to another business\'s job: changing one needs the job to be yours, no one moves a report to another job, and a subcontractor\'s save never writes into (or reads) a report filed under another business', async () => {
+    const code = await v245Sql();
+    const upd = v245Policy(code, 'org own or admin can update reports', 'reports');
+    assert(upd, 'the report change rule is made again in 084');
+    assert(code.includes('drop policy if exists "org own or admin can update reports" on public.reports;'), 'dropped by its own name first');
+    const using = upd.slice(upd.indexOf('using ('), upd.indexOf('with check ('));
+    const check = upd.slice(upd.indexOf('with check ('));
+    for (const [part, what] of [[using, 'which reports can be changed'], [check, 'what a change may leave']]) {
+      assert(/org_id = public\.my_org_id\(\)\s+and public\.job_in_my_org\(job_id\)/.test(part), `${what}: the row's business AND the job's`);
+      assert(/where j\.id = reports\.job_id and j\.org_id = public\.my_org_id\(\) and public\.owns_job\(j\.assigned_to\)/.test(part), `${what}: a technician's job is one of this business's`);
+    }
+    const keep = v245Fn(code, 'reports_keep_job');
+    assert(/if new\.job_id is distinct from old\.job_id\s+and current_user in \('authenticated', 'anon'\) then\s+raise exception 'A report stays on the job it was written for\.'\s+using errcode = '42501'/.test(keep), 'a report stays on its job');
+    assert(!/is_admin/.test(keep), 'for owners too (no owner exception, unlike photo records)');
+    assert(/create trigger reports_keep_job\s+before update of job_id on public\.reports/.test(code), 'checked whenever the job is written (a re-save with the same job is fine)');
+    assert(code.includes('revoke execute on function public.reports_keep_job() from public, anon, authenticated;'), 'run by nobody directly');
+    const save = v245Fn(code, 'sub_save_report');
+    const guard = save.indexOf('if had and cur.org_id is distinct from (select j.org_id from public.jobs j where j.id = v_job) then\n    return null;');
+    assert(guard > 0 && guard > save.indexOf('select * into cur from public.reports where job_id = v_job for update;') && guard < save.indexOf('update public.reports r set'), 'a subcontractor\'s save is refused before it writes into a report of another business');
+    assert(/security definer\s+set search_path = public/.test(save) && save.includes('if not public.sub_can_touch_job(v_job) then return null; end if;') && save.includes('if had and cur.finalized_at is not null then return null; end if;'), 'the rest of the live save is kept');
+    assert(/join public\.jobs j on j\.id = r\.job_id and j\.org_id = r\.org_id/.test(v245Fn(code, 'sub_my_reports')), 'and a subcontractor reads only the report of the job\'s own business');
+    assert(/like '%job_in_my_org\(job_id\)%'\) = 7\s+as own_jobs_only/.test(code), 'the closing check counts the seven rules');
+    assert(/tgname = 'reports_keep_job'[^\n]*as report_job_locked/.test(code), 'and the lock');
+  });
+
+  test('(v245 fix R1-2) only the server writes what an AI call used: a signed-in login cannot zero its own token counts', async () => {
+    const code = await v245Sql();
+    assert(code.includes('drop function if exists public.record_ai_tokens(bigint, integer, integer);'), 'the signed-in version of the first draft is dropped');
+    assert(/create or replace function public\.record_ai_tokens\(p_id bigint, p_user uuid, p_input integer, p_output integer\)/.test(code), 'the server names whose row it is');
+    assert(code.includes('revoke execute on function public.record_ai_tokens(bigint, uuid, integer, integer) from public, anon, authenticated;'), 'no signed-in login can run it');
+    assert(code.includes('grant execute on function public.record_ai_tokens(bigint, uuid, integer, integer) to service_role;'), 'only the server');
+    assert(!/grant execute on function public\.record_ai_tokens[^;]*to authenticated/.test(code), 'nothing grants it back');
+    assert(/not has_function_privilege\('authenticated', 'public\.record_ai_tokens\(bigint, uuid, integer, integer\)', 'EXECUTE'\)/.test(code), 'and the closing check says so');
+    const Q = await import(`../supabase/functions/_shared/ai-quota.js?cb=${Date.now()}`);
+    const calls = [];
+    const client = { rpc: async (name, args) => { calls.push({ name, args }); return { data: true, error: null }; } };
+    assertEqual(await Q.recordAiTokens(client, 5, '', { input: 1, output: 1 }), false, 'no person: nothing written');
+    assertEqual(await Q.recordAiTokens(null, 5, 'u-1', { input: 1, output: 1 }), false, 'no server client: nothing written');
+    assertEqual(calls.length, 0, 'and nothing asked');
+    const fn = v245Ts(await v245Text('supabase/functions/analyze-inspection/index.ts'));
+    assert(fn.includes("const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';"), 'the AI function has the server key');
+    assert(/createClient\(SUPABASE_URL, SERVICE_ROLE_KEY, \{ auth: \{ persistSession: false, autoRefreshToken: false \} \}\)/.test(fn), 'its own client for the counts');
+    assert(!/recordAiTokens\(supabaseClient/.test(fn), 'never the caller\'s client');
+    assert(/Object\.entries\(\{ ANTHROPIC_API_KEY, SUPABASE_URL, SUPABASE_ANON_KEY \}\)/.test(fn), 'and the AI still works without it (not a required secret)');
+  });
+
+  test('(v245 fix R1-4) staff cannot mark a client\'s acceptance replaced: that would void the client\'s real signature for good', async () => {
+    const code = await v245Sql();
+    const grants = [...code.matchAll(/grant update \(([^)]*)\) on public\.client_acceptances to authenticated;/g)].map((m) => m[1]);
+    assertEqual(grants.length, 1, 'one column grant');
+    assertEqual(grants[0].split(',').map((c) => c.trim()).sort().join(','), 'applied_to_report_at,updated_at', 'only "it went on the report"');
+    const cols = /revoke update \(([^)]*)\)\s+on public\.client_acceptances from authenticated;/.exec(code);
+    assert(cols && /\bsuperseded_at\b/.test(cols[1]), 'and "replaced" is taken away, also from a database a first draft of 084 already gave it to');
+    assert(/not has_column_privilege\('authenticated', 'public\.client_acceptances', 'superseded_at', 'UPDATE'\)/.test(code), 'the closing check says so');
+    // Nothing in the app or the server functions writes it: only reads.
+    for (const file of ['client-agreement.js', 'client-link.js', 'records-pack.js', 'whats-new.js', 'report.js', 'sync.js', 'app.js',
+      'supabase/functions/client-portal/index.ts', 'supabase/functions/portal-chat/index.ts', 'supabase/functions/send-client-message/index.ts']) {
+      const src = await v245Text(file);
+      assert(!/superseded_at\s*:/.test(src) && !/superseded_at\s*=/.test(src), `${file}: never writes "replaced"`);
+    }
+  });
+
+  test('(v245 fix R2-1) on a PC, Home\'s sync line follows the bar: a second record waiting at the same level is counted, and the one that cleared is no longer named', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SW = win.SyncWaiting;
+    await atJobList(win, doc);
+    const syncBar = doc.getElementById('sync-bar');
+    const barWasHidden = syncBar.classList.contains('hidden');
+    const homeText = () => (doc.getElementById('home-sync-text') || {}).textContent || '';
+    const answer = (a) => async () => a;
+    SW.reset();
+    const job = await win.DB.addJob({ name: 'V245 Home Line Job', address: '3 Line St' });
+    await win.DB.saveReport({ jobId: job.id, sections: {} });
+    const report = await win.DB.getReport(job.id);
+    const client = await win.DB.addClient({ name: 'V245 Home Line Client' });
+    try {
+      await deskOn(win, doc);
+      await frameViewport(win, 1280);
+      // As in the real app: Home keeps itself current (deskOn pauses it for
+      // tests that draw Home from records of their own).
+      win.HomeUI.paused = false;
+      syncBar.classList.remove('hidden');
+      win.SyncState.setTestInput({ online: true, status: await SW.finishedStatus({ failedTables: [], now: Date.now() }), pending: 0 });
+      await win.SyncState.refreshRecords();
+      doc.getElementById('desk-home').click();
+      await waitFor(() => /^All backed up/.test(homeText()), `Home opens with the sync line (${homeText()})`);
+
+      await SW.track('jobs', job.id, job.updatedAt, answer('failed'));
+      await waitFor(() => homeText() === 'Synced just now. 1 job still to upload', `one job waits (${homeText()})`);
+      await SW.track('reports', job.id, report.updatedAt, answer('failed'));
+      await waitFor(() => homeText() === 'Synced just now. 1 job and 1 report still to upload', `a report at the same level is counted on Home too (${homeText()})`);
+      await SW.track('clients', client.id, client.updatedAt, answer('failed'));
+      await waitFor(() => homeText() === 'Synced just now. 1 job, 1 report and 1 client still to upload', `and a client (${homeText()})`);
+      await SW.track('jobs', job.id, job.updatedAt, answer('ok'));
+      await waitFor(() => homeText() === 'Synced just now. 1 report and 1 client still to upload', `the job cleared: no longer named (${homeText()})`);
+      assertEqual(homeText(), doc.getElementById('sync-status-text').textContent, 'the same words as the bar');
+      assertEqual(doc.querySelectorAll('#home-content .home-sync-wrap').length, 1, 'one sync line, drawn in place');
+      w237OnTop(doc, doc.getElementById('home-sync-text'), 'Home\'s sync line');
+      const now = doc.getElementById('home-sync-now');
+      assert(now && deskShown(win, now), 'and its Sync now');
+    } finally {
+      SW.reset();
+      win.SyncState.setTestInput(null);
+      if (barWasHidden) syncBar.classList.add('hidden');
+      await deskOff(win, doc);
+      await atJobList(win, doc);
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteClient(client.id).catch(() => {});
+    }
+  });
+
+  test('(v245 fix R2-2) the demo and the suite keep their own "not backed up yet" list: opening the demo no longer empties the real one', async () => {
+    const win = frame.contentWindow;
+    const SW = win.SyncWaiting;
+    assertEqual(SW.key, 'scope.waiting.v1.test', 'the suite counts its own list');
+    // The key follows the database db.js opens, decided once at load.
+    const sync = await v245Text('sync.js');
+    const decl = /const WAITING_KEY = ([^;]*);/.exec(sync);
+    assert(decl, 'sync.js names its list');
+    const keyFor = (w) => new Function('window', `return (${decl[1]});`)(w);
+    assertEqual(keyFor({ IS_TEST: false, IS_DEMO: false }), 'scope.waiting.v1', 'the real app: the list it always had');
+    assertEqual(keyFor({ IS_TEST: false, IS_DEMO: true }), 'scope.waiting.v1.demo', 'the demo: its own');
+    assertEqual(keyFor({ IS_TEST: true, IS_DEMO: false }), 'scope.waiting.v1.test', 'the suite: its own');
+    const db = await v245Text('db.js');
+    assert(/const DB_NAME = window\.IS_TEST \? 'field-inspect-db-test'\s+: window\.IS_DEMO \? 'field-inspect-db-demo'/.test(db), 'the same order as the databases');
+    // What the real app left (a failed job and a refused report) is not
+    // touched by counting another mode's records, none of which are here.
+    const REAL = 'scope.waiting.v1';
+    const was = win.localStorage.getItem(REAL);
+    const seeded = JSON.stringify({ 'jobs|real-job-1': { at: 5, why: 'failed' }, 'reports|real-job-1': { at: 6, why: 'refused' } });
+    try {
+      win.localStorage.setItem(REAL, seeded);
+      SW.reset();
+      await SW.track('jobs', 'v245-not-on-this-phone', 1, async () => 'failed');
+      const counted = await SW.records();
+      assertEqual(counted.total, 0, 'a record not in this database is dropped from this mode\'s list');
+      await wait(400);
+      SW.saved();
+      assertEqual(win.localStorage.getItem(REAL), seeded, 'and the real list is exactly as it was');
+    } finally {
+      if (was == null) win.localStorage.removeItem(REAL); else win.localStorage.setItem(REAL, was);
+      SW.reset();
+    }
+  });
+
+  test('(v245 fix R2-3) a refused invoice keeps saying what to do: its own sentence stays under the bar at every later sync, and after a restart', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const SW = win.SyncWaiting;
+    await atJobList(win, doc);
+    const syncBar = doc.getElementById('sync-bar');
+    const barWasHidden = syncBar.classList.contains('hidden');
+    const detail = () => doc.getElementById('sync-detail');
+    const finish = (note) => SW.finishedStatus({ failedTables: [], refusalNote: note || null, now: Date.now() });
+    SW.reset();
+    const job = await win.DB.addJob({ name: 'V245 Refused Invoice Job', address: '5 Refused St' });
+    await win.DB.saveInvoice({ id: 'v245-r23-invoice', jobId: job.id, number: 'INV-2026-0042', lines: [] });
+    const inv = await win.DB.getInvoice('v245-r23-invoice');
+    const words = 'Invoice INV-2026-0042 is saved on this device only. Scope\'s server would not take it from your login, most likely because its job is now assigned to someone else. Ask the office to check that job.';
+    try {
+      syncBar.classList.remove('hidden');
+      // The first refusal: said, and kept with the invoice (as sync.js's
+      // reportInvoiceRefusal does while the push is answered).
+      await SW.track('invoices', inv.id, inv.updatedAt, async () => { SW.words('invoices', inv.id, words); return { result: 'refused' }; }, () => 'refused');
+      let st = await finish(words);
+      assertEqual(st.error, words, 'the first sync says it');
+      // The next sync: refused again, "already said", so nothing new is said.
+      await SW.track('invoices', inv.id, inv.updatedAt, async () => ({ result: 'skipped' }), () => 'refused');
+      st = await finish();
+      assertEqual(st.state, 'partial', 'still not backed up');
+      assertEqual(st.error, words, `the next sync still says what to do (not "${SW.REFUSED_WORDS}")`);
+      win.SyncState.setTestInput({ online: true, status: st, pending: 0 });
+      await win.SyncState.refreshRecords();
+      assertEqual(doc.getElementById('sync-status-text').textContent, '1 invoice not backed up yet. It is safe on this phone', 'the bar counts it');
+      assert(!detail().classList.contains('hidden') && detail().textContent === words, 'and the sentence is under it');
+      assert(/Ask the office to check that job\.$/.test(detail().textContent), 'with the next step');
+      // Kept on the phone for the next start: the stamp, why and the sentence only.
+      const saved = SW.saved()[`invoices|${inv.id}`];
+      assert(saved && saved.why === 'refused' && saved.words === words, 'kept for the next start');
+      assertEqual(Object.keys(saved).sort().join(','), 'at,why,words', 'nothing else about the invoice is kept');
+      // Once it goes through, it no longer waits, and nothing is said.
+      await SW.track('invoices', inv.id, inv.updatedAt + 1, async () => ({ result: 'stored' }), () => 'ok');
+      st = await finish();
+      assertEqual(st.state, 'synced', 'synced');
+      assert(!SW.saved()[`invoices|${inv.id}`], 'and its sentence is gone with it');
+      // The sync itself keeps it: the invoice's refusal notes it.
+      const sync = await v245Text('sync.js');
+      const fn = sync.slice(sync.indexOf('  function reportInvoiceRefusal(inv, info) {'), sync.indexOf('  function trackedPushInvoice(invoice) {'));
+      const note = fn.indexOf("noteWaitingWords('invoices', inv && inv.id, message);");
+      assert(note > fn.indexOf('const message = refusalWords(inv, info);') && note < fn.indexOf('setStatus('), 'sync.js keeps the sentence when it says it');
+      assert(sync.includes('error: refusalNote || w.words || REFUSED_WORDS'), 'and the end of a sync uses it before the general words');
+    } finally {
+      SW.reset();
+      win.SyncState.setTestInput(null);
+      if (barWasHidden) syncBar.classList.add('hidden');
+      await win.DB.deleteJob(job.id).catch(() => {});
     }
   });
 

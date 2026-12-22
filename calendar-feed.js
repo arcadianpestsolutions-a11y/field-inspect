@@ -5,10 +5,15 @@
 // `calendar-feed` Edge Function reading the token this module writes.
 //
 // The token in that URL is the ENTIRE access control for the feed — anyone
-// holding it can see every booked job's name, address and notes, with no
-// login. That's unavoidable (a calendar app subscribing to a URL cannot log
+// holding it can see every booked job's name and address, with no login
+// (v245: no longer the client's phone or the job notes). That's unavoidable (a calendar app subscribing to a URL cannot log
 // in), so this treats the link the way a password reset link is treated
 // elsewhere: shown once, copyable, and replaceable if it ever leaks.
+//
+// v245 (audit SEC-5): the link is the OWNER's. It lists every booked client
+// and keeps working after a technician leaves, so only an owner (admin) sees
+// the Calendar button, and the server agrees (migration 084: admin-only
+// rules, and the link is switched off when someone leaves the business).
 (() => {
   'use strict';
 
@@ -23,6 +28,21 @@
   if (!openBtn || !panel) return; // markup not present — nothing to wire up
 
   const { toast } = window.Common;
+
+  // Demo, and a phone with no sign-in, show it, as every owner screen does
+  // (app.js isAdminUser): there is no server there to agree or refuse.
+  function mayUseFeed() {
+    if (window.IS_DEMO) return true;
+    const S = window.Sync;
+    if (!S || typeof S.isAdmin !== 'function') return true;
+    if (window.Subcontractor && typeof window.Subcontractor.isSub === 'function' && window.Subcontractor.isSub()) return false;
+    try { return !!S.isAdmin(); } catch (e) { return false; }
+  }
+  function syncButton() {
+    const allowed = mayUseFeed();
+    openBtn.classList.toggle('hidden', !allowed);
+    if (!allowed) panel.classList.add('hidden');
+  }
 
   // ai.js's humanError exists for a different domain (Edge Function/network
   // failures) and falls through to the raw string for anything it doesn't
@@ -129,6 +149,7 @@
   }
 
   async function openPanel() {
+    if (!mayUseFeed()) { syncButton(); return; }
     // Both this and the booking assistant are panels inside the same
     // scheduler screen, opened from adjacent header icons — without this,
     // opening one after the other left both stacked on screen at once.
@@ -147,6 +168,15 @@
   }
 
   openBtn.addEventListener('click', openPanel);
+  // Asked again whenever the Diary opens and whenever who-may-do-what
+  // changes, since the role is learnt after the app has drawn.
+  syncButton();
+  document.addEventListener('scope-access-changed', syncButton);
+  const diary = document.getElementById('view-scheduler');
+  if (diary && typeof MutationObserver === 'function') {
+    new MutationObserver(() => { if (!diary.classList.contains('hidden')) syncButton(); })
+      .observe(diary, { attributes: true, attributeFilter: ['class'] });
+  }
   if (closeBtn) closeBtn.addEventListener('click', () => panel.classList.add('hidden'));
 
   generateBtn.addEventListener('click', async () => {
@@ -196,5 +226,5 @@
 
   // Exposed so the suite can assert on the wording a technician actually
   // reads, same reasoning as sync.js's window.SyncMessages.
-  window.CalendarFeedMessages = { feedErrorText, randomToken, feedUrlFor };
+  window.CalendarFeedMessages = { feedErrorText, randomToken, feedUrlFor, mayUseFeed, syncButton };
 })();

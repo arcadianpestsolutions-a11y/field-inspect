@@ -10,7 +10,8 @@
 
   What it does, in order:
     1. Checks everything it needs is in place. With -Check it stops here.
-    2. Downloads every file from the photo bucket.
+    2. Downloads every file from the photo bucket, and every signed copy of a report
+       from the signed-copies bucket (v245), each into its own folder.
     3. Dumps the database with pg_dump into one compressed file.
     4. Checks the dump can be read back (pg_restore --list).
     5. Writes a README.txt into the backup folder saying what it is.
@@ -18,7 +19,9 @@
   With -PhotosOnly it does something different and smaller (for when Supabase Pro
   backs up the database, which no plan does for photos):
     1. Checks the Supabase tool, the login and the folder. With -Check it stops here.
-    2. Lists every file in the photo bucket.
+    2. Lists every file in the photo bucket, then in the signed-copies bucket (the
+       signed copies of reports, kept for ever; v245). Each goes in its own folder:
+       <Folder>\photos and <Folder>\signed-copies. Steps 3 to 5 apply to both.
     3. Downloads only the files that have no copy yet into ONE growing copy,
        <Folder>\photos, in the same folders as online. Each file is downloaded under
        a temporary name and renamed when complete, so a cut-off run never leaves a
@@ -108,6 +111,9 @@ $ErrorActionPreference = 'Stop'
 # through <root>\supabase\.temp, which is why it is passed as --workdir below.
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Bucket = 'inspection-media'
+# v245 (audit DATA-3): the signed copies of reports, kept for ever. Backed up
+# with the photos in both modes, into a folder of their own.
+$SignedBucket = 'signed-copies'
 $Problems = New-Object System.Collections.ArrayList
 $ProblemFixes = New-Object System.Collections.ArrayList
 
@@ -473,11 +479,17 @@ if ($Cli -and $ProjectRef -and $PhotosOnly) {
   if ($bl.Code -eq 0 -and ((@($bl.Out) -join "`n") -match [regex]::Escape($Bucket))) { Write-Ok ('Logged in, and the photo bucket "' + $Bucket + '" is visible') }
   elseif ($bl.Code -eq 0) { Write-Fix 'Could not see the photo bucket.' 'Run:  .tools\supabase.exe login   (then run this again)' }
   else { Write-Fix 'Could not reach Supabase.' 'Check the internet connection, then run:  .tools\supabase.exe login' }
+  # v245 (DATA-3): the signed copies are backed up too.
+  if ($bl.Code -eq 0 -and ((@($bl.Out) -join "`n") -match [regex]::Escape($SignedBucket))) { Write-Ok ('The signed copies bucket "' + $SignedBucket + '" is visible') }
+  elseif ($bl.Code -eq 0) { Write-Fix ('Could not see the signed copies bucket "' + $SignedBucket + '".') 'Run:  .tools\supabase.exe login   (then run this again)' }
 } elseif ($Cli -and $ProjectRef) {
   try {
     $buckets = (& $Cli storage ls 'ss:///' --linked --experimental --workdir $Root) 2>&1 | Out-String
     if ($buckets -match [regex]::Escape($Bucket)) { Write-Ok ('Logged in, and the photo bucket "' + $Bucket + '" is visible') }
     else { Write-Fix 'Could not see the photo bucket.' 'Run:  .tools\supabase.exe login   (then run this again)' }
+    # v245 (DATA-3): the signed copies are backed up too.
+    if ($buckets -match [regex]::Escape($SignedBucket)) { Write-Ok ('The signed copies bucket "' + $SignedBucket + '" is visible') }
+    elseif ($buckets -match [regex]::Escape($Bucket)) { Write-Fix ('Could not see the signed copies bucket "' + $SignedBucket + '".') 'Run:  .tools\supabase.exe login   (then run this again)' }
   } catch {
     Write-Fix 'Could not reach Supabase.' 'Check the internet connection, then run:  .tools\supabase.exe login'
   }
@@ -575,126 +587,181 @@ if ($Check) {
 
 # ---------------------------------------------------------------------------
 # Photos only: copy the files that have no copy yet. Then stop.
+# v245 (audit DATA-3): two buckets, each into its own folder here, by the same
+# rules: the photos (inspection-media, into "photos") and the signed copies of
+# reports (signed-copies, into "signed-copies"), which Scope keeps for ever and
+# which no Supabase plan backs up. The photos go first. A bucket with no signed
+# copies in it yet is fine; an empty list of photos never is.
 # ---------------------------------------------------------------------------
 if ($PhotosOnly) {
-  try {
-    [void][IO.Directory]::CreateDirectory($PhotoMirror)
-  } catch {
-    Stop-PhotoFailed ('Could not create the folder ' + $PhotoMirror + '.') 'Choose another place with -Folder, or check the drive is plugged in and has room.'
+  $Sets = @(
+    @{ Bucket = 'inspection-media'; Mirror = (Join-Path $Folder 'photos'); Signed = $false },
+    @{ Bucket = $SignedBucket; Mirror = (Join-Path $Folder $SignedBucket); Signed = $true }
+  )
+  foreach ($set in $Sets) {
+    try {
+      [void][IO.Directory]::CreateDirectory($set.Mirror)
+    } catch {
+      Stop-PhotoFailed ('Could not create the folder ' + $set.Mirror + '.') 'Choose another place with -Folder, or check the drive is plugged in and has room.'
+    }
   }
-  Write-PhotoLog ('Starting photo backup into ' + $PhotoMirror)
+  Write-PhotoLog ('Starting photo backup into ' + $PhotoMirror + ' and ' + $Sets[1].Mirror)
   Write-Host ('Copying new photos into ' + $PhotoMirror) -ForegroundColor Cyan
+  Write-Host ('and new signed copies of reports into ' + $Sets[1].Mirror) -ForegroundColor Cyan
 
-  # Part-downloads left by a run that was cut off. Only our own temporary names,
-  # and only old ones, so a run still going at the same moment is not disturbed.
-  try {
-    $stale = @(Get-ChildItem -LiteralPath $PhotoMirror -Recurse -File -Filter ('*' + $PartSuffix) -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name.EndsWith($PartSuffix) -and $_.LastWriteTime -lt (Get-Date).AddHours(-2) })
-    foreach ($s in $stale) { Remove-Item -LiteralPath $s.FullName -Force -ErrorAction SilentlyContinue }
-  } catch { }
+  $Done = New-Object System.Collections.ArrayList
+  foreach ($set in $Sets) {
+    # The helpers above read these two.
+    $Bucket = $set.Bucket
+    $PhotoMirror = $set.Mirror
+    $signed = [bool]$set.Signed
+    $kind = 'photos'
+    if ($signed) { $kind = 'signed copies' }
+    $photosNote = ''
+    if ($signed -and $Done.Count -gt 0) { $photosNote = (' The new photos were copied and kept (' + $Done[0].Copied + ').') }
 
-  $localBefore = @(Get-MirrorFiles)
+    # Part-downloads left by a run that was cut off. Only our own temporary names,
+    # and only old ones, so a run still going at the same moment is not disturbed.
+    try {
+      $stale = @(Get-ChildItem -LiteralPath $PhotoMirror -Recurse -File -Filter ('*' + $PartSuffix) -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name.EndsWith($PartSuffix) -and $_.LastWriteTime -lt (Get-Date).AddHours(-2) })
+      foreach ($s in $stale) { Remove-Item -LiteralPath $s.FullName -Force -ErrorAction SilentlyContinue }
+    } catch { }
 
-  # The list of everything online. Lists only; changes nothing. The trailing / matters:
-  # without it the tool lists every BUCKET whose name starts with "inspection-media".
-  Write-Host '  Getting the list of files online...'
-  $list = Invoke-PhotoCli $null @('storage', 'ls', '-r', ('ss:///' + $Bucket + '/'), '--linked', '--experimental', '--workdir', $Root, '--output-format', 'json')
-  if ($list.Code -ne 0) {
-    Write-PhotoLog ('Listing failed (code ' + $list.Code + '): ' + (Get-SafeErrorText $list.Err))
-    Stop-PhotoFailed 'Could not get the list of photos from Supabase, so nothing was copied.' (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' '))
-  }
-  $parsed = ConvertFrom-PhotoList $list.Out
-  if (-not $parsed.Ok) {
-    Stop-PhotoFailed 'The list of photos from Supabase was not in a form this script understands (the Supabase tool may have changed), so nothing was copied.' 'Show photo-backup.log and this note to whoever looks after Scope''s set-up. The copies already here are safe.'
-  }
-  $keys = @($parsed.List)
-  if ($keys.Count -eq 0) {
-    # Never "nothing new, all fine": the bucket is not empty, so an empty list
-    # means the list is wrong.
-    if ($localBefore.Count -gt 0) {
-      Stop-PhotoFailed ('Supabase listed no photos at all, but this folder already holds ' + $localBefore.Count + ' backed-up files. The list must be wrong, so nothing was copied.') (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' '))
+    $localBefore = @(Get-MirrorFiles)
+
+    # The list of everything online. Lists only; changes nothing. The trailing / matters:
+    # without it the tool lists every BUCKET whose name starts with the bucket's name.
+    if ($signed) { Write-Host '  Getting the list of signed copies online...' }
+    else { Write-Host '  Getting the list of files online...' }
+    $list = Invoke-PhotoCli $null @('storage', 'ls', '-r', ('ss:///' + $Bucket + '/'), '--linked', '--experimental', '--workdir', $Root, '--output-format', 'json')
+    if ($list.Code -ne 0) {
+      Write-PhotoLog ('Listing failed (' + $kind + ', code ' + $list.Code + '): ' + (Get-SafeErrorText $list.Err))
+      if ($signed) { Stop-PhotoFailed ('Could not get the list of signed copies of reports from Supabase, so no signed copy was copied.' + $photosNote) (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' ')) }
+      Stop-PhotoFailed 'Could not get the list of photos from Supabase, so nothing was copied.' (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' '))
     }
-    Stop-PhotoFailed 'Supabase listed no photos at all, so nothing was copied.' (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' '))
-  }
-
-  # Which ones have no copy yet? An empty file counts as no copy.
-  $missing = New-Object System.Collections.ArrayList
-  foreach ($k in $keys) {
-    $p = Join-Path $PhotoMirror ($k -replace '/', '\')
-    $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
-    if ($null -eq $item -or $item.PSIsContainer -or $item.Length -le 0) { [void]$missing.Add($k) }
-  }
-  $alreadyCount = $keys.Count - $missing.Count
-
-  # Download them one at a time (each takes the Supabase tool a few seconds).
-  $copied = 0; $copiedBytes = [long]0; $failed = 0; $firstErr = $null
-  $emptyOnline = 0
-  $emptySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-  $i = 0
-  if ($missing.Count -gt 0) { Write-Host ('  ' + $keys.Count + ' files online, ' + $missing.Count + ' not backed up yet. Copying them (a few seconds each)...') }
-  foreach ($k in $missing) {
-    $i++
-    if ($missing.Count -le 20 -or ($i % 5) -eq 0 -or $i -eq $missing.Count) {
-      Write-Host ('  Copying ' + $i + ' of ' + $missing.Count + '...')
+    $parsed = ConvertFrom-PhotoList $list.Out
+    if (-not $parsed.Ok) {
+      if ($signed) { Stop-PhotoFailed ('The list of signed copies from Supabase was not in a form this script understands (the Supabase tool may have changed), so no signed copy was copied.' + $photosNote) 'Show photo-backup.log and this note to whoever looks after Scope''s set-up. The copies already here are safe.' }
+      Stop-PhotoFailed 'The list of photos from Supabase was not in a form this script understands (the Supabase tool may have changed), so nothing was copied.' 'Show photo-backup.log and this note to whoever looks after Scope''s set-up. The copies already here are safe.'
     }
-    $r = Save-OnePhoto $k
-    if ($r.Ok) {
-      if ($r.Empty) { $emptyOnline++; [void]$emptySet.Add($k) }
-      elseif ($r.Bytes -gt 0) { $copied++; $copiedBytes += $r.Bytes }
-    } else {
-      $failed++
-      if ($null -eq $firstErr) { $firstErr = @($r.Err) }
+    $keys = @($parsed.List)
+    if ($keys.Count -eq 0) {
+      # Never "nothing new, all fine" when the list is wrong. The photos bucket is
+      # never empty; the signed copies bucket may be (none signed online yet), but
+      # not once this folder holds copies of some.
+      if ($localBefore.Count -gt 0) {
+        if ($signed) { Stop-PhotoFailed ('Supabase listed no signed copies at all, but this folder already holds ' + $localBefore.Count + ' backed-up signed copies. The list must be wrong, so no signed copy was copied.' + $photosNote) (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' ')) }
+        Stop-PhotoFailed ('Supabase listed no photos at all, but this folder already holds ' + $localBefore.Count + ' backed-up files. The list must be wrong, so nothing was copied.') (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' '))
+      }
+      if (-not $signed) { Stop-PhotoFailed 'Supabase listed no photos at all, so nothing was copied.' (Get-PhotoAdvice ((@($list.Err) + @($list.Out)) -join ' ')) }
     }
-  }
 
-  # Check the result against the list, file by file.
-  $have = 0
-  $keySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-  foreach ($k in $keys) {
-    [void]$keySet.Add($k)
-    $item = Get-Item -LiteralPath (Join-Path $PhotoMirror ($k -replace '/', '\')) -ErrorAction SilentlyContinue
-    if ($null -ne $item -and -not $item.PSIsContainer -and $item.Length -gt 0) { $have++ }
-    elseif ($emptySet.Contains($k)) { $have++ }
+    # Which ones have no copy yet? An empty file counts as no copy.
+    $missing = New-Object System.Collections.ArrayList
+    foreach ($k in $keys) {
+      $p = Join-Path $PhotoMirror ($k -replace '/', '\')
+      $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+      if ($null -eq $item -or $item.PSIsContainer -or $item.Length -le 0) { [void]$missing.Add($k) }
+    }
+    $alreadyCount = $keys.Count - $missing.Count
+
+    # Download them one at a time (each takes the Supabase tool a few seconds).
+    $copied = 0; $copiedBytes = [long]0; $failed = 0; $firstErr = $null
+    $emptyOnline = 0
+    $emptySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $i = 0
+    if ($missing.Count -gt 0) {
+      if ($signed) { Write-Host ('  ' + $keys.Count + ' signed copies online, ' + $missing.Count + ' not backed up yet. Copying them (a few seconds each)...') }
+      else { Write-Host ('  ' + $keys.Count + ' files online, ' + $missing.Count + ' not backed up yet. Copying them (a few seconds each)...') }
+    }
+    foreach ($k in $missing) {
+      $i++
+      if ($missing.Count -le 20 -or ($i % 5) -eq 0 -or $i -eq $missing.Count) {
+        Write-Host ('  Copying ' + $i + ' of ' + $missing.Count + '...')
+      }
+      $r = Save-OnePhoto $k
+      if ($r.Ok) {
+        if ($r.Empty) { $emptyOnline++; [void]$emptySet.Add($k) }
+        elseif ($r.Bytes -gt 0) { $copied++; $copiedBytes += $r.Bytes }
+      } else {
+        $failed++
+        if ($null -eq $firstErr) { $firstErr = @($r.Err) }
+      }
+    }
+
+    # Check the result against the list, file by file.
+    $have = 0
+    $keySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($k in $keys) {
+      [void]$keySet.Add($k)
+      $item = Get-Item -LiteralPath (Join-Path $PhotoMirror ($k -replace '/', '\')) -ErrorAction SilentlyContinue
+      if ($null -ne $item -and -not $item.PSIsContainer -and $item.Length -gt 0) { $have++ }
+      elseif ($emptySet.Contains($k)) { $have++ }
+    }
+    $localAfter = @(Get-MirrorFiles)
+    $keptOld = 0
+    foreach ($f in $localAfter) {
+      $rel = $f.FullName.Substring($PhotoMirror.Length).TrimStart('\') -replace '\\', '/'
+      if (-not $keySet.Contains($rel)) { $keptOld++ }
+    }
+    $folderBytes = ($localAfter | Measure-Object -Property Length -Sum).Sum
+    if ($null -eq $folderBytes) { $folderBytes = 0 }
+    [void]$Done.Add(@{
+      Signed = $signed; Online = $keys.Count; Already = $alreadyCount; Copied = $copied
+      CopiedMb = [math]::Round($copiedBytes / 1MB, 1); Empty = $emptyOnline; Failed = $failed
+      FirstErr = $firstErr; KeptOld = $keptOld; Files = $localAfter.Count
+      FolderMb = [math]::Round($folderBytes / 1MB, 1); Have = $have; Bad = [int]$parsed.Bad
+    })
   }
-  $localAfter = @(Get-MirrorFiles)
-  $keptOld = 0
-  foreach ($f in $localAfter) {
-    $rel = $f.FullName.Substring($PhotoMirror.Length).TrimStart('\') -replace '\\', '/'
-    if (-not $keySet.Contains($rel)) { $keptOld++ }
-  }
-  $folderBytes = ($localAfter | Measure-Object -Property Length -Sum).Sum
-  if ($null -eq $folderBytes) { $folderBytes = 0 }
-  $copiedMb = [math]::Round($copiedBytes / 1MB, 1)
-  $folderMb = [math]::Round($folderBytes / 1MB, 1)
+  # Back to the photos for what follows.
+  $Bucket = 'inspection-media'
+  $PhotoMirror = $Sets[0].Mirror
+  $ph = $Done[0]
+  $sc = $Done[1]
 
   Write-Host ''
-  Write-Host ('  Files online:                ' + $keys.Count)
-  Write-Host ('  Already backed up:           ' + $alreadyCount)
-  Write-Host ('  Copied now:                  ' + $copied + ' (' + $copiedMb + ' MB)')
-  if ($emptyOnline -gt 0) { Write-Host ('  Empty online (0 bytes):      ' + $emptyOnline + ' (nothing in them to copy)') }
-  if ($failed -gt 0) { Write-Host ('  Could not be copied:         ' + $failed) -ForegroundColor Red }
-  Write-Host ('  Kept here, no longer online: ' + $keptOld)
-  Write-Host ('  Backup folder now holds:     ' + $localAfter.Count + ' files, ' + $folderMb + ' MB')
+  Write-Host ('  Files online:                ' + $ph.Online)
+  Write-Host ('  Already backed up:           ' + $ph.Already)
+  Write-Host ('  Copied now:                  ' + $ph.Copied + ' (' + $ph.CopiedMb + ' MB)')
+  if ($ph.Empty -gt 0) { Write-Host ('  Empty online (0 bytes):      ' + $ph.Empty + ' (nothing in them to copy)') }
+  if ($ph.Failed -gt 0) { Write-Host ('  Could not be copied:         ' + $ph.Failed) -ForegroundColor Red }
+  Write-Host ('  Kept here, no longer online: ' + $ph.KeptOld)
+  Write-Host ('  Backup folder now holds:     ' + $ph.Files + ' files, ' + $ph.FolderMb + ' MB')
+  $scLine = ('  Signed copies of reports:    ' + $sc.Online + ' online, ' + $sc.Already + ' had a copy already, ' + $sc.Copied + ' copied this run (' + $sc.CopiedMb + ' MB)')
+  if ($sc.Empty -gt 0) { $scLine += (', ' + $sc.Empty + ' empty with nothing to copy') }
+  $scLine += (', ' + $sc.KeptOld + ' kept here that are gone online; the folder holds ' + $sc.Files + ' files, ' + $sc.FolderMb + ' MB')
+  Write-Host $scLine
+  if ($sc.Failed -gt 0) { Write-Host ('  Signed copies that could not be copied: ' + $sc.Failed) -ForegroundColor Red }
 
-  $summary = ('online ' + $keys.Count + ', already ' + $alreadyCount + ', copied ' + $copied + ' (' + $copiedMb + ' MB), empty-online ' + $emptyOnline + ', failed ' + $failed + ', kept-not-online ' + $keptOld + ', folder ' + $localAfter.Count + ' files ' + $folderMb + ' MB')
-  $badNames = [int]$parsed.Bad
-  if ($failed -gt 0 -or $badNames -gt 0 -or $have -lt $keys.Count) {
-    Write-PhotoLog ('Counts: ' + $summary + ', bad names ' + $badNames)
+  $summary = ('online ' + $ph.Online + ', already ' + $ph.Already + ', copied ' + $ph.Copied + ' (' + $ph.CopiedMb + ' MB), empty-online ' + $ph.Empty + ', failed ' + $ph.Failed + ', kept-not-online ' + $ph.KeptOld + ', folder ' + $ph.Files + ' files ' + $ph.FolderMb + ' MB')
+  $summary += ('; signed copies: online ' + $sc.Online + ', already ' + $sc.Already + ', copied ' + $sc.Copied + ' (' + $sc.CopiedMb + ' MB), empty-online ' + $sc.Empty + ', failed ' + $sc.Failed + ', kept-not-online ' + $sc.KeptOld + ', folder ' + $sc.Files + ' files ' + $sc.FolderMb + ' MB')
+  $whats = @()
+  $firstErr = $null
+  foreach ($d in $Done) {
+    if ($d.Failed -gt 0 -or $d.Bad -gt 0 -or $d.Have -lt $d.Online) {
+      $short = $d.Online - $d.Have
+      if ($d.Signed) { $w = ($short.ToString() + ' of the ' + $d.Online + ' signed copies online could not be copied this time (' + $d.Copied + ' were copied fine and kept).') }
+      else { $w = ($short.ToString() + ' of the ' + $d.Online + ' files online could not be copied this time (' + $d.Copied + ' were copied fine and kept).') }
+      if ($d.Bad -gt 0) { $w += (' ' + $d.Bad + ' file(s) online have names this computer cannot save.') }
+      $whats += $w
+      if ($null -eq $firstErr -and $null -ne $d.FirstErr) { $firstErr = $d.FirstErr }
+    }
+  }
+  if ($whats.Count -gt 0) {
+    Write-PhotoLog ('Counts: ' + $summary + ', bad names ' + $ph.Bad + ' / ' + $sc.Bad)
     if ($null -ne $firstErr) { Write-PhotoLog ('First error: ' + (Get-SafeErrorText $firstErr)) }
-    $short = $keys.Count - $have
-    $what = ($short.ToString() + ' of the ' + $keys.Count + ' files online could not be copied this time (' + $copied + ' were copied fine and kept).')
-    if ($badNames -gt 0) { $what += (' ' + $badNames + ' file(s) online have names this computer cannot save.') }
     $advice = 'Run the photo backup again by hand (below). If the same files fail again, show photo-backup.log to whoever looks after Scope''s set-up.'
     if ($null -ne $firstErr) { $advice = Get-PhotoAdvice ($firstErr -join ' ') }
-    Stop-PhotoFailed $what $advice
+    Stop-PhotoFailed ($whats -join ' ') $advice
   }
 
   # A good run: leave a plain sign, and take away an old failure note.
   $allLine = 'Every file online has a copy here. Files deleted online are kept here.'
   $emptyNote = ''
-  if ($emptyOnline -gt 0) {
-    $allLine = ('Every file online has a copy here, except ' + $emptyOnline + ' empty one(s) with nothing in them to copy. Files deleted online are kept here.')
-    $emptyNote = (' (' + $emptyOnline + ' of them empty, with nothing in them to copy)')
+  if ($ph.Empty -gt 0) {
+    $allLine = ('Every file online has a copy here, except ' + $ph.Empty + ' empty one(s) with nothing in them to copy. Files deleted online are kept here.')
+    $emptyNote = (' (' + $ph.Empty + ' of them empty, with nothing in them to copy)')
   }
   $cloudLines = @()
   if ($OneDriveState -eq 'running') { $cloudLines = @('This folder is inside OneDrive, so it also goes to your Microsoft cloud.') }
@@ -710,26 +777,30 @@ if ($PhotosOnly) {
       'SCOPE PHOTO BACKUP - LAST GOOD RUN',
       '',
       ('When: ' + (Get-Date -Format 'dddd d MMMM yyyy, h:mm tt')),
-      ('Files online (photos and PDFs): ' + $keys.Count),
-      ('Already backed up before this run: ' + $alreadyCount),
-      ('Copied this run: ' + $copied + ' (' + $copiedMb + ' MB)')
+      ('Files online (photos and PDFs): ' + $ph.Online),
+      ('Already backed up before this run: ' + $ph.Already),
+      ('Copied this run: ' + $ph.Copied + ' (' + $ph.CopiedMb + ' MB)')
     )
-    if ($emptyOnline -gt 0) { $ok += ('Empty files online (0 bytes, nothing to copy): ' + $emptyOnline) }
+    if ($ph.Empty -gt 0) { $ok += ('Empty files online (0 bytes, nothing to copy): ' + $ph.Empty) }
     $ok += @(
-      ('Kept here that are no longer online: ' + $keptOld),
-      ('The "photos" folder here now holds ' + $localAfter.Count + ' files, ' + $folderMb + ' MB.'),
+      ('Kept here that are no longer online: ' + $ph.KeptOld),
+      ('The "photos" folder here now holds ' + $ph.Files + ' files, ' + $ph.FolderMb + ' MB.'),
+      '',
+      ('Signed copies of reports online: ' + $sc.Online + '. Downloaded this run: ' + $sc.Copied + ' (' + $sc.CopiedMb + ' MB). Kept here that are gone online: ' + $sc.KeptOld + '.'),
+      ('The "' + $SignedBucket + '" folder here now holds ' + $sc.Files + ' files, ' + $sc.FolderMb + ' MB.'),
       '',
       $allLine
     )
     $ok += $cloudLines
-    $ok += 'This folder holds clients'' photos. Keep it private.'
+    $ok += 'This folder holds clients'' photos and signed reports. Keep it private.'
     Set-Content -LiteralPath $PhotoOkFile -Value $ok
   } catch { }
   Write-PhotoLog ('OK: ' + $summary)
   if ($OneDriveState -eq 'stopped') { Write-PhotoLog 'Note: OneDrive was not running, so the copy may be on this computer only.' }
   Write-Host ''
-  if ($copied -eq 0) { Write-Host ('Photo backup complete. Nothing new to copy: all ' + $keys.Count + ' files online were already backed up' + $emptyNote + '.') -ForegroundColor Green }
-  else { Write-Host ('Photo backup complete. All ' + $keys.Count + ' files online are backed up' + $emptyNote + '.') -ForegroundColor Green }
+  if ($ph.Copied -eq 0) { Write-Host ('Photo backup complete. Nothing new to copy: all ' + $ph.Online + ' files online were already backed up' + $emptyNote + '.') -ForegroundColor Green }
+  else { Write-Host ('Photo backup complete. All ' + $ph.Online + ' files online are backed up' + $emptyNote + '.') -ForegroundColor Green }
+  Write-Host ('Signed copies of reports: all ' + $sc.Online + ' online have a copy here (' + $sc.Copied + ' new).') -ForegroundColor Green
   if ($OneDriveState -eq 'stopped') {
     Write-Warn 'OneDrive is not running, so for now this copy is on this computer only.' 'Start OneDrive (Start menu > OneDrive) and sign in so it also goes to your Microsoft cloud.'
   }
@@ -764,6 +835,38 @@ try {
   $mediaBytes = ($files | Measure-Object -Property Length -Sum).Sum
   if ($null -eq $mediaBytes) { $mediaBytes = 0 }
   Write-Ok ('Photo files: ' + $files.Count + ' files, ' + [math]::Round($mediaBytes / 1MB, 1) + ' MB')
+
+  # --- Signed copies of reports (v245, audit DATA-3) ------------------------
+  # Kept for ever by Scope, and backed up by no Supabase plan. Listed first: a
+  # bucket with nothing in it yet has nothing to download (and the tool is not
+  # asked to copy an empty bucket), and what comes down is checked against the
+  # list. Into its own folder, signed-copies, in the same folders as online.
+  Write-Host '  Downloading signed copies of reports...'
+  $signedDir = Join-Path $dest $SignedBucket
+  $photoBucket = $Bucket
+  $Bucket = $SignedBucket
+  try {
+    $sl = Invoke-PhotoCli $null @('storage', 'ls', '-r', ('ss:///' + $SignedBucket + '/'), '--linked', '--experimental', '--workdir', $Root, '--output-format', 'json')
+    if ($sl.Code -ne 0) { throw 'Getting the list of signed copies failed. Nothing was changed online. Run it again.' }
+    $sp = ConvertFrom-PhotoList $sl.Out
+  } finally { $Bucket = $photoBucket }
+  if (-not $sp.Ok) { throw 'The list of signed copies was not in a form this script understands. Nothing was changed online.' }
+  $signedKeys = @($sp.List)
+  if ($signedKeys.Count -gt 0) {
+    $sr = Invoke-PhotoCli $dest @('storage', 'cp', '-r', ('ss:///' + $SignedBucket), $SignedBucket, '--linked', '--experimental', '--workdir', $Root)
+    if ($sr.Code -ne 0) { throw 'Downloading the signed copies failed. Nothing was changed online. Run it again.' }
+  } else {
+    [void][IO.Directory]::CreateDirectory($signedDir)
+  }
+  $short = 0
+  foreach ($k in $signedKeys) {
+    if (-not (Test-Path -LiteralPath (Join-Path $signedDir ($k -replace '/', '\')) -PathType Leaf)) { $short++ }
+  }
+  if ($short -gt 0) { throw ($short.ToString() + ' of the ' + $signedKeys.Count + ' signed copies online did not download. Nothing was changed online. Run it again.') }
+  $signedFiles = @(Get-ChildItem -LiteralPath $signedDir -Recurse -File -ErrorAction SilentlyContinue)
+  $signedBytes = ($signedFiles | Measure-Object -Property Length -Sum).Sum
+  if ($null -eq $signedBytes) { $signedBytes = 0 }
+  Write-Ok ('Signed copies of reports: ' + $signedFiles.Count + ' files, ' + [math]::Round($signedBytes / 1MB, 1) + ' MB')
 
   # --- Database ------------------------------------------------------------
   $dumpFile = Join-Path $dest ('scope-database-' + $stamp + '.dump')
@@ -808,9 +911,11 @@ try {
     ('  ' + (Split-Path -Leaf $dumpFile) + '   the whole database (jobs, reports, invoices, clients, enquiries,'),
     '                                  safety statements, and the user accounts), compressed.',
     ('  ' + $Bucket + '\          every photo and PDF file, in the same folders as online.'),
+    ('  ' + $SignedBucket + '\             the signed copy of every report, in the same folders as online.'),
     '',
     'To restore: see docs/BACKUP-RUNBOOK.md, "Getting it back". In short, create a NEW Supabase',
-    'project, restore the .dump file into it with pg_restore, and upload the files back.',
+    'project, restore the .dump file into it with pg_restore, and upload both folders of files',
+    'back, each into a bucket of the same name.',
     '',
     'This folder holds your clients'' names, addresses and photos. Keep it private.',
     'A backup that lives only on this computer protects you from the cloud failing, not from',

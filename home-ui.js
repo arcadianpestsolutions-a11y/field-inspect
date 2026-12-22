@@ -887,6 +887,27 @@
   // (`paused` is for the suite, which draws Home from records of its own.)
   const live = () => shown() && !window.HomeUI.paused;
   document.addEventListener('scope-sync-state', () => { if (live()) refresh(); });
+  // v245 (review R2-1): the sync line's words changed at the same level (a
+  // second record waiting, or a different one): only that line is drawn
+  // again, from what the job list's bar says now.
+  document.addEventListener('scope-sync-line', () => { if (shown()) redrawSyncLine(); });
+  function redrawSyncLine() {
+    const head = document.querySelector('#home-content .home-head');
+    if (!head) return;
+    const old = head.querySelector('.home-sync-wrap');
+    const next = syncBlock();
+    if (!next) { if (old) old.remove(); return; }
+    if (old) {
+      const same = (sel) => ((old.querySelector(sel) || {}).textContent || '') === ((next.querySelector(sel) || {}).textContent || '');
+      const oldLine = old.querySelector('#home-sync');
+      const nextLine = next.querySelector('#home-sync');
+      if (same('#home-sync-text') && same('#home-sync-detail') && !!old.querySelector('#home-sync-now') === !!next.querySelector('#home-sync-now')
+        && oldLine && nextLine && oldLine.className === nextLine.className) return;
+      old.replaceWith(next);
+    } else {
+      head.appendChild(next);
+    }
+  }
   document.addEventListener('scope-org', () => { if (live()) refresh(); });
   // v230: what is running low was worked out again (stock.js).
   document.addEventListener('scope-stock', () => { if (live()) redraw(); });

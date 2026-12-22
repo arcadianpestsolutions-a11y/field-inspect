@@ -3,12 +3,17 @@
 ## Photos only (with Supabase Pro)
 
 Supabase Pro copies the database every day by itself. It **never copies the photos**
-(or the report PDFs), on any plan. This keeps your own copy of them, up to date.
+(or the report PDFs, or the signed copies of reports), on any plan. This keeps your own
+copy of them, up to date.
 
 **What it does**
 
 * Keeps one copy of every photo and PDF in
   `C:\Users\Tal\OneDrive\Scope-Photo-Backup\photos`, in the same folders as online.
+* Keeps one copy of every **signed copy of a report** (the frozen PDF Scope keeps of
+  each signed version, for ever) in `Scope-Photo-Backup\signed-copies`, the same way.
+  Nothing else backs these up. Until a report has been signed online that folder is
+  empty, and that is fine.
   Because that is inside OneDrive, the copy also goes up to your Microsoft cloud, so it
   survives this computer failing too, **but only while the OneDrive program is running
   and signed in** (the OneDrive cloud icon by the clock). If it is not running, the
@@ -39,7 +44,8 @@ Supabase Pro copies the database every day by itself. It **never copies the phot
 **How to check it worked.** Open `OneDrive\Scope-Photo-Backup`:
 
 * `LAST-PHOTO-BACKUP-OK.txt` says when the last good run was and how many files were
-  copied. If its date is more than two days old, the daily copy is not running.
+  copied, photos and signed copies. If its date is more than two days old, the daily
+  copy is not running.
 * `PHOTO-BACKUP-FAILED.txt` means the last run failed. It says what went wrong and what
   to do, in plain words. The usual cause is that the Supabase sign-in on this computer
   has run out: run `.tools\supabase.exe login` in the Scope folder, then run step 1
@@ -55,11 +61,12 @@ Supabase Pro copies the database every day by itself. It **never copies the phot
 the Supabase dashboard open **Storage**, then the **inspection-media** bucket, go to the
 same folder, and use **Upload file**. The backup script itself never uploads anything.
 (If you have to make the folder first, the dashboard leaves a small empty marker file in
-it; the backup knows to skip that.) For bringing back the whole bucket, see "Getting it
-back" further down.
+it; the backup knows to skip that.) A signed copy comes back the same way, from the
+`signed-copies` folder into the **signed-copies** bucket. For bringing back a whole
+bucket, see "Getting it back" further down.
 
 **Keep it private.** This folder holds your clients' photos, including the inside of
-their homes. Do not share the folder or a OneDrive link to it.
+their homes, and their signed reports. Do not share the folder or a OneDrive link to it.
 
 ---
 
@@ -140,7 +147,7 @@ powershell -ExecutionPolicy Bypass -File tools\backup-scope.ps1
 
 It will:
 
-1. Download every photo and PDF.
+1. Download every photo and PDF, and every signed copy of a report.
 2. Ask for your database password. Typing is hidden and it is **not saved anywhere**.
 3. Copy the database, then check the copy can be read back.
 4. Tell you where the folder is, for example
@@ -167,6 +174,8 @@ Open the new folder. You should see:
 
 * a file ending `.dump` (a few megabytes),
 * a folder `inspection-media` with the photos in it,
+* a folder `signed-copies` with the signed copies of reports in it (empty until a
+  report has been signed online),
 * a `README.txt`.
 
 If there is a file called `INCOMPLETE.txt`, the backup did not finish. Delete that
@@ -227,7 +236,8 @@ nobody has restored is a hope, not a backup. Have a professional do a practice r
 into a spare free Supabase project once, and keep the notes.
 
 What the backup contains: the whole database (jobs, reports, invoices, clients,
-enquiries, safety statements, and the user accounts) and every photo and PDF.
+enquiries, safety statements, and the user accounts), every photo and PDF, and every
+signed copy of a report.
 
 What it does **not** contain, and must be re-created by hand:
 
@@ -245,7 +255,8 @@ The shape of a restore, for whoever does it:
 2. Restore the dump into it with `pg_restore --no-owner --clean --if-exists -d <new
    connection string> <file>.dump`. It will print some warnings about Supabase's
    built-in parts; they are expected.
-3. Upload the `inspection-media` folder back into a bucket of the same name.
+3. Upload the `inspection-media` folder back into a bucket of the same name, and the
+   `signed-copies` folder into the **signed-copies** bucket.
 4. Point the app at the new project: change the address and key in
    `supabase-config.js`, and the address in `portal-config.js`.
 5. Set the secrets and redeploy the Edge Functions.

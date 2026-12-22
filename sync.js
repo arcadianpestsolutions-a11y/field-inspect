@@ -307,6 +307,202 @@
     resetSubReportCheck: () => { subReportFnsMissing = false; },
   };
 
+  // ---------- What has not reached the server (v245, audit DATA-2) ----------
+  // The sync bar said "All backed up" when a job, report, invoice or client
+  // had not reached the server: what a push answered was thrown away, and a
+  // refusal the server gives at every sync was covered by the "synced" set
+  // at the end of it. Now every push of these four is noted here before it
+  // goes (so one cut off by the app closing still counts after a restart)
+  // and settled by its answer: taken clears it, anything else leaves it
+  // waiting. A pull that finds this phone and the server agree on the record
+  // clears it too. That is "newer than what the server is known to hold":
+  // the sync base plus what the server has since taken.
+  // Kept on this device (localStorage), table, id, stamp and why only (and,
+  // for a refused invoice, the sentence that says what to do, which names
+  // only its invoice number): no names, addresses or contents. Counting
+  // reads it; nothing here sends anything or tries again, so it cannot start
+  // a retry storm. A record is tried again only by the next sync, once, as
+  // before.
+  // One list per database, as db.js chooses (review R2-2): the demo and the
+  // suite count their own records, and opening the demo in the same browser
+  // used to drop every real entry (none of them is in the demo's database).
+  const WAITING_KEY = window.IS_TEST ? 'scope.waiting.v1.test'
+    : window.IS_DEMO ? 'scope.waiting.v1.demo'
+    : 'scope.waiting.v1';
+  const WAITING_TABLES = ['jobs', 'reports', 'invoices', 'clients'];
+  const WAITING_GETTERS = { jobs: 'getJob', reports: 'getReport', invoices: 'getInvoice', clients: 'getClient' };
+  let waitingMap = null;
+  let waitingSaveTimer = null;
+  // This page's pushes still on their way (key -> how many): not counted,
+  // they are the "Syncing" the bar already says. A mark left by a page that
+  // closed mid-push is not in here, so it counts.
+  const waitingInFlight = new Map();
+  // The newest stamp the server took per record, this session: an older
+  // push answering late never marks a record the server already holds newer.
+  const waitingTaken = new Map();
+  const waitingKey = (table, id) => `${table}|${id}`;
+  function waitingAll() {
+    if (!waitingMap) {
+      try { waitingMap = JSON.parse(localStorage.getItem(WAITING_KEY) || '{}'); } catch (e) { waitingMap = {}; }
+      if (!waitingMap || typeof waitingMap !== 'object' || Array.isArray(waitingMap)) waitingMap = {};
+    }
+    return waitingMap;
+  }
+  function saveWaitingNow() {
+    if (waitingSaveTimer) { clearTimeout(waitingSaveTimer); waitingSaveTimer = null; }
+    try { localStorage.setItem(WAITING_KEY, JSON.stringify(waitingAll())); } catch (e) { /* private window: kept for this session */ }
+  }
+  // A burst of pushes (a calendar import sends thousands) is written once.
+  function saveWaitingSoon() {
+    if (!waitingSaveTimer) waitingSaveTimer = setTimeout(saveWaitingNow, 250);
+  }
+  try { window.addEventListener('pagehide', saveWaitingNow); } catch (e) { /* no window events */ }
+  function tellWaiting() {
+    try { if (window.SyncState && typeof window.SyncState.refreshRecords === 'function') window.SyncState.refreshRecords(); } catch (e) { /* nothing listening */ }
+  }
+  // why: 'sending' (written before a push goes), 'failed' (no signal, a
+  // server fault), 'refused' (the server's rules said no) or 'offline'.
+  function noteWaiting(table, id, stamp, why) {
+    if (!id || !WAITING_TABLES.includes(table)) return;
+    const m = waitingAll();
+    const k = waitingKey(table, id);
+    const was = m[k];
+    const why2 = why || 'failed';
+    m[k] = { at: Math.max(Number(stamp) || 0, was ? Number(was.at) || 0 : 0), why: why2 };
+    // A refusal's own sentence stays while the record is still refused (or
+    // on its way again): review R2-3.
+    if (was && was.words && (why2 === 'refused' || why2 === 'sending')) m[k].words = was.words;
+    saveWaitingSoon();
+  }
+  // The sentence a refusal said (an invoice's: "... Ask the office to check
+  // that job."), kept with its record so every later sync, and the next
+  // start, can still say what to do, not only "would not take a change"
+  // (review R2-3). Only onto a record already waiting.
+  function noteWaitingWords(table, id, words) {
+    if (!id || !WAITING_TABLES.includes(table) || !words) return;
+    const m = waitingAll();
+    const k = waitingKey(table, id);
+    if (!m[k]) return;
+    m[k].words = String(words).slice(0, 400);
+    saveWaitingSoon();
+  }
+  // Cleared when the server holds this version or a later one. A change
+  // made here while this one was on its way still waits.
+  function clearWaiting(table, id, stamp) {
+    const m = waitingAll();
+    const k = waitingKey(table, id);
+    const was = m[k];
+    if (!was) return false;
+    if (stamp != null && (Number(was.at) || 0) > (Number(stamp) || 0)) return false;
+    delete m[k];
+    saveWaitingSoon();
+    return true;
+  }
+  // A push's answer as one word: 'ok' and 'skip' (not this phone's to send,
+  // e.g. a subcontractor's submitted report) clear; the rest wait.
+  function waitingKind(answer) {
+    if (answer === 'ok' || answer === true) return 'ok';
+    if (answer === 'closed' || answer === 'skip') return 'skip';
+    if (answer === 'refused') return 'refused';
+    if (answer === 'offline' || answer === undefined) return 'offline';
+    return 'failed';
+  }
+  // Runs one push and settles its record by the answer. send() is called
+  // once; kindOf(answer) may say what the answer means for this table.
+  async function trackPush(table, id, stamp, send, kindOf) {
+    if (!id || !WAITING_TABLES.includes(table)) return send();
+    const k = waitingKey(table, id);
+    const at = Number(stamp) || 0;
+    const counted = !!waitingAll()[k] && !waitingInFlight.has(k);
+    noteWaiting(table, id, at, 'sending');
+    waitingInFlight.set(k, (waitingInFlight.get(k) || 0) + 1);
+    let kind = 'failed';
+    try {
+      const answer = await send();
+      try { kind = kindOf ? await kindOf(answer) : waitingKind(answer); } catch (e) { kind = 'failed'; }
+      return answer;
+    } finally {
+      const left = (waitingInFlight.get(k) || 1) - 1;
+      if (left > 0) waitingInFlight.set(k, left); else waitingInFlight.delete(k);
+      if (kind === 'ok' || kind === 'skip') {
+        if (kind === 'ok') waitingTaken.set(k, Math.max(waitingTaken.get(k) || 0, at));
+        clearWaiting(table, id, at);
+      } else if ((waitingTaken.get(k) || 0) >= at && at) {
+        // The server already took this version or a later one.
+        clearWaiting(table, id, at);
+      } else {
+        noteWaiting(table, id, at, kind);
+      }
+      if (counted || waitingAll()[k]) tellWaiting();
+    }
+  }
+  // A pull settled the record: this phone and the server now agree on it
+  // (taken from the server, or the same on both).
+  function settleWaiting(table, id, stamp) {
+    if (!WAITING_TABLES.includes(table)) return;
+    if (clearWaiting(table, id, stamp)) tellWaiting();
+  }
+  // What waits, by table, for the sync bar. A record no longer on this
+  // phone (deleted, or taken off a subcontractor's phone) is dropped.
+  async function waitingRecords() {
+    const m = waitingAll();
+    const out = { jobs: 0, reports: 0, invoices: 0, clients: 0, refused: 0, total: 0, words: '' };
+    const DBx = window.DB;
+    let dropped = false;
+    let wordsAt = -1;
+    for (const k of Object.keys(m)) {
+      const cut = k.indexOf('|');
+      const table = k.slice(0, cut);
+      const id = k.slice(cut + 1);
+      if (!WAITING_TABLES.includes(table) || !id) { delete m[k]; dropped = true; continue; }
+      if (waitingInFlight.has(k)) continue;
+      let here = true;
+      try {
+        const get = WAITING_GETTERS[table];
+        if (DBx && typeof DBx[get] === 'function') here = !!(await DBx[get](id));
+        if (here && DBx && typeof DBx.isDeleted === 'function' && await DBx.isDeleted(table, id)) here = false;
+      } catch (e) { here = true; }
+      if (!m[k]) continue;
+      if (!here) { delete m[k]; dropped = true; continue; }
+      out[table] += 1;
+      out.total += 1;
+      if (m[k].why === 'refused') {
+        out.refused += 1;
+        // The newest refusal's own sentence, if it said one.
+        if (m[k].words && (Number(m[k].at) || 0) > wordsAt) { out.words = m[k].words; wordsAt = Number(m[k].at) || 0; }
+      }
+    }
+    if (dropped) saveWaitingSoon();
+    return out;
+  }
+  const REFUSED_WORDS = 'The server would not take a change made on this phone. It is still saved here.';
+  // What a finished sync says. A table that did not sync at all, or a record
+  // the server refused, leaves it "partial" with the reason; a record that
+  // only failed to send is counted by the bar ("1 job still to upload"), as
+  // photos are. Never "synced" with nothing said while a record waits.
+  async function finishedSyncStatus({ failedTables, refusalNote, now }) {
+    const at = now || Date.now();
+    if (failedTables && failedTables.length) return { state: 'partial', lastSyncedAt: at, error: syncFailureText(failedTables) };
+    const w = await waitingRecords();
+    if (w.refused) return { state: 'partial', lastSyncedAt: at, error: refusalNote || w.words || REFUSED_WORDS };
+    return { state: 'synced', lastSyncedAt: at, error: null };
+  }
+  window.SyncWaiting = {
+    track: trackPush,
+    note: noteWaiting,
+    clear: clearWaiting,
+    words: noteWaitingWords,
+    key: WAITING_KEY,
+    settle: settleWaiting,
+    records: waitingRecords,
+    finishedStatus: finishedSyncStatus,
+    kind: waitingKind,
+    // For the suite: what is kept, and a clean start.
+    saved: () => { saveWaitingNow(); try { return JSON.parse(localStorage.getItem(WAITING_KEY) || '{}'); } catch (e) { return {}; } },
+    reset: () => { waitingMap = {}; waitingInFlight.clear(); waitingTaken.clear(); saveWaitingNow(); tellWaiting(); },
+    REFUSED_WORDS,
+  };
+
   // ---------- Reconciling a table, record by record (sync-merge.js) ----------
   // Replaces "whichever whole record was saved last wins". For every record on
   // both sides it asks SyncMerge what changed since the version both last agreed
@@ -348,6 +544,8 @@
       if (d.action === 'pull') {
         await putRaw(remoteLocal);
         await DB.setSyncBase(table, id, remoteLocal).catch(() => {});
+        // v245 (DATA-2): the server's copy is the one here now.
+        settleWaiting(table, id, local.updatedAt);
       } else if (d.action === 'push') {
         if (await DB.isDeleted(table, id)) continue;
         // Only this phone changed it, but the cloud's copy may carry a later stamp
@@ -366,9 +564,13 @@
         await push(d.merged);
         const name = label ? label(d.merged) : '';
         d.conflicts.forEach((c) => syncConflicts.push({ table, id, label: name, at: Date.now(), ...c }));
-      } else if (!base || !merge.sameValue(base, remoteLocal)) {
-        // Both sides agree: this is the new base.
-        await DB.setSyncBase(table, id, remoteLocal).catch(() => {});
+      } else {
+        if (!base || !merge.sameValue(base, remoteLocal)) {
+          // Both sides agree: this is the new base.
+          await DB.setSyncBase(table, id, remoteLocal).catch(() => {});
+        }
+        // v245 (DATA-2): nothing of this phone's copy is missing there.
+        settleWaiting(table, id, local.updatedAt);
       }
     }
     // Records only this device has: new here, or deleted there (the tombstone says which).
@@ -398,7 +600,7 @@
   //
   // Which columns the database has (migrations 014, 035, 047): found out from
   // the first refusal and left off from then on.
-  const invoiceColumns = { extraMissing: false, paidMissing: false, paidMethodMissing: false, sentChangesMissing: false };
+  const invoiceColumns = { extraMissing: false, paidMissing: false, paidMethodMissing: false, sentChangesMissing: false, unpaidMissing: false };
   const INVOICE_REFUSED_KEY = 'scope.invoice-refused.v1';
   const readRefused = () => { try { return JSON.parse(localStorage.getItem(INVOICE_REFUSED_KEY) || '{}') || {}; } catch (e) { return {}; } };
   const writeRefused = (m) => { try { localStorage.setItem(INVOICE_REFUSED_KEY, JSON.stringify(m)); } catch (e) { /* private window: asked again next sync */ } };
@@ -542,6 +744,13 @@
       console.warn('[sync] invoices.sent_changes not in the database yet: run supabase-migration-065-sent-invoice-changes.sql. The notes of changes to sent invoices stay on this device until then.');
       ({ data, error } = await send());
     }
+    // v245 (audit DATA-7, migration 084): "Mark not paid" is stamped. Before
+    // the paid_at check below, whose pattern "paid_at" this name contains.
+    if (error && !invoiceColumns.unpaidMissing && /unpaid_at/.test(String(error.message || ''))) {
+      invoiceColumns.unpaidMissing = true;
+      console.warn('[sync] invoices.unpaid_at not in the database yet: run supabase-migration-084-business-walls-2.sql. Marking an invoice not paid still syncs, without the server keeping paid.');
+      ({ data, error } = await send());
+    }
     if (error && !invoiceColumns.paidMethodMissing && /paid_method/.test(String(error.message || ''))) {
       invoiceColumns.paidMethodMissing = true;
       console.warn('[sync] invoices.paid_method not in the database yet — run supabase-migration-047-paid-method.sql.');
@@ -681,6 +890,13 @@
     return { sentChanges: I && I.mergeSentChanges ? I.mergeSentChanges(remote, local) : (remote.length ? remote : local) };
   }
 
+  // v245 (audit DATA-7): the later of the server's and this device's "Mark
+  // not paid" stamp. None on either side: no field at all, as before.
+  function unpaidOf(ri, existingLocal) {
+    const at = Math.max(Number(ri && ri.unpaid_at) || 0, Number(existingLocal && existingLocal.unpaidAt) || 0);
+    return at ? { unpaidAt: at } : {};
+  }
+
   // An invoice row from the cloud, as this device keeps it.
   // Paid (v211, button-mash H6): a null paid_at or paid_method in the row
   // means not paid. Only a database without the column at all (before
@@ -714,6 +930,8 @@
       ...sendsStillCurrent(existingLocal, emailProviderId),
       paidAt: has('paid_at') ? (ri.paid_at || null) : (existingLocal ? existingLocal.paidAt || null : null),
       paidMethod: has('paid_method') ? (ri.paid_method || '') : (existingLocal ? existingLocal.paidMethod || '' : ''),
+      // v245: the later of the server's and this device's "Mark not paid".
+      ...unpaidOf(ri, existingLocal),
       // The Square copy (v209, migration 058): read only, never pushed.
       ...squareFieldsFromRow(ri),
       // v218 (B02, migration 065): notes of changes made after it was sent,
@@ -1578,7 +1796,11 @@
   function onAuthChange(fn) { authListeners.push(fn); }
   function onStatusChange(fn) { statusListeners.push(fn); }
 
+  // v245 (DATA-2): what a refusal during this sync said, kept for the end
+  // of it (finishedSyncStatus), which no longer covers it with "synced".
+  let syncRefusalNote = null;
   function setStatus(patch) {
+    if (patch && patch.state === 'partial' && patch.error && syncStatus.state === 'syncing') syncRefusalNote = patch.error;
     syncStatus = { ...syncStatus, ...patch };
     statusListeners.forEach((fn) => { try { fn(syncStatus); } catch (e) { /* ignore listener errors */ } });
   }
@@ -2090,7 +2312,7 @@
       for (const job of jobsMissingService(remoteRows, local, dead)) {
         if (currentRole !== 'admin' && String(job.assignedTo || '').toLowerCase() !== me) continue;
         if (await DB.isDeleted('jobs', job.id)) continue;
-        await pushJob(job);
+        await trackedPushJob(job);
       }
     } catch (e) {
       console.warn('[sync] could not send job services:', e.message || e);
@@ -2714,16 +2936,23 @@
   // only what is theirs to change (the inspection itself, not the client's
   // details or the booking, unless they made the job) and answers null when
   // the job is not theirs: reassigned, or their access has ended.
+  // v245 (DATA-2): resolves 'ok', 'refused', 'failed' or 'offline', as pushJob.
   async function pushJobAsSubcontractor(job) {
-    if (!subState || subState.status !== 'active') return;
+    if (!subState) return 'offline';
+    if (subState.status !== 'active') return 'refused';
     try {
       const row = localJobToRemote(job);
       row.org_id = subState.orgId;
       const { data, error } = await supabaseClient.rpc('sub_save_job', { p: row });
       if (error) throw error;
-      if (!data) console.warn(`[sync] job ${job.id} was not stored: it is not assigned to this login.`);
+      if (!data) {
+        console.warn(`[sync] job ${job.id} was not stored: it is not assigned to this login.`);
+        return 'refused';
+      }
+      return 'ok';
     } catch (e) {
       console.warn('[sync] push job failed, will retry on next sync:', e.message || e);
+      return 'failed';
     }
   }
 
@@ -2737,8 +2966,17 @@
   let jobServiceMissing = false;
   // Migration 060 (v212): jobs.extra_emails.
   let jobExtraEmailsMissing = false;
+  // v245 (audit DATA-2): every push of a job is noted until the server
+  // takes it (trackPush, above the test/demo guard), so the sync bar never
+  // says "All backed up" while one waits. Every caller goes through this
+  // (window.Sync.pushJob is this one); pushJob below does the sending.
+  function trackedPushJob(job) {
+    return trackPush('jobs', job && job.id, job && job.updatedAt, () => pushJob(job));
+  }
+  // Resolves 'ok', 'refused' (the server's rules said no), 'failed' (no
+  // signal, a server fault: the next sync tries again) or 'offline'.
   async function pushJob(job) {
-    if (!isReady()) return;
+    if (!isReady()) return 'offline';
     if (currentRole === 'subcontractor') return pushJobAsSubcontractor(job);
     try {
       let { data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id');
@@ -2800,14 +3038,16 @@
         await DB.putJobRaw(job).catch(() => {});
         ({ data, error } = await supabaseClient.from('jobs').upsert(jobRowForPush(job)).select('id'));
       }
-      if (error && isPolicyRefusal(error)) { await jobRefusedByServer(job, error); return; }
+      if (error && isPolicyRefusal(error)) { await jobRefusedByServer(job, error); return 'refused'; }
       if (error) throw error;
-      if (refusedByPolicy(data)) { reportPolicyRefusal('job', job.id); return; }
+      if (refusedByPolicy(data)) { reportPolicyRefusal('job', job.id); return 'refused'; }
       // v212 review: the server holds this job's list now, so a '{}' from it
       // later means the list was cleared on another device.
       if (extrasSent && !jobExtraEmailsMissing) await DB.setSyncBase(EXTRA_HELD_TABLE, job.id, { held: true }).catch(() => {});
+      return 'ok';
     } catch (e) {
       console.warn('[sync] push job failed, will retry on next sync:', e.message || e);
+      return 'failed';
     }
   }
 
@@ -2845,7 +3085,7 @@
         if (!job || !extraListOf(job.extraEmails).length) continue;
         if (currentRole !== 'admin' && String(job.assignedTo || '').toLowerCase() !== me) continue;
         if (await DB.isDeleted('jobs', job.id)) continue;
-        await pushJob(job);
+        await trackedPushJob(job);
       }
     } catch (e) {
       console.warn('[sync] could not send the jobs\' extra addresses:', e.message || e);
@@ -2855,6 +3095,10 @@
   // Resolves 'ok' when the server took it, 'refused' by its rules, 'failed'
   // (no signal, an error) or 'closed'/'offline' when nothing was sent (v223:
   // the photo retry keeps a path only once its record is taken).
+  // v245 (audit DATA-2): noted until the server takes it, as trackedPushJob.
+  function trackedPushReport(report, opts) {
+    return trackPush('reports', report && report.jobId, report && report.updatedAt, () => pushReport(report, opts));
+  }
   async function pushReport(report, opts) {
     if (!isReady()) return 'offline';
     if (currentRole === 'subcontractor') {
@@ -3052,6 +3296,11 @@
     if (!cols.paidMissing) row.paid_at = invoice.paidAt || null;
     // Migration 047: cash, card or bank transfer.
     if (!cols.paidMethodMissing) row.paid_method = invoice.paidMethod || null;
+    // v245 (audit DATA-7, migration 084): when someone last tapped "Mark not
+    // paid". The server clears paid only for a save carrying a new one, so a
+    // copy that never saw the payment cannot set it back to unpaid. Sent only
+    // when there is one.
+    if (!cols.unpaidMissing && invoice.unpaidAt) row.unpaid_at = invoice.unpaidAt;
     // v218 (B02, migration 065): the notes of changes made after it was
     // sent. Sent only when there are some, so an invoice never changed after
     // sending is stored exactly as before, with or without 065.
@@ -3076,6 +3325,9 @@
       return;
     }
     const message = refusalWords(inv, info);
+    // Kept with the waiting invoice, so the bar still says what to do at
+    // every later sync and after a restart (review R2-3).
+    noteWaitingWords('invoices', inv && inv.id, message);
     console.warn(`[sync] invoice ${inv.id} refused by a row-level policy, kept on this device and not sent again until it or its job changes.`);
     setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
     if (window.appToast) window.appToast(message);
@@ -3085,6 +3337,19 @@
   // (not signed in, or a subcontractor's phone) or { result: 'error' } (no
   // signal, a server fault: the next sync retries). Since v209 the Square
   // copy waits for 'stored' before it asks the server to copy the invoice.
+  // v245 (audit DATA-2): noted until the server holds it, as trackedPushJob. A
+  // refusal of a version the server already holds (quiet), or one skipped
+  // because it was refused before, is told apart by serverHas.
+  function trackedPushInvoice(invoice) {
+    return trackPush('invoices', invoice && invoice.id, invoiceStamp(invoice), () => pushInvoice(invoice), async (res) => {
+      const r = res && res.result;
+      if (r === 'stored' || r === 'renumbered') return 'ok';
+      if (r === 'refused') return res.quiet ? 'ok' : 'refused';
+      if (r === 'skipped') return (await serverHas((res && res.invoice) || invoice)) ? 'ok' : 'refused';
+      if (r === 'offline') return hostOnly() ? 'skip' : 'offline';
+      return 'failed';
+    });
+  }
   async function pushInvoice(invoice) {
     if (!isReady() || hostOnly()) return { result: 'offline', invoice };
     const I = window.Invoicing;
@@ -3546,6 +3811,36 @@
     };
   }
 
+  // v245 (audit DATA-2): the contact import's clients each wait until all
+  // of them are taken. Which ones a partly refused import got through is not
+  // known here, so they all stay counted until the next sync settles them.
+  // v245: the same for a contact import's fills (fields only, on clients
+  // already in Scope): each waits until all of them are taken.
+  async function trackedPushClientFills(fills) {
+    const clients = (fills || []).map((x) => x && x.client).filter((c) => c && c.id);
+    if (hostOnly()) return pushClientFills(fills);
+    clients.forEach((c) => noteWaiting('clients', c.id, c.updatedAt, isReady() ? 'failed' : 'offline'));
+    tellWaiting();
+    const res = await pushClientFills(fills);
+    if (res && res.ok) {
+      clients.forEach((c) => clearWaiting('clients', c.id, c.updatedAt));
+      tellWaiting();
+    }
+    return res;
+  }
+  async function trackedPushClients(list) {
+    const all = (list || []).filter((c) => c && c.id);
+    if (hostOnly()) return pushClients(list);
+    all.forEach((c) => noteWaiting('clients', c.id, c.updatedAt, isReady() ? 'failed' : 'offline'));
+    tellWaiting();
+    const res = await pushClients(list);
+    if (res && res.ok) {
+      all.forEach((c) => clearWaiting('clients', c.id, c.updatedAt));
+      tellWaiting();
+    }
+    return res;
+  }
+
   // v214: many clients in one request each 200 (the contact import). A
   // refusal of one batch is retried client by client, so one bad row does
   // not hold back the rest. Returns { ok, sent, failed }.
@@ -3606,6 +3901,13 @@
     }
   }
 
+  // v245 (audit DATA-2): noted until the server takes it, as trackedPushJob.
+  // Answers as pushClient: true (stored), false (not stored), undefined (not
+  // sent: no signal or sign-in, or a subcontractor's phone).
+  function trackedPushClient(client) {
+    return trackPush('clients', client && client.id, client && client.updatedAt, () => pushClient(client),
+      (ok) => (ok === true ? 'ok' : ok === false ? 'failed' : (hostOnly() ? 'skip' : 'offline')));
+  }
   async function pushClient(client) {
     if (!isReady() || hostOnly()) return;
     try {
@@ -4147,8 +4449,8 @@
         getAllReports: () => DB.getAllReports(),
         getReport: (jobId) => DB.getReport(jobId),
         putReportRaw: (rec) => DB.putReportRaw(rec),
-        pushReport: (rec) => pushReport(rec, { noUpload: true }),
-        pushReportAgain: (rec) => pushReport(rec),
+        pushReport: (rec) => trackedPushReport(rec, { noUpload: true }),
+        pushReportAgain: (rec) => trackedPushReport(rec),
         // A subcontractor's submitted report takes nothing more from them
         // until the host sends it back (048): submitted here (it is pushed
         // before this runs), or known to the server as submitted.
@@ -4258,6 +4560,7 @@
     }
     if (!isReady() || pulling) return { ok: false, reason: 'not-ready' };
     pulling = true;
+    syncRefusalNote = null;
     setStatus({ state: 'syncing' });
     // A subcontractor's phone (v166): their jobs come from sub_my_jobs, they
     // delete nothing on the server, and only jobs, reports and photos sync.
@@ -4317,7 +4620,7 @@
       await reconcileTable({
         table: 'jobs', remoteRows: extras ? extras.rows : remoteJobs, localRows: localJobs,
         remoteId: (r) => r.id, localId: (l) => l.id,
-        toLocal: (r, local) => remoteJobToLocal(r, local), putRaw: putPulledJob, push: pushJob,
+        toLocal: (r, local) => remoteJobToLocal(r, local), putRaw: putPulledJob, push: trackedPushJob,
         dead: deadJobs, label: (j) => j.name || j.address || 'A job',
       });
       await sendMissingServices(remoteJobs, deadJobs);
@@ -4345,7 +4648,7 @@
       await reconcileTable({
         table: 'reports', remoteRows: remoteReports, localRows: localReports,
         remoteId: (r) => r.job_id, localId: (l) => l.jobId,
-        toLocal: (r, local) => remoteReportToLocal(r, local), putRaw: putPulledReport, push: pushReport,
+        toLocal: (r, local) => remoteReportToLocal(r, local), putRaw: putPulledReport, push: trackedPushReport,
         dead: deadReports, label: (rep) => `Report for ${jobNames.get(rep.jobId) || 'a job'}`,
       });
 
@@ -4374,7 +4677,7 @@
             await DB.putInvoiceRaw(rec);
             tellWhatsNew('invoices', invoicesHere.get(rec.id) || null, rec, null);
           },
-          push: pushInvoice,
+          push: trackedPushInvoice,
           label: (i) => `Invoice ${i.number || ''}`.trim(),
           // The Square copy and Square's "paid" are the server's (v209).
           adopt: adoptServerInvoiceFields,
@@ -4395,7 +4698,7 @@
           localAll: () => DB.getClients(),
           toLocal: remoteClientToLocal,
           putRaw: (rec) => DB.putClientRaw(rec),
-          push: pushClient,
+          push: trackedPushClient,
           label: (c) => c.name || 'A client',
           // v214 review: an undone import's clients stay gone everywhere.
           enforce: true,
@@ -4533,13 +4836,15 @@
         window.ReferralsUI.afterSync().catch((e) => console.warn('[sync] referrals not checked:', e.message || e));
       }
 
-      if (failed.length) {
-        setStatus({ state: 'partial', lastSyncedAt: Date.now(), error: syncFailureText(failed) });
-        return { ok: false, partial: true, failed: failed.map((f) => f.table) };
-      }
-
-      setStatus({ state: 'synced', lastSyncedAt: Date.now(), error: null });
-      return { ok: true };
+      // v245 (audit DATA-2): "synced" only when nothing was refused; a
+      // record that waits is counted by the bar (SyncWaiting above).
+      const finished = await finishedSyncStatus({ failedTables: failed, refusalNote: syncRefusalNote, now: Date.now() });
+      setStatus(finished);
+      if (failed.length) return { ok: false, partial: true, failed: failed.map((f) => f.table) };
+      // Every table came down: the pull itself is whole (the calendar
+      // import's undo relies on that). What still waits is said with it.
+      const waiting = await waitingRecords();
+      return { ok: true, waiting: waiting.total, refused: waiting.refused };
     } catch (e) {
       console.warn('[sync] full sync failed:', e.message || e);
       // The raw message stays in the console for whoever is debugging; the
@@ -4626,18 +4931,19 @@
     onAuthChange,
     onStatusChange,
     pullAll,
-    pushJob,
-    pushReport,
+    // v245 (audit DATA-2): each noted until the server takes it.
+    pushJob: trackedPushJob,
+    pushReport: trackedPushReport,
     pushCapture,
-    pushInvoice,
+    pushInvoice: trackedPushInvoice,
     pushSwms,
     pushLead,
-    pushClient,
+    pushClient: trackedPushClient,
     // v214: the contact import (contacts-import-ui.js).
-    pushClients,
+    pushClients: trackedPushClients,
     // v214 review: fills sent as those fields only; undo checked against
     // the server; tombstones in batches; whether the server can be reached.
-    pushClientFills,
+    pushClientFills: trackedPushClientFills,
     clientsWithJobsOnServer,
     pushTombstones,
     canReachServer: () => isReady(),

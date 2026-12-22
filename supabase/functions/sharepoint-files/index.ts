@@ -196,6 +196,12 @@ async function storageBytes(path: string) {
   return new Uint8Array(await data.arrayBuffer());
 }
 
+// A storage path inside the job's own folder, with no step out of it.
+function inJobFolder(jobId: string, path: unknown) {
+  const p = String(path || '');
+  return !!jobId && p.startsWith(`${jobId}/`) && !p.split('/').includes('..');
+}
+
 async function copyJob(jobId: string, orgId: string) {
   const found = await jobFor(jobId, orgId);
   if (!found) return json({ error: 'not-found' }, 404);
@@ -206,7 +212,7 @@ async function copyJob(jobId: string, orgId: string) {
   let budget = MAX_FILES_PER_CALL;
 
   // The finalised report. Re-copied when it is finalised again (amended).
-  const { data: report } = await admin.from('reports').select('document_type, finalized_at').eq('job_id', job.id).maybeSingle();
+  const { data: report } = await admin.from('reports').select('document_type, finalized_at').eq('job_id', job.id).eq('org_id', job.org_id).maybeSingle();
   if (report && report.finalized_at) {
     const source = `${job.id}/report/report.pdf`;
     const version = String(report.finalized_at);
@@ -227,12 +233,17 @@ async function copyJob(jobId: string, orgId: string) {
   // Photos, numbered per zone in the order they were taken.
   // Same rule: a refused read must not look like "this job has no photos".
   const { data: captures, error: capturesError } = await admin.from('captures').select('id, zone, photo_path, created_at')
-    .eq('job_id', job.id).not('photo_path', 'is', null).order('created_at', { ascending: true });
+    .eq('job_id', job.id).eq('org_id', job.org_id).not('photo_path', 'is', null).order('created_at', { ascending: true });
   if (capturesError) throw new Error('Could not read the photo list: ' + capturesError.message);
   let unreadable = 0;
   const perZone: Record<string, number> = {};
   let remaining = 0;
   for (const c of captures || []) {
+    // v245 (audit SEC-6): only a file inside this job's own folder. A photo
+    // record pointing anywhere else (another job, another business) is not
+    // copied: this function reads storage with the service role, so the
+    // record's path is all that stands between it and any file.
+    if (!inJobFolder(job.id, c.photo_path)) { unreadable++; continue; }
     const zone = (c.zone || 'Photo').trim() || 'Photo';
     perZone[zone] = (perZone[zone] || 0) + 1;
     const seen = await alreadyCopied(job.org_id, c.photo_path, 'v1');

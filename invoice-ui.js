@@ -816,6 +816,10 @@
         : 'It will show as owed again, and its amounts can be changed.',
         { title: 'Mark this invoice not paid?', okLabel: 'Not paid', cancelLabel: 'Keep it paid' })) return;
       if (!current || current.id !== id || !current.paidAt) return;
+      // v245 (audit DATA-7): stamped, so the server knows this one is on
+      // purpose. It keeps paid against any save without a new stamp (a phone
+      // that never saw the payment), migration 084 invoices_keep_paid.
+      current.unpaidAt = Math.max(Date.now(), Number(current.paidAt) + 1);
       current.paidAt = null;
       current.paidMethod = '';
     }

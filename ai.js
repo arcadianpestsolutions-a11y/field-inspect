@@ -212,7 +212,7 @@
     }
     if (!images.length) throw new Error('No aerial imagery available for this address.');
 
-    const data = await invoke({ action: 'trace-building', images });
+    const data = await invoke({ action: 'trace-building', images: images.slice(0, 6) });
     if (!data || !Array.isArray(data.polygon) || data.polygon.length < 3) {
       throw new Error('Could not make out a building outline in the aerial imagery.');
     }
@@ -236,6 +236,10 @@
   // ventilation, ant capping and workings all at once, and previously all of
   // that went unused.
   const INSPECTION_PHOTO_LIMIT = 24;
+  // v245 (audit OPS-8): the most photos one AI call takes, the same numbers
+  // as the server's (supabase/functions/_shared/ai-quota.js AI_IMAGE_LIMITS),
+  // which refuses a bigger call. A test keeps the two the same.
+  const AI_IMAGE_LIMITS = { 'draft-report': INSPECTION_PHOTO_LIMIT, 'identify-pest': 6, 'identify-tree': 6, 'trace-building': 6, 'sort-photos': 40 };
 
   async function analyzeInspectionPhotos(captures, jobType) {
     const usable = (captures || []).filter((c) => c && c.photoBlob).slice(0, INSPECTION_PHOTO_LIMIT);
@@ -267,7 +271,7 @@
   // Returns { transcript, draftFields, frameNotes } same shape as
   // analyzeInspectionPhotos; caller reads draftFields[sectionId].
   async function analyzeSectionPhotos(photoBlobs, sectionId, jobType) {
-    const frames = await Promise.all(photoBlobs.map(async (blob, i) => ({
+    const frames = await Promise.all((photoBlobs || []).slice(0, AI_IMAGE_LIMITS['draft-report']).map(async (blob, i) => ({
       timestamp: i,
       dataUrl: await blobToDataUrl(blob),
     })));
@@ -284,7 +288,7 @@
   // never applied to the report on its own; see identify-pest-btn in
   // report.js.
   async function identifyPest(photoBlobs, targetPestOptions) {
-    const usable = (photoBlobs || []).filter(Boolean);
+    const usable = (photoBlobs || []).filter(Boolean).slice(0, AI_IMAGE_LIMITS['identify-pest']);
     if (!usable.length) throw new Error('No photo to identify.');
     const images = await Promise.all(usable.map(async (blob) => {
       const dataUrl = await blobToDataUrl(blob);
@@ -299,7 +303,7 @@
   // section records. Returns { trees: [...] }; never applied on its own, see
   // the tree-photos field in report-schema.js's conducive section.
   async function identifyTree(photoBlobs) {
-    const usable = (photoBlobs || []).filter(Boolean);
+    const usable = (photoBlobs || []).filter(Boolean).slice(0, AI_IMAGE_LIMITS['identify-tree']);
     if (!usable.length) throw new Error('No photo to identify.');
     const images = await Promise.all(usable.map(async (blob) => {
       const dataUrl = await blobToDataUrl(blob);
@@ -317,7 +321,9 @@
   // matching entry is left unassigned — that's an expected, normal result,
   // not a failure.
   async function sortGeneralPhotos(photoBlobs, targets) {
-    const usable = (photoBlobs || []).filter(Boolean);
+    // v245: the first 40 are sorted (the most one call takes); the rest stay
+    // where they are. photoIndex still counts from the first photo.
+    const usable = (photoBlobs || []).filter(Boolean).slice(0, AI_IMAGE_LIMITS['sort-photos']);
     if (!usable.length) return { assignments: [] };
     const images = await Promise.all(usable.map(async (blob) => {
       const dataUrl = await blobToDataUrl(blob);
@@ -342,7 +348,7 @@
   }
 
   window.AI = {
-    analyzeInspectionPhotos, analyzeSectionPhotos, traceBuildingOutline,
+    AI_IMAGE_LIMITS, analyzeInspectionPhotos, analyzeSectionPhotos, traceBuildingOutline,
     identifyPest, identifyTree, sortGeneralPhotos, checkShot,
     // Exported so report.js formats its own catch blocks the same way,
     // rather than keeping a second copy of this logic in sync.
