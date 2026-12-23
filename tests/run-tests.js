@@ -19217,7 +19217,7 @@
     const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
     const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
     const head = idx.slice(0, idx.indexOf('</head>'));
-    assert(head.includes('theme.js') && head.indexOf('theme.js') < head.indexOf('styles.css'), 'loaded in <head> before the stylesheet, so a light choice never flashes dark');
+    assert(head.includes('<script src="theme.js">') && head.indexOf('<script src="theme.js">') < head.indexOf('<link rel="stylesheet" href="styles.css"'), 'loaded in <head> before the stylesheet, so a light choice never flashes dark');
     assert(sw.includes("'./theme.js'"), 'in the offline shell');
   });
 
@@ -72810,6 +72810,19 @@
     assert(/kept\.version === mark\.version && kept\.user === mark\.user/.test(src), 'forgotten with a new version or another login');
     const sql = (await (await fetch(`../supabase-migration-088-report-changed-at.sql?v=${Date.now()}`, { cache: 'no-store' })).text()).replace(/--.*$/gm, '');
     assert(/before insert or update on public\.reports/.test(sql) && /new\.changed_at := clock_timestamp\(\)/.test(sql), 'the server\'s own clock, on every change');
+  });
+
+  test('(v252 fix OPS-5) the first open asks for every script at once: the list at the top of the page is the same as the script tags, in their order, ahead of the first one, and the tags still run in order', async () => {
+    // On v251 a first open on a slow connection fetched them a couple at a time: about 90 seconds.
+    const src = await (await fetch(`../index.html?v252=${Date.now()}`, { cache: 'no-store' })).text();
+    const page = new DOMParser().parseFromString(src, 'text/html');
+    const asked = Array.from(page.querySelectorAll('head link[rel="preload"][as="script"]'), (l) => l.getAttribute('href'));
+    const tags = Array.from(page.querySelectorAll('script[src]'), (t) => t.getAttribute('src'));
+    assert(tags.length > 100, 'the tags are there');
+    assertEqual(asked.join('\n'), tags.join('\n'), 'a script added to the page is added to the list at the top too, in the same place');
+    assert(src.lastIndexOf('rel="preload"') < src.indexOf('<script src='), 'asked for before the first script holds the page up');
+    assert(src.indexOf('Content-Security-Policy') < src.indexOf('rel="preload"'), 'and under the content policy');
+    assert(!page.querySelector('script[src][async], script[src][defer]'), 'each still runs where its tag is');
   });
 
   async function runAll() {
