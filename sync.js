@@ -589,6 +589,68 @@
     reset: () => { syncConflicts = []; },
   };
 
+  // ---------- A save, against what the server holds now (v249, DATA-1) ----------
+  // A save used to send this phone's whole copy, so a phone that had not
+  // synced for an hour put back everything someone else had changed since,
+  // with no clash shown. Now the server's copy is read first and the two are
+  // merged field by field, as a sync does, from the version both last agreed
+  // on. Only the server gets the merged copy: what is on this phone may be
+  // open on screen, so it changes at the next sync, as before. So the base
+  // kept afterwards is this phone's OWN copy as sent: against it, the next
+  // sync sees "only the server changed" and takes the merged one, and the
+  // next save sees only what was typed since.
+  // One save of a record at a time, in the order they were made.
+  //   fetchRow() -> the server's row, null (not there yet), or throws
+  //   toLocal(row, local), toRow(local), adopt as for reconcileTable
+  //   send(record) -> { ok, answer, sent }
+  // Returns send's answer, or `failed` when the server could not be read:
+  // sending blind is what this stops, and the next sync sends it.
+  const freshQueue = new Map();
+  function inTurn(key, run) {
+    const before = freshQueue.get(key) || Promise.resolve();
+    const mine = before.catch(() => {}).then(run);
+    freshQueue.set(key, mine);
+    const done = () => { if (freshQueue.get(key) === mine) freshQueue.delete(key); };
+    mine.then(done, done);
+    return mine;
+  }
+  // What to send for `record`: { record, row, conflicts }, record null when
+  // the server's copy already has everything.
+  async function freshCopy({ table, id, record, fetchRow, toLocal, adopt }) {
+    const row = await fetchRow();
+    const merge = window.SyncMerge;
+    if (!row || !merge) return { record, row, conflicts: [] };
+    const remote = toLocal(row, record);
+    const local = adopt ? adopt(record, remote) : record;
+    const base = await DB.getSyncBase(table, id).catch(() => null);
+    const d = merge.reconcile({ local, remote, base });
+    if (d.action === 'pull') return { record: null, row, conflicts: [] };
+    if (d.action === 'merge') return { record: d.merged, row, conflicts: d.conflicts };
+    const rt = Number(row.updated_at) || 0;
+    return { record: (Number(local.updatedAt) || 0) <= rt ? { ...local, updatedAt: rt + 1 } : local, row, conflicts: [] };
+  }
+  async function noteSent({ table, id, own, row, conflicts, label, toLocal, toRow }) {
+    await DB.setSyncBase(table, id, toLocal({ ...(row || {}), ...toRow(own) }, own)).catch(() => {});
+    if (conflicts && conflicts.length && window.SyncConflicts) {
+      window.SyncConflicts.record(conflicts.map((c) => ({ table, id, label: label ? label(own) : '', at: Date.now(), ...c })));
+    }
+  }
+  function freshSave(o) {
+    return inTurn(`${o.table}:${o.id}`, async () => {
+      let f;
+      try { f = await freshCopy(o); } catch (e) {
+        console.warn('[sync] could not read the server\'s copy first, will retry on next sync:', (e && e.message) || e);
+        return o.failed;
+      }
+      if (!f.record) return o.same;
+      const res = await o.send(f.record);
+      // An invoice may be given its number on the way.
+      if (res.ok) await noteSent({ ...o, ...f, own: f.record === o.record && res.sent ? res.sent : o.record });
+      return res.answer;
+    });
+  }
+  window.SyncFresh = { freshSave, freshCopy, noteSent, inTurn };
+
   // ---------- Pushing one invoice (v209) ----------
   // Above the test/demo guard, and handed its client, so the suite can drive
   // it with a stand-in. Since v209 a technician stores the invoices of their
@@ -3159,12 +3221,26 @@
       if (base && base.finalizedAt) return 'closed';
     }
     try {
-      const { sections, newPaths } = await sectionsForPush(report.jobId, report.sections, `reports:${report.jobId}`, !!(opts && opts.noUpload));
+      const pushed = await sectionsForPush(report.jobId, report.sections, `reports:${report.jobId}`, !!(opts && opts.noUpload));
+      const { newPaths } = pushed;
+      let { sections } = pushed;
+      // v249 (DATA-1): against the server's copy, read once the photos are
+      // up, however long they took. `row` is what goes; `report` stays this
+      // phone's own.
+      let row = report;
+      let fresh = null;
+      if (opts && opts.fresh) {
+        const own = { ...report, sections };
+        fresh = await window.SyncFresh.freshCopy({ ...opts.fresh, record: own });
+        if (!fresh.record) return 'ok';
+        row = fresh.record;
+        sections = row.sections;
+      }
       // v218 (B19): a subcontractor's copy goes through sub_save_report, or
       // with the business's client email put back (saveReportForSub).
       const send = () => (currentRole === 'subcontractor'
-        ? saveReportForSub(supabaseClient, localReportToRemote(report, sections))
-        : supabaseClient.from('reports').upsert(localReportToRemote(report, sections)).select('job_id'));
+        ? saveReportForSub(supabaseClient, localReportToRemote(row, sections))
+        : supabaseClient.from('reports').upsert(localReportToRemote(row, sections)).select('job_id'));
       let { data, error } = await send();
       if (error && !reportAuditColumnsMissing && isMissingColumnError(error)) {
         reportAuditColumnsMissing = true;
@@ -3178,6 +3254,7 @@
       // v223: a copy the rules took no row of is not "backed up", so the
       // photo paths are not kept here either.
       if (refusedByPolicy(data)) { reportPolicyRefusal('report', report.jobId); return 'refused'; }
+      if (fresh) await window.SyncFresh.noteSent({ ...opts.fresh, ...fresh, own: { ...report, sections: pushed.sections } });
       // Record the storage paths locally so the next save doesn't re-upload
       // bytes that are already backed up. putReportRaw deliberately does NOT
       // re-trigger a push, which would otherwise loop forever.
@@ -3390,8 +3467,8 @@
   // v245 (audit DATA-2): noted until the server holds it, as trackedPushJob. A
   // refusal of a version the server already holds (quiet), or one skipped
   // because it was refused before, is told apart by serverHas.
-  function trackedPushInvoice(invoice) {
-    return trackPush('invoices', invoice && invoice.id, invoiceStamp(invoice), () => pushInvoice(invoice), async (res) => {
+  function trackedPushInvoice(invoice, how) {
+    return trackPush('invoices', invoice && invoice.id, invoiceStamp(invoice), how || (() => pushInvoice(invoice)), async (res) => {
       const r = res && res.result;
       if (r === 'stored' || r === 'renumbered') return 'ok';
       if (r === 'refused') return res.quiet ? 'ok' : 'refused';
@@ -4962,6 +5039,72 @@
   }
 
   window.addEventListener('online', () => { pullAll(); });
+  // v249 (DATA-1): back to the app after a while (the office PC left open
+  // all day): look for what others changed. Only from a list: a record open
+  // on screen is left alone, and its save is merged anyway.
+  const RETURN_PULL_MS = 5 * 60000;
+  const LIST_SCREENS = ['view-joblist', 'view-clients', 'view-leads', 'view-quotes', 'view-scheduler'];
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !isReady()) return;
+    if (Date.now() - (syncStatus.lastSyncedAt || 0) < RETURN_PULL_MS) return;
+    const onList = LIST_SCREENS.some((id) => { const el = document.getElementById(id); return !!el && !el.classList.contains('hidden'); });
+    if (onList) pullAll().catch(() => {});
+  });
+
+  // v249 (DATA-1): what a save on this phone calls. A sync has just read the
+  // server's copy itself, so it calls the tracked pushes directly.
+  const readRow = (table, key, id) => async () => {
+    const { data, error } = await supabaseClient.from(table).select('*').eq(key, id).maybeSingle();
+    if (error) throw error;
+    return data || null;
+  };
+  // Not signed in, or a subcontractor (their rows come and go through their
+  // own functions): as before.
+  const canRead = (rec, id) => !!(rec && id && isReady() && !hostOnly());
+  function saveJob(job) {
+    if (!canRead(job, job && job.id)) return trackedPushJob(job);
+    return trackPush('jobs', job.id, job.updatedAt, () => window.SyncFresh.freshSave({
+      table: 'jobs', id: job.id, record: job, fetchRow: readRow('jobs', 'id', job.id),
+      toLocal: remoteJobToLocal, toRow: jobRowForPush, label: (j) => j.name || j.address || 'A job',
+      send: async (rec) => { const answer = await pushJob(rec); return { ok: answer === 'ok', answer }; },
+      same: 'ok', failed: 'failed',
+    }));
+  }
+  function saveClient(client) {
+    if (!canRead(client, client && client.id)) return trackedPushClient(client);
+    return trackPush('clients', client.id, client.updatedAt, () => window.SyncFresh.freshSave({
+      table: 'clients', id: client.id, record: client, fetchRow: readRow('clients', 'id', client.id),
+      toLocal: remoteClientToLocal, toRow: localClientToRemote, label: (c) => c.name || 'A client',
+      send: async (rec) => { const answer = await pushClient(rec); return { ok: answer === true, answer }; },
+      same: true, failed: false,
+    }), (ok) => (ok === true ? 'ok' : 'failed'));
+  }
+  function saveInvoice(invoice) {
+    if (!canRead(invoice, invoice && invoice.id)) return trackedPushInvoice(invoice);
+    return trackedPushInvoice(invoice, () => window.SyncFresh.freshSave({
+      table: 'invoices', id: invoice.id, record: invoice, fetchRow: readRow('invoices', 'id', invoice.id),
+      toLocal: remoteInvoiceToLocal, toRow: (i) => localInvoiceToRemote(i, invoiceColumns), adopt: adoptServerInvoiceFields,
+      label: (i) => `Invoice ${i.number || ''}`.trim(),
+      send: async (rec) => {
+        const res = await pushInvoice(rec);
+        const r = res && res.result;
+        // The screen that asked keeps its own copy, not the merged one.
+        const answer = rec === invoice || r === 'renumbered' ? res : { ...res, invoice };
+        return { ok: r === 'stored' || r === 'renumbered', answer, sent: res && res.invoice };
+      },
+      same: { result: 'stored', invoice }, failed: { result: 'error', invoice },
+    }));
+  }
+  function saveReport(report, opts) {
+    if (!canRead(report, report && report.jobId)) return trackedPushReport(report, opts);
+    const id = report.jobId;
+    const fresh = {
+      table: 'reports', id, fetchRow: readRow('reports', 'job_id', id), toLocal: remoteReportToLocal,
+      toRow: (r) => localReportToRemote(r, r.sections), label: () => 'A report',
+    };
+    return trackPush('reports', id, report.updatedAt,
+      () => window.SyncFresh.inTurn(`reports:${id}`, () => pushReport(report, { ...(opts || {}), fresh })));
+  }
 
   window.Sync = {
     getSession,
@@ -4984,13 +5127,13 @@
     onStatusChange,
     pullAll,
     // v245 (audit DATA-2): each noted until the server takes it.
-    pushJob: trackedPushJob,
-    pushReport: trackedPushReport,
+    pushJob: saveJob,
+    pushReport: saveReport,
     pushCapture,
-    pushInvoice: trackedPushInvoice,
+    pushInvoice: saveInvoice,
     pushSwms,
     pushLead,
-    pushClient: trackedPushClient,
+    pushClient: saveClient,
     // v214: the contact import (contacts-import-ui.js).
     pushClients: trackedPushClients,
     // v214 review: fills sent as those fields only; undo checked against

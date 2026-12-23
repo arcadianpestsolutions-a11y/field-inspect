@@ -69976,9 +69976,17 @@
 
       // Every push of the four goes through it, and the end of a sync uses it.
       const sync = await v245Text('sync.js');
-      for (const [fn, table, name] of [['trackedPushJob(job)', 'jobs', 'pushJob'], ['trackedPushReport(report, opts)', 'reports', 'pushReport'], ['trackedPushInvoice(invoice)', 'invoices', 'pushInvoice'], ['trackedPushClient(client)', 'clients', 'pushClient']]) {
+      for (const [fn, table, name] of [['trackedPushJob(job)', 'jobs', 'pushJob'], ['trackedPushReport(report, opts)', 'reports', 'pushReport'], ['trackedPushInvoice(invoice, how)', 'invoices', 'pushInvoice'], ['trackedPushClient(client)', 'clients', 'pushClient']]) {
         assert(new RegExp(`function ${fn.replace(/[()]/g, '\\$&')} \\{\\s+return trackPush\\('${table}'`).test(sync), `${fn} is tracked`);
-        assert(sync.includes(`    ${name}: ${fn.slice(0, fn.indexOf('('))},`), `and it is what window.Sync.${name} is`);
+        // v249 (audit DATA-1): a save reads the server's copy first, and is
+        // noted as waiting just the same, whichever way it goes.
+        const saver = name.replace('push', 'save');
+        assert(sync.includes(`    ${name}: ${saver},`), `window.Sync.${name} is ${saver}`);
+        const from = sync.indexOf(`  function ${saver}(`);
+        const body = sync.slice(from, sync.indexOf('\n  }', from));
+        const tracked = fn.slice(0, fn.indexOf('('));
+        assert(from > 0 && body.includes(`return ${tracked}(`)
+          && (body.includes(`return trackPush('${table}'`) || body.includes(`return ${tracked}(invoice, () =>`)), `${saver} is tracked both ways`);
       }
       assert(sync.includes('    pushClients: trackedPushClients,') && sync.includes('    pushClientFills: trackedPushClientFills,'), 'the contact import\'s pushes too');
       for (const p of ['push: trackedPushJob,', 'push: trackedPushReport,', 'push: trackedPushInvoice,', 'push: trackedPushClient,']) assert(sync.includes(p), `a sync pushes through it (${p})`);
@@ -72549,6 +72557,77 @@
     let said = '';
     try { await win.PhotoPrep.fitForAi([big], 10); } catch (e) { said = e.message; }
     assert(/too big to send/.test(said), said);
+  });
+
+  test('(v249 fix DATA-1) a save from a phone that has not synced for a while keeps what someone else changed since; what is on the phone is not touched; the next save is no false clash; a real clash is said; nothing is sent blind', async () => {
+    // On v248 the whole stale record went up: "Gate code 1234" was gone.
+    const win = frame.contentWindow;
+    const F = win.SyncFresh;
+    const D = win.DB;
+    const id = 'zz249-job';
+    const toLocal = (r) => ({ id: r.id, name: r.name, notes: r.notes, phone: r.phone, updatedAt: r.updated_at });
+    const toRow = (l) => ({ id: l.id, name: l.name, notes: l.notes, phone: l.phone, updated_at: l.updatedAt });
+    let server = toRow({ id, name: 'A', notes: '', phone: '1', updatedAt: 100 });
+    const said = [];
+    const realRecord = win.SyncConflicts.record;
+    win.SyncConflicts.record = (c) => said.push(...c);
+    const save = (record, over) => F.freshSave({
+      table: 'zz249', id, record, toLocal, toRow, label: (j) => j.name,
+      fetchRow: async () => server && { ...server },
+      send: async (rec) => { server = toRow(rec); return { ok: true, answer: 'ok' }; },
+      same: 'same', failed: 'failed', ...(over || {}),
+    });
+    try {
+      await D.setSyncBase('zz249', id, toLocal(server));
+      server = { ...server, notes: 'Gate code 1234', updated_at: 200 }; // someone else
+      const mine = { id, name: 'A', notes: '', phone: '2', updatedAt: 300 };
+      assertEqual(await save(mine), 'ok', 'sent');
+      assertEqual(server.notes, 'Gate code 1234', 'their note is kept');
+      assertEqual(server.phone, '2', 'and this phone\'s change went up');
+      assertEqual(mine.notes, '', 'the copy on the phone is not changed under the person');
+      assertEqual(said.length, 0, 'no clash');
+      // The next sync takes the merged copy.
+      const next = win.SyncMerge.reconcile({ local: mine, remote: toLocal(server), base: await D.getSyncBase('zz249', id) });
+      assertEqual(next.action, 'pull', 'the next sync brings their note down');
+      // Saved again before any sync: only what was typed since.
+      await save({ ...mine, phone: '3', updatedAt: 400 });
+      assertEqual(`${server.phone}|${server.notes}`, '3|Gate code 1234', 'and again');
+      assertEqual(said.length, 0, 'this phone does not clash with itself');
+      // Both changed the same answer: the later is kept, and it is said.
+      server = { ...server, phone: '9', updated_at: 450 };
+      await save({ ...mine, phone: '4', updatedAt: 500 });
+      assertEqual(server.phone, '4', 'the later one');
+      assert(said.length === 1 && said[0].lost === '9' && said[0].field === 'phone', 'and the other is listed');
+      // An older stamp than the server's still goes up, stamped later.
+      server = { ...server, updated_at: 9000 };
+      await save({ ...mine, phone: '5', updatedAt: 600 });
+      assert(server.phone === '5' && server.updated_at > 9000, 'stamped later than the server\'s');
+      // No answer from the server: nothing is sent.
+      const was = JSON.stringify(server);
+      assertEqual(await save({ ...mine, phone: '6', updatedAt: 700 }, { fetchRow: async () => { throw new Error('no signal'); } }), 'failed', 'not sent blind');
+      assertEqual(JSON.stringify(server), was, 'the server is as it was');
+      // Two quick saves go in order.
+      await Promise.all([save({ ...mine, phone: '7', updatedAt: 9100 }), save({ ...mine, phone: '8', updatedAt: 9200 })]);
+      assertEqual(server.phone, '8', 'the last save is the one kept');
+      // Not on the server yet.
+      server = null;
+      assertEqual(await save({ ...mine, updatedAt: 9300 }), 'ok', 'a new record just goes');
+      assertEqual(server.phone, '2', 'as it is');
+    } finally { win.SyncConflicts.record = realRecord; }
+    const src = await (await fetch(`../sync.js?v249=${Date.now()}`, { cache: 'no-store' })).text();
+    for (const w of ['pushJob: saveJob,', 'pushReport: saveReport,', 'pushInvoice: saveInvoice,', 'pushClient: saveClient,']) {
+      assert(src.includes(`    ${w}`), `a save goes through the check: ${w}`);
+    }
+    assert(/const fresh = null|let fresh = null;/.test(src) && src.indexOf('fresh = await window.SyncFresh.freshCopy') > src.indexOf('const pushed = await sectionsForPush'), 'a report is compared after its photos are up');
+  });
+
+  test('(v249 fix DATA-6) migration 087: a signed report\'s answers stay unless the change brings its own history line; it refuses nothing, changes no rows and gives nobody a new right', async () => {
+    const sql = await (await fetch(`../supabase-migration-087-signed-answers-kept.sql?v=${Date.now()}`, { cache: 'no-store' })).text();
+    const code = sql.replace(/--.*$/gm, '');
+    assert(/before update on public\.reports/.test(code) && /old\.finalized_at is null or new\.finalized_at is null/.test(code), 'signed reports only');
+    assert(/e->>'event' = 'field-changed'/.test(code) && /@> jsonb_build_array\(e\)/.test(code), 'a NEW amendment line lets the change through');
+    assert(!/raise exception/.test(code), 'nothing is refused, so nothing sticks on a phone');
+    assert(!/\bgrant\b|\bdelete from\b|\bupdate public\./i.test(code), 'no rights, no rows');
   });
 
   async function runAll() {
