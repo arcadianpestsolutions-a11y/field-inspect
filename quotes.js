@@ -348,7 +348,8 @@
   // { failed }. No source: this device numbers its own (the demo, a phone
   // with no cloud, the test page).
   let numberSource = null;
-  function setNumberSource(fn) { numberSource = typeof fn === 'function' ? fn : null; }
+  let line = window.Common.numberLine(); // late numbers go to the next to ask (v254)
+  function setNumberSource(fn) { numberSource = typeof fn === 'function' ? fn : null; line = window.Common.numberLine(); }
   const hasSharedNumbers = () => !!numberSource;
   const NUMBER_LATER = 'Number given when online';
   const numberLabel = (q) => (q && q.number ? String(q.number) : NUMBER_LATER);
@@ -369,16 +370,8 @@
 
   let numberWaitMs = 5000;
   function setNumberWait(ms) { numberWaitMs = Number.isFinite(ms) && ms > 0 ? ms : 5000; }
-  async function askCounter() {
-    let timer = null;
-    try {
-      const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ offline: true, late: true }), numberWaitMs); });
-      return await Promise.race([Promise.resolve().then(() => numberSource()), late]);
-    } catch (e) {
-      return { offline: true };
-    } finally {
-      clearTimeout(timer);
-    }
+  function askCounter() {
+    return line.ask(window.Common.numberScope(''), () => numberSource(), numberWaitMs);
   }
 
   async function assignNumber(q, existing) {

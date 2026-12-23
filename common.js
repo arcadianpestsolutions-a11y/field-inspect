@@ -192,5 +192,50 @@
     return node;
   }
 
-  window.Common = { opens, toast, askConfirm, askPrompt, el, escapeHtml, fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled, loadScript, ensureHtml2pdf, calendarDays, daysSince, daysAgoLabel };
+  // v254 (audit DATA-10): one line of numbers (invoices, or quotes) from the
+  // business's counter. A number that came after the asker had stopped
+  // waiting used to be thrown away, which left a gap an accountant asks
+  // about. Now the next one to ask gets it: from the request still on its
+  // way, or from the ones that came late. Kept in memory only, so two tabs
+  // can never both hand out the same one. `scope` keeps years and logins apart.
+  const STILL_COMING_MS = 60000;
+  function numberLine() {
+    const spare = new Map();   // scope -> [number]
+    const coming = new Map();  // scope -> { promise, at }: asked for, not waited for
+    return {
+      async ask(scope, source, waitMs) {
+        const kept = spare.get(scope);
+        if (kept && kept.length) return { number: kept.shift() };
+        const old = coming.get(scope);
+        coming.delete(scope); // whoever asks next asks for their own
+        const req = old && Date.now() - old.at < STILL_COMING_MS ? old
+          : { at: Date.now(), promise: Promise.resolve().then(source).catch(() => ({ offline: true })), left: null };
+        if (req.left) req.left.taken = true;
+        let timer = null;
+        const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), waitMs); });
+        const answer = await Promise.race([req.promise, late]);
+        clearTimeout(timer);
+        if (answer) return answer;
+        // Left behind: whoever asks before it comes takes it over, else it is kept.
+        const mine = { taken: false };
+        req.left = mine;
+        if (!coming.has(scope)) coming.set(scope, req);
+        req.promise.then((a) => {
+          if (mine.taken) return;
+          if (coming.get(scope) === req) coming.delete(scope);
+          if (a && a.number) spare.set(scope, (spare.get(scope) || []).concat(String(a.number)));
+        });
+        return { offline: true, late: true };
+      },
+    };
+  }
+  // Whose numbers: another login on this device never gets this one's.
+  function numberScope(more) {
+    let who = '';
+    try { who = (window.Sync && window.Sync.currentUserId && window.Sync.currentUserId()) || ''; } catch (e) { who = ''; }
+    return `${who}|${more || ''}`;
+  }
+
+  window.Common = {
+    numberLine, numberScope, opens, toast, askConfirm, askPrompt, el, escapeHtml, fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled, loadScript, ensureHtml2pdf, calendarDays, daysSince, daysAgoLabel };
 })();

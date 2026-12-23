@@ -249,7 +249,8 @@
   //   { failed: true }             it was asked and said no
   // With no source at all, the device numbers its own, as it always has.
   let numberSource = null;
-  function setNumberSource(fn) { numberSource = typeof fn === 'function' ? fn : null; }
+  let line = window.Common.numberLine(); // late numbers go to the next to ask (v254)
+  function setNumberSource(fn) { numberSource = typeof fn === 'function' ? fn : null; line = window.Common.numberLine(); }
   const hasSharedNumbers = () => !!numberSource;
 
   // What a draft made with no signal says where its number goes.
@@ -285,21 +286,13 @@
   // The counter is given this long (v209 review). On site a weak signal still
   // counts as "online", and a request that never answers held the invoice
   // screen shut. Past this the invoice simply has no number yet, as with no
-  // signal, and asks again later; a number the counter hands out after that
-  // is never used, which only leaves a gap.
+  // signal, and asks again later. A number that comes after that goes to the
+  // next one to ask (v254, Common.numberLine), so it leaves no gap.
   let numberWaitMs = 5000;
   function setNumberWait(ms) { numberWaitMs = Number.isFinite(ms) && ms > 0 ? ms : 5000; }
 
-  async function askCounter(year) {
-    let timer = null;
-    try {
-      const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ offline: true, late: true }), numberWaitMs); });
-      return await Promise.race([Promise.resolve().then(() => numberSource({ year })), late]);
-    } catch (e) {
-      return { offline: true };
-    } finally {
-      clearTimeout(timer);
-    }
+  function askCounter(year) {
+    return line.ask(window.Common.numberScope(year), () => numberSource({ year }), numberWaitMs);
   }
 
   // { number, how }: how is 'kept' (it had one), 'shared' (the counter),

@@ -72933,6 +72933,59 @@
     }
   });
 
+  test('(v254 fix DATA-10) a number that comes late goes to the next invoice or quote to ask: no gap, never the same one twice, and never another year\'s or login\'s', async () => {
+    const win = frame.contentWindow;
+    const make = () => {
+      const line = win.Common.numberLine();
+      const waiting = [];
+      let n = 0;
+      return { waiting, ask: (scope, ms) => line.ask(scope, () => new Promise((res, rej) => { n += 1; const mine = `N${n}`; waiting.push({ go: () => res({ number: mine }), fail: () => rej(new Error('gone')) }); }), ms || 40) };
+    };
+    // Comes after nobody is waiting: kept for the next.
+    let c = make();
+    assert((await c.ask('a')).late, 'no number yet');
+    c.waiting[0].go();
+    await wait(10);
+    assertEqual((await c.ask('b', 20)).number, undefined, 'another year or login does not get it');
+    assertEqual((await c.ask('a')).number, 'N1', 'the next to ask does');
+    assertEqual(c.waiting.length, 2, 'without asking the counter again');
+    // Comes while the next one waits: that one gets it, once.
+    c = make();
+    await c.ask('a');
+    const second = c.ask('a', 2000);
+    const third = c.ask('a', 2000);
+    await wait(10);
+    c.waiting[0].go();
+    c.waiting[1].go();
+    assertEqual(`${(await second).number},${(await third).number}`, 'N1,N2', 'two askers, two numbers, no third request');
+    assertEqual(c.waiting.length, 2, 'asked twice in all');
+    // Late twice over is still used once.
+    c = make();
+    await c.ask('a');
+    await c.ask('a');
+    c.waiting[0].go();
+    await wait(10);
+    const x = await c.ask('a');
+    const y = await c.ask('a');
+    assertEqual(`${x.number}|${y.number}|${c.waiting.length}`, 'N1|undefined|2', 'handed out once');
+    // A request that failed late leaves nothing behind.
+    c = make();
+    await c.ask('a');
+    c.waiting[0].fail();
+    await wait(10);
+    const next = c.ask('a', 2000);
+    await wait(10);
+    c.waiting[1].go();
+    assertEqual((await next).number, 'N2', 'the counter is asked again');
+
+    // The invoices and the quotes both use it.
+    for (const [M, first] of [[win.Invoicing, 'INV-2031-0001'], [win.Quotes, 'Q-0901']]) {
+      const src = M === win.Invoicing ? 'invoicing.js' : 'quotes.js';
+      const text = await (await fetch(`../${src}?v254=${Date.now()}`, { cache: 'no-store' })).text();
+      assert(/return line\.ask\(window\.Common\.numberScope\(/.test(text), `${src} asks through it (${first})`);
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler
