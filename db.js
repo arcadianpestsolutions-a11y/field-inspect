@@ -1895,7 +1895,7 @@ const DB = {
     // were added after this was written and were silently left out, so a "backup"
     // restored from it would have had every job and none of the people they were
     // for. Photos are deliberately still not here (see the test beside this).
-    const [jobs, reports, invoices, clients, leads, swms, referrals, sops] = await Promise.all([
+    const [jobs, reports, invoices, clients, leads, swms, referrals, sops, stock, quotes] = await Promise.all([
       this.getJobs(),
       this.getAllReports(),
       this.getAllInvoices(),
@@ -1904,18 +1904,20 @@ const DB = {
       this.getAllSwms(),
       this.getReferrals(),
       this.getSops(),
+      this.getStock(),
+      this.getQuotes(),
     ]);
     return {
       // Which shape of file this is, so whatever reads it later can tell a file
       // written before clients and enquiries existed from one written after.
-      format: 2,
+      format: 3,
       exportedAt: new Date().toISOString(),
       appVersion: window.APP_VERSION || null,
       counts: {
         jobs: jobs.length, reports: reports.length, invoices: invoices.length,
         clients: clients.length, leads: leads.length, swms: swms.length,
         referrals: referrals.length,
-        sops: sops.length,
+        sops: sops.length, stock: stock.length, quotes: quotes.length,
       },
       jobs,
       reports,
@@ -1927,6 +1929,9 @@ const DB = {
       referrals,
       // v122, the SOP library with every approved version and signature.
       sops,
+      // v253 (format 3, audit DATA-8): removed ones included, as they are kept.
+      stock,
+      quotes,
     };
   },
 

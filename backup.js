@@ -19,7 +19,8 @@
 // choosing, that is NOT a backup and is not recorded as one.
 //
 // WHAT IS IN IT. Jobs, reports, invoices, clients, enquiries and safety
-// statements. NOT photographs. restore.js reads the file back (Archive screen,
+// statements, and since v253 quotes, stock, report templates and agent orders.
+// NOT photographs (export-all.js adds those). restore.js reads the file back (Archive screen,
 // "Restore from a backup file"): it adds and updates, never deletes.
 (() => {
   'use strict';
@@ -73,13 +74,13 @@
   // abstract, "and 23 things have changed since" is the thing at risk.
   function changedSince(at, data) {
     let n = 0;
-    for (const list of [data.jobs, data.reports, data.invoices, data.clients, data.leads, data.swms]) {
+    for (const list of [data.jobs, data.reports, data.invoices, data.clients, data.leads, data.swms, data.quotes, data.stock]) {
       for (const r of list || []) if (r && (r.updatedAt || r.createdAt || 0) > at) n++;
     }
     return n;
   }
 
-  const totalOf = (data) => ['jobs', 'reports', 'invoices', 'clients', 'leads', 'swms']
+  const totalOf = (data) => ['jobs', 'reports', 'invoices', 'clients', 'leads', 'swms', 'quotes', 'stock']
     .reduce((n, k) => n + ((data[k] || []).length), 0);
 
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -130,12 +131,40 @@
     URL.revokeObjectURL(url);
   }
 
+  // v253 (audit DATA-8): the records, and the two things that live only in the
+  // cloud: the business's report templates (as this device last read them) and
+  // the orders agents sent. `orders` is null when they could not be read, so
+  // the file never says there were none when nobody could look.
+  const ORDERS_WAIT_MS = 3000;
+  async function readOrders() {
+    if (window.IS_TEST || window.IS_DEMO) return [];
+    const S = window.Sync;
+    const sc = window.supabaseClient;
+    if (!sc || !S || !S.currentUserId || !S.currentUserId() || navigator.onLine === false) return null;
+    const { data, error } = await sc.from('client_orders').select('*').order('created_at', { ascending: false }).limit(1000);
+    if (error) throw error;
+    return data || [];
+  }
+  const io = { orders: readOrders };
+  async function everyRecord() {
+    const data = await window.DB.exportAllData();
+    let timer = null;
+    const orders = await Promise.race([
+      Promise.resolve().then(() => io.orders()).catch(() => null),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(null), ORDERS_WAIT_MS); }),
+    ]);
+    clearTimeout(timer);
+    let templates = {};
+    try { templates = (window.ReportTemplates && window.ReportTemplates.current()) || {}; } catch (e) { templates = {}; }
+    return { ...data, templates, orders };
+  }
+
   // Returns { ok, via, data } or { ok: false, cancelled: true, data }. Takes its
   // delivery methods as options so the suite can answer for them: a test cannot
   // press a real share sheet.
   async function exportNow(opts) {
     const o = opts || {};
-    const data = await window.DB.exportAllData();
+    const data = await everyRecord();
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const name = fileName(new Date());
     const file = typeof File === 'function' ? new File([blob], name, { type: 'application/json' }) : null;
@@ -189,6 +218,7 @@
       const data = {
         jobs: await DB.getJobs(), reports: await DB.getAllReports(), invoices: await DB.getAllInvoices(),
         clients: await DB.getClients(), leads: await DB.getLeads(), swms: await DB.getAllSwms(),
+        quotes: await DB.getQuotes(), stock: await DB.getStock(),
       };
       const said = describe(last(), new Date(), data);
       line.textContent = said.text;
@@ -201,7 +231,7 @@
   }
 
   window.Backup = {
-    exportNow, record, last, render, describe, changedSince, daysBetween, fileName, localDate, KEY, OK_DAYS,
+    exportNow, everyRecord, _io: io, record, last, render, describe, changedSince, daysBetween, fileName, localDate, KEY, OK_DAYS,
   };
 
   // Test pages call render() themselves; a line appearing on the Archive screen

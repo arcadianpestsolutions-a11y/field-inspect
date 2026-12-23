@@ -16059,7 +16059,7 @@
     const lead = await win.DB.addLead({ name: 'Backup Enquiry', phone: '0412 000 222' });
     const swms = await win.DB.createSwms({ title: 'Backup Statement', siteAddress: '1 Safe St' });
     const data = await win.DB.exportAllData();
-    assertEqual(data.format, 2, 'the file says which shape it is, so a reader can tell it from an older one');
+    assertEqual(data.format, 3, 'the file says which shape it is, so a reader can tell it from an older one');
     assert(data.clients.some((c) => c.id === client.id), 'the clients are in it, or a restored job has nobody to be for');
     assert(data.leads.some((l) => l.id === lead.id), 'and the enquiries');
     assert(data.swms.some((s) => s.id === swms.id), 'and the safety statements');
@@ -19664,7 +19664,7 @@
     assert(/not a Scope backup/.test(R.parse('not json at all').reason), 'garbage says so');
     assert(!R.parse('[1,2,3]').ok, 'a list is not a backup');
     assert(!R.parse('{"hello":"there"}').ok, 'an object with no jobs is not a backup');
-    assert(/newer version/.test(R.parse('{"format":3,"jobs":[]}').reason), 'a future format is refused, not guessed at');
+    assert(/newer version/.test(R.parse('{"format":4,"jobs":[]}').reason), 'a future format is refused, not guessed at');
     assertEqual(R.parse('{"jobs":[]}').data.format, 1, 'an old file with no format is format 1');
     assert(R.parse('{"format":2,"jobs":[],"clients":[]}').ok, 'today\'s format is fine');
   });
@@ -52195,8 +52195,8 @@
       Q.setNumberWait(5000);
       await v230QClear(win);
     }
-    // Nothing that sends money reads quotes.
-    for (const f of ['xero.js', 'square.js', 'business-ui.js', 'backup.js', 'restore.js', 'referrals-ui.js']) {
+    // Nothing that sends money reads quotes (the backup does, since v253).
+    for (const f of ['xero.js', 'square.js', 'business-ui.js', 'referrals-ui.js']) {
       const src = await (await fetch(`../${f}`, { cache: 'reload' })).text();
       assert(!/getQuotes|window\.Quotes\b|\bQuotes\./.test(src), `${f} never reads quotes`);
     }
@@ -72823,6 +72823,97 @@
     assert(src.lastIndexOf('rel="preload"') < src.indexOf('<script src='), 'asked for before the first script holds the page up');
     assert(src.indexOf('Content-Security-Policy') < src.indexOf('rel="preload"'), 'and under the content policy');
     assert(!page.querySelector('script[src][async], script[src][defer]'), 'each still runs where its tag is');
+  });
+
+  test('(v253 fix DATA-8) the backup file holds quotes, stock, templates and orders, and a restore puts quotes and stock back; orders nobody could read are not called none', async () => {
+    const win = frame.contentWindow;
+    const D = win.DB;
+    const stamp = Date.now();
+    const quote = { id: `zz253-q-${stamp}`, number: 'ZZ-253', updatedAt: stamp };
+    const stock = { id: `zz253-s-${stamp}`, productName: 'ZZ 253', updatedAt: stamp };
+    await D.putQuoteRaw(quote);
+    await D.putStockRaw(stock);
+    const real = win.Backup._io.orders;
+    try {
+      win.Backup._io.orders = async () => [{ id: 'o1' }];
+      const data = await win.Backup.everyRecord();
+      assert(data.quotes.some((q) => q.id === quote.id) && data.stock.some((s) => s.id === stock.id), 'both are in it');
+      assertEqual(`${data.counts.quotes}|${data.counts.stock}`, `${data.quotes.length}|${data.stock.length}`, 'and counted');
+      assert(data.orders.length === 1 && data.templates && typeof data.templates === 'object', 'with the orders and templates');
+      win.Backup._io.orders = async () => { throw new Error('no signal'); };
+      assertEqual((await win.Backup.everyRecord()).orders, null, 'not read is null, never an empty list');
+
+      const parsed = win.Restore.parse(JSON.stringify({ ...data, jobs: [], reports: [], invoices: [], clients: [], leads: [], swms: [], referrals: [], sops: [], quotes: [{ ...quote, updatedAt: stamp + 5 }], stock: [{ ...stock, id: `${stock.id}-b` }] }));
+      assert(parsed.ok, 'format 3 is read');
+      const p = win.Restore.plan(parsed.data, await win.Restore.readLocal());
+      assertEqual(`${p.kinds.quotes.update}|${p.kinds.stock.add}|${p.writes.length}`, '1|1|2', 'the newer quote and the new stock record');
+      assert(win.Restore.describe(p, parsed.data).some((l) => /not put back/.test(l)), 'it says the templates and orders stay in the file');
+      await win.Restore.apply(p);
+      assertEqual((await D.getQuote(quote.id)).updatedAt, stamp + 5, 'written');
+    } finally {
+      win.Backup._io.orders = real;
+      const db = await new Promise((res) => { const r = win.indexedDB.open('field-inspect-db-test'); r.onsuccess = () => res(r.result); r.onerror = () => res(null); });
+      if (db) {
+        const t = db.transaction(['quotes', 'stock'], 'readwrite');
+        t.objectStore('quotes').delete(quote.id);
+        t.objectStore('stock').delete(stock.id);
+        t.objectStore('stock').delete(`${stock.id}-b`);
+        await new Promise((res) => { t.oncomplete = res; t.onerror = res; });
+        db.close();
+      }
+    }
+  });
+
+  test('(v253 fix DATA-8) Export everything: photos, signed copies and records in parts, each saved before the next; what cannot be had is named; it stops when told; only the owner', async () => {
+    const win = frame.contentWindow;
+    const X = win.ExportAll;
+    const D = win.DB;
+    const job = await D.addJob({ name: 'ZZ Export 253', address: '', jobType: 'termite' });
+    const real = { ...X._io };
+    const photo = (n) => new win.Blob([new win.Uint8Array(n)], { type: 'image/jpeg' });
+    try {
+      await D.putReportRaw({ jobId: job.id, sections: {}, finalizedAt: 5, updatedAt: 5 });
+      await D.putCaptureRaw({ id: `${job.id}-1`, jobId: job.id, type: 'photo', zone: 'Subfloor', photoBlob: photo(600), createdAt: 1000 });
+      await D.putCaptureRaw({ id: `${job.id}-2`, jobId: job.id, type: 'photo', zone: 'Roof', photoPath: 'cloud/ok.jpg', createdAt: 2000 });
+      await D.putCaptureRaw({ id: `${job.id}-3`, jobId: job.id, type: 'photo', zone: 'Garage', photoPath: 'cloud/gone.jpg', createdAt: 3000 });
+      const asked = [];
+      X._io.records = async () => ({ format: 3, jobs: [job], reports: [{ jobId: job.id }], orders: [] });
+      X._io.download = async (p) => { asked.push(p); return p === 'cloud/ok.jpg' ? photo(500) : null; };
+      X._io.signedCopies = async () => [{ entry: { version: 1, kind: 'signed', at: 5 }, blob: new win.Blob(['%PDF'], { type: 'application/pdf' }) }];
+      const saved = [];
+      const r = await X.run({ partBytes: 1000, save: async (file, n, last) => { saved.push({ file, n, last }); } });
+      assertEqual(`${r.parts}|${saved.map((s) => s.last).join()}`, '2|false,true', 'a part is closed once it is big enough');
+      assertEqual(r.files, 4, 'the records, the signed copy and two photos');
+      assert(r.missing.length === 1 && /ZZ Export 253: .*Garage.*could not be downloaded/.test(r.missing[0]), 'the one that is gone is named');
+      assertEqual(asked.filter((p) => p === 'cloud/gone.jpg').length, 2, 'after a second try');
+      const text = [await saved[0].file.text(), await saved[1].file.text()];
+      assert(text[0].includes('scope-records.json') && /signed copies\/01 [^\n]*\.pdf/.test(text[0]), 'records and the signed copy in part 1');
+      assert(/Not included \(1\):/.test(text[1]) && !/Not included/.test(text[0]), 'the last part lists what is missing');
+      assert(!(await D.getCaptures(job.id)).find((c) => c.id === `${job.id}-2`).photoBlob, 'nothing on the device is changed');
+
+      X._io.signedCopies = async () => [];
+      const old = await X.run({ save: async () => {} });
+      assert(old.parts === 1 && old.missing.some((m) => /no PDF is kept/.test(m)), 'a signed report with no copy anywhere is said');
+
+      let stopped = null;
+      try { await X.run({ stopped: () => true, save: async () => { throw new Error('should not save'); } }); } catch (e) { stopped = e; }
+      assert(stopped instanceof X.Stopped, 'told to stop, it stops and saves nothing');
+
+      const btn = win.document.getElementById('export-all-btn');
+      const exp = win.document.getElementById('export-data-btn');
+      const was = exp.classList.contains('hidden');
+      exp.classList.add('hidden');
+      await new Promise((res) => setTimeout(res, 0));
+      assert(btn.classList.contains('hidden'), 'hidden from whoever cannot see Export All Data');
+      exp.classList.toggle('hidden', was);
+
+      const sync = win.Sync;
+      win.Sync = { isAdmin: () => false };
+      try { assertEqual(X.mayExport(), false, 'a technician cannot'); } finally { if (sync === undefined) delete win.Sync; else win.Sync = sync; }
+    } finally {
+      Object.assign(X._io, real);
+      await D.deleteJobLocalOnly(job.id);
+    }
   });
 
   async function runAll() {

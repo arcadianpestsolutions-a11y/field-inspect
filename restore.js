@@ -26,7 +26,7 @@
 (() => {
   'use strict';
 
-  const SUPPORTED_FORMATS = [1, 2];
+  const SUPPORTED_FORMATS = [1, 2, 3];
   const MAX_BYTES = 80 * 1024 * 1024;
 
   // Each kind of record: where it lives in the file, what makes one valid, which
@@ -40,6 +40,9 @@
     { key: 'swms', label: ['safety statement', 'safety statements'], table: 'swms', id: (r) => r.id, put: (r) => window.DB.putSwmsRaw(r) },
     { key: 'referrals', label: ['referral', 'referrals'], table: 'referrals', id: (r) => r.id, put: (r) => window.DB.putReferralRaw(r) },
     { key: 'sops', label: ['SOP', 'SOPs'], table: 'sops', id: (r) => r.id, put: (r) => window.DB.putSopRaw(r) },
+    // v253 (format 3).
+    { key: 'stock', label: ['stock record', 'stock records'], table: 'chemical_stock', id: (r) => r.id, put: (r) => window.DB.putStockRaw(r) },
+    { key: 'quotes', label: ['quote', 'quotes'], table: 'quotes', id: (r) => r.id, put: (r) => window.DB.putQuoteRaw(r) },
   ];
 
   const isId = (v) => typeof v === 'string' && v.length > 0 && v.length <= 200;
@@ -67,11 +70,12 @@
   // ---------- What is on this phone now ----------
   async function readLocal() {
     const DB = window.DB;
-    const [jobs, reports, invoices, clients, leads, swms, referrals, sops, deletions] = await Promise.all([
+    const [jobs, reports, invoices, clients, leads, swms, referrals, sops, stock, quotes, deletions] = await Promise.all([
       DB.getJobs(), DB.getAllReports(), DB.getAllInvoices(), DB.getClients(), DB.getLeads(), DB.getAllSwms(),
-      DB.getReferrals ? DB.getReferrals() : [], DB.getSops ? DB.getSops() : [], DB.getDeletions(),
+      DB.getReferrals ? DB.getReferrals() : [], DB.getSops ? DB.getSops() : [],
+      DB.getStock ? DB.getStock() : [], DB.getQuotes ? DB.getQuotes() : [], DB.getDeletions(),
     ]);
-    return { jobs, reports, invoices, clients, leads, swms, referrals, sops, deleted: new Set((deletions || []).map((d) => d.key)) };
+    return { jobs, reports, invoices, clients, leads, swms, referrals, sops, stock, quotes, deleted: new Set((deletions || []).map((d) => d.key)) };
   }
 
   // ---------- Deciding, without writing anything ----------
@@ -141,6 +145,9 @@
     if (p.totals.deleted) lines.push(`${plural(p.totals.deleted, ['item was', 'items were'])} deleted after this backup was made and will stay deleted.`);
     if (p.totals.orphan) lines.push(`${plural(p.totals.orphan, ['report or invoice', 'reports or invoices'])} belong to jobs that are not here and will be left out.`);
     if (p.totals.invalid) lines.push(`${plural(p.totals.invalid, ['damaged entry', 'damaged entries'])} will be skipped.`);
+    if ((m.templates && Object.keys(m.templates).length) || (m.orders && m.orders.length)) {
+      lines.push('The report templates and agent orders in the file are for you to keep. They live in the cloud and are not put back.');
+    }
     lines.push('Nothing on this phone will be deleted, and nothing newer here will be replaced by an older copy. Photos are not in backup files and are not touched.');
     return lines;
   }
