@@ -788,7 +788,11 @@
     paidBtn.addEventListener('click', async () => {
       if (!current || paidBusy) return;
       paidBusy = true;
-      try { await markPaidOrNot(); } finally { paidBusy = false; }
+      let done = null;
+      try { done = await markPaidOrNot(); } finally { paidBusy = false; }
+      // v253: after the button is free again. It already says "Undo: not
+      // paid" here, and a tap while the referrals were read did nothing.
+      if (done) await afterPaid(done);
     });
   }
   async function markPaidOrNot() {
@@ -833,6 +837,9 @@
     renderPaid();
     // v199: the success tick when it is marked paid (motion.js).
     if (current.paidAt && window.Motion) window.Motion.successTick();
+    return { paid: !!current.paidAt, inXero: !!current.xeroInvoiceId && String(current.xeroStatus || '').toUpperCase() !== 'PAID' };
+  }
+  async function afterPaid(done) {
     if (window.ReferralsUI) {
       const { newlyEarned } = await window.ReferralsUI.evaluate();
       if (newlyEarned.length) {
@@ -842,8 +849,8 @@
       }
     }
     // v218 (B22): said again where it matters, as the toast.
-    toast(current.paidAt
-      ? (current.xeroInvoiceId && String(current.xeroStatus || '').toUpperCase() !== 'PAID' ? 'Marked paid. Record this payment in Xero too.' : 'Marked paid')
+    toast(done.paid
+      ? (done.inXero ? 'Marked paid. Record this payment in Xero too.' : 'Marked paid')
       : 'Marked not paid');
   }
 

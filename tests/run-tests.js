@@ -69562,10 +69562,27 @@
       await waitFor(async () => { const i = (await win.DB.getInvoicesForJob(job.id))[0]; return i && i.paidAt; }, 'marked paid');
       const paid = (await win.DB.getInvoicesForJob(job.id))[0];
       assert(!paid.unpaidAt, 'no stamp while it is paid');
-      const answered = expectQuestion(win, doc, 'Not paid', true);
-      w237Tap(doc, doc.getElementById('invoice-paid-btn'), 'Undo: not paid');
-      await answered();
-      await waitFor(async () => !(await win.DB.getInvoicesForJob(job.id))[0].paidAt, 'marked not paid');
+      const undoBtn = doc.getElementById('invoice-paid-btn');
+      await waitFor(() => undoBtn.textContent === 'Undo: not paid', 'the button offers to undo it');
+      // v253: as soon as it says so it works, even while the referrals are read.
+      const RU = win.ReferralsUI;
+      const evaluate = RU.evaluate;
+      RU.evaluate = async () => { await wait(1500); return { newlyEarned: [] }; };
+      try {
+        const answeredFirst = expectQuestion(win, doc, 'Not paid', true);
+        w237Tap(doc, undoBtn, 'Undo: not paid');
+        await answeredFirst();
+        await waitFor(async () => !(await win.DB.getInvoicesForJob(job.id))[0].paidAt, 'marked not paid');
+        await waitFor(() => undoBtn.textContent === 'Mark as paid', 'and offers to mark it paid');
+        w237Tap(doc, undoBtn, 'Mark as paid');
+        await waitFor(() => doc.querySelector('.paid-method-choice[data-method="Cash"]'), 'asked again at once, the referrals still being read');
+        doc.querySelector('.paid-method-choice[data-method="Cash"]').click();
+        await waitFor(() => undoBtn.textContent === 'Undo: not paid', 'paid again');
+        const answered = expectQuestion(win, doc, 'Not paid', true);
+        w237Tap(doc, undoBtn, 'Undo: not paid');
+        await answered();
+        await waitFor(async () => !(await win.DB.getInvoicesForJob(job.id))[0].paidAt, 'marked not paid at once');
+      } finally { RU.evaluate = evaluate; }
       const back = (await win.DB.getInvoicesForJob(job.id))[0];
       assert(back.unpaidAt > paid.paidAt, `stamped, later than the payment (${back.unpaidAt} after ${paid.paidAt})`);
     } finally {
