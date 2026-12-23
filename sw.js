@@ -1,7 +1,7 @@
 // Keep this in sync with version.js's APP_VERSION — that's what drives the
 // login screen's build-color/label indicator, so a mismatched bump here
 // defeats the whole point of it.
-const CACHE_NAME = 'field-inspect-v246';
+const CACHE_NAME = 'field-inspect-v247';
 // v245 (audit OPS-1): files that are not part of the shell (pdf.js, fetched
 // the first time a PDF plan is opened) are kept in a cache of their own. It
 // carries this version's name, so the next version clears it as it clears
@@ -131,6 +131,8 @@ const APP_SHELL = [
   './team.js',
   './job-requests.js',
   './team-ui.js',
+  // v247: a phone that leaves a business (audit PROD-3).
+  './team-leave.js',
   './help-ui.js',
   './schedule-agent.js',
   './calendar-feed.js',

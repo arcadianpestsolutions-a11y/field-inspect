@@ -40,6 +40,21 @@ export const ACCESS_REFUSAL = {
   unknown: 'Could not check what your login is allowed to do. Nothing was done. Try again shortly.',
 };
 
+// Has this sign-in had its two-step code, or does it need none (public.aal_ok,
+// migration 086)? callerAccess already answers "no business" when the code is
+// owed. A function that looks the caller up with the service role instead asks
+// this first. Only a definite yes is a yes; a database without 086 is one too.
+export const TWO_STEP_REFUSAL = 'Your sign-in still needs its two-step code. Nothing was done. Sign in again with the code, then try again.';
+export async function twoStepDone(userClient) {
+  try {
+    const { data, error } = await userClient.rpc('aal_ok');
+    if (error) return error.code === 'PGRST202' || error.code === '42883';
+    return data === true;
+  } catch (_e) {
+    return false;
+  }
+}
+
 // userClient: a supabase client carrying the caller's own token. Returns the
 // access object, or null when the check itself failed (treat as refused).
 export async function callerAccess(userClient) {

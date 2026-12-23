@@ -121,6 +121,15 @@
   }
   // Whether this account has it on, from the device's copy of the sign-in
   // (no signal needed). Used for the words on the Settings button only.
+  // Does the server say this sign-in still owes its two-step code (086)?
+  // Only a definite "false" from aal_ok counts; an older server or no
+  // answer is no.
+  async function serverWantsCode(cl) {
+    try {
+      const { data, error } = await cl.rpc('aal_ok');
+      return !error && data === false;
+    } catch (e) { return false; }
+  }
   async function knownOn(c) {
     const cl = c || client();
     if (!cl || !cl.auth || !cl.auth.mfa || typeof cl.auth.mfa.getAuthenticatorAssuranceLevel !== 'function') return false;
@@ -502,10 +511,10 @@
       hint.textContent = on
         ? 'On. Scope asks for a code from your authenticator app each time you sign in.'
         : (o.owner
-          // v246 (audit SEC-9): only what is true today. The app asks for
-          // the code; the server does not insist on it yet (SEC-4).
-          ? 'Off. Recommended for owners: signing in to Scope also asks for a code from your phone.'
-          : 'Off. Signing in to Scope can also ask for a code from your phone.');
+          // v247 (audit SEC-4): true since migration 086: the server gives
+          // nothing to a sign-in that has not had its code.
+          ? 'Off. Recommended for owners: signing in also asks for a code from your phone, so a stolen password is not enough.'
+          : 'Off. Signing in can also ask for a code from your phone, so a stolen password is not enough.');
       open.textContent = on ? 'Change two-step login' : 'Set up two-step login';
     };
     drawn(false);
@@ -580,7 +589,7 @@
   const signInStepShowing = () => !!document.getElementById('two-step-signin');
 
   window.TwoStep = {
-    needsCode, needsCodeFor, levelsOf, knownOn, status, startSetup, confirmSetup, cancelSetup, turnOff, verifySignIn,
+    needsCode, serverWantsCode, needsCodeFor, levelsOf, knownOn, status, startSetup, confirmSetup, cancelSetup, turnOff, verifySignIn,
     codeProblem, cleanCode, plainError,
     markPending, isPending, clearPending,
     holdFor, recoveryStep, passwordWords,

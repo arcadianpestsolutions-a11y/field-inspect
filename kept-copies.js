@@ -269,7 +269,16 @@
   // ---------- This device's own copies ----------
   const dbName = () => (window.IS_TEST ? 'scope-kept-copies-test' : window.IS_DEMO ? 'scope-kept-copies-demo' : 'scope-kept-copies');
   let dbPromise = null;
+  // v247 (audit PROD-3): set when this phone deletes the business's work
+  // (team-leave.js): nothing opens the copies again on this page.
+  let closedForWipe = false;
+  async function closeForWipe() {
+    closedForWipe = true;
+    if (dbPromise) { try { (await dbPromise).close(); } catch (e) { /* never opened */ } }
+    dbPromise = null;
+  }
   function openDb() {
+    if (closedForWipe) return Promise.reject(new Error('closed'));
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve, reject) => {
       const req = indexedDB.open(dbName(), 1);
@@ -901,5 +910,7 @@
     mayOpen, open, fetchCopy, forPack, emailNote, blobFor, pendingCount, isWaiting, isConflict, uploadPending, runDue, checkMerged, localFor, allLocal,
     copySig, noneReason, noneWhy, serverList, subJob, SINCE,
     BUCKET, pathFor, when, day, _io: io, _state: state, _reset: reset,
+    // v247: the database's name, and closing it so it can be deleted.
+    dbName, closeForWipe,
   };
 })();

@@ -71282,7 +71282,7 @@
     const strip = (src) => src.split('\n')
       .filter((l) => { const t = l.trim(); return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*') || /console\.(warn|error|info|log)\(/.test(l)); })
       .map((l) => l.replace(/\s\/\/\s.*$/, '')).join('\n');
-    const BAD = /\bTal\b|Arcadian|supabase-migration-\d|\(migration \d{3}\)|been deployed|not be deployed|these secrets are not set|SQUARE_LOCATION_ID in|SQUARE_ACCESS_TOKEN in|RESEND_FROM_ADDRESS is not|Microsoft permission and secret key|renew the Anthropic key|stolen password is not enough/;
+    const BAD = /\bTal\b|Arcadian|supabase-migration-\d|\(migration \d{3}\)|been deployed|not be deployed|these secrets are not set|SQUARE_LOCATION_ID in|SQUARE_ACCESS_TOKEN in|RESEND_FROM_ADDRESS is not|Microsoft permission and secret key|renew the Anthropic key/;
     for (const path of ['client-page-link.js', 'client-link.js', 'calendar-feed.js', 'comment-templates.js', 'comms.js', 'ai.js', 'app.js', 'two-step.js', 'help-ui.js',
       'supabase/functions/_shared/square-invoice.js', 'supabase/functions/send-report-email/index.ts', 'supabase/functions/send-client-message/index.ts',
       'supabase/functions/analyze-inspection/index.ts', 'supabase/functions/check-email-status/index.ts', 'supabase/functions/xero/index.ts', 'supabase/functions/sharepoint-files/index.ts']) {
@@ -71339,9 +71339,9 @@
     }
   });
 
-  test('(v246 fix SEC-9) Settings says only what two-step login does today: the app asks for a code; it no longer promises that a stolen password is not enough', async () => {
-    // On v245 the hint says "so a stolen password is not enough", which the
-    // server does not enforce yet (audit SEC-4): this fails there.
+  test('(v246 fix SEC-9) Settings says only what two-step login does today: it asks for a code, and (since v247, when the server insists on it) a stolen password is not enough', async () => {
+    // v246 took the promise out because only the app asked for the code; v247
+    // (audit SEC-4, migration 086) made it true, so it is back.
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const T = win.TwoStep;
@@ -71351,7 +71351,7 @@
       const state = () => (doc.getElementById('business-two-step-state') || {}).textContent || '';
       await waitFor(() => /^Off\./.test(state()), 'Two-step login says it is off');
       assert(/asks for a code from your phone/.test(state()), `it says what it does: ${state()}`);
-      assert(!/stolen password|not enough/.test(state()), `and promises nothing the server does not do yet: ${state()}`);
+      assert(/a stolen password is not enough/.test(state()), `and what that gives them: ${state()}`);
     } finally {
       T._useClient(null);
       for (const id of ['two-step-panel', 'business-panel']) { const p = doc.getElementById(id); if (p) p.remove(); }
@@ -71843,6 +71843,628 @@
       const left = doc.getElementById('business-panel');
       if (left) left.remove();
       await win.DB.deleteJob(job.id).catch(() => {});
+    }
+  });
+
+  // ---------- v247 batch 2b, staff (audit of v244: PROD-3, and P11) ----------
+  // Tal, 22 Dec 2026: "Audit this app", then "yes go ahead with batch 1 and
+  // 2", then "keep going". Every name carries "(v247 fix". The server parts
+  // are proved by loading the shared module the Edge Function and the join
+  // page import, by reading the function and migration 086 as they will be
+  // deployed, and by the rollback-only trial of 086 against the live
+  // database (m086/dryrun.mjs). The app parts drive the real screens.
+  const V247_MIG = 'supabase-migration-086-team-and-two-step.sql';
+  async function v247Text(path) {
+    const res = await fetch(`../${path}`, { cache: 'reload' });
+    assert(res.ok, `${path} is there`);
+    return res.text();
+  }
+  const v247Fresh = (path) => import(`../supabase/functions/_shared/${path}?cb=${Date.now()}-${Math.random()}`);
+  const v247NoComments = (src) => src.split('\n').filter((l) => !/^\s*(\/\/|--)/.test(l)).join('\n');
+  function v247ClosePanels(doc) {
+    for (const id of ['team-remove-sheet', 'team-panel', 'signout-sheet']) {
+      const n = doc.getElementById(id);
+      if (n) n.remove();
+    }
+  }
+  // Tapped where it is drawn: the element itself is on top at its middle.
+  function v247Tappable(win, doc, node, what) {
+    node.scrollIntoView({ block: 'center' });
+    const r = node.getBoundingClientRect();
+    const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    assert(hit === node || node.contains(hit), `${what} is on top where it is drawn (${hit && (hit.id || hit.className)})`);
+    assert(r.height >= 44, `${what} is ${Math.round(r.height)} px tall, enough for a thumb`);
+  }
+
+  test('(v247 fix PROD-3) More > Team: the owner invites someone with a one-time link (a role Scope has, a name if they like), copies or shares it themselves, sees it waiting and cancels it; at 320 px with 125% text it all fits', async () => {
+    // On v246 Team has no invite part (#team-invites) and TeamUI has no
+    // createInvite: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    assert(typeof T.createInvite === 'function', 'Team can make an invite');
+    const realShare = Object.getOwnPropertyDescriptor(win.navigator, 'share');
+    const realClip = Object.getOwnPropertyDescriptor(win.navigator, 'clipboard');
+    let shared = null;
+    let copied = null;
+    try {
+      T._demoReset();
+      Object.defineProperty(win.navigator, 'share', { configurable: true, value: async (d) => { shared = d; } });
+      Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: { writeText: async (t) => { copied = t; } } });
+      doc.getElementById('open-team-btn').click();
+      await waitFor(() => doc.getElementById('team-invite-btn') && doc.querySelectorAll('#team-list .team-person').length === 2, 'Team, with the owner\'s invite part');
+      const start = doc.getElementById('team-invite-btn');
+      v247Tappable(win, doc, start, 'Invite someone');
+      start.click();
+      const form = doc.getElementById('team-invite-form');
+      assert(!form.classList.contains('hidden'), 'the invite form opens');
+      const radios = Array.from(form.querySelectorAll('input[name="team-invite-role"]'));
+      assertEqual(radios.map((r) => r.value).join(','), 'technician,admin', 'the roles Scope has, and no others');
+      assert(radios[0].checked, 'a technician unless the owner says otherwise');
+      assert(/Technician/.test(radios[0].closest('label').textContent) && /Owner/.test(radios[1].closest('label').textContent), 'called Technician and Owner, as on the cards');
+      v247Tappable(win, doc, radios[1].closest('label'), 'the Owner line');
+      radios[1].click();
+      assert(radios[1].checked, 'Owner chosen');
+      setTextInput(win, doc.getElementById('team-invite-name'), '  Jo   Bloggs ');
+      doc.getElementById('team-invite-make').click();
+      await waitFor(() => doc.getElementById('team-invite-link') && doc.getElementById('team-invite-link').value, 'the link is shown');
+      const link = doc.getElementById('team-invite-link').value;
+      const url = new URL(link);
+      assert(/\/join-team\.html$/.test(url.pathname), `the join page (${url.pathname})`);
+      assertEqual(url.search, '', 'nothing in the link but the code');
+      assert(/^#[a-f0-9]{64}$/.test(url.hash), 'the code, after a # so it never reaches a web server');
+      assert(/The link for Jo Bloggs \(Owner\)/.test(doc.getElementById('team-invite-result').textContent), 'for whom, as what');
+      const how = doc.getElementById('team-invite-how').textContent;
+      assert(/Send it to Jo Bloggs yourself\./.test(how) && /works once/.test(how) && /Scope does not keep the link/.test(how), `how to send it: ${how}`);
+      let said = await catchToasts(win, async () => {
+        doc.getElementById('team-invite-copy').click();
+        await waitFor(() => copied, 'copied');
+      });
+      assertEqual(copied, link, 'Copy puts the link on the clipboard');
+      assert(/Link copied/.test(said[0] || ''), 'and says so');
+      doc.getElementById('team-invite-share').click();
+      await waitFor(() => shared, 'shared');
+      assertEqual(shared.url, link, 'Share hands the phone the link');
+      assert(!JSON.stringify({ t: shared.title, x: shared.text }).match(/[a-f0-9]{64}/), 'and the code nowhere else');
+      // Waiting, then cancelled.
+      await waitFor(() => doc.querySelectorAll('#team-invite-list .team-invite-item').length === 1, 'the invite is waiting');
+      const item = doc.querySelector('#team-invite-list .team-invite-item');
+      assert(/Owner invite for Jo Bloggs/.test(item.textContent) && /Runs out/.test(item.textContent), `it says what and when (${item.textContent})`);
+      const cancel = item.querySelector('.team-invite-cancel');
+      v247Tappable(win, doc, cancel, 'Cancel invite');
+      said = await catchToasts(win, async () => {
+        cancel.click();
+        await waitFor(() => /None\./.test(doc.getElementById('team-invite-list').textContent), 'nothing waiting');
+      });
+      assert(/Its link no longer works/.test(said[0] || ''), 'cancelled, and it says the link is dead');
+      let refused = null;
+      try { await T.createInvite({ role: 'boss', name: '' }); } catch (e) { refused = e.message; }
+      assertEqual(refused, 'Choose what they will be: a technician or an owner.', 'no role Scope does not have');
+      v247ClosePanels(doc);
+      // A narrow phone with bigger text.
+      const was = frame.style.width;
+      frame.style.width = '320px';
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        await T.open();
+        await waitFor(() => doc.getElementById('team-invite-btn'), 'Team on a narrow phone');
+        doc.getElementById('team-invite-btn').click();
+        await wait(100);
+        const width = doc.documentElement.clientWidth;
+        for (const n of doc.querySelectorAll('#team-invites, #team-invites button, #team-invite-form .team-invite-role, #team-invite-name, .team-person .team-remove')) {
+          if (n.closest('.hidden')) continue;
+          const r = n.getBoundingClientRect();
+          assert(r.right <= width + 1 && r.left >= -1, `${n.id || n.className} fits the screen (${Math.round(r.left)}-${Math.round(r.right)} of ${width})`);
+          if (n.tagName === 'BUTTON' || n.tagName === 'LABEL') assert(r.height >= 44, `${n.id || n.className} is ${Math.round(r.height)} px tall`);
+        }
+      } finally {
+        frame.style.width = was;
+        doc.documentElement.style.fontSize = '';
+      }
+    } finally {
+      v247ClosePanels(doc);
+      if (realShare) Object.defineProperty(win.navigator, 'share', realShare); else delete win.navigator.share;
+      if (realClip) Object.defineProperty(win.navigator, 'clipboard', realClip); else delete win.navigator.clipboard;
+      T._demoReset();
+    }
+  });
+
+  test('(v247 fix PROD-3) Team with the server: "Make the link" asks team-invite for the role and name only (never a business id), the waiting list never reads the code, Cancel asks once; a refusal is said in the server\'s words; a technician sees no invite part and no Remove buttons', async () => {
+    // On v246 there is no team-invite call and no #team-invites: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const realSync = win.Sync;
+    const invokes = [];
+    const rpcs = [];
+    const selects = [];
+    let inviteAnswer = null;
+    let invitesMissing = false;
+    const people = [
+      { user_id: 'u-owner', email: 'v247.owner@example.test', role: 'admin', display_name: 'Owner Person', phone: '', licence_number: '', permissions: {} },
+      { user_id: 'u-tech', email: 'v247.tech@example.test', role: 'technician', display_name: 'Tech Person', phone: '', licence_number: '', permissions: {} },
+    ];
+    let waiting = [];
+    const client = {
+      from: (table) => ({ select: (cols) => {
+        selects.push({ table, cols });
+        if (table === 'user_roles') return { order: async () => ({ data: people.map((r) => ({ ...r })), error: null }) };
+        const chain = { is: () => chain, gt: () => chain, order: async () => (invitesMissing
+          ? { data: null, error: { code: 'PGRST205', message: 'Could not find the table public.team_invites in the schema cache' } }
+          : { data: waiting.map((r) => ({ ...r })), error: null }) };
+        return chain;
+      } }),
+      functions: { invoke: async (name, opts) => { invokes.push({ name, body: JSON.parse(JSON.stringify(opts.body)) }); return inviteAnswer; } },
+      rpc: async (name, args) => { rpcs.push({ name, args }); return { data: { cancelled: true }, error: null }; },
+    };
+    try {
+      T._useClient(client);
+      win.Sync = { isAdmin: () => true, role: () => 'admin', currentUserId: () => 'u-owner', currentUser: () => ({ id: 'u-owner', email: 'v247.owner@example.test' }), getStatus: () => ({ state: 'idle' }) };
+      await T.open();
+      await waitFor(() => doc.getElementById('team-invite-btn') && /None\./.test(doc.getElementById('team-invite-list').textContent), 'Team with nothing waiting');
+      const invSel = selects.find((s) => s.table === 'team_invites');
+      assert(invSel && !/code/.test(invSel.cols), `the waiting list reads no code (${invSel && invSel.cols})`);
+      inviteAnswer = { data: { ok: true, invite: { id: 'inv-1', code: 'c'.repeat(64), role: 'technician', name: 'Sam New', expiresAt: '2027-01-02T00:00:00Z' } }, error: null };
+      waiting = [{ id: 'inv-1', role: 'technician', name: 'Sam New', created_at: '2026-12-26T00:00:00Z', expires_at: '2027-01-02T00:00:00Z', used_at: null, revoked_at: null }];
+      doc.getElementById('team-invite-btn').click();
+      setTextInput(win, doc.getElementById('team-invite-name'), 'Sam New');
+      doc.getElementById('team-invite-make').click();
+      await waitFor(() => doc.getElementById('team-invite-link'), 'the link from the server');
+      assertEqual(invokes.length, 1, 'one request');
+      assertEqual(invokes[0].name, 'team-invite', 'to the team-invite function');
+      assertEqual(JSON.stringify(invokes[0].body), JSON.stringify({ action: 'create', role: 'technician', name: 'Sam New' }), 'the role and the name, and no business id');
+      assert(doc.getElementById('team-invite-link').value.endsWith(`join-team.html#${'c'.repeat(64)}`), 'the link carries the code the server made');
+      await waitFor(() => doc.querySelectorAll('#team-invite-list .team-invite-item').length === 1, 'waiting');
+      const cancelSaid = await catchToasts(win, async (got) => {
+        doc.querySelector('#team-invite-list .team-invite-cancel').click();
+        await waitFor(() => rpcs.length === 1 && got.length === 1, 'cancel asked, and answered');
+      });
+      assert(/Invite cancelled/.test(cancelSaid[0]), 'cancelled');
+      assertEqual(JSON.stringify(rpcs[0]), JSON.stringify({ name: 'team_invite_cancel', args: { p_invite: 'inv-1' } }), 'cancel names the invite, nothing else');
+      // The server says no: its words.
+      inviteAnswer = { data: null, error: { message: 'Edge Function returned a non-2xx status code', context: new Response(JSON.stringify({ ok: false, error: 'Only the business owner can invite people to the team.' }), { status: 403 }) } };
+      doc.getElementById('team-invite-btn').click();
+      const said = await catchToasts(win, async () => {
+        doc.getElementById('team-invite-make').click();
+        await waitFor(() => invokes.length === 2 && !doc.getElementById('team-invite-make').disabled, 'answered');
+      });
+      assertEqual(said[0], 'Only the business owner can invite people to the team.', 'the refusal in the server\'s words');
+      v247ClosePanels(doc);
+      // A server without 086: said, and the button is off.
+      invitesMissing = true;
+      await T.open();
+      await waitFor(() => /one more update/.test(doc.getElementById('team-invite-list').textContent), 'no invites table yet');
+      assert(doc.getElementById('team-invite-btn').disabled, 'Invite someone is off until then');
+      v247ClosePanels(doc);
+      // A technician.
+      invitesMissing = false;
+      win.Sync = { isAdmin: () => false, role: () => 'technician', currentUserId: () => 'u-tech', currentUser: () => ({ id: 'u-tech', email: 'v247.tech@example.test' }), getStatus: () => ({ state: 'idle' }) };
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'their team is listed');
+      assert(!doc.getElementById('team-invites'), 'no invite part for a technician');
+      assertEqual(doc.querySelectorAll('.team-remove').length, 0, 'and no Remove buttons');
+      let refused = null;
+      try { await T.createInvite({ role: 'technician' }); } catch (e) { refused = e.message; }
+      assertEqual(refused, 'Only the business owner can invite people to the team.', 'a forced call is refused without asking');
+      refused = null;
+      try { await T.removeMember({ userId: 'u-owner' }, ''); } catch (e) { refused = e.message; }
+      assertEqual(refused, 'Only the business owner can remove someone from the team.', 'so is a removal');
+      assertEqual(invokes.length, 2, 'nothing more asked');
+    } finally {
+      v247ClosePanels(doc);
+      T._useClient(null);
+      win.Sync = realSync;
+      T._demoReset();
+    }
+  });
+
+  test('(v247 fix PROD-3) Remove from team: never yourself; a sheet says what happens and where their open jobs go before anything is done; Keep them changes nothing; the owner\'s choice moves the jobs; the server is asked once with the person and the email only; at 320 px it fits', async () => {
+    // On v246 there is no Remove from team and no removeMember: this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const T = win.TeamUI;
+    const realSync = win.Sync;
+    const job = await win.DB.addJob({ name: 'v247 remove job', address: '3 Leave St' });
+    const done = await win.DB.addJob({ name: 'v247 finished job', address: '4 Leave St' });
+    try {
+      T._demoReset();
+      await win.DB.updateJob(job.id, { assignedTo: 'alex@samplepest.example', status: 'new' });
+      await win.DB.updateJob(done.id, { assignedTo: 'alex@samplepest.example', status: 'completed' });
+      // Other tests may have left open jobs with Alex on this phone: counted, not assumed.
+      const alexOpen = (await win.DB.getJobs()).filter((j) => String(j.assignedTo || '').toLowerCase() === 'alex@samplepest.example' && j.status !== 'completed').length;
+      assert(alexOpen >= 1, 'Alex has the open job');
+      const jobsWords = alexOpen === 1 ? '1 open job is given to Alex Chen on this phone. Give it to:' : `${alexOpen} open jobs are given to Alex Chen on this phone. Give them to:`;
+      await T.open();
+      await waitFor(() => doc.querySelectorAll('#team-list .team-person').length === 2, 'the demo team');
+      const cards = Array.from(doc.querySelectorAll('#team-list .team-person'));
+      const mine = cards.find((c) => c.dataset.user === 'demo-sam');
+      const alex = cards.find((c) => c.dataset.user === 'demo-alex');
+      assert(!mine.querySelector('.team-remove'), 'no Remove on the owner\'s own card');
+      const remove = alex.querySelector('.team-remove');
+      assert(remove && remove.textContent === 'Remove from team', 'Remove from team on Alex\'s card');
+      v247Tappable(win, doc, remove, 'Remove from team');
+      remove.click();
+      await waitFor(() => doc.getElementById('team-remove-sheet'), 'the sheet');
+      const sheet = doc.getElementById('team-remove-sheet');
+      assertEqual(doc.getElementById('team-remove-title').textContent, 'Remove Alex Chen from the team?', 'it names them');
+      const points = Array.from(sheet.querySelectorAll('#team-remove-what li')).map((li) => li.textContent);
+      assert(points.some((p) => /signed out of Scope on every phone and computer/.test(p)), 'signed out everywhere');
+      assert(points.some((p) => /deletes the business's work from their phone/.test(p)), 'the work leaves their phone');
+      assert(points.some((p) => /calendar link stops working/.test(p)), 'the calendar link');
+      assert(points.some((p) => /reports, photos and invoices stay with the business/.test(p)), 'their reports stay');
+      assertEqual(doc.getElementById('team-remove-jobs-line').textContent, jobsWords, 'the open jobs, not the finished one');
+      const pick = doc.getElementById('team-remove-jobs');
+      assertEqual(Array.from(pick.options).map((o) => o.value).join('|'), '|sam@samplepest.example', 'nobody, or someone else on the team');
+      assert(/Nobody/.test(pick.options[0].textContent), 'nobody is said in words');
+      v247Tappable(win, doc, doc.getElementById('team-remove-cancel'), 'Keep them on the team');
+      doc.getElementById('team-remove-cancel').click();
+      await waitFor(() => !doc.getElementById('team-remove-sheet'), 'kept');
+      assertEqual((await win.DB.getJob(job.id)).assignedTo, 'alex@samplepest.example', 'nothing changed');
+      assertEqual(doc.querySelectorAll('#team-list .team-person').length, 2, 'Alex is still on the team');
+      // Now for real, at 320 px with bigger text.
+      const was = frame.style.width;
+      frame.style.width = '320px';
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        doc.querySelector('#team-list .team-person[data-user="demo-alex"] .team-remove').click();
+        await waitFor(() => doc.getElementById('team-remove-confirm'), 'the sheet again');
+        await wait(100);
+        const width = doc.documentElement.clientWidth;
+        for (const id of ['team-remove-title', 'team-remove-what', 'team-remove-jobs', 'team-remove-confirm', 'team-remove-cancel']) {
+          const r = doc.getElementById(id).getBoundingClientRect();
+          assert(r.right <= width + 1 && r.left >= -1, `${id} fits a 320 px screen (${Math.round(r.left)}-${Math.round(r.right)} of ${width})`);
+        }
+        assert(doc.getElementById('team-remove-jobs').getBoundingClientRect().height >= 44, 'the choice is big enough to tap');
+        v247Tappable(win, doc, doc.getElementById('team-remove-confirm'), 'Remove Alex Chen');
+      } finally {
+        frame.style.width = was;
+        doc.documentElement.style.fontSize = '';
+      }
+      const pick2 = doc.getElementById('team-remove-jobs');
+      pick2.value = 'sam@samplepest.example';
+      pick2.dispatchEvent(new win.Event('change', { bubbles: true }));
+      const said = await catchToasts(win, async () => {
+        doc.getElementById('team-remove-confirm').click();
+        await waitFor(() => !doc.getElementById('team-remove-sheet') && doc.querySelectorAll('#team-list .team-person').length === 1, 'removed');
+      });
+      assertEqual(said[0], `Alex Chen is off the team and signed out everywhere. ${alexOpen} open ${alexOpen === 1 ? 'job' : 'jobs'} moved.`, 'it says what happened');
+      assertEqual((await win.DB.getJob(job.id)).assignedTo, 'sam@samplepest.example', 'the open job went to the person chosen');
+      assertEqual((await win.DB.getJob(done.id)).assignedTo, 'alex@samplepest.example', 'the finished one keeps its technician');
+      let refused = null;
+      try { await T.removeMember({ userId: 'demo-sam', email: 'sam@samplepest.example' }, ''); } catch (e) { refused = e.message; }
+      assertEqual(refused, 'You cannot remove yourself from the team.', 'never yourself');
+      v247ClosePanels(doc);
+
+      // With the server: one request, the person and where the jobs go.
+      const rpcs = [];
+      let answer = { data: { removed: true, jobsMoved: 2, sessionsEnded: 1 }, error: null };
+      T._useClient({
+        from: () => ({ select: () => ({ order: async () => ({ data: [
+          { user_id: 'u-owner', email: 'v247.owner@example.test', role: 'admin', display_name: 'Owner Person', phone: '', licence_number: '', permissions: {} },
+          { user_id: 'u-tech', email: 'v247.tech@example.test', role: 'technician', display_name: 'Tech Person', phone: '', licence_number: '', permissions: {} },
+        ], error: null }), is() { return this; }, gt() { return this; } }) }),
+        rpc: async (name, args) => { rpcs.push({ name, args }); return answer; },
+        functions: { invoke: async () => ({ data: null, error: { message: 'not used' } }) },
+      });
+      win.Sync = { isAdmin: () => true, role: () => 'admin', currentUserId: () => 'u-owner', currentUser: () => ({ id: 'u-owner', email: 'v247.owner@example.test' }), getStatus: () => ({ state: 'idle' }), pullAll: async () => {} };
+      let out = await T.removeMember({ userId: 'u-tech', email: 'v247.tech@example.test' }, ' V247.Owner@example.test ');
+      assertEqual(JSON.stringify(rpcs[0]), JSON.stringify({ name: 'team_member_remove', args: { p_user: 'u-tech', p_jobs_to: 'v247.owner@example.test' } }), 'the person, and the email the jobs go to');
+      assertEqual(out.jobsMoved, 2, 'what the server moved');
+      answer = { data: null, error: { code: '55000', message: 'A business needs at least one owner. Make someone else an owner first.' } };
+      refused = null;
+      try { await T.removeMember({ userId: 'u-tech' }, ''); } catch (e) { refused = e.message; }
+      assertEqual(refused, 'A business needs at least one owner. Make someone else an owner first.', 'a refusal in the server\'s words');
+      answer = { data: null, error: { code: 'PGRST202', message: 'Could not find the function public.team_member_remove(p_jobs_to, p_user) in the schema cache' } };
+      refused = null;
+      try { await T.removeMember({ userId: 'u-tech' }, ''); } catch (e) { refused = e.message; }
+      assert(/one more update on Scope's server\. Nobody was removed\./.test(refused || ''), `before 086: ${refused}`);
+      assert(!/Tal|migration|deployed|Supabase/i.test(refused || ''), 'in plain words');
+    } finally {
+      v247ClosePanels(doc);
+      T._useClient(null);
+      win.Sync = realSync;
+      T._demoReset();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      await win.DB.deleteJob(done.id).catch(() => {});
+    }
+  });
+
+  test('(v247 fix PROD-3) a removed person\'s phone deletes the business\'s work ONLY on the server\'s definite "removed": never on no signal, a timeout, a 401, an expired sign-in or a missing team row; it registers itself while on a team; the demo and the suite never wipe, and the real app never touches their data', async () => {
+    // On v246 there is no team-leave.js (window.TeamLeave): this fails there.
+    const win = frame.contentWindow;
+    const L = win.TeamLeave;
+    assert(L && typeof L.decide === 'function', 'team-leave.js is loaded');
+    // The one answer.
+    assert(L.decide({ status: 200, body: { removed: true } }), 'HTTP 200, removed: true');
+    for (const no of [null, undefined, { status: 200, body: { removed: false } }, { status: 200, body: { removed: 'true' } }, { status: 200, body: null },
+      { status: 200, body: [true] }, { status: 401, body: { removed: true } }, { status: 500, body: { removed: true } }, { status: 0 }, { status: 200, body: { message: 'JWT expired' } }]) {
+      assert(!L.decide(no), `not on ${JSON.stringify(no)}`);
+    }
+    // The question: no login, the secret, nothing else.
+    const rec = { userId: '11111111-1111-4111-8111-111111111111', orgId: '22222222-2222-4222-8222-222222222222', secret: 'e'.repeat(64) };
+    const asked = [];
+    const answerWith = (status, body) => async (url, init) => { asked.push({ url, init }); return new win.Response(JSON.stringify(body), { status }); };
+    let reply = await L.askServer(rec, { url: 'https://example.supabase.co', key: 'sb_publishable_x', fetch: answerWith(200, { removed: true }) });
+    assertEqual(JSON.stringify(reply), JSON.stringify({ status: 200, body: { removed: true } }), 'the answer as it came');
+    assertEqual(asked[0].url, 'https://example.supabase.co/rest/v1/rpc/team_removed_check', 'the one question');
+    assertEqual(Object.keys(asked[0].init.headers).sort().join(','), 'Content-Type,apikey', 'no login sent');
+    assertEqual(JSON.stringify(JSON.parse(asked[0].init.body)), JSON.stringify({ p_user: rec.userId, p_org: rec.orgId, p_secret: rec.secret }), 'who, which business, and the secret');
+    assertEqual(await L.askServer(rec, { url: 'https://example.supabase.co', key: 'k', fetch: async () => { throw new TypeError('Failed to fetch'); } }), null, 'no signal: no answer');
+    const slow = (url, init) => new Promise((resolve, reject) => { init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))); });
+    const t0 = Date.now();
+    assertEqual(await L.askServer(rec, { url: 'https://example.supabase.co', key: 'k', fetch: slow, timeoutMs: 120 }), null, 'a timeout: no answer');
+    assert(Date.now() - t0 < 2000, 'and it does not hang');
+
+    // checkNow, as the real app would, with each kind of answer.
+    const left = [];
+    const realRec = win.localStorage.getItem(L.DEVICE_KEY);
+    try {
+      win.localStorage.setItem(L.DEVICE_KEY, JSON.stringify(rec));
+      const run = async (fetchImpl) => {
+        L._use({ mode: 'real', fetch: fetchImpl, timeoutMs: 120, leave: async (why) => { left.push(why); } });
+        return L.checkNow({ force: true });
+      };
+      assertEqual(await run(async () => { throw new TypeError('Failed to fetch'); }), false, 'no signal');
+      assertEqual(await run(answerWith(401, { message: 'JWT expired' })), false, 'an expired sign-in');
+      assertEqual(await run(answerWith(404, { message: 'Could not find the function' })), false, 'a server without 086');
+      assertEqual(await run(answerWith(200, { removed: false })), false, 'still on the team');
+      assertEqual(await run(slow), false, 'a timeout');
+      assertEqual(left.length, 0, 'none of those deletes anything');
+      assertEqual(await run(answerWith(200, { removed: true })), true, 'removed');
+      assertEqual(left.join(','), 'removed', 'only the definite answer does');
+      // A missing team row asks at once, but only for this phone's own person.
+      left.length = 0;
+      L._use({ mode: 'real', fetch: answerWith(200, { removed: true }), leave: async (why) => { left.push(why); } });
+      await L.afterRole({ userId: '99999999-9999-4999-8999-999999999999', member: false });
+      assertEqual(left.length, 0, 'someone else signed in here: not asked about');
+      await L.afterRole({ userId: rec.userId, member: false });
+      assertEqual(left.join(','), 'removed', 'its own person with no team row: asked, and removed');
+      // On a team: the phone registers a new secret, once per page.
+      win.localStorage.removeItem(L.DEVICE_KEY);
+      const regs = [];
+      const regClient = { rpc: async (name, args) => { regs.push({ name, args }); return { data: { registered: true, orgId: rec.orgId }, error: null }; } };
+      L._use({ mode: 'real' });
+      await L.afterRole({ userId: rec.userId, member: true, client: regClient });
+      assertEqual(regs.length, 1, 'registered');
+      assert(regs[0].name === 'team_device_register' && /^[a-f0-9]{64}$/.test(regs[0].args.p_secret), 'a random secret');
+      const kept = JSON.parse(win.localStorage.getItem(L.DEVICE_KEY));
+      assert(kept.userId === rec.userId && kept.orgId === rec.orgId && kept.secret === regs[0].args.p_secret, 'kept for the question');
+      await L.afterRole({ userId: rec.userId, member: true, client: regClient });
+      assertEqual(regs.length, 1, 'not again on the same page');
+      // The suite's own mode does nothing at all.
+      L._use(null);
+      left.length = 0;
+      assertEqual(await L.checkNow({ force: true }), false, 'the suite never asks');
+    } finally {
+      L._use(null);
+      if (realRec === null) win.localStorage.removeItem(L.DEVICE_KEY); else win.localStorage.setItem(L.DEVICE_KEY, realRec);
+    }
+
+    // Each mode's own places, as db.js, kept-copies.js and sync.js choose them.
+    assertEqual(L.namesFor('test').db, win.DB.name, 'the suite\'s database');
+    assertEqual(L.namesFor('test').kept, win.KeptCopies.dbName(), 'the suite\'s signed copies');
+    assertEqual(L.namesFor('test').waiting, win.SyncWaiting.key, 'the suite\'s waiting list');
+    assertEqual(JSON.stringify(L.namesFor('real')), JSON.stringify({ db: 'field-inspect-db', kept: 'scope-kept-copies', waiting: 'scope.waiting.v1' }), 'the real app\'s');
+    assertEqual(JSON.stringify(L.namesFor('demo')), JSON.stringify({ db: 'field-inspect-db-demo', kept: 'scope-kept-copies-demo', waiting: 'scope.waiting.v1.demo' }), 'the demo\'s');
+    for (const k of ['scope.org.v1', 'scope.waiting.v1', 'scope.roster.v1', 'field-inspect-last-rates', 'scope.team-device.v1', 'scope-kept-amended-v1', 'scope.client-orders.v1', 'scope-tester-log']) assert(L.isBusinessKey(k), `${k} goes`);
+    for (const k of ['scope-theme', 'scope.waiting.v1.demo', 'scope.waiting.v1.test', 'scope.demo.org.v1', 'scope.services.last.demo.v1', 'scope-kept-copies-demo', 'scope.reportTemplates.v1:test', 'other-app', 'sb-abc-auth-token']) assert(!L.isBusinessKey(k), `${k} stays`);
+
+    // The suite and the demo never wipe; the suite may only wipe a scratch place.
+    assertEqual((await L.wipeLocal()).reason, 'test', 'the suite\'s own data: refused');
+    assertEqual((await L.wipeLocal({ names: L.namesFor('test'), storages: [] })).reason, 'not-the-suites', 'even when named');
+    L._use({ mode: 'demo' });
+    try {
+      assertEqual((await L.wipeLocal({ names: { db: 'v247-scratch', kept: 'v247-scratch-kept' }, storages: [] })).reason, 'demo', 'the demo: refused');
+      assertEqual(await L.wipeAndLeave('removed'), false, 'and never leaves');
+    } finally { L._use(null); }
+    // A scratch database and storage, wiped as the real app would.
+    const names = { db: 'v247-wipe-check', kept: 'v247-wipe-check-kept' };
+    await new Promise((resolve, reject) => {
+      const req = win.indexedDB.open(names.db, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('jobs', { keyPath: 'id' });
+      req.onsuccess = () => { const db = req.result; const tx = db.transaction('jobs', 'readwrite'); tx.objectStore('jobs').put({ id: 'j1', name: 'A client' }); tx.oncomplete = () => { db.close(); resolve(); }; };
+      req.onerror = () => reject(req.error);
+    });
+    const store = {
+      m: new Map([['scope.org.v1', '{"name":"Biz"}'], ['scope.waiting.v1', '{}'], ['field-inspect-last-rates', '[]'], ['scope.team-device.v1', '{}'], ['scope-theme', 'dark'],
+        ['scope.waiting.v1.demo', '{}'], ['scope.demo.org.v1', '{}'], ['scope.waiting.v1.test', '{}'], ['other-app', 'x']]),
+      get length() { return this.m.size; },
+      key(i) { return Array.from(this.m.keys())[i] || null; },
+      removeItem(k) { this.m.delete(k); },
+    };
+    const out = await L.wipeLocal({ names, storages: [store] });
+    assert(out.wiped && out.databases[names.db] === true, `the database is deleted (${JSON.stringify(out)})`);
+    const dbs = (await win.indexedDB.databases()).map((d) => d.name);
+    assert(!dbs.includes(names.db), 'and gone');
+    assertEqual(Array.from(store.m.keys()).sort().join(','), 'other-app,scope-theme,scope.demo.org.v1,scope.waiting.v1.demo,scope.waiting.v1.test', 'the business keys went; the theme, the demo\'s, the suite\'s and other sites\' stayed');
+    assert(dbs.includes(win.DB.name), 'the suite\'s own database is untouched');
+
+    // Wired in: sync.js after a successful read only, app.js at start, db.js and kept-copies.js let go.
+    const sync = await v247Text('sync.js');
+    const failedAt = sync.indexOf('      if (got.failed) {');
+    const hookAt = sync.indexOf('window.TeamLeave.afterRole({ userId: uid, member: !!data, client: supabaseClient })');
+    assert(failedAt > 0 && hookAt > failedAt && sync.slice(failedAt, hookAt).includes('return currentRole;'), 'a failed role read returns before the phone is asked about');
+    const app = await v247Text('app.js');
+    assert(app.includes("window.TeamLeave.checkNow({ force: true })") && app.includes('window.TeamLeave.takeNotice()'), 'asked when the app opens; the one sentence after');
+    assert(typeof win.DB.closeForWipe === 'function' && typeof win.KeptCopies.closeForWipe === 'function', 'the databases can be let go of');
+    assertEqual(L.sentenceFor('removed', 'Smith Pest'), 'You are no longer on the team at Smith Pest, so Scope has removed the business\'s work from this phone.', 'the one plain sentence');
+  });
+
+  test('(v247 fix PROD-3 P11) Log out asks: keep this business\'s work on the phone, or remove it; with work not uploaded it says how many and they keep it or remove it anyway; the demo never offers removal; at 320 px with 125% text it fits', async () => {
+    // On v246 Log out signs straight out and keeps everything (no
+    // #signout-sheet, no TeamLeave): this fails there.
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const L = win.TeamLeave;
+    assert(L && typeof L.offerSignOut === 'function', 'team-leave.js offers it');
+    const bar = doc.getElementById('sync-bar');
+    const barWasHidden = bar.classList.contains('hidden');
+    let outs = 0;
+    let wipes = 0;
+    let counts = { photos: 3, records: { jobs: 1 }, copies: 0 };
+    try {
+      L._use({ mode: 'real', signOut: async () => { outs += 1; }, wipe: async () => { wipes += 1; }, counts: async () => counts });
+      bar.classList.remove('hidden');
+      const logout = doc.getElementById('logout-btn');
+      const press = async () => {
+        logout.scrollIntoView({ block: 'center' });
+        const r = logout.getBoundingClientRect();
+        const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        assert(hit === logout, 'Log out is on top where it is drawn');
+        logout.click();
+        await waitFor(() => doc.getElementById('signout-sheet'), 'Log out asks');
+      };
+      await press();
+      assertEqual(doc.getElementById('signout-title').textContent, 'Log out', 'what it is');
+      assert(/keeps this business's work on this phone/.test(doc.getElementById('signout-keep-note').textContent), 'what plain Log out does');
+      assertEqual(doc.getElementById('signout-waiting').textContent,
+        '1 job and 3 photos on this phone have not uploaded yet. Removing the data now loses them for good. To keep them, log out without removing, and sync when you have signal.', 'how many have not uploaded, and the choice');
+      assertEqual(doc.getElementById('signout-remove').textContent, 'Remove anyway and log out', 'remove anyway');
+      for (const id of ['signout-keep', 'signout-remove', 'signout-stay']) v247Tappable(win, doc, doc.getElementById(id), id);
+      doc.getElementById('signout-stay').click();
+      await waitFor(() => !doc.getElementById('signout-sheet'), 'stayed');
+      assert(outs === 0 && wipes === 0, 'Stay signed in does nothing');
+      await press();
+      doc.getElementById('signout-keep').click();
+      await waitFor(() => !doc.getElementById('signout-sheet'), 'logged out');
+      assert(outs === 1 && wipes === 0, 'Log out: signed out, the work kept');
+      await press();
+      doc.getElementById('signout-remove').click();
+      await waitFor(() => !doc.getElementById('signout-sheet'), 'removed');
+      assert(outs === 2 && wipes === 1, 'Remove anyway: signed out and wiped');
+      counts = { photos: 0, records: {}, copies: 0 };
+      await press();
+      assert(!doc.getElementById('signout-waiting'), 'nothing waiting: nothing said about it');
+      assertEqual(doc.getElementById('signout-remove').textContent, 'Log out and remove this business\'s data from this phone', 'the plain offer');
+      // 320 px, 125% text.
+      const was = frame.style.width;
+      frame.style.width = '320px';
+      doc.documentElement.style.fontSize = '125%';
+      try {
+        await wait(100);
+        const width = doc.documentElement.clientWidth;
+        for (const id of ['signout-title', 'signout-keep', 'signout-remove', 'signout-stay']) {
+          const r = doc.getElementById(id).getBoundingClientRect();
+          assert(r.right <= width + 1 && r.left >= -1, `${id} fits (${Math.round(r.left)}-${Math.round(r.right)} of ${width})`);
+          if (id !== 'signout-title') assert(r.height >= 44, `${id} is ${Math.round(r.height)} px tall`);
+        }
+      } finally {
+        frame.style.width = was;
+        doc.documentElement.style.fontSize = '';
+      }
+      doc.getElementById('signout-stay').click();
+      await waitFor(() => !doc.getElementById('signout-sheet'), 'closed');
+      // The demo: no removal offered at all.
+      L._use({ mode: 'demo', signOut: async () => { outs += 1; }, wipe: async () => { wipes += 1; }, counts: async () => counts });
+      await press();
+      assert(!doc.getElementById('signout-remove'), 'the demo never offers to remove data');
+      doc.getElementById('signout-stay').click();
+      assertEqual(L.waitingWords({ photos: 1, records: { reports: 2, invoices: 1 }, copies: 1 }), '2 reports, 1 invoice, 1 photo and 1 signed copy', 'everything that waits, by name');
+    } finally {
+      v247ClosePanels(doc);
+      L._use(null);
+      if (barWasHidden) bar.classList.add('hidden');
+    }
+  });
+
+  test('(v247 fix PROD-3) the server: team-invite makes an invite only as the owner (the database decides, no business id from the page), says the same about a wrong password as any sign-in failure, undoes a login it made when joining fails, sends nothing; join-team.html carries only the code; migration 086 keeps the code\'s hash only, ends every session on removal, and the removed person alone reads their record', async () => {
+    // On v246 there is no team-invite function, no _shared/team-invite.js,
+    // no join-team.html and no migration 086: this fails there.
+    const S = await v247Fresh('team-invite.js');
+    const code = 'ab'.repeat(32);
+    assert(S.validCode(code) && !S.validCode(code.toUpperCase()) && !S.validCode(code.slice(1)), 'a code is 64 small hex characters');
+    assertEqual(S.codeFromHash(`#${code.toUpperCase()}`), code, 'read from after the #');
+    assertEqual(S.codeFromHash('#nope'), '', 'anything else is no code');
+    assertEqual(S.inviteLink('https://x.example/app/index.html?test=1#top', code), `https://x.example/app/join-team.html#${code}`, 'the link: the page and the code, nothing else');
+    assertEqual(frame.contentWindow.TeamUI.inviteLink(code, 'https://x.example/app/index.html?test=1'), S.inviteLink('https://x.example/app/', code), 'the app makes the same link');
+    const bad = S.checkJoin({ name: 'n'.repeat(81), email: 'no-at', password: 'short' });
+    assert(!bad.ok && bad.errors.name && bad.errors.email && bad.errors.password, 'name, email and password are checked');
+    const good = S.checkJoin({ name: '  Jo\n Bloggs ', email: ' Jo@Example.COM ', password: ' keep spaces ' });
+    assert(good.ok && good.value.name === 'Jo Bloggs' && good.value.email === 'jo@example.com' && good.value.password === ' keep spaces ', 'tidied, the password exactly as typed');
+    assertEqual(S.refusalText('sign-in'), 'We could not sign you in with that email address and password. Check them and try again.', 'one sentence for any sign-in failure');
+    for (const [k, v] of Object.entries(S.REFUSALS)) assert(!/already has a (Scope )?login|already applied|no account/i.test(v), `${k}: never says whether an address has a login`);
+    assertEqual(S.ROLES.join(','), 'technician,admin', 'the roles Scope has');
+
+    const fn = v247NoComments(await v247Text('supabase/functions/team-invite/index.ts'));
+    assert(/asCaller\.rpc\('team_invite_create', \{ p_role: role, p_name: name \}\)/.test(fn), 'the invite is made as the caller: the database reads their business and role');
+    assert(!/admin\.rpc\('team_invite_create'/.test(fn), 'never as the server');
+    assert(!/body\.(org|orgId|org_id|business)/.test(fn), 'no business id is read from the page');
+    assert(/admin\.rpc\('team_invite_redeem', \{ p_code: code, p_user: login\.userId, p_name: v\.name \}\)/.test(fn), 'joining goes through team_invite_redeem');
+    assert(/if \(login\.made\) \{\s+await admin\.auth\.admin\.deleteUser\(login\.userId\)/.test(fn), 'a login made just now is taken back out when joining fails, and only that one');
+    assert(fn.includes("await asPerson.auth.signOut({ scope: 'local' })"), 'the proving sign-in is ended, no other session touched');
+    assert(/login\.reason === 'sign-in'\) \{\s+await admin\.rpc\('team_invite_failed_signin'/.test(fn), 'a wrong password is counted');
+    assert(!/inviteUserByEmail|resend|clicksend|sendSms|api\.resend/i.test(fn), 'Scope sends nothing');
+    for (const line of fn.split('\n').filter((l) => /console\.(error|log)/.test(l))) assert(!/email|password|v\.|body/.test(line.replace(/'[^']*'/g, '')), `nothing personal in the log: ${line.trim()}`);
+    const toml = await v247Text('supabase/config.toml');
+    assert(/\[functions\.team-invite\]\nverify_jwt = false/.test(toml), 'recorded: the joining page has no login (config.toml)');
+
+    const page = await v247Text('join-team.html');
+    assert(page.includes("from './supabase/functions/_shared/team-invite.js'") && page.includes('codeFromHash(location.hash)'), 'the page reads the code from after the #, with the server\'s rules');
+    assert(!/location\.search\)\.get\('(t|code)'\)/.test(page) && page.includes('<meta name="referrer" content="no-referrer" />'), 'never from the query, and never passed on');
+    assert(!/SUPABASE_PUBLISHABLE_KEY/.test(page.replace(/<!--[\s\S]*?-->/g, '')), 'it holds no key');
+
+    const sql = v247NoComments(await v247Text(V247_MIG));
+    assert(sql.includes('revoke all on public.team_invites from public, anon, authenticated, service_role;'), 'invites closed to everyone first');
+    assert(/grant select \(id, org_id, role, name, created_at, expires_at, used_at, revoked_at\)\s+on public\.team_invites to authenticated;/.test(sql), 'owners read everything but the hash');
+    assert(/values \(org, p_role, clean, public\.team_code_hash\(code\), me, expires\)/.test(sql) && !/insert into public\.team_invites[^;]*\bcode\b,/.test(sql), 'only the code\'s hash is stored');
+    assert(sql.includes("using (user_id = auth.uid());") && /create policy "removed person reads own removals"/.test(sql), 'a removal is read by the removed person alone');
+    assert(sql.includes('if p_user = me then') && sql.includes("using errcode = '55000'"), 'never yourself, never the last owner');
+    assert(sql.includes('delete from auth.sessions where user_id = p_user;') && sql.includes('delete from public.user_roles where user_id = p_user;'), 'signed out everywhere, off the team');
+    assert(/grant execute on function public\.team_invite_redeem\(text, uuid, text\) to service_role;/.test(sql) && !/team_invite_redeem\(text, uuid, text\) to (anon|authenticated)/.test(sql), 'joining only through the server');
+    assert(/grant execute on function public\.team_removed_check\(uuid, uuid, text\) to anon, authenticated;/.test(sql), 'a phone with no login can ask the one question');
+    assert(/coalesce\(status, ''\) <> 'completed'/.test(sql), 'open jobs only are moved');
+
+    // The page itself, as an invited person sees it (the demo copy: nothing is sent).
+    const pf = document.createElement('iframe');
+    pf.style.cssText = 'position:fixed;left:-2000px;top:0;width:360px;height:700px';
+    document.body.appendChild(pf);
+    try {
+      const openPage = async (src) => {
+        await new Promise((resolve) => { pf.addEventListener('load', resolve, { once: true }); pf.src = src; });
+      };
+      await openPage(`../join-team.html?demo=1#${code}`);
+      const pd = () => pf.contentDocument;
+      await waitFor(() => pd() && !pd().getElementById('state-form').classList.contains('hidden'), 'the join form');
+      assertEqual(pd().getElementById('title').textContent, 'Join Sample Pest Co on Scope', 'which business');
+      assert(/as a technician/.test(pd().getElementById('lead').textContent), 'and as what');
+      pd().getElementById('email').value = 'not an email';
+      pd().getElementById('password').value = 'longenough';
+      pd().getElementById('submit').click();
+      await waitFor(() => !pd().getElementById('err-email').classList.contains('hidden'), 'a bad email is said');
+      pd().getElementById('email').value = 'jo@example.com';
+      pd().getElementById('submit').click();
+      await waitFor(() => !pd().getElementById('state-done').classList.contains('hidden'), 'joined');
+      assertEqual(pd().getElementById('done-title').textContent, 'You are on the team at Sample Pest Co', 'it says so');
+      await openPage('../join-team.html?demo=1');
+      await waitFor(() => !pf.contentDocument.getElementById('state-refused').classList.contains('hidden'), 'no code: refused');
+      assertEqual(pf.contentDocument.getElementById('refused-text').textContent, S.refusalText('not-a-code'), 'in a sentence');
+    } finally {
+      pf.remove();
+    }
+  });
+
+  test('(v247 fix SEC-4) the server gives nothing to a sign-in that owes its two-step code: every table, stored file and signed-in function in migration 086, and the functions that look people up themselves; the app asks only a definite "false" and keeps what it knew', async () => {
+    // On v246 there is no migration 086 and no TwoStep.serverWantsCode.
+    const read = async (u) => { const res = await fetch(`../${u}?v247=${Date.now()}`, { cache: 'no-store' }); assert(res.ok, `${u} is there`); return res.text(); };
+    const sql = await read(V247_MIG);
+    assert(/create or replace function public\.aal_ok\(\)/.test(sql) && /f\.status = 'verified'/.test(sql), 'the server knows who owes a code');
+    assert(/create policy "two-step code first" on public\.%I as restrictive for all to authenticated/.test(sql), 'every table has the rule');
+    assert(/create policy "two-step code first" on storage\.objects as restrictive for all to authenticated/.test(sql), 'and the stored files');
+    assert(/replace\(pg_get_functiondef\(f\.oid\), 'auth\.uid\(\)', 'public\.signed_uid\(\)'\)/.test(sql), 'and every function a signed-in person runs');
+    for (const f of ['send-client-message', 'xero', 'sharepoint-files']) {
+      assert(/if \(!\(await twoStepDone\(/.test(await read(`supabase/functions/${f}/index.ts`)), `${f} asks first`);
+    }
+    const A = await import(`../supabase/functions/_shared/access.js?v247=${Date.now()}`);
+    const cl = (answer) => ({ rpc: async (name) => { assertEqual(name, 'aal_ok', 'the question asked'); if (answer instanceof Error) throw answer; return answer; } });
+    assertEqual(await A.twoStepDone(cl({ data: true, error: null })), true, 'a yes is a yes');
+    assertEqual(await A.twoStepDone(cl({ data: false, error: null })), false, 'the code is owed');
+    assertEqual(await A.twoStepDone(cl({ data: null, error: { code: '57014' } })), false, 'no answer does nothing');
+    assertEqual(await A.twoStepDone(cl(new Error('x'))), false, 'nor does a failure');
+    assertEqual(await A.twoStepDone(cl({ data: null, error: { code: 'PGRST202' } })), true, 'a database without 086 works as before');
+    const W = frame.contentWindow.TwoStep.serverWantsCode;
+    assertEqual(await W(cl({ data: false, error: null })), true, 'the app: only a definite no');
+    for (const a of [{ data: true, error: null }, { data: null, error: { code: 'x' } }, new Error('no signal')]) {
+      assertEqual(await W(cl(a)), false, 'anything else changes nothing on the phone');
     }
   });
 

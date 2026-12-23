@@ -293,6 +293,15 @@
     if (!canEdit(row)) return card;
     const edit = el('button', { type: 'button', class: 'btn btn-secondary team-edit', id: `team-edit-${index}`, text: me ? 'Edit my details' : 'Edit' });
     card.appendChild(edit);
+    // v247 (audit PROD-3): the owner removes someone else; never themselves.
+    if (amAdmin() && !me) {
+      const remove = el('button', { type: 'button', class: 'btn btn-secondary team-remove', id: `team-remove-${index}`, text: 'Remove from team' });
+      card.appendChild(remove);
+      remove.addEventListener('click', async () => {
+        if (!(await mayLeave(card))) return;
+        if (await openRemoveSheet(row)) redraw();
+      });
+    }
     edit.addEventListener('click', () => {
       edit.remove();
       const form = el('div', { class: 'team-form' });
@@ -355,6 +364,375 @@
     return card;
   }
 
+  // ---------- v247 (audit PROD-3): the owner invites and removes staff ----------
+  // Tal, 22 Dec 2026: "Audit this app", then "yes go ahead with batch 1 and
+  // 2". Every hire or departure used to mean ringing Scope's support to make
+  // a login or take one away, and a departed technician's phone kept every
+  // client's details.
+  //
+  // INVITE. The owner picks a role Scope already has (Technician or Owner)
+  // and, if they like, a name. The team-invite Edge Function makes a
+  // one-time code (only its hash is kept, migration 086) and this screen
+  // shows the link with Copy and Share. The OWNER sends it: Scope sends
+  // nothing. It works once, for 7 days; waiting invites are listed here and
+  // can be cancelled.
+  // REMOVE. Never yourself, never the last owner. A sheet says what happens,
+  // and where their open jobs go (someone else, or nobody), before anything
+  // is done. The server does it in one step (team_member_remove): team row
+  // gone, signed out everywhere, the calendar link off, a removal record
+  // their phone reads to delete the business's work (team-leave.js).
+  const INVITE_DAYS = 7;
+  const CODE_RE = /^[a-f0-9]{64}$/;
+  const ROLE_CHOICES = [
+    { role: 'technician', label: 'Technician', help: 'Does the jobs given to them, and sees the business\'s jobs and clients.' },
+    { role: 'admin', label: 'Owner', help: 'Can do everything: invoices, Settings, and adding and removing people.' },
+  ];
+  const roleWord = (role) => (role === 'admin' ? 'Owner' : 'Technician');
+  let demoInvites = [];
+  let lastRows = [];
+
+  function newCode() {
+    const a = new Uint8Array(32);
+    crypto.getRandomValues(a);
+    return Array.from(a).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  // The page the invited person opens: the code after a "#" and nothing
+  // else (the same rule as _shared/team-invite.js inviteLink). In the demo
+  // it opens a sample of the page.
+  function inviteLink(code, here) {
+    if (!CODE_RE.test(String(code || ''))) return '';
+    try {
+      const url = new URL('join-team.html', here || window.location.href);
+      url.search = window.IS_DEMO ? '?demo=1' : '';
+      url.hash = code;
+      return url.href;
+    } catch (e) { return ''; }
+  }
+  const dayWords = (iso) => {
+    const d = new Date(iso);
+    return Number.isFinite(d.getTime()) ? d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }) : '';
+  };
+  // functions.invoke hands back the function's own sentence on error.context.
+  async function functionWords(error, fallback) {
+    try {
+      if (error && error.context && typeof error.context.json === 'function') {
+        if (error.context.status === 404) return 'Invites need one more update on Scope\'s server. Nothing was made.';
+        const body = await error.context.clone().json();
+        if (body && (body.error || body.message)) return String(body.error || body.message);
+      }
+    } catch (e) { /* not JSON */ }
+    if (/fetch|network|failed to send/i.test(String((error && error.message) || ''))) return 'The invite was not made. Check your signal and try again.';
+    return fallback;
+  }
+
+  async function createInvite(opts) {
+    const o = opts || {};
+    if (!amAdmin()) throw new Error('Only the business owner can invite people to the team.');
+    const role = String(o.role || '');
+    if (!ROLE_CHOICES.some((r) => r.role === role)) throw new Error('Choose what they will be: a technician or an owner.');
+    const name = String(o.name || '').replace(/\s+/g, ' ').trim();
+    if (name.length > MAX_NAME) throw new Error(`A name can be at most ${MAX_NAME} characters.`);
+    if (offline()) {
+      const now = Date.now();
+      const inv = { id: `demo-invite-${now}-${demoInvites.length}`, role, name,
+        createdAt: new Date(now).toISOString(), expiresAt: new Date(now + INVITE_DAYS * 86400000).toISOString() };
+      demoInvites.unshift(inv);
+      return { ...inv, code: newCode() };
+    }
+    let res;
+    try {
+      res = await client().functions.invoke('team-invite', { body: { action: 'create', role, name } });
+    } catch (e) {
+      throw new Error('The invite was not made. Check your signal and try again.');
+    }
+    const { data, error } = res || {};
+    if (error) throw new Error(await functionWords(error, 'The invite was not made. Try again.'));
+    const inv = data && data.invite;
+    if (!data || !data.ok || !inv || !CODE_RE.test(String(inv.code || ''))) throw new Error('The invite was not made. Try again.');
+    return { id: inv.id, code: inv.code, role: inv.role, name: inv.name || '', expiresAt: inv.expiresAt, createdAt: new Date().toISOString() };
+  }
+
+  // Waiting invites (not used, not cancelled, not run out), newest first,
+  // or null when the server cannot list them yet.
+  async function loadInvites() {
+    if (offline()) {
+      const now = Date.now();
+      return demoInvites.filter((i) => !i.usedAt && !i.revokedAt && Date.parse(i.expiresAt) > now).map((i) => ({ ...i }));
+    }
+    const { data, error } = await client().from('team_invites')
+      .select('id, role, name, created_at, expires_at, used_at, revoked_at')
+      .is('used_at', null).is('revoked_at', null)
+      .gt('expires_at', new Date().toISOString())
+      .order('created_at', { ascending: false });
+    if (error) {
+      if (/relation .* does not exist|could not find the table|schema cache|42P01|PGRST205/i.test(`${error.message} ${error.code}`)) return null;
+      throw error;
+    }
+    return (data || []).map((r) => ({ id: r.id, role: r.role, name: r.name || '', createdAt: r.created_at, expiresAt: r.expires_at }));
+  }
+
+  async function cancelInvite(inv) {
+    if (!amAdmin()) throw new Error('Only the business owner can cancel an invite.');
+    if (offline()) {
+      const found = demoInvites.find((i) => i.id === (inv && inv.id));
+      if (!found) throw new Error('That invite is not one of yours.');
+      found.revokedAt = new Date().toISOString();
+      return true;
+    }
+    let res;
+    try { res = await client().rpc('team_invite_cancel', { p_invite: inv.id }); } catch (e) {
+      throw new Error('Not cancelled: Scope could not reach the server. Try again when you have signal.');
+    }
+    const { error } = res || {};
+    if (error) throw new Error(error.message || 'Not cancelled. Try again.');
+    return true;
+  }
+
+  // The jobs on this phone that are the person's and not finished.
+  async function openJobsOf(email) {
+    const e = String(email || '').trim().toLowerCase();
+    if (!e || !window.DB || !window.DB.getJobs) return [];
+    let jobs = [];
+    try { jobs = await window.DB.getJobs(); } catch (err) { return []; }
+    return jobs.filter((j) => j && String(j.assignedTo || '').trim().toLowerCase() === e && j.status !== 'completed');
+  }
+
+  // Resolves { removed, jobsMoved }; throws an Error with words to show.
+  async function removeMember(row, jobsTo) {
+    if (!amAdmin()) throw new Error('Only the business owner can remove someone from the team.');
+    if (!row || !row.userId) throw new Error('That person is not on your team.');
+    if (row.userId === myId()) throw new Error('You cannot remove yourself from the team.');
+    const to = String(jobsTo || '').trim().toLowerCase();
+    if (offline()) {
+      const team = demoRows();
+      const at = team.findIndex((r) => r.userId === row.userId);
+      if (at < 0) throw new Error('That person is not on your team.');
+      if (team[at].role === 'admin' && !team.some((r, i) => i !== at && r.role === 'admin')) {
+        throw new Error('A business needs at least one owner. Make someone else an owner first.');
+      }
+      if (to && !team.some((r, i) => i !== at && String(r.email).toLowerCase() === to)) throw new Error('The jobs can only go to someone else on your team.');
+      const jobs = await openJobsOf(team[at].email);
+      for (const j of jobs) {
+        try { await window.DB.updateJob(j.id, { assignedTo: to }); } catch (e) { /* left as it was */ }
+      }
+      team.splice(at, 1);
+      return { removed: true, jobsMoved: jobs.length };
+    }
+    let res;
+    try {
+      res = await client().rpc('team_member_remove', { p_user: row.userId, p_jobs_to: to });
+    } catch (e) {
+      throw new Error('Nobody was removed: Scope could not reach the server. Try again when you have signal.');
+    }
+    const { data, error } = res || {};
+    if (error) {
+      if (/team_member_remove|function .* does not exist|PGRST202/i.test(`${error.message} ${error.code}`)) {
+        throw new Error('Removing someone needs one more update on Scope\'s server. Nobody was removed.');
+      }
+      if (/fetch|network/i.test(String(error.message || ''))) throw new Error('Nobody was removed: Scope could not reach the server. Try again when you have signal.');
+      throw new Error(error.message || 'Nobody was removed. Try again.');
+    }
+    // The jobs that moved reach this phone with the next sync.
+    if (window.Sync && typeof window.Sync.pullAll === 'function') window.Sync.pullAll().catch(() => {});
+    return { removed: true, jobsMoved: Number((data && data.jobsMoved) || 0) };
+  }
+
+  // What removing someone does, as the sheet says it. Pure.
+  function removalPoints(name) {
+    return [
+      `${name} is signed out of Scope on every phone and computer, straight away.`,
+      'They can no longer see the business\'s jobs, clients, reports or invoices.',
+      'Scope deletes the business\'s work from their phone the next time it opens with signal.',
+      'The business\'s calendar link stops working. If you use it, make a new one in Settings.',
+      'Their reports, photos and invoices stay with the business.',
+    ];
+  }
+
+  // The sheet: what will happen, where the open jobs go, and the button.
+  // Resolves true when they were removed.
+  async function openRemoveSheet(row) {
+    const old = document.getElementById('team-remove-sheet');
+    if (old) old.remove();
+    const name = shownName(row);
+    const jobs = await openJobsOf(row.email);
+    const others = (lastRows.length ? lastRows : await load().catch(() => []))
+      .filter((r) => r.userId !== row.userId && r.email);
+    const pick = el('select', { id: 'team-remove-jobs', class: 'team-remove-select' });
+    pick.appendChild(el('option', { value: '', text: 'Nobody: leave them unassigned' }));
+    for (const r of others) pick.appendChild(el('option', { value: r.email, text: shownName(r) + (r.userId === myId() ? ' (you)' : '') }));
+    const what = el('ul', { class: 'team-remove-what', id: 'team-remove-what' });
+    for (const p of removalPoints(name)) what.appendChild(el('li', { text: p }));
+    const jobsLine = jobs.length
+      ? `${jobs.length} open ${jobs.length === 1 ? 'job is' : 'jobs are'} given to ${name} on this phone. Give ${jobs.length === 1 ? 'it' : 'them'} to:`
+      : `No open jobs are given to ${name} on this phone. Any on the server go to:`;
+    const go = el('button', { type: 'button', class: 'btn btn-danger full', id: 'team-remove-confirm', text: `Remove ${name}` });
+    const keep = el('button', { type: 'button', class: 'btn btn-secondary full', id: 'team-remove-cancel', text: 'Keep them on the team' });
+    const card = el('div', { class: 'business-card team-remove-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'team-remove-title' }, [
+      el('h2', { id: 'team-remove-title', text: `Remove ${name} from the team?` }),
+      el('p', { class: 'business-hint', text: 'This happens straight away:' }),
+      what,
+      el('label', { for: 'team-remove-jobs', class: 'business-label team-remove-jobs-label', id: 'team-remove-jobs-line', text: jobsLine }),
+      pick,
+      el('div', { class: 'team-remove-actions' }, [go, keep]),
+    ]);
+    const sheet = el('section', { id: 'team-remove-sheet', class: 'modal team-remove-sheet' }, [card]);
+    document.body.appendChild(sheet);
+    if (window.Dialog && window.Dialog.armOpenGuard) window.Dialog.armOpenGuard(sheet);
+    return new Promise((resolve) => {
+      let busy = false;
+      keep.addEventListener('click', () => { if (busy) return; sheet.remove(); resolve(false); });
+      go.addEventListener('click', async () => {
+        if (busy) return;
+        busy = true;
+        go.disabled = true;
+        try {
+          const out = await removeMember(row, pick.value);
+          sheet.remove();
+          const moved = out.jobsMoved ? ` ${out.jobsMoved} open ${out.jobsMoved === 1 ? 'job' : 'jobs'} moved.` : '';
+          toast(`${name} is off the team and signed out everywhere.${moved}`);
+          try { document.dispatchEvent(new CustomEvent('scope-team-changed')); } catch (e) { /* nothing listening */ }
+          if (window.Org && window.Org.refresh && !offline()) window.Org.refresh().catch(() => {});
+          resolve(true);
+        } catch (e) {
+          toast(e.message || 'Nobody was removed. Try again.');
+          busy = false;
+          go.disabled = false;
+        }
+      });
+    });
+  }
+
+  // The owner's invite part of the Team screen.
+  function inviteSection() {
+    const box = el('div', { class: 'team-invites', id: 'team-invites' });
+    box.appendChild(el('h3', { class: 'team-perms-head', text: 'Add someone to the team' }));
+    box.appendChild(el('p', { class: 'team-perm-note', text: 'Scope makes a link for you to send them yourself, by text or email. Scope does not send anything.' }));
+    const start = el('button', { type: 'button', class: 'btn btn-primary full', id: 'team-invite-btn', text: 'Invite someone' });
+    box.appendChild(start);
+    const form = el('div', { class: 'team-invite-form hidden', id: 'team-invite-form' });
+    const roles = el('fieldset', { class: 'team-invite-roles' }, [el('legend', { class: 'business-label', text: 'They will be' })]);
+    ROLE_CHOICES.forEach((c, i) => {
+      const id = `team-invite-role-${c.role}`;
+      const radio = el('input', { type: 'radio', name: 'team-invite-role', id, value: c.role });
+      if (i === 0) radio.checked = true;
+      roles.appendChild(el('label', { class: 'team-perm-row team-invite-role', for: id }, [
+        radio,
+        el('span', { class: 'team-perm-words' }, [el('strong', { class: 'team-perm-label', text: c.label }), el('span', { class: 'team-perm-help', text: c.help })]),
+      ]));
+    });
+    form.appendChild(roles);
+    const nameIn = el('input', { id: 'team-invite-name', type: 'text', autocomplete: 'off', maxlength: String(MAX_NAME), placeholder: 'So you know whose invite it is' });
+    form.appendChild(el('div', { class: 'business-field' }, [el('label', { for: 'team-invite-name', class: 'business-label', text: 'Their name (optional)' }), nameIn]));
+    const make = el('button', { type: 'button', class: 'btn btn-primary', id: 'team-invite-make', text: 'Make the link' });
+    const back = el('button', { type: 'button', class: 'btn btn-secondary', id: 'team-invite-back', text: 'Cancel' });
+    form.appendChild(el('div', { class: 'team-form-actions' }, [make, back]));
+    box.appendChild(form);
+    const result = el('div', { class: 'team-invite-result hidden', id: 'team-invite-result', role: 'status' });
+    box.appendChild(result);
+    box.appendChild(el('h3', { class: 'team-perms-head', text: 'Invites waiting' }));
+    const list = el('ul', { class: 'team-invite-list', id: 'team-invite-list' });
+    box.appendChild(list);
+
+    const drawList = async () => {
+      list.innerHTML = '';
+      let invites;
+      try { invites = await loadInvites(); } catch (e) {
+        list.appendChild(el('li', { class: 'empty-hint', text: 'Could not load the invites. Check the connection and open Team again.' }));
+        return;
+      }
+      if (invites === null) {
+        list.appendChild(el('li', { class: 'empty-hint', text: 'Invites need one more update on Scope\'s server.' }));
+        start.disabled = true;
+        return;
+      }
+      if (!invites.length) { list.appendChild(el('li', { class: 'empty-hint', text: 'None.' })); return; }
+      invites.forEach((inv, i) => {
+        const cancel = el('button', { type: 'button', class: 'btn btn-secondary team-invite-cancel', id: `team-invite-cancel-${i}`, text: 'Cancel invite' });
+        const who = inv.name ? ` for ${inv.name}` : '';
+        list.appendChild(el('li', { class: 'card team-invite-item', 'data-invite': inv.id }, [
+          el('strong', { class: 'team-invite-what', text: `${roleWord(inv.role)} invite${who}` }),
+          el('span', { class: 'team-person-line', text: `Made ${dayWords(inv.createdAt)}. Runs out ${dayWords(inv.expiresAt)}.` }),
+          cancel,
+        ]));
+        cancel.addEventListener('click', async () => {
+          cancel.disabled = true;
+          try {
+            await cancelInvite(inv);
+            toast('Invite cancelled. Its link no longer works.');
+            drawList();
+          } catch (e) {
+            toast(e.message || 'Not cancelled. Try again.');
+            cancel.disabled = false;
+          }
+        });
+      });
+    };
+
+    const showResult = (inv) => {
+      const link = inviteLink(inv.code);
+      result.innerHTML = '';
+      const linkBox = el('input', { id: 'team-invite-link', type: 'text', readonly: 'readonly', 'aria-label': 'The invite link' });
+      linkBox.value = link;
+      const copy = el('button', { type: 'button', class: 'btn btn-primary', id: 'team-invite-copy', text: 'Copy link' });
+      const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+      const share = canShare ? el('button', { type: 'button', class: 'btn btn-secondary', id: 'team-invite-share', text: 'Share' }) : null;
+      const whom = inv.name || 'them';
+      result.appendChild(el('p', { class: 'team-invite-ready', text: `The link for ${whom} (${roleWord(inv.role)}):` }));
+      result.appendChild(linkBox);
+      result.appendChild(el('div', { class: 'team-form-actions' }, [copy, share]));
+      result.appendChild(el('p', { class: 'team-perm-note', id: 'team-invite-how',
+        text: `Send it to ${whom} yourself. It works once and runs out on ${dayWords(inv.expiresAt)}. Anyone with the link can join, so send it only to them. Scope does not keep the link: if it is lost, cancel the invite and make a new one.` }));
+      result.classList.remove('hidden');
+      copy.addEventListener('click', async () => {
+        let done = false;
+        try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(link); done = true; } } catch (e) { done = false; }
+        if (!done) {
+          try { linkBox.focus(); linkBox.select(); done = document.execCommand && document.execCommand('copy'); } catch (e) { done = false; }
+        }
+        toast(done ? 'Link copied. Paste it into a text or an email to them.' : 'Could not copy. Press on the link to select it, then copy it.');
+      });
+      if (share) {
+        share.addEventListener('click', () => {
+          navigator.share({ title: 'Scope invite', text: 'Your invite to join the team on Scope. It works once, for 7 days.', url: link }).catch(() => {});
+        });
+      }
+    };
+
+    start.addEventListener('click', () => {
+      start.classList.add('hidden');
+      result.classList.add('hidden');
+      form.classList.remove('hidden');
+      try { nameIn.focus(); } catch (e) { /* fine */ }
+    });
+    back.addEventListener('click', () => {
+      form.classList.add('hidden');
+      start.classList.remove('hidden');
+      nameIn.value = '';
+    });
+    let making = false;
+    make.addEventListener('click', async () => {
+      if (making) return;
+      making = true;
+      make.disabled = true;
+      const chosen = form.querySelector('input[name="team-invite-role"]:checked');
+      try {
+        const inv = await createInvite({ role: chosen ? chosen.value : '', name: nameIn.value });
+        form.classList.add('hidden');
+        start.classList.remove('hidden');
+        nameIn.value = '';
+        showResult(inv);
+        drawList();
+      } catch (e) {
+        toast(e.message || 'The invite was not made. Try again.');
+      } finally {
+        making = false;
+        make.disabled = false;
+      }
+    });
+    drawList();
+    return box;
+  }
+
   async function open() {
     if (isSub()) {
       // Their details are their own, kept with their subcontractor record.
@@ -368,9 +746,11 @@
     const card = el('div', { class: 'business-card team-card' }, [
       el('h2', { text: 'Team' }),
       el('p', { class: 'business-hint team-intro', text: amAdmin()
-        ? 'Each person\'s mobile is where Scope texts them when you give them a job. Names and licence numbers go on their reports.'
+        ? 'Each person\'s mobile is where Scope texts them when you give them a job. Names and licence numbers go on their reports. Remove from team signs the person out everywhere and deletes the business\'s work from their phone.'
         : 'Your mobile is where Scope texts you when you are given a job. Your name and licence number go on your reports.' }),
       list,
+      // v247 (audit PROD-3): the owner invites people; nobody else sees it.
+      amAdmin() ? inviteSection() : null,
       close,
     ]);
     const panel = el('section', { id: 'team-panel', class: 'modal' }, [card]);
@@ -395,6 +775,7 @@
       list.innerHTML = '';
       // You first, then by name.
       rows.sort((a, b) => (b.userId === myId()) - (a.userId === myId()) || shownName(a).localeCompare(shownName(b)));
+      lastRows = rows;
       if (!rows.length) list.appendChild(el('li', { class: 'empty-hint', text: 'Nobody on the team yet.' }));
       rows.forEach((row, i) => list.appendChild(personCard(row, i, redraw)));
       // v226 (OWN-2): the list is drawn where the form was, so the second
@@ -440,7 +821,9 @@
 
   window.TeamUI = {
     open, check, isMobile, refreshMenu, setPermission, mobilesDone,
-    _demoReset: () => { demoTeam = null; if (window.Org && window.Org.clearDemoTeam) window.Org.clearDemoTeam(); },
+    // v247 (audit PROD-3): the owner invites and removes people.
+    createInvite, loadInvites, cancelInvite, removeMember, inviteLink, removalPoints, openRemoveSheet, ROLE_CHOICES,
+    _demoReset: () => { demoTeam = null; demoInvites = []; lastRows = []; if (window.Org && window.Org.clearDemoTeam) window.Org.clearDemoTeam(); },
     // The suite only: a stand-in client (null puts the made-up team back).
     _useClient: (c) => { testClient = c || null; },
   };

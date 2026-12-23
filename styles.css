@@ -5904,6 +5904,31 @@ body.desk #home-orders { margin: 0; }
 .invoice-abn-note .btn { display: block; margin-top: 8px; min-height: 44px; width: 100%; white-space: normal; }
 .payment-settings .business-toggle { min-height: 44px; }
 
+/* v247 (audit PROD-3): the owner invites and removes people on the Team
+   screen (team-ui.js); Log out asks whether to keep the business's work on
+   the phone (team-leave.js). Both sheets sit over the Team panel. */
+.team-invites { margin: 4px 0 16px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.team-invites .btn { min-height: 44px; white-space: normal; }
+.team-invite-roles { border: 0; margin: 0; padding: 0; min-width: 0; }
+.team-invite-roles legend { padding: 0; margin-bottom: 4px; }
+.team-invite-role input[type="radio"] { width: 22px; height: 22px; flex: 0 0 22px; margin: 2px 0 0; accent-color: var(--accent); }
+.team-invite-form .business-field input { width: 100%; box-sizing: border-box; min-width: 0; }
+.team-invite-result { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.team-invite-ready { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+#team-invite-link { width: 100%; box-sizing: border-box; min-width: 0; min-height: 44px; font-size: 16px; }
+.team-invite-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.team-invite-item { padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.team-invite-what { overflow-wrap: anywhere; }
+.team-invite-item .team-invite-cancel { align-self: flex-start; min-height: 44px; margin-top: 4px; }
+.team-person .team-remove { align-self: flex-start; min-height: 44px; margin-top: 6px; color: var(--danger); }
+.modal.team-remove-sheet, .modal.signout-sheet { z-index: 60; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.72); padding: 16px; box-sizing: border-box; }
+.team-remove-what { margin: 0 0 14px; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; font-size: 0.92rem; line-height: 1.45; overflow-wrap: anywhere; }
+.team-remove-jobs-label { display: block; margin-bottom: 6px; overflow-wrap: anywhere; }
+.team-remove-select { width: 100%; min-height: 44px; margin-bottom: 16px; font-size: 16px; box-sizing: border-box; min-width: 0; }
+.team-remove-actions, .signout-actions { display: flex; flex-direction: column; gap: 8px; }
+.team-remove-actions .btn, .signout-actions .btn { min-height: 44px; white-space: normal; }
+.signout-waiting { margin: 0 0 14px; padding: 10px 12px; border-left: 3px solid var(--warning); background: var(--bg); border-radius: 8px; font-size: 0.9rem; line-height: 1.45; overflow-wrap: anywhere; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

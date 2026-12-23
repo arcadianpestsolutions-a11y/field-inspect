@@ -77,8 +77,13 @@ const pendingDelete = (kind, id) => !!(window.UndoDelete && window.UndoDelete.hi
 const capturesChanged = () => { try { window.dispatchEvent(new Event('scope-captures-changed')); } catch (e) { /* not a browser page */ } };
 
 let dbPromise = null;
+// v247 (audit PROD-3): set once this phone is deleting the business's work
+// (team-leave.js). Nothing opens the database again on this page after
+// that, so nothing can write a record back into it; the page reloads.
+let closedForWipe = false;
 
 function openDB() {
+  if (closedForWipe) return Promise.reject(new Error('Scope is removing this business\'s work from this phone.'));
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -1852,6 +1857,20 @@ const DB = {
       t.onabort = () => reject(t.error);
     });
   },
+
+  // v247 (audit PROD-3): closes this page's connection for good, so the
+  // database can be deleted (team-leave.js). Only the real app's database
+  // is ever deleted that way; this only closes.
+  async closeForWipe() {
+    closedForWipe = true;
+    if (dbPromise) {
+      try { (await dbPromise).close(); } catch (e) { /* it never opened */ }
+    }
+    dbPromise = null;
+  },
+  // The name of the database this page uses (the demo's and the suite's are
+  // their own).
+  name: DB_NAME,
 
   // Test-only: closes the open connection so the test suite can safely
   // delete-and-recreate the isolated test database between runs. Never

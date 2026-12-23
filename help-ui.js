@@ -92,6 +92,10 @@
     ] },
     { id: 'team', title: 'Team, settings and offline', points: [
       'More > Team: each person\'s name, mobile and licence number. The mobile is where job texts go.',
+      // v247 (audit PROD-3): what inviting and removing do.
+      'Owners: Invite someone (on Team) makes a link you send them yourself. It works once, for 7 days.',
+      'Remove from team signs the person out on every phone and computer, gives their open jobs to whoever you choose, and deletes the business\'s work from their phone when it next has signal. Their reports stay.',
+      'Log out asks whether to keep the business\'s work on this phone or remove it, and says if anything has not uploaded yet.',
       'More > Settings: business details, logo and colour, and What you use to hide parts you do not need.',
       'Scope works without signal after the first visit: everything saves on the phone and sends when the signal returns.',
     ] },

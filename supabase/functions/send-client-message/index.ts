@@ -68,6 +68,7 @@
 //   BUSINESS_NAME, BUSINESS_SMS_NAME, BUSINESS_ABN, BUSINESS_PHONE,
 //   BUSINESS_ADDRESS, BUSINESS_REPLY_TO
 
+import { twoStepDone, TWO_STEP_REFUSAL } from '../_shared/access.js';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 // Shared with tests/run-tests.js, which dynamic-imports this same file in a
 // browser. The wording a client reads and the rule for what counts as a
@@ -1301,6 +1302,7 @@ Deno.serve(async (req) => {
       });
       const { data: { user }, error: authError } = await userClient.auth.getUser();
       if (authError || !user) return json({ error: 'Not authenticated' }, 401);
+      if (!(await twoStepDone(userClient))) return json({ error: TWO_STEP_REFUSAL }, 403);
       triggeredBy = user.id;
 
       // Which business the caller belongs to. Everything below runs on the

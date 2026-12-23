@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+<meta charset="UTF-8" />
+<!-- Only Scope's own files may run, and the page may only talk to Scope's
+     database (the same rule as join.html). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; script-src 'self' 'unsafe-inline'; connect-src 'self' https://*.supabase.co" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Join a team on Scope</title>
+<!--
+  Where someone a business owner invited joins that business's team (v247,
+  audit PROD-3). Standalone on purpose, like join.html: it is NOT the app.
+  It loads no database client and holds no credentials. It takes the code
+  from after the "#" in its own address (so the code never reaches a web
+  server's logs), asks the team-invite Edge Function which business the
+  invite is for, and sends the person's email and password once.
+
+  The person signs in with the login they already have, or a new one is
+  made. Either way the page says the same thing about a wrong password as
+  about any other sign-in failure: it cannot be used to find out whether an
+  address has a Scope login.
+
+  The rules are the same file the server uses
+  (supabase/functions/_shared/team-invite.js). Keep .nojekyll at the top of
+  the site, or GitHub Pages leaves that folder out (see join.html).
+
+  noindex and no-referrer because the address carries the invite.
+-->
+<meta name="robots" content="noindex, nofollow" />
+<meta name="referrer" content="no-referrer" />
+<style>
+  :root {
+    --bg: #f6f7f5; --card: #fff; --ink: #14201a; --dim: #5d6d63;
+    --line: #dfe4e0; --accent: #0a6b37; --accent-ink: #fff; --bad: #a12b1f; --bad-bg: #fdf1ef;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px 64px; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.55; -webkit-text-size-adjust: 100%;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  .hidden { display: none !important; }
+  .biz { font-size: .78rem; letter-spacing: .14em; text-transform: uppercase; color: var(--dim); margin: 0; overflow-wrap: anywhere; }
+  h1 { font-size: 1.5rem; margin: 6px 0 8px; line-height: 1.25; overflow-wrap: anywhere; }
+  h2 { font-size: 1.05rem; margin: 0 0 4px; }
+  p { margin: 0 0 12px; overflow-wrap: anywhere; }
+  .lead { color: var(--dim); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 16px; margin: 0 0 14px; }
+  label { display: block; font-weight: 600; font-size: .93rem; margin: 14px 0 4px; }
+  label .opt { font-weight: 400; color: var(--dim); }
+  .help { font-size: .86rem; color: var(--dim); margin: 2px 0 0; }
+  input[type="text"], input[type="email"], input[type="password"] {
+    width: 100%; font: inherit; font-size: 16px; padding: 12px; min-height: 48px;
+    border: 1px solid #b9c2bc; border-radius: 8px; background: #fff; color: var(--ink); min-width: 0;
+  }
+  input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid #7fc79f; outline-offset: 1px; }
+  input.bad { border-color: var(--bad); background: var(--bad-bg); }
+  .err { color: var(--bad); font-size: .88rem; margin: 4px 0 0; }
+  .pw-row { display: flex; gap: 8px; }
+  .pw-row input { flex: 1; }
+  .pw-row button { flex: none; }
+  button {
+    font: inherit; font-size: 1rem; font-weight: 600; min-height: 48px; padding: 12px 16px;
+    border-radius: 8px; border: 1px solid #b9c2bc; background: #fff; color: var(--ink); cursor: pointer;
+  }
+  button.primary { width: 100%; background: var(--accent); border-color: var(--accent); color: var(--accent-ink); margin-top: 6px; }
+  button:disabled { opacity: .6; cursor: default; }
+  .summary { border: 1px solid var(--bad); background: var(--bad-bg); color: var(--bad); border-radius: 8px; padding: 12px; margin: 0 0 14px; }
+  .small { font-size: .84rem; color: var(--dim); }
+  a.button {
+    display: block; text-align: center; text-decoration: none; font-weight: 600; min-height: 48px; padding: 12px 16px;
+    border-radius: 8px; background: var(--accent); color: var(--accent-ink);
+  }
+</style>
+</head>
+<body>
+<main class="wrap">
+
+  <p id="demo-note" class="summary hidden" style="color:var(--ink);border-color:var(--line);background:#fff8e1">Demo: this is a sample of the page someone opens from an owner's invite link. The business is made up, and nothing you type is sent or saved.</p>
+
+  <section id="state-loading" class="card" aria-live="polite">
+    <p class="lead" style="margin:0">Checking your invite…</p>
+  </section>
+
+  <section id="state-refused" class="card hidden" role="alert">
+    <h1 style="font-size:1.25rem">This invite cannot be used</h1>
+    <p id="refused-text" class="lead" style="margin:0"></p>
+  </section>
+
+  <section id="state-broken" class="card hidden" role="alert">
+    <h1 style="font-size:1.25rem">This page did not load</h1>
+    <p class="lead" style="margin:0">Check your connection and open the link again. If it keeps happening, tell the business that sent you the link.</p>
+  </section>
+
+  <section id="state-form" class="hidden">
+    <p class="biz" id="biz-kicker"></p>
+    <h1 id="title"></h1>
+    <p class="lead" id="lead"></p>
+
+    <div id="summary" class="summary hidden" role="alert" tabindex="-1"></div>
+
+    <form id="form" novalidate>
+      <div class="card">
+        <h2>Your sign-in</h2>
+        <p class="help" id="signin-help">If you already use Scope with an email address, use that email and its password. If not, type your email and choose a password: that is your new sign-in.</p>
+
+        <label for="name">Your name <span class="opt">(as it goes on your reports)</span></label>
+        <input id="name" name="name" type="text" autocomplete="name" maxlength="80" />
+        <p class="err hidden" id="err-name"></p>
+
+        <label for="email">Email address</label>
+        <input id="email" name="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="200" />
+        <p class="err hidden" id="err-email"></p>
+
+        <label for="password">Password</label>
+        <div class="pw-row">
+          <input id="password" name="password" type="password" autocomplete="current-password" maxlength="200" />
+          <button type="button" id="pw-show" aria-pressed="false">Show</button>
+        </div>
+        <p class="help">At least 8 characters. Only you know it.</p>
+        <p class="err hidden" id="err-password"></p>
+      </div>
+
+      <button type="submit" class="primary" id="submit">Join the team</button>
+      <p class="small" id="privacy" style="margin-top:12px"></p>
+    </form>
+  </section>
+
+  <section id="state-done" class="hidden">
+    <div class="card" role="status">
+      <h1 id="done-title" style="font-size:1.3rem"></h1>
+      <p id="done-text"></p>
+      <a class="button" href="index.html">Open Scope and sign in</a>
+    </div>
+    <p class="small">Sign in with the email address and password you used here.</p>
+  </section>
+
+</main>
+
+<script>
+  // If this page's own code cannot load, say so instead of sitting on
+  // "Checking your invite…" for ever (the same guard as join.html).
+  window.joinStarted = false;
+  window.joinBroken = function () {
+    if (window.joinStarted) return;
+    document.getElementById('state-loading').classList.add('hidden');
+    document.getElementById('state-broken').classList.remove('hidden');
+  };
+  window.addEventListener('error', window.joinBroken, true);
+  setTimeout(window.joinBroken, 15000);
+</script>
+<script src="supabase-config.js"></script>
+<script type="module">
+  import { checkJoin, codeFromHash, refusalText, roleLabel } from './supabase/functions/_shared/team-invite.js';
+
+  const $ = (id) => document.getElementById(id);
+  const show = (id) => $(id).classList.remove('hidden');
+  const hide = (id) => $(id).classList.add('hidden');
+
+  window.joinStarted = true;
+  hide('state-broken');
+  show('state-loading');
+
+  const FIELDS = ['name', 'email', 'password'];
+  const DEMO = new URLSearchParams(location.search).get('demo') === '1';
+  const code = codeFromHash(location.hash);
+  const endpoint = `${window.SUPABASE_URL || ''}/functions/v1/team-invite`;
+  let businessName = '';
+
+  function refuse(text) {
+    hide('state-loading'); hide('state-form');
+    $('refused-text').textContent = text;
+    show('state-refused');
+  }
+
+  async function call(body) {
+    if (DEMO) {
+      return { status: 200, data: body.action === 'preview'
+        ? { ok: true, business: { name: 'Sample Pest Co' }, role: 'technician', name: 'Jo' }
+        : { ok: true, business: { name: 'Sample Pest Co' }, role: 'technician', already: false } };
+    }
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      // No login and no key: the code is the only thing this page holds
+      // (the same as join.html).
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    return { status: res.status, data: data || {} };
+  }
+
+  function showErrors(errors) {
+    const keys = Object.keys(errors || {});
+    for (const f of FIELDS) {
+      const box = $(`err-${f}`);
+      const msg = errors && errors[f];
+      box.textContent = msg || '';
+      box.classList.toggle('hidden', !msg);
+      $(f).classList.toggle('bad', !!msg);
+      if (msg) { $(f).setAttribute('aria-invalid', 'true'); $(f).setAttribute('aria-describedby', `err-${f}`); }
+      else { $(f).removeAttribute('aria-invalid'); $(f).removeAttribute('aria-describedby'); }
+    }
+    hide('summary');
+    const first = FIELDS.find((f) => errors && errors[f]);
+    if (first) { try { $(first).focus(); } catch (e) { /* older browsers */ } }
+    return keys.length;
+  }
+
+  function sayProblem(text) {
+    const summary = $('summary');
+    summary.textContent = text;
+    show('summary');
+    summary.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    try { summary.focus({ preventScroll: true }); } catch (e) { /* older browsers */ }
+  }
+
+  async function start() {
+    if (DEMO) show('demo-note');
+    if (!DEMO && !window.SUPABASE_URL) { hide('state-loading'); show('state-broken'); return; }
+    if (!code) { refuse(refusalText('not-a-code')); return; }
+    let reply;
+    try {
+      reply = await call({ action: 'preview', code });
+    } catch (e) {
+      refuse('Could not reach the server. Check your connection and open the link again.');
+      return;
+    }
+    if (reply.status !== 200 || !reply.data.ok) {
+      refuse(reply.status >= 500 ? refusalText('unavailable') : (reply.data.message || refusalText(reply.data.reason)));
+      return;
+    }
+    const d = reply.data;
+    businessName = (d.business && d.business.name) || 'this business';
+    document.title = `Join ${businessName} on Scope`;
+    $('biz-kicker').textContent = businessName;
+    $('title').textContent = `Join ${businessName} on Scope`;
+    $('lead').textContent = `${businessName} has invited you to their team as ${d.role === 'admin' ? 'an owner' : 'a technician'} (${roleLabel(d.role)}). Once you join, you sign in to Scope and see the business's jobs.`;
+    if (d.name) $('name').value = d.name;
+    $('privacy').textContent = `${businessName} sees your name and email address, never your password.`;
+    hide('state-loading');
+    show('state-form');
+  }
+
+  $('pw-show').addEventListener('click', () => {
+    const input = $('password');
+    const showing = input.type === 'text';
+    input.type = showing ? 'password' : 'text';
+    $('pw-show').textContent = showing ? 'Show' : 'Hide';
+    $('pw-show').setAttribute('aria-pressed', showing ? 'false' : 'true');
+  });
+
+  let sending = false;
+  $('form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (sending) return;
+    const typed = { name: $('name').value, email: $('email').value, password: $('password').value };
+    const check = checkJoin(typed);
+    if (showErrors(check.errors)) return;
+    sending = true;
+    const btn = $('submit');
+    btn.disabled = true;
+    btn.textContent = 'Joining…';
+    try {
+      const reply = await call({ action: 'join', code, ...typed });
+      if (reply.status === 200 && reply.data.ok) {
+        hide('state-form');
+        const biz = (reply.data.business && reply.data.business.name) || businessName;
+        $('done-title').textContent = reply.data.already ? `You are already on the team at ${biz}` : `You are on the team at ${biz}`;
+        $('done-text').textContent = 'Open Scope and sign in with this email address and password. The business\'s jobs will be there.';
+        show('state-done');
+        window.scrollTo(0, 0);
+        return;
+      }
+      if (reply.status === 400 && reply.data.errors) { showErrors(reply.data.errors); return; }
+      if (reply.data.reason === 'sign-in' || reply.data.reason === 'other-business' || reply.data.reason === 'subcontractor') {
+        sayProblem(reply.data.message || refusalText(reply.data.reason));
+        return;
+      }
+      if (reply.status >= 500) { sayProblem(refusalText('unavailable')); return; }
+      refuse(reply.data.message || refusalText(reply.data.reason));
+    } catch (e) {
+      sayProblem('Could not reach the server, so nothing was sent. Check your connection and try again.');
+    } finally {
+      sending = false;
+      btn.disabled = false;
+      btn.textContent = 'Join the team';
+    }
+  });
+
+  start();
+</script>
+</body>
+</html>

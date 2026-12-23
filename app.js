@@ -711,6 +711,13 @@
   });
 
   logoutBtn.addEventListener('click', async () => {
+    // v247 (audit PROD-3): Log out asks whether to keep this business's work
+    // on the phone or remove it, and says what has not uploaded yet
+    // (team-leave.js). A page without it logs out as before.
+    if (window.TeamLeave && typeof window.TeamLeave.offerSignOut === 'function') {
+      await window.TeamLeave.offerSignOut();
+      return;
+    }
     if (window.Sync) await Sync.signOut();
   });
 
@@ -6417,6 +6424,10 @@
     Sync.onStatusChange(redrawAfterRefusedDelete);
 
     Sync.onAuthChange(authSessionChanged);
+    // v247 (audit PROD-3): a phone whose person the owner removed from the
+    // team deletes the business's work, on the server's definite word only
+    // (team-leave.js). Asked with signal, with or without a sign-in.
+    if (window.TeamLeave && typeof window.TeamLeave.checkNow === 'function') window.TeamLeave.checkNow({ force: true }).catch(() => {});
     // v228: two-step login. A sign-in waiting for its code shows the code
     // box, at a real sign-in or when the app opens on one.
     if (Sync.onTwoStepNeeded) Sync.onTwoStepNeeded(showTwoStepView);
@@ -6443,7 +6454,10 @@
       });
     } else {
       showLoginView();
-      const why = Sync.takeBlockedNotice ? Sync.takeBlockedNotice() : '';
+      // v247: after this phone removed a business's work, the one sentence
+      // that says so.
+      const left = window.TeamLeave && window.TeamLeave.takeNotice ? window.TeamLeave.takeNotice() : '';
+      const why = (Sync.takeBlockedNotice ? Sync.takeBlockedNotice() : '') || left;
       if (why) showLoginError(why);
     }
   }

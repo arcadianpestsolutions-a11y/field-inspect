@@ -479,6 +479,16 @@ verify_jwt = false
 [functions.subcontractor-join]
 verify_jwt = false
 
+# team-invite (v247, audit PROD-3): an owner makes a one-time invite link and
+# the invited person joins with it. The person joining has no login yet, and
+# the app's publishable key is not a JWT, so the gateway's check would turn
+# their page away. The owner's "make an invite" is still checked: it is run
+# as the owner (their token goes to the database, which refuses a token it
+# did not sign and anyone who is not the business's owner). Joining needs
+# the one-time code, and wrong codes and passwords are limited.
+[functions.team-invite]
+verify_jwt = false
+
 # square-webhook receives Square's notice that an invoice copy was paid, part
 # paid or cancelled (v209). Square's servers have no Scope login to present,
 # so the credential is Square's own signature: the x-square-hmacsha256-signature

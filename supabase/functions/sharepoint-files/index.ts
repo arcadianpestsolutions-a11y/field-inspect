@@ -27,6 +27,7 @@
 //   MS_TENANT_ID, MS_CLIENT_ID, SHAREPOINT_SITE ("host:/sites/Name"),
 //   MS_CLIENT_SECRET (Tal's, never in this repo).
 
+import { twoStepDone } from '../_shared/access.js';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 import { orgIdForUser } from '../_shared/business.js';
 import {
@@ -144,6 +145,7 @@ async function callerOrg(req: Request) {
   const client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { global: { headers: { Authorization: req.headers.get('Authorization') || '' } } });
   const { data: { user } } = await client.auth.getUser();
   if (!user) return null;
+  if (!(await twoStepDone(client))) return null;
   return await orgIdForUser(admin, user.id);
 }
 

@@ -1879,7 +1879,8 @@
     // that still needs it (a phone opened with no signal keeps working, but
     // sends and fetches nothing until the code is given: twoStepWaiting).
     return !!currentSession && isOnline() && !twoStepHold && !twoStepWaiting()
-      && !!currentSession.user && verifiedFor === currentSession.user.id;
+      && !!currentSession.user && verifiedFor === currentSession.user.id
+      && codeOwedFor !== currentSession.user.id;
   }
   function currentUserId() { return currentSession && currentSession.user ? currentSession.user.id : null; }
 
@@ -1946,6 +1947,9 @@
     try { document.dispatchEvent(new CustomEvent('scope-access-changed')); } catch (e) { /* nothing listening */ }
   }
 
+  // The login the server says still owes its two-step code (v247).
+  let codeOwedFor = '';
+
   async function refreshRole() {
     const uid = currentUserId();
     if (!uid) { currentRole = 'technician'; subState = null; myPermissions = {}; return currentRole; }
@@ -1966,6 +1970,21 @@
         return currentRole;
       }
       const data = got.row;
+      // v247 (audit SEC-4): since migration 086 the server shows nothing to a
+      // sign-in that still owes its two-step code. This phone may not know
+      // yet that the code was turned on from another one. That is not "off
+      // the team": keep what was known, send and fetch nothing, and refresh
+      // the sign-in, which brings the code box or the sign-in screen.
+      if (!data && window.TwoStep && window.TwoStep.serverWantsCode && await window.TwoStep.serverWantsCode(supabaseClient)) {
+        codeOwedFor = uid;
+        currentRole = cachedRoleFor(uid) || 'technician';
+        myPermissions = cachedPermissionsFor(uid);
+        subState = currentRole === 'admin' ? null : cachedSubFor(uid);
+        if (subState) currentRole = 'subcontractor';
+        setTimeout(() => { supabaseClient.auth.refreshSession().catch(() => {}); }, 0);
+        return currentRole;
+      }
+      codeOwedFor = '';
       currentRole = (data && data.role === 'admin') ? 'admin' : 'technician';
       // v216: a server without migration 062 has no permissions: the defaults.
       myPermissions = data ? cleanPermissions(data.permissions) : {};
@@ -1980,6 +1999,13 @@
         // No row in user_roles: not linked to a business, or a subcontractor.
         await refreshSubState();
         if (subState) currentRole = 'subcontractor';
+      }
+      // v247 (audit PROD-3): a phone of someone on a team registers itself;
+      // a DEFINITE "no team row" (this read answered, with no row) asks the
+      // server whether the owner removed them (team-leave.js). A failed read
+      // never gets here.
+      if (window.TeamLeave && typeof window.TeamLeave.afterRole === 'function') {
+        window.TeamLeave.afterRole({ userId: uid, member: !!data, client: supabaseClient }).catch(() => {});
       }
     } catch (e) {
       currentRole = cachedRoleFor(uid) || 'technician';

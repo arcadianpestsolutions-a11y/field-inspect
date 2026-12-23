@@ -32,6 +32,7 @@
 //
 // Actions: 'status' | 'exchange-code' | 'create-invoice' | 'invoice-statuses' | 'disconnect'
 
+import { twoStepDone, TWO_STEP_REFUSAL } from '../_shared/access.js';
 import { orgIdForUser } from '../_shared/business.js';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 
@@ -329,6 +330,7 @@ Deno.serve(async (req) => {
     });
     const { data: { user }, error: authError } = await userClient.auth.getUser();
     if (authError || !user) return json({ error: 'Not authenticated' }, 401);
+    if (!(await twoStepDone(userClient))) return json({ error: TWO_STEP_REFUSAL }, 403);
 
     if (!XERO_CLIENT_ID || !XERO_CLIENT_SECRET || !XERO_REDIRECT_URI) {
       // v246 (audit PROD-15): which setting is missing goes to the log only.
