@@ -247,6 +247,7 @@
     const usable = (captures || []).filter((c) => c && c.photoBlob).slice(0, INSPECTION_PHOTO_LIMIT);
     if (!usable.length) throw new Error('No photos were captured for this inspection.');
 
+    const blobs = await window.PhotoPrep.fitForAi(usable.map((c) => c.photoBlob));
     const photos = await Promise.all(usable.map(async (capture, i) => ({
       // The zone is the single most useful thing the model gets: it turns
       // "a wall" into "a subfloor wall", which is the difference between a
@@ -254,7 +255,7 @@
       zone: capture.zone || '',
       sequence: i + 1,
       takenAt: capture.createdAt || null,
-      dataUrl: await blobToDataUrl(capture.photoBlob),
+      dataUrl: await blobToDataUrl(blobs[i]),
     })));
 
     return invoke({
@@ -273,7 +274,8 @@
   // Returns { transcript, draftFields, frameNotes } same shape as
   // analyzeInspectionPhotos; caller reads draftFields[sectionId].
   async function analyzeSectionPhotos(photoBlobs, sectionId, jobType) {
-    const frames = await Promise.all((photoBlobs || []).slice(0, AI_IMAGE_LIMITS['draft-report']).map(async (blob, i) => ({
+    const blobs = await window.PhotoPrep.fitForAi((photoBlobs || []).slice(0, AI_IMAGE_LIMITS['draft-report']));
+    const frames = await Promise.all(blobs.map(async (blob, i) => ({
       timestamp: i,
       dataUrl: await blobToDataUrl(blob),
     })));
@@ -327,7 +329,8 @@
     // where they are. photoIndex still counts from the first photo.
     const usable = (photoBlobs || []).filter(Boolean).slice(0, AI_IMAGE_LIMITS['sort-photos']);
     if (!usable.length) return { assignments: [] };
-    const images = await Promise.all(usable.map(async (blob) => {
+    const blobs = await window.PhotoPrep.fitForAi(usable);
+    const images = await Promise.all(blobs.map(async (blob) => {
       const dataUrl = await blobToDataUrl(blob);
       return imagePart(dataUrl);
     }));

@@ -42,7 +42,7 @@
   // file, one that says it is not an image (a PDF, a text file), or one that
   // will not decode. The inspection screen refuses those rather than keep
   // one as the report's cover, where it showed as a broken picture.
-  async function prepareChecked(file, { maxEdge = MAX_EDGE, quality = QUALITY } = {}) {
+  async function prepareChecked(file, { maxEdge = MAX_EDGE, quality = QUALITY, smallEnough = SMALL_ENOUGH_BYTES } = {}) {
     if (!file || !(file instanceof Blob) || !file.size) return { blob: file, readable: false };
     if (!/^image\//.test(file.type || 'image/')) return { blob: file, readable: false };
     let img;
@@ -57,7 +57,7 @@
     if (!w || !h) return { blob: file, readable: false };
     try {
       const longEdge = Math.max(w, h);
-      if (longEdge <= maxEdge && file.type === 'image/jpeg' && file.size <= SMALL_ENOUGH_BYTES) return { blob: file, readable: true };
+      if (longEdge <= maxEdge && file.type === 'image/jpeg' && file.size <= smallEnough) return { blob: file, readable: true };
       const scale = Math.min(1, maxEdge / longEdge);
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(w * scale);
@@ -80,6 +80,22 @@
     return (await prepareChecked(file, opts)).blob;
   }
 
+  // v248 (audit OPS-4): 24 phone photos came to about 41 MB, more than one AI
+  // request may hold, after minutes of uploading. Photos that fit go as they
+  // are, so the AI keeps every detail; a set that does not is redrawn
+  // smaller, one at a time (a phone cannot hold 24 open at once).
+  const AI_SEND_BYTES = 14 * 1024 * 1024;
+  const AI_SMALL_EDGE = 1568;
+  async function fitForAi(blobs, limit) {
+    const max = limit || AI_SEND_BYTES;
+    const size = (list) => list.reduce((n, b) => n + ((b && b.size) || 0), 0);
+    if (size(blobs) <= max) return blobs;
+    const out = [];
+    for (const b of blobs) out.push(await prepare(b, { maxEdge: AI_SMALL_EDGE, quality: 0.8, smallEnough: 0 }));
+    if (size(out) > max * 1.4) throw new Error('These photos are too big to send to the AI together. Try again with fewer photos.');
+    return out;
+  }
+
   // v226 (bug hunt TAP-2): what to say when files were not kept, in the
   // inspection screen's words, for every place photos come in.
   function refusedMessage(refused, total) {
@@ -91,5 +107,5 @@
     return `${refused} of those files ${refused === 1 ? 'is not a photo' : 'are not photos'} Scope can read, so ${refused === 1 ? 'it was' : 'they were'} not kept.`;
   }
 
-  window.PhotoPrep = { prepare, prepareChecked, refusedMessage, MAX_EDGE, QUALITY };
+  window.PhotoPrep = { prepare, prepareChecked, fitForAi, refusedMessage, MAX_EDGE, QUALITY };
 })();

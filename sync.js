@@ -494,6 +494,7 @@
     words: noteWaitingWords,
     key: WAITING_KEY,
     settle: settleWaiting,
+    has: (table, id) => !!waitingAll()[`${table}|${id}`],
     records: waitingRecords,
     finishedStatus: finishedSyncStatus,
     kind: waitingKind,
@@ -2836,12 +2837,31 @@
     } catch (e) { return false; }
   }
 
+  const isWaiting = (table, id) => !!(window.SyncWaiting && window.SyncWaiting.has && window.SyncWaiting.has(table, id));
+  // true: nothing unsent, or it is safe in its new job.
+  async function keepUnsentWork(jobId) {
+    try {
+      if (!(await DB.getJob(jobId))) return true;
+      if (window.saveOpenWork) await window.saveOpenWork();
+      if (!(await DB.unsentWork(jobId, isWaiting))) return true;
+      const kept = await DB.keepWorkFromDeletedJob(jobId, isWaiting);
+      if (kept) window.dispatchEvent(new CustomEvent('scope:kept-from-deleted', { detail: { oldId: jobId, newId: kept.id, name: kept.name } }));
+      return true;
+    } catch (e) {
+      console.warn('[sync] could not keep the work on a deleted job yet:', e.message || e);
+      return false;
+    }
+  }
+
   async function applyRemoteTombstones() {
     if (!isReady() || deletionsTableMissing) return 0;
     try {
       // Paged, not select('*') — see fetchAllRows. A tombstone this device
       // never reads is a record it will push straight back up.
       const rows = await fetchAllRows(supabaseClient, 'deletions');
+      // Jobs first (v248), so a job with unsent work is moved whole, before
+      // the markers of its own photos are applied one by one.
+      rows.sort((a, b) => (a.table_name === 'jobs' ? 0 : 1) - (b.table_name === 'jobs' ? 0 : 1));
       let applied = 0;
       for (const row of rows) {
         // Before anything is recorded: a signed report being kept (3 years) is not removed from this
@@ -2852,6 +2872,10 @@
         // (two-read) retention check runs only for new ones: tombstones are
         // never pruned, and every sync reads them all.
         if (!known && (row.table_name === 'jobs' || row.table_name === 'reports') && await isKeptLocally(row.record_id)) continue;
+        // v248 (audit DATA-5): work the server never had is moved to a job of
+        // its own before anything is removed. If it cannot be, the job stays
+        // as it is and the next sync tries again.
+        if (!known && row.table_name === 'jobs' && !(await keepUnsentWork(row.record_id))) continue;
         await DB.recordRemoteDeletion(row.table_name, row.record_id, row.deleted_at);
         if (known) continue;
         const remove = LOCAL_DELETERS[row.table_name];
@@ -4627,6 +4651,8 @@
           if (await DB.getSyncBase('jobs', j.id).catch(() => null)) synced.add(j.id);
         }
         const gone = new Set(jobsNoLongerMine(allLocalJobs, remoteJobs, (id) => synced.has(id)));
+        // v248 (audit DATA-5): not while it holds work that never uploaded.
+        for (const id of [...gone]) if (await DB.unsentWork(id, isWaiting).catch(() => true)) gone.delete(id);
         for (const id of gone) await DB.deleteJobLocalOnly(id).catch(() => {});
         if (gone.size) localJobs = allLocalJobs.filter((j) => !gone.has(j.id));
       }

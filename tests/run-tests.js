@@ -20014,7 +20014,10 @@
 
   test('DB: an upgrade is never left hanging by an older tab', async () => {
     const src = await (await fetch('../db.js', { cache: 'reload' })).text();
-    assert(/db\.onversionchange = \(\) => \{\s*\n\s*db\.close\(\);/.test(src), 'an old copy closes its connection when a newer version needs the database');
+    // v248 (audit DATA-9): it saves what is being typed first, in a race of
+    // three seconds at most (saveOpenWork), and a failed save is caught, so
+    // the close is always reached.
+    assert(/db\.onversionchange = async \(e\) => \{\s*if \([^{]*\{\s*try \{ await window\.saveOpenWork\(\); \} catch \(err\) \{[^}]*\}\s*\}\s*db\.close\(\);/.test(src), 'an old copy closes its connection when a newer version needs the database');
     assert(/req\.onblocked = \(\) => \{/.test(src), 'and a blocked upgrade tells the person what to do');
     // 12 added the SOP library; v230 added chemical stock (13). A later
     // version may add more, never take a store away.
@@ -69646,7 +69649,7 @@
     for (const action of ['draft-report', 'identify-pest', 'identify-tree', 'trace-building', 'sort-photos']) {
       assertEqual(appLimits[action], Q.AI_IMAGE_LIMITS[action], `${action}: the app and the server agree`);
     }
-    assert(ai.includes("(photoBlobs || []).slice(0, AI_IMAGE_LIMITS['draft-report']).map(") && ai.includes(".filter(Boolean).slice(0, AI_IMAGE_LIMITS['identify-pest'])")
+    assert(ai.includes("fitForAi((photoBlobs || []).slice(0, AI_IMAGE_LIMITS['draft-report']))") && ai.includes(".filter(Boolean).slice(0, AI_IMAGE_LIMITS['identify-pest'])")
       && ai.includes(".filter(Boolean).slice(0, AI_IMAGE_LIMITS['identify-tree'])") && ai.includes(".filter(Boolean).slice(0, AI_IMAGE_LIMITS['sort-photos'])")
       && ai.includes("invoke({ action: 'trace-building', images: images.slice(0, 6) })"), 'each call is cut to its limit before it is sent');
 
@@ -72468,6 +72471,86 @@
     }
   });
 
+  // ---------- v248: batch 3 of the v244 audit, unsent work ----------
+  // Tal, 23 Dec 2026: "go ahead with batch 3, take it slow".
+  test('(v248 fix DATA-5) a job deleted elsewhere while this phone holds work the server never had: photos, answers, a half-typed section and an unsent invoice move to a job of their own, in one step; a job with nothing unsent is just removed; an open job switches to the kept one and says so', async () => {
+    // On v247 deleteJobLocalOnly took it all, with no word.
+    const win = frame.contentWindow;
+    const D = win.DB;
+    const blob = () => new win.Blob([new Uint8Array(40)], { type: 'image/jpeg' });
+    const job = await D.addJob({ name: 'ZZ kept 248', address: '1 Test St', jobType: 'termite', scheduledAt: Date.now() + 86400000 });
+    let kept = null;
+    try {
+      assertEqual(await D.unsentWork(job.id), false, 'a job with nothing on it has nothing to keep');
+      const c = await D.addCapture({ jobId: job.id, zone: 'Subfloor', type: 'photo', photoBlob: blob() });
+      assertEqual(await D.unsentWork(job.id), true, 'a photo that never uploaded');
+      await D.putCaptureRaw({ ...c, photoPath: `${job.id}/z.jpg` });
+      await D.putReportRaw({ jobId: job.id, updatedAt: 5, sections: {} });
+      assertEqual(await D.unsentWork(job.id, () => false), false, 'a photo and a report the server has: the deletion is just applied');
+      assertEqual(await D.unsentWork(job.id, (table) => table === 'reports'), true, 'a report it has not taken');
+      await D.putCaptureRaw(c);
+      const sent = await D.addCapture({ jobId: job.id, zone: 'Roof', type: 'photo', photoBlob: blob() });
+      await D.putCaptureRaw({ ...sent, photoPath: `${job.id}/a.jpg` });
+      const gone = await D.addCapture({ jobId: job.id, zone: 'Eaves', type: 'photo', photoBlob: blob() });
+      await D.putCaptureRaw({ ...gone, photoBlob: null, photoPath: `${job.id}/b.jpg` });
+      await D.putReportRaw({ jobId: job.id, updatedAt: 5, sections: { access: { photos: [
+        { id: c.id, blob: blob() }, { id: 'p2', blob: blob(), path: `${job.id}/c.jpg` }, { id: 'p3', path: `${job.id}/d.jpg` }], notes: 'Mud on pier 4' } } });
+      await D.saveSectionDraft(job.id, 'findings', { note: 'half typed' });
+      await D.putInvoiceRaw({ id: 'zz248-unsent', jobId: job.id, items: [] });
+      await D.putInvoiceRaw({ id: 'zz248-sent', jobId: job.id, items: [] });
+      kept = await D.keepWorkFromDeletedJob(job.id, (table, id) => id === 'zz248-unsent');
+      assert(kept && kept.id !== job.id && /^ZZ kept 248 \(kept from a deleted job\)$/.test(kept.name), `a job of its own: ${kept && kept.name}`);
+      assert(!(await D.getJob(job.id)) && !(await D.getReport(job.id)) && !(await D.getCaptures(job.id)).length, 'nothing is left under the deleted id');
+      assertEqual(kept.scheduledAt, null, 'the booking is left behind');
+      const caps = await D.getCaptures(kept.id);
+      assertEqual(caps.map((x) => x.zone).sort().join(), 'Roof,Subfloor', 'both photos with a copy here; not the one whose only copy went');
+      assert(caps.every((x) => x.photoBlob && !x.photoPath && ![c.id, sent.id].includes(x.id)), 'new ids, uploaded afresh');
+      const access = (await D.getReport(kept.id)).sections.access;
+      assertEqual(access.notes, 'Mud on pier 4', 'the answers');
+      assertEqual(access.photos.length, 2, 'the report\'s photos that are here');
+      assertEqual(access.photos[0].id, caps.find((x) => x.zone === 'Subfloor').id, 'and they follow their photo\'s new id');
+      assert(access.photos.every((x) => x.blob && !x.path), 'to be uploaded');
+      assertEqual((await D.getSectionDraft(kept.id, 'findings')).values.note, 'half typed', 'the half-typed section');
+      assertEqual((await D.getInvoicesForJob(kept.id)).map((x) => x.id).join(), 'zz248-unsent', 'only the invoice the server never had');
+      const t = win.KeptWork.text(kept.name);
+      assert(/deleted on another device/.test(t.text) && /Nothing was lost/.test(t.text) && t.text.includes(kept.name), t.text);
+    } finally {
+      for (const id of [job.id, kept && kept.id]) if (id) await D.deleteJobLocalOnly(id);
+    }
+    const src = await (await fetch(`../sync.js?v248=${Date.now()}`, { cache: 'no-store' })).text();
+    assert(/row\.table_name === 'jobs' && !\(await keepUnsentWork\(row\.record_id\)\)\) continue;\s*await DB\.recordRemoteDeletion/.test(src), 'sync asks before it applies a deletion');
+    assert(/if \(await DB\.unsentWork\(id, isWaiting\)\.catch\(\(\) => true\)\) gone\.delete\(id\);/.test(src), 'and before a job comes off a subcontractor\'s phone');
+  });
+
+  test('(v248 fix DATA-9) another tab updating the database: this one saves what is being typed before it lets go', async () => {
+    const win = frame.contentWindow;
+    assertEqual(typeof win.saveOpenWork, 'function', 'one way to save what is open');
+    const src = await (await fetch(`../db.js?v248=${Date.now()}`, { cache: 'no-store' })).text();
+    const at = src.indexOf('db.onversionchange = async');
+    const body = src.slice(at, at + 700);
+    assert(at > 0 && body.indexOf('await window.saveOpenWork()') > 0 && body.indexOf('await window.saveOpenWork()') < body.indexOf('db.close()'), 'saved, then closed');
+    assert(/e\.newVersion !== null/.test(body), 'but nothing is written when the database is being deleted');
+  });
+
+  test('(v248 fix OPS-4) photos for the AI: a set that fits goes untouched; one that does not is redrawn at 1568 px, and one still too big is refused in plain words', async () => {
+    const win = frame.contentWindow;
+    const canvas = win.document.createElement('canvas');
+    canvas.width = 2048; canvas.height = 1536;
+    const g = canvas.getContext('2d');
+    for (let i = 0; i < 3000; i += 1) { g.fillStyle = `hsl(${(i * 47) % 360} 70% 50%)`; g.fillRect((i * 97) % 2048, (i * 61) % 1536, 40, 30); }
+    // Made again as the app page's own kind of Blob: its checks ask for one.
+    const big = new win.Blob([await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.95))], { type: 'image/jpeg' });
+    const same = await win.PhotoPrep.fitForAi([big, big]);
+    assert(same[0] === big && same[1] === big, 'a set that fits is not touched');
+    const small = await win.PhotoPrep.fitForAi([big, big], big.size * 1.5);
+    const img = await win.createImageBitmap(small[0]);
+    assertEqual(img.width, 1568, 'redrawn');
+    assert(small[0].size < big.size, 'and smaller');
+    let said = '';
+    try { await win.PhotoPrep.fitForAi([big], 10); } catch (e) { said = e.message; }
+    assert(/too big to send/.test(said), said);
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler
@@ -72490,9 +72573,13 @@
       // one area quickly while working on it. CI never passes it, so CI and
       // the Run All button on a plain link always run every test.
       const only = (new URLSearchParams(location.search).get('only') || '').toLowerCase();
-      const chosen = only ? tests.filter((t) => t.name.toLowerCase().includes(only)) : tests;
+      let chosen = only ? tests.filter((t) => t.name.toLowerCase().includes(only)) : tests;
+      // ?part=2of3 runs that third of the list, in order: three browsers,
+      // each with its own storage, finish the suite sooner (v248).
+      const part = /^(\d+)of(\d+)$/.exec(new URLSearchParams(location.search).get('part') || '');
+      if (part) chosen = chosen.slice(Math.floor(chosen.length * (part[1] - 1) / part[2]), Math.floor(chosen.length * part[1] / part[2]));
       // The first test of a full run is what loads the app; a part run has to.
-      if (only) await reloadFrame();
+      if (only || part) await reloadFrame();
       for (const t of chosen) {
         // v210 review (code nit 11): New Job remembers the last service
         // picked for the whole run. Each test starts on a phone that has

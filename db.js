@@ -182,7 +182,13 @@ function openDB() {
       // A newer version opened in another tab and needs to upgrade the database.
       // This copy steps aside and reloads into the new version, instead of
       // holding the upgrade up (and then failing on the next write).
-      db.onversionchange = () => {
+      // v248 (audit DATA-9): what is being typed is saved first, as "Update
+      // now" does (app.js saveOpenWork, three seconds at most). Not when the
+      // database is being deleted (newVersion null): nothing is written then.
+      db.onversionchange = async (e) => {
+        if (e && e.newVersion !== null && typeof window.saveOpenWork === 'function') {
+          try { await window.saveOpenWork(); } catch (err) { /* the reload still happens */ }
+        }
         db.close();
         dbPromise = null;
         if (!window.IS_TEST) { try { window.location.reload(); } catch (e) { /* nothing more to do */ } }
@@ -510,6 +516,107 @@ const DB = {
     await this.deleteAllSectionDraftsForJob(id).catch(() => {});
     const jstore = await tx('jobs', 'readwrite');
     await reqToPromise(jstore.delete(id));
+  },
+
+  // v248 (audit DATA-5): is there work on this job the server never had?
+  // Photos or recordings not uploaded, a report or invoice it has not taken,
+  // or a section half typed. waiting(table, id): sync.js's list of records
+  // still to send. The job's own details alone do not count.
+  async unsentWork(id, waiting) {
+    if (!hasKey(id)) return false;
+    const owed = (table, recordId) => !!(waiting && waiting(table, recordId));
+    if ((await this.getCaptures(id)).some((c) => (c.photoBlob && !c.photoPath) || (c.audioBlob && !c.audioPath))) return true;
+    const report = await this.getReport(id).catch(() => null);
+    if (report) {
+      for (const values of Object.values(report.sections || {})) {
+        for (const v of Object.values(values || {})) {
+          if (Array.isArray(v) && v.some((p) => p && typeof p === 'object' && p.blob && !p.path)) return true;
+        }
+      }
+      if (owed('reports', id)) return true;
+    }
+    for (const i of await this.getInvoicesForJob(id)) if (owed('invoices', i.id)) return true;
+    const drafts = await tx('sectionDrafts', 'readonly');
+    return (await reqToPromise(drafts.getAll())).some((d) => d.jobId === id);
+  },
+
+  // Moves everything this phone holds for a job deleted elsewhere into a new
+  // job, in one step, and returns it. New ids, because the server deletes
+  // anything carrying a deleted id again. Files are uploaded afresh: the old
+  // ones went with the job. The booking is left behind, so the client is not
+  // reminded of a visit the office took out of the diary. Invoices the
+  // server already had are not copied (their deletion is the office's).
+  async keepWorkFromDeletedJob(id, waiting) {
+    if (!hasKey(id)) return null;
+    const invoices = [];
+    for (const i of await this.getInvoicesForJob(id)) {
+      if (waiting && waiting('invoices', i.id)) invoices.push(i.id);
+    }
+    const db = await openDB();
+    const newId = uid();
+    const now = Date.now();
+    return new Promise((resolve, reject) => {
+      const t = db.transaction(['jobs', 'captures', 'reports', 'invoices', 'sectionDrafts'], 'readwrite');
+      noteWrite(['jobs', 'captures', 'reports', 'invoices', 'sectionDrafts']);
+      let kept = null;
+      t.oncomplete = () => { capturesChanged(); resolve(kept); };
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error || new Error('could not keep the work'));
+      const all = (name, then) => { t.objectStore(name).getAll().onsuccess = (e) => then(e.target.result); };
+      t.objectStore('jobs').get(id).onsuccess = (e) => {
+        const job = e.target.result;
+        if (!job) return;
+        kept = {
+          ...job, id: newId, name: `${String(job.name || 'Job').slice(0, 160)} (kept from a deleted job)`,
+          scheduledAt: null, scheduledDurationMins: null, recurrenceMonths: null, recurringFromId: null, nextDueAt: null,
+          followUp: null, importBatch: '', importRef: '', updatedAt: now,
+        };
+        t.objectStore('jobs').put(kept);
+        t.objectStore('jobs').delete(id);
+        all('captures', (captures) => {
+          const ids = new Map([[id, newId]]);
+          const mine = captures.filter((c) => c.jobId === id);
+          for (const c of mine) ids.set(c.id, uid());
+          // Every mention of an old id, wherever a report keeps it; photos
+          // whose only copy went with the job are left out.
+          const move = (v) => {
+            if (typeof v === 'string') return ids.get(v) || v;
+            if (!v || typeof v !== 'object' || v instanceof Blob || v instanceof Date || ArrayBuffer.isView(v) || v instanceof ArrayBuffer) return v;
+            if (Array.isArray(v)) return v.filter((p) => !(p && typeof p === 'object' && typeof p.path === 'string' && p.path.includes('/') && !p.blob)).map(move);
+            const out = {};
+            for (const [k, x] of Object.entries(v)) out[k] = move(x);
+            if (out.blob && out.path) delete out.path;
+            return out;
+          };
+          for (const c of mine) {
+            t.objectStore('captures').delete(c.id);
+            if (!c.photoBlob && !c.audioBlob) continue;
+            const copy = { ...move(c), updatedAt: now };
+            delete copy.photoPath;
+            delete copy.audioPath;
+            t.objectStore('captures').put(copy);
+          }
+          t.objectStore('reports').get(id).onsuccess = (e2) => {
+            const report = e2.target.result;
+            if (!report) return;
+            t.objectStore('reports').put({ ...move(report), jobId: newId, updatedAt: now });
+            t.objectStore('reports').delete(id);
+          };
+          all('sectionDrafts', (drafts) => {
+            for (const d of drafts.filter((x) => x.jobId === id)) {
+              t.objectStore('sectionDrafts').put({ ...d, id: `${newId}::${d.sectionId}`, jobId: newId, values: move(d.values) });
+              t.objectStore('sectionDrafts').delete(d.id);
+            }
+          });
+          all('invoices', (rows) => {
+            for (const i of rows.filter((x) => x.jobId === id)) {
+              if (invoices.includes(i.id)) t.objectStore('invoices').put({ ...i, jobId: newId, updatedAt: now });
+              else t.objectStore('invoices').delete(i.id);
+            }
+          });
+        });
+      };
+    });
   },
 
   async deleteReportLocalOnly(jobId) {

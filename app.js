@@ -6310,6 +6310,23 @@
     jobsComingBackUntil = Date.now() + 3 * 60000;
     toast(`Not deleted: the server is keeping this ${what}. It is back on this device.`);
   });
+  // v248 (audit DATA-5): a job was deleted elsewhere while this phone still
+  // held work the server never had. It is now a job of its own.
+  function keptWorkText(name) {
+    return {
+      title: 'Your work was kept',
+      text: `This job was deleted on another device, but this phone had work on it that had not uploaded. Nothing was lost: it is now in your job list as "${name}".`,
+    };
+  }
+  window.addEventListener('scope:kept-from-deleted', async (e) => {
+    const d = (e && e.detail) || {};
+    if (d.oldId && currentJobId === d.oldId) await showJobView(d.newId);
+    else if (!currentJobId) renderJobList().catch(() => {});
+    const { title, text } = keptWorkText(d.name || 'Kept job');
+    if (window.Dialog && window.Dialog.alert) await window.Dialog.alert(text, { title });
+    else toast(text);
+  });
+  window.KeptWork = { text: keptWorkText };
   function redrawAfterRefusedDelete(status) {
     if (Date.now() > jobsComingBackUntil || !status || status.state !== 'synced') return;
     if (!currentJobId) renderJobList().catch(() => {});
@@ -6503,6 +6520,17 @@
     });
   }
 
+  // Keeps what is being typed: the open invoice, the open section's draft.
+  // Three seconds at most. Also used by db.js when another tab updates the
+  // database, and by sync.js before it moves work off a deleted job (v248).
+  async function saveOpenWork() {
+    const saves = [];
+    try { if (window.InvoiceUI && window.InvoiceUI.saveNow) saves.push(window.InvoiceUI.saveNow()); } catch (e) { /* carry on */ }
+    try { if (window.ReportUI && window.ReportUI.saveDraftNow) saves.push(window.ReportUI.saveDraftNow()); } catch (e) { /* carry on */ }
+    await Promise.race([Promise.allSettled(saves), new Promise((r) => setTimeout(r, 3000))]);
+  }
+  window.saveOpenWork = saveOpenWork;
+
   function showUpdateBanner() {
     if (document.getElementById('update-banner')) return;
     const bar = document.createElement('div');
@@ -6518,10 +6546,7 @@
     // typing. Never held up for long: three seconds at most.
     btn.addEventListener('click', async () => {
       btn.disabled = true;
-      const saves = [];
-      try { if (window.InvoiceUI && window.InvoiceUI.saveNow) saves.push(window.InvoiceUI.saveNow()); } catch (e) { /* the reload still happens */ }
-      try { if (window.ReportUI && window.ReportUI.saveDraftNow) saves.push(window.ReportUI.saveDraftNow()); } catch (e) { /* the reload still happens */ }
-      await Promise.race([Promise.allSettled(saves), new Promise((r) => setTimeout(r, 3000))]);
+      await saveOpenWork();
       window.location.reload();
     });
     const later = document.createElement('button');
