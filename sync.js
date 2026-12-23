@@ -135,7 +135,8 @@
       // A subcontractor's jobs come from a function, not the table (v166): it
       // hands over only the jobs assigned to them, with the client's email
       // blanked. Paged and ordered exactly like a table.
-      let query = (opts && opts.rpc) ? client.rpc(opts.rpc).select('*') : client.from(table).select('*');
+      let query = (opts && opts.rpc) ? client.rpc(opts.rpc).select('*')
+        : client.from(table).select((opts && opts.columns) || '*');
       for (const key of keys) query = query.order(key, { ascending: true });
       const from = page * PAGE_ROWS;
       const { data, error } = await query.range(from, from + PAGE_ROWS - 1);
@@ -149,7 +150,33 @@
     return rows;
   }
 
-  window.SyncPaging = { fetchAllRows, PAGE_ROWS, MAX_PAGES, TABLE_KEYS };
+  // v251 (audit OPS-3): full rows for these ids only, a few at a time, each
+  // lot handed on and let go before the next is read: a cheap phone never
+  // holds every report at once.
+  const ROWS_AT_ONCE = 40;
+  async function eachRowOf(client, table, ids, use, size) {
+    const key = (TABLE_KEYS[table] || ['id'])[0];
+    const n = size || ROWS_AT_ONCE;
+    for (let i = 0; i < ids.length; i += n) {
+      const { data, error } = await client.from(table).select('*').in(key, ids.slice(i, i + n));
+      if (error) throw error;
+      await use(data || []);
+    }
+  }
+  // Which reports to download. `seen` holds, for each one this phone and the
+  // server agreed on, the server's stamp then and this phone's own
+  // (changed_at, migration 088; updatedAt). Skipped only when neither has
+  // moved and nothing of it waits to be sent: anything unknown is read.
+  function reportsToRead({ index, here, seen, dead, waiting }) {
+    return index.filter((r) => {
+      if (dead && dead.has(r.job_id)) return false;
+      const s = seen[r.job_id];
+      return !(s && r.changed_at && s[0] === r.changed_at && here.has(r.job_id) && s[1] === here.get(r.job_id)
+        && !(waiting && waiting(r.job_id)));
+    }).map((r) => r.job_id);
+  }
+
+  window.SyncPaging = { fetchAllRows, eachRowOf, reportsToRead, PAGE_ROWS, MAX_PAGES, TABLE_KEYS };
 
   // ---------- Subcontractors (v166, migration 048) ----------
   // Pure, and above the test/demo guard so the suite can reach it.
@@ -4524,8 +4551,56 @@
   // Generic last-write-wins reconcile for the id-keyed collections. Jobs and
   // reports predate this and keep their own bespoke passes; captures and
   // invoices share this one so they cannot drift apart.
+  // v251 (audit OPS-3): the list of reports and when the server last changed
+  // each, then only the ones that are not as this phone last saw them.
+  // What was seen is forgotten with every new version of Scope (which may
+  // keep something of a report the last one did not) and with another login.
+  async function syncReports(reconcileReports) {
+    let index;
+    try { index = await fetchAllRows(supabaseClient, 'reports', { columns: 'job_id,updated_at,changed_at' }); } catch (e) {
+      if (!/changed_at/.test(String((e && e.message) || ''))) throw e;
+      // Before migration 088: every report is read, still a few at a time.
+      index = await fetchAllRows(supabaseClient, 'reports', { columns: 'job_id,updated_at' });
+    }
+    const dead = await enforceTombstones('reports', index);
+    const mark = { version: window.APP_VERSION || '', user: currentUserId() || '' };
+    const kept = await DB.getSyncBase('seen', 'reports').catch(() => null);
+    const old = kept && kept.version === mark.version && kept.user === mark.user && kept.ids ? kept.ids : {};
+    const here = await DB.getReportStamps();
+    const there = new Set(index.map((r) => r.job_id));
+    const read = reportsToRead({ index, here, seen: old, dead, waiting: (id) => isWaiting('reports', id) });
+    const reading = new Set(read);
+    const seen = {};
+    for (const r of index) if (old[r.job_id] && !reading.has(r.job_id) && !dead.has(r.job_id)) seen[r.job_id] = old[r.job_id];
+    try {
+      await eachRowOf(supabaseClient, 'reports', read, async (rows) => {
+        const locals = [];
+        for (const r of rows) { const l = await DB.getReport(r.job_id); if (l) locals.push(l); }
+        await reconcileReports(rows, locals, dead);
+        for (const r of rows) {
+          // Seen only once the two agree: one just sent is read once more.
+          const l = await DB.getReport(r.job_id);
+          if (!l || !r.changed_at || !window.SyncMerge) continue;
+          const d = window.SyncMerge.reconcile({ local: l, remote: remoteReportToLocal(r, l), base: await DB.getSyncBase('reports', r.job_id).catch(() => null) });
+          if (d.action === 'none') seen[r.job_id] = [r.changed_at, l.updatedAt];
+        }
+      });
+    } finally {
+      // Kept even if the signal drops part way: the next sync carries on.
+      await DB.setSyncBase('seen', 'reports', { ...mark, ids: seen }).catch(() => {});
+    }
+    // Only on this phone: new here, or deleted there.
+    for (const id of here.keys()) {
+      if (there.has(id)) continue;
+      const l = await DB.getReport(id);
+      if (l) await reconcileReports([], [l], dead);
+    }
+  }
+
   async function syncCollection({ table, localAll, toLocal, putRaw, push, label, adopt, enforce, after }) {
-    const remote = await fetchAllRows(supabaseClient, table);
+    // v251 (audit OPS-3): photos are compared by their time alone, so only
+    // that is read for all of them, and the rest for the newer ones.
+    const remote = await fetchAllRows(supabaseClient, table, table === 'captures' ? { columns: 'id,updated_at' } : null);
     // Everything but photos is merged field by field; photos keep "later wins".
     if (table !== 'captures') {
       // v214 review (clients): a row a tombstone condemns is removed from
@@ -4544,12 +4619,13 @@
     const remoteById = new Map(remote.map((r) => [r.id, r]));
     const localById = new Map(localAll.map((l) => [l.id, l]));
 
-    for (const r of remote) {
+    const newer = remote.filter((r) => {
       const local = localById.get(r.id);
-      if (!local || (r.updated_at || 0) > (local.updatedAt || 0)) {
-        await putRaw(toLocal(r, local));
-      }
-    }
+      return !local || (r.updated_at || 0) > (local.updatedAt || 0);
+    }).map((r) => r.id);
+    await eachRowOf(supabaseClient, table, newer, async (rows) => {
+      for (const r of rows) await putRaw(toLocal(r, localById.get(r.id)));
+    }, 200);
     for (const l of localAll) {
       // A record the server does not have is either new here, or
       // deleted there. Only a tombstone can tell the two apart —
@@ -4755,31 +4831,27 @@
       await sendMissingServices(remoteJobs, deadJobs);
       if (extras) await sendHeldExtraEmails(extras.pushIds, deadJobs);
 
-      const [remoteReports, localReports] = await Promise.all([
-        // v218 (B19): blanked of the client's email for a subcontractor.
-        asSub ? fetchReportsForSub(supabaseClient) : fetchAllRows(supabaseClient, 'reports'),
-        DB.getAllReports(),
-      ]);
-      const deadReports = asSub ? new Set() : await enforceTombstones('reports', remoteReports);
       const jobNames = new Map((await DB.getJobs()).map((j) => [j.id, j.name || j.address || 'A job']));
 
       // v225: on an office device, a signed report that changed elsewhere
       // (a technician's amendment to a kept report, whose portal copy only
       // the office may replace) is announced, and report.js makes the copy.
-      const reportsHere = new Map(localReports.map((l) => [l.jobId, l]));
       const putPulledReport = async (rec) => {
+        const before = rec ? await DB.getReport(rec.jobId) : null;
         await DB.putReportRaw(rec);
-        const before = rec && reportsHere.get(rec.jobId);
         if (!asSub && isAdmin() && before && before.finalizedAt && rec.finalizedAt) {
           try { window.dispatchEvent(new CustomEvent('scope:report-pulled', { detail: { before, after: rec } })); } catch (e) { /* nothing listening */ }
         }
       };
-      await reconcileTable({
-        table: 'reports', remoteRows: remoteReports, localRows: localReports,
+      const reconcileReports = (remoteRows, localRows, dead) => reconcileTable({
+        table: 'reports', remoteRows, localRows,
         remoteId: (r) => r.job_id, localId: (l) => l.jobId,
         toLocal: (r, local) => remoteReportToLocal(r, local), putRaw: putPulledReport, push: trackedPushReport,
-        dead: deadReports, label: (rep) => `Report for ${jobNames.get(rep.jobId) || 'a job'}`,
+        dead, label: (rep) => `Report for ${jobNames.get(rep.jobId) || 'a job'}`,
       });
+      // v218 (B19): blanked of the client's email for a subcontractor.
+      if (asSub) await reconcileReports(await fetchReportsForSub(supabaseClient), await DB.getAllReports(), new Set());
+      else await syncReports(reconcileReports);
 
       // Each collection is reconciled independently. Before, one failing
       // table threw straight out of fullSync, so a permission problem on

@@ -1323,6 +1323,22 @@ const DB = {
     if (window.Sync) window.Sync.deleteInvoiceRemote(id);
   },
 
+  // v251 (audit OPS-3): job id -> updatedAt, one report in memory at a time.
+  async getReportStamps() {
+    const store = await tx('reports', 'readonly');
+    return new Promise((resolve, reject) => {
+      const out = new Map();
+      const req = store.openCursor();
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const c = req.result;
+        if (!c) { resolve(out); return; }
+        out.set(c.value.jobId, c.value.updatedAt);
+        c.continue();
+      };
+    });
+  },
+
   async getAllReports() {
     const store = await tx('reports', 'readonly');
     const all = await reqToPromise(store.getAll());

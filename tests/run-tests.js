@@ -72733,6 +72733,85 @@
     } finally { box.remove(); }
   });
 
+  test('(v251 fix OPS-3) a sync downloads only the reports that changed: one is skipped only when neither side has moved and nothing waits; they come a few at a time; photos are read in full only when newer; migration 088 stamps every change itself', async () => {
+    // On v250 every sync read every report the business ever wrote.
+    const win = frame.contentWindow;
+    const P = win.SyncPaging;
+    const index = ['same', 'theirs', 'mine', 'new', 'dead', 'waits', 'old'].map((id) => ({ job_id: id, updated_at: 5, changed_at: id === 'theirs' ? 'T2' : id === 'old' ? undefined : 'T1' }));
+    const seen = { same: ['T1', 5], theirs: ['T1', 5], mine: ['T1', 5], dead: ['T1', 5], waits: ['T1', 5], old: [undefined, 5] };
+    const here = new Map([['same', 5], ['theirs', 5], ['mine', 6], ['waits', 5], ['old', 5]]);
+    const read = P.reportsToRead({ index, here, seen, dead: new Set(['dead']), waiting: (id) => id === 'waits' });
+    assertEqual(read.join(), 'theirs,mine,new,waits,old', 'changed there, changed here, not here yet, waiting to go, or no stamp to go by');
+    assertEqual(P.reportsToRead({ index: [index[0]], here: new Map(), seen, dead: new Set() }).join(), 'same', 'gone from this phone: read again');
+
+    const asked = [];
+    const client = { from: (table) => ({ select: () => ({ in: async (key, ids) => { asked.push(ids.length); return { data: ids.map((id) => ({ [key]: id })), error: null }; } }) }) };
+    let got = 0;
+    await P.eachRowOf(client, 'reports', Array.from({ length: 95 }, (_, i) => `r${i}`), async (rows) => { assert(rows[0].job_id, 'by job id'); got += rows.length; });
+    assertEqual(`${asked.join()}|${got}`, '40,40,15|95', 'forty at a time');
+    let threw = '';
+    try { await P.eachRowOf({ from: () => ({ select: () => ({ in: async () => ({ data: null, error: new Error('no signal') }) }) }) }, 'reports', ['a'], async () => {}); } catch (e) { threw = e.message; }
+    assertEqual(threw, 'no signal', 'a lot that did not come is not taken for an empty one');
+
+    const D = win.DB;
+    const job = await D.addJob({ name: 'ZZ 251', address: '', jobType: 'termite' });
+    try {
+      await D.putReportRaw({ jobId: job.id, sections: {}, updatedAt: 77 });
+      const stamps = await D.getReportStamps();
+      assertEqual(stamps.get(job.id), 77, 'this phone\'s own stamps');
+      assertEqual(stamps.size, (await D.getAllReports()).length, 'for every report');
+    } finally { await D.deleteJobLocalOnly(job.id); }
+
+    const src = await (await fetch(`../sync.js?v251=${Date.now()}`, { cache: 'no-store' })).text();
+    // The sync's own code, against a pretend server and phone.
+    const from = src.indexOf('  async function syncReports(reconcileReports) {');
+    const body = src.slice(from, src.indexOf('\n  }', from) + 4);
+    const server = new Map(['a', 'b', 'c'].map((id) => [id, { job_id: id, sections: { s: { n: id } }, updated_at: 5, changed_at: `T-${id}` }]));
+    const phone = new Map([['only', { jobId: 'only', sections: {}, updatedAt: 3 }]]);
+    const bases = new Map();
+    const pushed = [];
+    let full = [];
+    let noStamp = false;
+    const fakeDb = {
+      getSyncBase: async (t, id) => bases.get(`${t}:${id}`) || null,
+      setSyncBase: async (t, id, v) => { bases.set(`${t}:${id}`, JSON.parse(JSON.stringify(v))); },
+      getReport: async (id) => phone.get(id),
+      getReportStamps: async () => new Map(Array.from(phone.values(), (r) => [r.jobId, r.updatedAt])),
+    };
+    const toLocal = (r) => ({ jobId: r.job_id, sections: r.sections, updatedAt: r.updated_at });
+    const reconcile = async (rows, locals) => {
+      for (const l of locals) if (!rows.some((r) => r.job_id === l.jobId)) pushed.push(l.jobId);
+      for (const r of rows) {
+        const l = phone.get(r.job_id);
+        const d = win.SyncMerge.reconcile({ local: l, remote: toLocal(r), base: bases.get(`reports:${r.job_id}`) });
+        if (d.action === 'pull') { phone.set(r.job_id, toLocal(r)); bases.set(`reports:${r.job_id}`, toLocal(r)); }
+        else if (d.action !== 'none') pushed.push(r.job_id);
+      }
+    };
+    const make = (version) => new Function('window', 'DB', 'supabaseClient', 'fetchAllRows', 'eachRowOf', 'reportsToRead', 'enforceTombstones', 'currentUserId', 'isWaiting', 'remoteReportToLocal', `${body}; return syncReports;`)(
+      { APP_VERSION: version, SyncMerge: win.SyncMerge }, fakeDb, null,
+      async (c, t, o) => { if (noStamp && /changed_at/.test(o.columns)) throw new Error('column reports.changed_at does not exist'); return Array.from(server.values(), (r) => (noStamp ? { job_id: r.job_id, updated_at: r.updated_at } : { job_id: r.job_id, updated_at: r.updated_at, changed_at: r.changed_at })); },
+      async (c, t, ids, use) => { full = ids.slice(); if (ids.length) await use(ids.map((id) => ({ ...server.get(id) }))); },
+      P.reportsToRead, async () => new Set(), () => 'me', () => false, toLocal);
+    const run = async (v) => { full = []; pushed.length = 0; await make(v || 'v1')(reconcile); return full.join(); };
+    assertEqual(await run(), 'a,b,c', 'the first sync reads them all');
+    assertEqual(`${phone.size}|${pushed.join()}`, '4|only', 'they are here, and the one only here goes up');
+    assertEqual(await run(), '', 'the second reads none');
+    server.set('b', { ...server.get('b'), sections: { s: { n: 'changed' } }, updated_at: 9, changed_at: 'T-b2' });
+    assertEqual(await run(), 'b', 'then only the one that changed');
+    assertEqual(phone.get('b').sections.s.n, 'changed', 'and it is taken');
+    phone.set('c', { ...phone.get('c'), sections: { s: { n: 'mine' } }, updatedAt: 20 });
+    assertEqual(`${await run()}|${pushed.join()}`, 'c|c,only', 'one changed here is compared and sent');
+    assertEqual(await run('v2'), 'a,b,c', 'a new version of Scope reads them all once');
+    noStamp = true;
+    assertEqual(await run('v2'), 'a,b,c', 'a database without the stamp still syncs');
+    assert(!/fetchAllRows\(supabaseClient, 'reports'\)/.test(src), 'nothing reads the whole table any more');
+    assert(/if \(d\.action === 'none'\) seen\[r\.job_id\] = \[r\.changed_at, l\.updatedAt\];/.test(src), 'seen only once the two agree');
+    assert(/kept\.version === mark\.version && kept\.user === mark\.user/.test(src), 'forgotten with a new version or another login');
+    const sql = (await (await fetch(`../supabase-migration-088-report-changed-at.sql?v=${Date.now()}`, { cache: 'no-store' })).text()).replace(/--.*$/gm, '');
+    assert(/before insert or update on public\.reports/.test(sql) && /new\.changed_at := clock_timestamp\(\)/.test(sql), 'the server\'s own clock, on every change');
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler
