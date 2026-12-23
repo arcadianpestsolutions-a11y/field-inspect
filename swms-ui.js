@@ -106,7 +106,7 @@
           ${s.signedAt ? '✓' : '✎'}
         </span>
       `;
-      li.addEventListener('click', () => openStatement(s.id));
+      window.Common.opens(li, () => openStatement(s.id));
       listEl.appendChild(li);
     }
   }
@@ -201,7 +201,7 @@
           ${status === 'green' ? '✓' : '✎'}
         </span>
       `;
-      li.addEventListener('click', () => openSection(section.id));
+      window.Common.opens(li, () => openSection(section.id));
       sectionListEl.appendChild(li);
     }
   }

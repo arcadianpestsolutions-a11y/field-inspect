@@ -65,7 +65,7 @@
           <span class="section-sub">${p.stationCount} ${p.stationCount === 1 ? 'station' : 'stations'} · last visit ${escapeHtml(fmtDate(p.lastVisitAt))}</span>
         </span>
         <span class="section-status status-dot-green">›</span>`;
-      li.addEventListener('click', () => openProperty(p));
+      window.Common.opens(li, () => openProperty(p));
       propertyListEl.appendChild(li);
     }
     show(listView);
@@ -98,7 +98,7 @@
             : 'no visits recorded'}</span>
         </span>
         <span class="section-status ${active ? 'status-dot-yellow' : 'status-dot-green'}">${a.history.length}</span>`;
-      li.addEventListener('click', () => toggleHistory(li, a));
+      window.Common.opens(li, () => toggleHistory(li, a));
       stationListEl.appendChild(li);
     }
     show(propertyView);

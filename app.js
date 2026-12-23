@@ -2203,8 +2203,12 @@
       }
     }
     const jobs = await DB.getJobs();
-    jobsCache = await Promise.all(jobs.map(async (job) => ({ job, count: await DB.getCaptureCount(job.id) })));
+    // The counts already known stay on the cards while they are read again.
+    const known = new Map(jobsCache.map((x) => [x.job.id, x.count]));
+    jobsCache = jobs.map((job) => ({ job, count: known.has(job.id) ? known.get(job.id) : null }));
     applyJobListFilters();
+    const onScreen = new Set(Array.from(jobListEl.querySelectorAll('.job-item'), (li) => li.dataset.job));
+    await fillPhotoCounts(jobsCache.filter((x) => onScreen.has(x.job.id))).catch(() => {});
     if (window.TodayUI) window.TodayUI.render(jobs);
     // v217: the owner's Requests card at the top of Home (job-requests.js).
     if (window.JobRequests && window.JobRequests.renderHome) window.JobRequests.renderHome().catch(() => {});
@@ -2259,7 +2263,29 @@
       + others.map((email) => `<button class="status-filter-chip${jobTechnicianFilter === email ? ' active' : ''}" data-technician="${escapeHtml(email)}">${escapeHtml(window.technicianDisplayName ? window.technicianDisplayName(email) : email)}</button>`).join('');
   }
 
-  function applyJobListFilters() {
+  // v250 (audit OPS-2): a year of jobs (about 3,000) froze this screen for
+  // seconds. The first 50 are drawn and the rest are a tap away; search and
+  // the filters still look through every job. Photos are counted for the
+  // cards on screen only.
+  const JOBS_AT_ONCE = 50;
+  let jobsShown = JOBS_AT_ONCE;
+  let jobsShownFor = '';
+  const photosText = (n) => (n === null ? '' : `${n} photo${n === 1 ? '' : 's'}`);
+  async function fillPhotoCounts(items) {
+    if (!items.length) return;
+    const counts = await DB.getCaptureCounts(items.map((x) => x.job.id));
+    for (const x of items) x.count = counts.get(x.job.id) || 0;
+    const byId = new Map(items.map((x) => [x.job.id, x.count]));
+    for (const li of jobListEl.querySelectorAll('.job-item')) {
+      if (byId.has(li.dataset.job)) li.querySelector('.job-item-photos').textContent = photosText(byId.get(li.dataset.job));
+    }
+  }
+
+  function applyJobListFilters(opts) {
+    // A new search or filter starts from the top again; a redraw does not.
+    const asked = JSON.stringify([jobSearchQuery, jobStatusFilter, jobTechnicianFilter]);
+    if (asked !== jobsShownFor && !(opts && opts.keep)) jobsShown = JOBS_AT_ONCE;
+    jobsShownFor = asked;
     const knownTechnicians = Array.from(new Set(jobsCache.map(({ job }) => job.assignedTo).filter(Boolean))).sort();
     renderTechnicianFilters(knownTechnicians);
     const showTechnicianTags = knownTechnicians.length >= 2;
@@ -2325,9 +2351,11 @@
       hide(jobEmptyEl);
     }
 
-    for (const { job, count } of filtered) {
+    const drawn = filtered.slice(0, jobsShown);
+    for (const { job, count } of drawn) {
       const li = document.createElement('li');
       li.className = 'job-item';
+      li.dataset.job = job.id;
       li.innerHTML = `
         <span class="job-item-top">
           <span class="job-item-name"></span>
@@ -2336,7 +2364,7 @@
         <span class="job-item-meta">
           <span class="job-item-type"></span>
           <span class="job-item-date"></span>
-          <span>${count} photo${count === 1 ? '' : 's'}</span>
+          <span class="job-item-photos">${photosText(count)}</span>
         </span>
       `;
       // A job with no name (an old import, or a synced row) must still be tappable.
@@ -2407,9 +2435,29 @@
       // Where a subcontractor's report is up to: submitted, sent back or
       // reviewed. Not awaited; it adds a line when it has something to say.
       if (window.Subcontractor && window.Subcontractor.decorateJobItem) window.Subcontractor.decorateJobItem(li, job);
-      li.addEventListener('click', () => showJobView(job.id));
+      window.Common.opens(li, () => showJobView(job.id));
       jobListEl.appendChild(li);
     }
+    if (filtered.length > jobsShown) {
+      const more = document.createElement('li');
+      more.className = 'job-list-more';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'job-list-more';
+      btn.className = 'btn full';
+      const left = filtered.length - jobsShown;
+      btn.textContent = `Show ${Math.min(JOBS_AT_ONCE, left)} more (${left} not shown)`;
+      btn.addEventListener('click', () => {
+        const at = jobsShown;
+        jobsShown += JOBS_AT_ONCE;
+        applyJobListFilters({ keep: true });
+        const next = jobListEl.querySelectorAll('.job-item')[at];
+        if (next) next.focus({ preventScroll: true });
+      });
+      more.appendChild(btn);
+      jobListEl.appendChild(more);
+    }
+    fillPhotoCounts(drawn.filter((x) => x.count === null)).catch(() => {});
   }
 
   // When a sync starts or finishes, an empty list may need to swap its

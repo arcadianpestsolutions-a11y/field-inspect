@@ -27,6 +27,8 @@
 (() => {
   'use strict';
 
+  let formsMade = 0;
+
   const { escapeHtml } = window.Common;
 
   const fieldVisible = (field, values) => (window.ReportSchemaUtils
@@ -217,6 +219,11 @@
     // signature kept on this phone). Returns an element, or nothing.
     const signatureTools = typeof o.signatureTools === 'function' ? o.signatureTools : null;
 
+    // This form's own numbers, so two on one page never share an id.
+    formsMade += 1;
+    const formNo = formsMade;
+    let linked = 0;
+
     // Re-evaluates every showIf on screen without rebuilding the section, so
     // answering a gate question does not cost the technician their scroll
     // position or the focus they were typing into.
@@ -237,6 +244,35 @@
       const need = requiredNow(field, values);
       if (need && !dot) label.insertAdjacentHTML('beforeend', ' <span class="required-dot">*</span>');
       else if (!need && dot) dot.remove();
+      sayRequired(row, need);
+    }
+
+    // v250 (audit PROD-11): the question is said with its answer box by a
+    // screen reader, and so is that it must be answered. One box: the label is
+    // its label (so tapping the question goes to it). Buttons, photos, ticks:
+    // the row is a named group. A box with a name of its own keeps it.
+    function linkLabel(row, field) {
+      const label = row.querySelector(':scope > .field-label');
+      if (!label) return;
+      linked += 1;
+      label.id = label.id || `fld-label-${formNo}-${linked}`;
+      const boxes = row.querySelectorAll('input:not([type="hidden"]):not([type="file"]), select, textarea');
+      const box = boxes.length === 1 ? boxes[0] : null;
+      const plain = !!box && !/^(checkbox|radio)$/.test(box.type) && !row.querySelector('canvas');
+      if (plain) {
+        box.id = box.id || `fld-${formNo}-${linked}`;
+        label.htmlFor = box.id;
+      } else {
+        row.setAttribute('role', 'group');
+        row.setAttribute('aria-labelledby', label.id);
+      }
+      sayRequired(row, requiredNow(field, values));
+    }
+    function sayRequired(row, need) {
+      const label = row.querySelector(':scope > .field-label');
+      const box = label && label.htmlFor ? row.querySelector(`#${label.htmlFor}`) : null;
+      if (box) { if (need) box.setAttribute('aria-required', 'true'); else box.removeAttribute('aria-required'); }
+      else if (row.getAttribute('role') === 'group') { if (need) row.setAttribute('aria-description', 'Required'); else row.removeAttribute('aria-description'); }
     }
 
     function fieldRowWrapper(field) {
@@ -774,6 +810,7 @@
         row.appendChild(renderSignatureField(field));
       }
 
+      linkLabel(row, field);
       if (container) container.appendChild(row);
       return row;
     }

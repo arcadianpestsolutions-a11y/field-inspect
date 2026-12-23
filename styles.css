@@ -5929,6 +5929,10 @@ body.desk #home-orders { margin: 0; }
 .team-remove-actions .btn, .signout-actions .btn { min-height: 44px; white-space: normal; }
 .signout-waiting { margin: 0 0 14px; padding: 10px 12px; border-left: 3px solid var(--warning); background: var(--bg); border-radius: 8px; font-size: 0.9rem; line-height: 1.45; overflow-wrap: anywhere; }
 
+/* v250 (audit PROD-12): where the keyboard is, in the lists it can now open. */
+.job-item:focus-visible, .report-section-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.job-list-more { list-style: none; }
+
 /* ---------- On a PC: the bar across the top and Home (desk.js, home-ui.js, v208) ----------
    body.desk is set at 900px and wider (and never under the test suite unless a
    test asks). Every rule here is keyed on it, so a phone is untouched. */

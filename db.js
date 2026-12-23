@@ -1141,8 +1141,21 @@ const DB = {
   },
 
   async getCaptureCount(jobId) {
-    const captures = await this.getCaptures(jobId);
-    return captures.length;
+    return (await this.getCaptureCounts([jobId])).get(jobId) || 0;
+  },
+  // v250 (audit OPS-2): counted by the index, without loading a photo, all in
+  // one go. A photo whose delete is waiting on its Undo is not counted, as in
+  // getCaptures.
+  async getCaptureCounts(jobIds) {
+    const ids = Array.from(new Set((jobIds || []).filter(hasKey)));
+    const out = new Map();
+    if (!ids.length) return out;
+    const index = (await tx('captures', 'readonly')).index('jobId');
+    await Promise.all(ids.map(async (id) => {
+      const keys = await reqToPromise(index.getAllKeys(id));
+      out.set(id, keys.filter((k) => !pendingDelete('capture', k)).length);
+    }));
+    return out;
   },
 
   // ---------- Reports ----------

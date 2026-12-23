@@ -16,7 +16,7 @@
 // load: appToast is defined by app.js, which loads after most screens, and
 // Dialog by dialog.js. Loaded straight after html-safe.js and dialog.js.
 //
-// EXPOSES: window.Common = { toast, askConfirm, askPrompt, el, escapeHtml,
+// EXPOSES: window.Common = { opens (v250), toast, askConfirm, askPrompt, el, escapeHtml,
 //   fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled,
 //   loadScript, ensureHtml2pdf, calendarDays, daysSince, daysAgoLabel (v211) }
 // Also listens for input across the page and says when a box is full.
@@ -177,5 +177,20 @@
     return n === 0 ? 'today' : n === 1 ? 'yesterday' : `${n} days ago`;
   }
 
-  window.Common = { toast, askConfirm, askPrompt, el, escapeHtml, fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled, loadScript, ensureHtml2pdf, calendarDays, daysSince, daysAgoLabel };
+  // v250 (audit PROD-12): a row that opens something, for a keyboard and a
+  // screen reader as well as a finger. Keys pressed on something inside the
+  // row (a button, a box) are that thing's own.
+  function opens(node, fn) {
+    node.setAttribute('role', 'button');
+    node.tabIndex = 0;
+    node.addEventListener('click', fn);
+    node.addEventListener('keydown', (e) => {
+      if (e.target !== node || (e.key !== 'Enter' && e.key !== ' ')) return;
+      e.preventDefault();
+      if (!e.repeat) fn(e);
+    });
+    return node;
+  }
+
+  window.Common = { opens, toast, askConfirm, askPrompt, el, escapeHtml, fmtDay, money, pad2, adminOnlyDelete, wirePrint, pdfSheet, settled, loadScript, ensureHtml2pdf, calendarDays, daysSince, daysAgoLabel };
 })();

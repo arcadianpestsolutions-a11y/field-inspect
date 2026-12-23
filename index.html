@@ -30,10 +30,10 @@
     <div class="login-card">
       <h1 class="login-title">Scope</h1>
       <p class="login-sub">Sign in to sync your jobs and reports across devices.</p>
-      <input id="login-email" type="email" placeholder="Email" autocomplete="username" />
-      <input id="login-password" type="password" placeholder="Password" autocomplete="current-password" />
+      <input id="login-email" type="email" aria-label="Email" placeholder="Email" autocomplete="username" />
+      <input id="login-password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" />
       <button id="login-btn" class="btn btn-primary full">Log In</button>
-      <p id="login-error" class="login-error hidden"></p>
+      <p id="login-error" class="login-error hidden" role="alert"></p>
       <button id="login-forgot" type="button" class="link-btn login-forgot">Forgot password?</button>
       <p class="login-hint">Don't have an account yet? Ask your admin to set one up for you.</p>
       <p id="build-version-label" class="build-version-label"></p>
@@ -125,10 +125,10 @@
            client record to open, just a look back at what this same
            contact has booked before. See findClientHistory in db.js. -->
       <div id="returning-client-panel" class="returning-client-panel hidden"></div>
-      <label class="field-label">Book it in (optional)</label>
+      <label class="field-label" for="job-scheduled-date">Book it in (optional)</label>
       <div class="row gap">
         <input id="job-scheduled-date" type="date" />
-        <input id="job-scheduled-time" type="time" value="09:00" />
+        <input id="job-scheduled-time" type="time" value="09:00" aria-label="Time" />
       </div>
       <!-- Timber pest inspections only (client-agreement.js). Goes with the
            booking confirmation, so it needs an email and a booked time. -->
@@ -143,7 +143,7 @@
       </div>
     </div>
 
-    <ul id="job-list" class="job-list"></ul>
+    <ul id="job-list" role="group" class="job-list"></ul>
 
     <p id="job-empty" class="empty-hint hidden">No jobs yet. Tap "+ New Job" to start your first inspection.</p>
   </main>
@@ -342,7 +342,7 @@
 
     <div id="schema-mismatch-notice" class="card schema-mismatch hidden"></div>
 
-    <ul id="report-section-list" class="report-section-list"></ul>
+    <ul id="report-section-list" role="group" class="report-section-list"></ul>
 
     <div id="audit-trail-card" class="card audit-card hidden">
       <button id="audit-toggle-btn" class="btn btn-outline full">🕓 History</button>
@@ -631,7 +631,7 @@
     </div>
   </header>
   <main class="content">
-    <ul id="assets-property-list" class="report-section-list"></ul>
+    <ul id="assets-property-list" role="group" class="report-section-list"></ul>
   </main>
 </section>
 
@@ -644,7 +644,7 @@
     </div>
   </header>
   <main class="content">
-    <ul id="asset-station-list" class="report-section-list"></ul>
+    <ul id="asset-station-list" role="group" class="report-section-list"></ul>
   </main>
   <div class="action-bar">
     <button id="asset-stickers-btn" class="btn btn-outline full">🏷 Print QR stickers</button>
@@ -794,7 +794,7 @@
       What a builder, strata manager or facilities company asks for before they will let you on site.
       One can be written for a single job, or once for an activity and reused.
     </p>
-    <ul id="swms-list" class="report-section-list"></ul>
+    <ul id="swms-list" role="group" class="report-section-list"></ul>
   </main>
 
   <div class="action-bar">
@@ -816,7 +816,7 @@
     <p id="swms-gate-hint" class="empty-hint">
       Answer “What This Job Involves” first — it decides which hazard pages you get.
     </p>
-    <ul id="swms-section-list" class="report-section-list"></ul>
+    <ul id="swms-section-list" role="group" class="report-section-list"></ul>
   </main>
 </section>
 
@@ -977,24 +977,24 @@
   <main class="content">
     <div class="card invoice-meta">
       <div class="field-row">
-        <label class="field-label">Bill to</label>
+        <label class="field-label" for="invoice-client-name">Bill to</label>
         <input id="invoice-client-name" type="text" placeholder="Client name" autocomplete="off" />
       </div>
       <div class="field-row">
-        <label class="field-label">Client email</label>
+        <label class="field-label" for="invoice-client-email">Client email</label>
         <input id="invoice-client-email" type="email" placeholder="Client email" autocomplete="off" />
       </div>
       <div class="field-row">
-        <label class="field-label">Property</label>
+        <label class="field-label" for="invoice-property">Property</label>
         <input id="invoice-property" type="text" placeholder="Property address" autocomplete="off" />
       </div>
       <div class="row gap">
         <div class="field-row flex1">
-          <label class="field-label">Issued</label>
+          <label class="field-label" for="invoice-issue-date">Issued</label>
           <input id="invoice-issue-date" type="date" />
         </div>
         <div class="field-row flex1">
-          <label class="field-label">Due</label>
+          <label class="field-label" for="invoice-due-date">Due</label>
           <input id="invoice-due-date" type="date" />
         </div>
       </div>

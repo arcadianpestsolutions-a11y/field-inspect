@@ -4420,7 +4420,7 @@
           ${status === 'green' ? '✓' : '✎'}
         </span>
       `;
-      li.addEventListener('click', () => openSectionEditor(section.id));
+      window.Common.opens(li, () => openSectionEditor(section.id));
       reportSectionList.appendChild(li);
     }
 

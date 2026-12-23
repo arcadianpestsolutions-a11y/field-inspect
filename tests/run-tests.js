@@ -18948,7 +18948,7 @@
     assert(idx.indexOf('undo-delete.js') > 0 && idx.indexOf('undo-delete.js') < idx.indexOf('src="db.js"'), 'loaded before db.js');
     assert(sw.includes("'./undo-delete.js'"), 'in the offline shell');
     const db = await (await fetch('../db.js', { cache: 'reload' })).text();
-    assert((db.match(/pendingDelete\('(job|capture)'/g) || []).length === 3, 'getJob, getJobs and getCaptures all honour a pending delete');
+    assert((db.match(/pendingDelete\('(job|capture)'/g) || []).length === 4, 'getJob, getJobs, getCaptures and getCaptureCounts (v250) all honour a pending delete');
   });
 
 
@@ -72628,6 +72628,109 @@
     assert(/e->>'event' = 'field-changed'/.test(code) && /@> jsonb_build_array\(e\)/.test(code), 'a NEW amendment line lets the change through');
     assert(!/raise exception/.test(code), 'nothing is refused, so nothing sticks on a phone');
     assert(!/\bgrant\b|\bdelete from\b|\bupdate public\./i.test(code), 'no rights, no rows');
+  });
+
+  test('(v250 fix OPS-2) a year of jobs: 3,000 on the phone, the Jobs list draws 50 and says how many are left, search still finds every one, photos are counted without loading them, and a redraw is quick', async () => {
+    // On v249 every job was drawn and every photo loaded: 12 seconds on a slow phone.
+    const win = frame.contentWindow;
+    const doc = win.document;
+    const D = win.DB;
+    const cards = () => doc.querySelectorAll('#job-list .job-item');
+    const real = D.getJobs;
+    const job = await D.addJob({ name: 'ZZ 250 real', address: '1 Test St', jobType: 'termite' });
+    const search = doc.getElementById('job-search-input');
+    const find = (q) => { search.value = q; search.dispatchEvent(new win.Event('input', { bubbles: true })); };
+    try {
+      const c1 = await D.addCapture({ jobId: job.id, zone: 'A', type: 'photo', photoBlob: new win.Blob(['x'], { type: 'image/jpeg' }) });
+      await D.addCapture({ jobId: job.id, zone: 'B', type: 'photo', photoBlob: new win.Blob(['y'], { type: 'image/jpeg' }) });
+      const counts = await D.getCaptureCounts([job.id, 'zz250-none', undefined]);
+      assert(counts.get(job.id) === 2 && counts.get('zz250-none') === 0 && counts.size === 2, 'counted per job; no id is not every photo');
+      assertEqual(await D.getCaptureCount(job.id), 2, 'and one at a time');
+      const many = [job];
+      for (let i = 0; i < 3000; i += 1) many.push({ id: `zz250-${i}`, name: `Year job ${i}`, address: `${i} Example St`, jobType: 'termite', status: 'new', createdAt: 5000 - i, updatedAt: 1 });
+      D.getJobs = async () => many.slice();
+      if (win.TabBar) win.TabBar.go('jobs');
+      const t = performance.now();
+      await win.renderJobListPublic();
+      const took = performance.now() - t;
+      assertEqual(cards().length, 50, 'fifty cards');
+      assert(took < 3000, `drawn in ${Math.round(took)} ms`);
+      assertEqual(cards()[0].querySelector('.job-item-photos').textContent, '2 photos', 'with its photos counted');
+      const more = () => doc.getElementById('job-list-more');
+      assertEqual(more().textContent, 'Show 50 more (2951 not shown)', 'the rest are said, and a tap away');
+      more().click();
+      assertEqual(cards().length, 100, 'fifty more');
+      await win.renderJobListPublic();
+      assertEqual(cards().length, 100, 'a redraw (a sync finishing) does not take them away');
+      find('Year job 2999');
+      assertEqual(cards().length, 1, 'search looks through every job');
+      assert(!more(), 'and nothing more to show');
+      find('');
+      assertEqual(cards().length, 50, 'a new list starts from the top');
+    } finally {
+      D.getJobs = real;
+      find('');
+      await D.deleteJobLocalOnly(job.id);
+      await win.renderJobListPublic();
+    }
+  });
+
+  test('(v250 fix PROD-12) a keyboard opens every row a finger can: jobs, report sections, stations and safety statements; Enter and Space once, and a key on something inside the row is left alone', async () => {
+    const win = frame.contentWindow;
+    const li = win.document.createElement('li');
+    const inner = win.document.createElement('button');
+    li.appendChild(inner);
+    let n = 0;
+    win.Common.opens(li, () => { n += 1; });
+    const key = (node, k, more) => { const e = new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...(more || {}) }); node.dispatchEvent(e); return e; };
+    assert(li.getAttribute('role') === 'button' && li.tabIndex === 0, 'reached with Tab, said as a button');
+    assert(key(li, 'Enter').defaultPrevented && key(li, ' ').defaultPrevented, 'the page does not scroll as well');
+    assertEqual(n, 2, 'Enter and Space');
+    key(li, 'Enter', { repeat: true }); key(li, 'a'); key(inner, 'Enter');
+    assertEqual(n, 2, 'not a held key, another key, or one pressed inside');
+    li.click();
+    assertEqual(n, 3, 'a tap as before');
+    for (const [file, times] of [['app.js', 1], ['report.js', 1], ['assets-ui.js', 2], ['swms-ui.js', 2]]) {
+      const src = await (await fetch(`../${file}?v250=${Date.now()}`, { cache: 'no-store' })).text();
+      assertEqual((src.match(/window\.Common\.opens\(li, /g) || []).length, times, `${file}'s rows`);
+      assert(!/\bli\.addEventListener\('click', \(\) => (showJobView|openSectionEditor|openProperty|toggleHistory|openStatement|openSection)\(/.test(src), `${file}: none for a finger only`);
+    }
+  });
+
+  test('(v250 fix PROD-11) every question is said with its answer box, and so is that it must be answered; the fixed labels and the wrong-password message too', async () => {
+    const win = frame.contentWindow;
+    const doc = win.document;
+    const src = await (await fetch(`../index.html?v250=${Date.now()}`, { cache: 'no-store' })).text();
+    const page = new DOMParser().parseFromString(src, 'text/html');
+    for (const id of ['job-scheduled-date', 'invoice-client-name', 'invoice-client-email', 'invoice-property', 'invoice-issue-date', 'invoice-due-date']) {
+      assert(page.querySelector(`label.field-label[for="${id}"]`), `${id} has its label`);
+    }
+    for (const id of ['login-email', 'login-password', 'job-scheduled-time']) assert(page.getElementById(id).getAttribute('aria-label'), `${id} is named`);
+    assertEqual(page.getElementById('login-error').getAttribute('role'), 'alert', 'a wrong password is read out');
+
+    const section = { id: 's', fields: [
+      { id: 'name', label: 'Client name', type: 'text', required: true },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+      { id: 'when', label: 'Date', type: 'date' },
+    ] };
+    const box = doc.createElement('div');
+    doc.body.appendChild(box);
+    try {
+      const make = () => { const b = doc.createElement('div'); box.appendChild(b); win.FormRender.create({ container: b }).renderSection(section); return b; };
+      const a = make(); const b = make();
+      const rows = a.querySelectorAll('[data-field-row]');
+      assertEqual(rows.length, 3, 'three questions');
+      for (const row of rows) {
+        const label = row.querySelector('.field-label');
+        const input = row.querySelector('input, textarea');
+        assert(input.labels && Array.from(input.labels).includes(label), `${label.textContent}: the box has its question`);
+      }
+      assertEqual(rows[0].querySelector('input').getAttribute('aria-required'), 'true', 'must be answered');
+      assert(!rows[1].querySelector('textarea').hasAttribute('aria-required'), 'need not be');
+      const ids = Array.from(box.querySelectorAll('[id]'), (n) => n.id);
+      assertEqual(new Set(ids).size, ids.length, 'two forms on a page never share an id');
+      assert(b.querySelector('input').labels.length === 1, 'and the second is labelled too');
+    } finally { box.remove(); }
   });
 
   async function runAll() {
