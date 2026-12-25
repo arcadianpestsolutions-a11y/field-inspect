@@ -155,7 +155,7 @@ export function sharedJobs({ link, jobs, access, reports, agreements, nowMs }) {
 }
 
 // Quotes already sent with a live link.
-export function sharedQuotes({ link, quotes, nowMs }) {
+export function sharedQuotes({ link, quotes, nowMs, timeZone }) {
   const out = [];
   for (const q of Array.isArray(quotes) ? quotes : []) {
     if (!ofThisClient(q, link)) continue;
@@ -164,7 +164,7 @@ export function sharedQuotes({ link, quotes, nowMs }) {
     if (!TOKEN_RE.test(token)) continue;
     const until = num(q.link_expires_at);
     if (until !== null && until < nowMs) continue;
-    const v = quoteView(q, nowMs);
+    const v = quoteView(q, nowMs, timeZone);
     if (!v) continue; // never sent: nothing to show
     let state = 'open';
     if (v.booked) state = 'booked';
@@ -298,7 +298,7 @@ const emailKey = (v) => str(v).toLowerCase();
 // jobInvoice below, and that page's assistant, portal-chat). Before v235 the
 // per-job link listed an invoice once it was marked sent, which pushing it
 // to Xero also does (Tal, 17 Dec 2026: "yes to 16").
-export function emailedInvoiceView(i, job, nowMs) {
+export function emailedInvoiceView(i, job, nowMs, timeZone) {
   if (!i || typeof i !== 'object' || !job || typeof job !== 'object') return null;
   // Of this job, of this job's business. Both, exactly.
   if (str(i.org_id) === '' || str(i.org_id) !== str(job.org_id)) return null;
@@ -324,12 +324,12 @@ export function emailedInvoiceView(i, job, nowMs) {
   let state = 'due';
   if (paid) state = 'paid';
   else if (totalCents <= 0) state = 'nothing';
-  else if (dueDate && dueDate < sydneyDay(nowMs)) state = 'overdue';
+  else if (dueDate && dueDate < sydneyDay(nowMs, timeZone)) state = 'overdue';
   const payUrl = state !== 'paid' && state !== 'nothing' && num(i.pay_link_sent_at) !== null && PAYABLE.has(upper(i.square_status))
     ? safePayUrl(i.square_public_url) : '';
   return {
     number,
-    date: isDay(i.issue_date) ? str(i.issue_date) : sydneyDay(emailedAt),
+    date: isDay(i.issue_date) ? str(i.issue_date) : sydneyDay(emailedAt, timeZone),
     totalCents,
     gstRegistered: gst,
     state,
@@ -346,7 +346,7 @@ const newestFirst = (a, b) => (a.date === b.date ? b.sortAt - a.sortAt : (a.date
 // v234: the invoices already emailed to this client (see THE RULE above),
 // newest first. Eight fields each; the address only when they are for more
 // than one place, as the visits.
-export function sentInvoices({ link, jobs, invoices, nowMs }) {
+export function sentInvoices({ link, jobs, invoices, nowMs, timeZone }) {
   const mine = new Map();
   for (const j of Array.isArray(jobs) ? jobs : []) {
     if (ofThisClient(j, link) && str(j.id)) mine.set(str(j.id), j);
@@ -357,7 +357,7 @@ export function sentInvoices({ link, jobs, invoices, nowMs }) {
     if (str(i.org_id) === '' || str(i.org_id) !== str(link.org_id)) continue;
     const job = mine.get(str(i.job_id));
     if (!job) continue;
-    const v = emailedInvoiceView(i, job, nowMs);
+    const v = emailedInvoiceView(i, job, nowMs, timeZone);
     if (v) out.push(v);
   }
   out.sort(newestFirst);
@@ -377,12 +377,12 @@ export function sentInvoices({ link, jobs, invoices, nowMs }) {
 // nothing to pay or paid; v235 review R2-3, so both pages word it alike)
 // and, only when that email carried one and it can still be paid, Square's
 // pay-online link.
-export function jobInvoice({ job, invoices, nowMs }) {
+export function jobInvoice({ job, invoices, nowMs, timeZone }) {
   const now = num(nowMs);
   if (now === null || !job || typeof job !== 'object') return null;
   const out = [];
   for (const i of Array.isArray(invoices) ? invoices : []) {
-    const v = emailedInvoiceView(i, job, now);
+    const v = emailedInvoiceView(i, job, now, timeZone);
     if (v) out.push(v);
   }
   out.sort(newestFirst);
@@ -418,12 +418,14 @@ export function businessView(b) {
 export function clientView({ link, business, jobs, access, reports, quotes, agreements, invoices, nowMs }) {
   const now = num(nowMs);
   if (now === null || !linkUsable(link, now)) return null;
+  // v255: the business's own clock.
+  const timeZone = (business && business.timeZone) || undefined;
   return {
     business: businessView(business),
     jobs: sharedJobs({ link, jobs, access, reports, agreements, nowMs: now }),
-    quotes: sharedQuotes({ link, quotes, nowMs: now }),
+    quotes: sharedQuotes({ link, quotes, nowMs: now, timeZone }),
     visits: upcomingVisits({ link, jobs, agreements, nowMs: now }),
-    invoices: sentInvoices({ link, jobs, invoices, nowMs: now }),
+    invoices: sentInvoices({ link, jobs, invoices, nowMs: now, timeZone }),
     expiresAt: num(link.expires_at),
   };
 }

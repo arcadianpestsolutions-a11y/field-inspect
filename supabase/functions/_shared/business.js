@@ -33,6 +33,9 @@ export const NEUTRAL_NAME = 'your pest control provider';
 // the word "Pty". Matched at the end only, and repeatedly, so
 // "Arcadian Services Pty Ltd" loses both ends but "Pest Solutions Pty Ltd"
 // keeps "Pest".
+import './availability.js';
+
+const A = globalThis.Availability;
 const TRAILING_GENERIC = /\s+(pty\.?|ltd\.?|limited|proprietary|solutions|services|group|company|co\.?)$/i;
 
 const clean = (v) => (v == null ? '' : String(v)).trim();
@@ -132,6 +135,10 @@ export function businessFrom(row, env) {
     // inbox nobody reads.
     replyTo: email,
     address: clean(r.address) || clean(e.BUSINESS_ADDRESS),
+    // v255 (migration 089): the business's state, and the clock its clients
+    // are told times on (availability.js STATES).
+    state: A.stateOf(r),
+    timeZone: A.zoneOf(A.stateOf(r)),
     // The brand (v196): the logo as a data: URL and the colour as #rrggbb,
     // both '' when the business has none. What the client page and the
     // emails draw themselves in; see _shared/brand.js for the colour rules.
@@ -219,7 +226,7 @@ const BUSINESS_COLUMNS = 'name, trading_name, abn, phone, email, address, logo_d
 // v246 (migration 085): the sender name, test mode, the order alert switch
 // and the office address. Read separately so a database without 085 still
 // gives the business's details (and no test mode of its own).
-const SENDING_COLUMNS = 'sms_name, sms_name_approved, test_mode_on, test_emails, test_numbers, order_alerts_on, office_copy_email';
+const SENDING_COLUMNS = 'sms_name, sms_name_approved, test_mode_on, test_emails, test_numbers, order_alerts_on, office_copy_email, state';
 const SENDING_NAMES = SENDING_COLUMNS.split(', ');
 
 // Review R1-3: whether a failed read failed only because the database has

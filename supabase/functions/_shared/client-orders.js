@@ -186,7 +186,7 @@ export function phoneOk(p) {
 // need-place, need-address, need-service, bad-days, need-name, bad-phone,
 // need-tenant-phone, bad-time (v241: a requested time that is not a time
 // on the minute within the next MAX_TIME_AHEAD_DAYS days).
-export function checkOrder({ body, ordering, nowMs }) {
+export function checkOrder({ body, ordering, nowMs, timeZone }) {
   const b = body && typeof body === 'object' ? body : null;
   if (!b || str(b.action) !== 'order' || !KEY_RE.test(str(b.key))) return { problem: 'bad-request' };
   if (!ordering) return { problem: 'off' };
@@ -206,7 +206,7 @@ export function checkOrder({ body, ordering, nowMs }) {
   }
   const service = (ordering.services || []).find((s) => s.id === str(b.serviceId));
   if (!service) return { problem: 'need-service' };
-  const today = sydneyDay(num(nowMs) || Date.now());
+  const today = sydneyDay(num(nowMs) || Date.now(), timeZone);
   const fromDay = str(b.fromDay);
   const toDay = str(b.toDay);
   if ((fromDay && !isDay(fromDay)) || (toDay && !isDay(toDay))) return { problem: 'bad-days' };
@@ -403,7 +403,7 @@ export async function takeOrder({ link, body, ordering, biz, store, nowMs, newId
   const now = num(nowMs) || Date.now();
   const say = (status, problem) => ({ status, body: { error: problem, message: refusalWords(problem, biz) } });
   if (!ordering) return say(403, 'off');
-  const checked = checkOrder({ body, ordering, nowMs: now });
+  const checked = checkOrder({ body, ordering, nowMs: now, timeZone: biz && biz.timeZone });
   if (checked.problem) return say(checked.problem === 'off' ? 403 : 400, checked.problem);
   const order = checked.order;
   const done = async (row, again) => ({

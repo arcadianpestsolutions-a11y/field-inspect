@@ -94,15 +94,63 @@
   // a starting point, not a substitute for a real list.
   const NSW_FIXED_CLOSURES = ['01-01', '01-26', '04-25', '12-25', '12-26'];
 
-  // v241 review (R3-241-1): every NSW public holiday of a year, as
-  // 'YYYY-MM-DD' (closedDates takes these). The fixed ones above; the days
-  // added when one falls on a weekend (New Year's Day and Australia Day: the
-  // Monday after; Christmas and Boxing Day: the next weekdays not already a
-  // holiday, so Boxing Day on a Saturday closes Monday 28 December); Good
-  // Friday to Easter Monday; the King's Birthday (second Monday in June);
-  // Labour Day (first Monday in October). Not the Bank Holiday (banks only)
-  // and not a one-off a government announces.
-  function nswHolidays(year) {
+  // v255 (audit DATA-4, PROD-10): THE EIGHT STATES AND TERRITORIES. A business
+  // keeps its state (organisations.state, migration 089); the clock its
+  // clients are told times on, and the public holidays online booking skips,
+  // both come from it. One capital-city clock per state: a town that keeps
+  // another one (Broken Hill, Eucla) is not catered for.
+  const STATES = Object.freeze({
+    NSW: { name: 'New South Wales', zone: 'Australia/Sydney', clock: 'Sydney' },
+    VIC: { name: 'Victoria', zone: 'Australia/Melbourne', clock: 'Melbourne' },
+    QLD: { name: 'Queensland', zone: 'Australia/Brisbane', clock: 'Brisbane' },
+    SA: { name: 'South Australia', zone: 'Australia/Adelaide', clock: 'Adelaide' },
+    WA: { name: 'Western Australia', zone: 'Australia/Perth', clock: 'Perth' },
+    TAS: { name: 'Tasmania', zone: 'Australia/Hobart', clock: 'Hobart' },
+    ACT: { name: 'Australian Capital Territory', zone: 'Australia/Sydney', clock: 'Canberra' },
+    NT: { name: 'Northern Territory', zone: 'Australia/Darwin', clock: 'Darwin' },
+  });
+  const cleanState = (v) => {
+    const k = String(v == null ? '' : v).trim().toUpperCase();
+    return Object.prototype.hasOwnProperty.call(STATES, k) ? k : '';
+  };
+  // The state at the END of an address ("..., Camden NSW 2570", "..., Perth
+  // Western Australia"), else by a postcode at the end, else ''.
+  function stateFromAddress(address) {
+    const a = String(address == null ? '' : address).replace(/[\s,]*\bAustralia\s*$/i, (m, at, all) => (/(South|Western)\s*,?\s*Australia\s*$/i.test(all) ? m : '')).replace(/[\s,.]+$/, '');
+    const word = /(?:^|[\s,])(NSW|VIC|QLD|SA|WA|TAS|NT|ACT|New South Wales|Victoria|Queensland|South Australia|Western Australia|Tasmania|Northern Territory|Australian Capital Territory)\.?[\s,]*(?:\d{4})?$/i.exec(a);
+    if (word) {
+      const w = word[1].toUpperCase();
+      return cleanState(w) || Object.keys(STATES).find((k) => STATES[k].name.toUpperCase() === w) || '';
+    }
+    const pc = /(?:^|[\s,])(\d{4})$/.exec(a);
+    if (!pc) return '';
+    const n = Number(pc[1]);
+    if ((n >= 2600 && n <= 2618) || (n >= 2900 && n <= 2920) || (n >= 200 && n <= 299)) return 'ACT';
+    if (n >= 800 && n <= 999) return 'NT';
+    if (n >= 1000 && n <= 2999) return 'NSW';
+    if ((n >= 3000 && n <= 3999) || (n >= 8000 && n <= 8999)) return 'VIC';
+    if ((n >= 4000 && n <= 4999) || n >= 9000) return 'QLD';
+    if (n >= 5000 && n <= 5999) return 'SA';
+    if (n >= 6000 && n <= 6999) return 'WA';
+    if (n >= 7000 && n <= 7999) return 'TAS';
+    return '';
+  }
+  // A business's state: the one it chose, else its own address's, else NSW
+  // (as Scope always was).
+  const stateOf = (row) => cleanState(row && row.state) || stateFromAddress(row && row.address) || 'NSW';
+  const zoneOf = (state) => STATES[cleanState(state) || 'NSW'].zone;
+  const clockOf = (state) => STATES[cleanState(state) || 'NSW'].clock;
+
+  // Every public holiday of a year in a state, as 'YYYY-MM-DD' (closedDates
+  // takes these): state-wide and capital-city days, checked against the Fair
+  // Work Ombudsman's lists for 2026 and 2027 (the suite holds the two
+  // together). NOT in here: days only part of a state keeps (Brisbane's Ekka,
+  // Hobart's Regatta and Show days, NT show days), part-days (Christmas Eve),
+  // and any one-off a government announces. Two are set by proclamation, so
+  // the usual day is used: Victoria's Friday before the AFL Grand Final, and
+  // WA's King's Birthday.
+  function holidaysFor(state, year) {
+    const st = cleanState(state) || 'NSW';
     const y = Math.floor(Number(year));
     if (!Number.isFinite(y)) return [];
     const at = (m, d) => new Date(Date.UTC(y, m - 1, d));
@@ -111,6 +159,9 @@
       return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`;
     };
     const dow = (m, d) => at(m, d).getUTCDay();
+    // The nth Monday of a month, and the last of a weekday in one.
+    const monday = (m, n) => 1 + ((8 - dow(m, 1)) % 7) + 7 * (n - 1);
+    const last = (m, wd) => { const end = new Date(Date.UTC(y, m, 0)); return end.getUTCDate() - ((end.getUTCDay() - wd + 7) % 7); };
     const out = new Set(NSW_FIXED_CLOSURES.map((md) => `${y}-${md}`));
     for (const d of [1, 26]) {
       if (dow(1, d) === 6) out.add(key(1, d + 2));
@@ -120,6 +171,13 @@
     for (let d = 27; owed > 0; d++) {
       if (dow(12, d) !== 0 && dow(12, d) !== 6) { out.add(key(12, d)); owed--; }
     }
+    // Anzac Day on a weekend: the Monday, by law in WA (either day) and in
+    // the ACT, NT and Queensland (a Sunday); declared for 2026 and 2027 in
+    // NSW, and for 2026 in the ACT.
+    const anzac = dow(4, 25);
+    const anzacMonday = (anzac === 0 && ['WA', 'ACT', 'NT', 'QLD'].includes(st)) || (anzac === 6 && st === 'WA')
+      || (st === 'NSW' && (y === 2026 || y === 2027)) || (st === 'ACT' && y === 2026);
+    if (anzacMonday) out.add(key(4, anzac === 0 ? 26 : 27));
     // Easter Sunday (the Gregorian rule).
     const a = y % 19;
     const b = Math.floor(y / 100);
@@ -129,12 +187,22 @@
     const mm = Math.floor((a + 11 * h + 22 * l) / 451);
     const em = Math.floor((h + l - 7 * mm + 114) / 31);
     const ed = ((h + l - 7 * mm + 114) % 31) + 1;
-    for (const off of [-2, -1, 0, 1]) out.add(key(em, ed + off));
-    const firstMonday = (m) => 1 + ((8 - dow(m, 1)) % 7);
-    out.add(key(6, firstMonday(6) + 7));
-    out.add(key(10, firstMonday(10)));
+    // The Saturday is not a public holiday in WA or Tasmania.
+    for (const off of (st === 'WA' || st === 'TAS' ? [-2, 0, 1] : [-2, -1, 0, 1])) out.add(key(em, ed + off));
+    if (st === 'NSW' || st === 'ACT' || st === 'SA') out.add(key(10, monday(10, 1))); // Labour Day
+    if (st === 'QLD') { out.add(key(5, monday(5, 1))); out.add(key(10, monday(10, 1))); } // Labour Day; King's Birthday
+    else if (st === 'WA') { out.add(key(3, monday(3, 1))); out.add(key(6, monday(6, 1))); out.add(key(9, last(9, 1))); } // Labour Day; WA Day; King's Birthday
+    else out.add(key(6, monday(6, 2))); // King's Birthday
+    if (['VIC', 'TAS', 'SA', 'ACT'].includes(st)) out.add(key(3, monday(3, 2))); // Labour / Eight Hours / Adelaide Cup / Canberra Day
+    if (st === 'VIC') {
+      out.add(key(9, last(9, 6) - 1)); // the Friday before the AFL Grand Final
+      out.add(key(11, 1 + ((9 - dow(11, 1)) % 7))); // Melbourne Cup, the first Tuesday
+    }
+    if (st === 'ACT') out.add(key(5, 27 + ((8 - dow(5, 27)) % 7))); // Reconciliation Day, the Monday on or after 27 May
+    if (st === 'NT') { out.add(key(5, monday(5, 1))); out.add(key(8, monday(8, 1))); } // May Day; Picnic Day
     return [...out].sort();
   }
+  const nswHolidays = (year) => holidaysFor('NSW', year);
 
   const REFUSALS = {
     outside_service_area: 'That address is outside the area we cover. Give us a call — we may still be able to help.',
@@ -152,7 +220,7 @@
   // calendar. In the app that is the device's own clock, exactly as before
   // (LOCAL). On a server it is not: an Edge Function runs on UTC, where
   // "8am" is 7pm in Camden, so the online booking times are worked out with
-  // config.timeZone ('Australia/Sydney'), which reads the same days and
+  // config.timeZone ('Australia/Perth'), which reads the same days and
   // hours whatever clock the machine running it keeps.
   //   parts(ts)            -> { y, m (0-11), d, dow (0 = Sunday), h, min }
   //   at(y, m, d, minutes) -> the time that is, on that calendar. m, d and
@@ -511,7 +579,7 @@
   const API = {
     DEFAULT_CONFIG,
     NSW_FIXED_CLOSURES,
-    nswHolidays,
+    nswHolidays, holidaysFor, STATES, cleanState, stateFromAddress, stateOf, zoneOf, clockOf,
     REFUSALS,
     configFrom,
     coordsOf,

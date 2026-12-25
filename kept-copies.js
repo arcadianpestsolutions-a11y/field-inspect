@@ -90,7 +90,9 @@
   const RETRY_MAX_MS = 60 * 60 * 1000;
   const REFUSED_MS = 24 * 60 * 60 * 1000;
   const STOP_IN_A_ROW = 3;
-  const TZ = 'Australia/Sydney';
+  // v255: the business's own clock (org.js timeZone).
+  const clockNow = () => (window.Org && window.Org.clockName ? window.Org.clockName() : 'Sydney');
+  const zoneNow = () => (window.Org && window.Org.timeZone ? window.Org.timeZone() : 'Australia/Sydney');
   // v234 review (R2-2): no Scope kept a copy before this moment (16 Dec 2026,
   // midnight in Sydney, the day v234 was built). A report signed earlier has
   // none because of that; one signed later and without a copy has another
@@ -144,17 +146,20 @@
     return !!(window.crypto && window.crypto.subtle);
   }
 
-  // ---------- Times (Sydney, with the zone) ----------
+  // ---------- Times (the business's clock, with the zone) ----------
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   let zoneFmt = null;
+  let zoneFor = '';
   function parts(ms) {
-    if (!zoneFmt) {
+    const TZ = zoneNow();
+    if (!zoneFmt || zoneFor !== TZ) {
+      zoneFor = TZ;
       zoneFmt = new Intl.DateTimeFormat('en-AU', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
         hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short' });
     }
     const o = {};
     for (const x of zoneFmt.formatToParts(new Date(Number(ms)))) o[x.type] = x.value;
-    return { y: o.year, m: Number(o.month), d: Number(o.day), hour: Number(o.hour) % 24, min: o.minute, zone: o.timeZoneName || 'Sydney time' };
+    return { y: o.year, m: Number(o.month), d: Number(o.day), hour: Number(o.hour) % 24, min: o.minute, zone: o.timeZoneName || `${clockNow()} time` };
   }
   // "12 Dec 2026 3:04 pm AEDT"
   function when(ms) {

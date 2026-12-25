@@ -315,6 +315,7 @@
     try {
       const res = await fetch(`${base}?t=${encodeURIComponent(token)}`, { headers: { accept: 'application/json' } });
       data = await res.json().catch(() => null);
+      useClock(data);
       if (!res.ok) {
         // Only OUR message is shown. A failure from the platform underneath —
         // a function that is not deployed answers "Requested function was not
@@ -342,7 +343,14 @@
   // own page (?t= / ?q=), which is exactly the page that link always opened.
   // -------------------------------------------------------------------------
   const HEX64 = /^[a-f0-9]{64}$/;
-  const TZ = 'Australia/Sydney';
+  // v255: the business's own clock, as the server says; Sydney's until then
+  // (and from an older server).
+  let TZ = 'Australia/Sydney';
+  function useClock(data) {
+    const z = data && data.timeZone;
+    if (typeof z !== 'string' || !/^Australia\/[A-Za-z_]+$/.test(z)) return;
+    try { new Intl.DateTimeFormat('en-AU', { timeZone: z }); TZ = z; } catch (e) { /* unknown here: as before */ }
+  }
   function inSydney(ms, opts) {
     const d = new Date(ms);
     if (Number.isNaN(d.getTime())) return '';
@@ -360,6 +368,7 @@
     try {
       const res = await fetch(`${base}?c=${encodeURIComponent(token)}`, { headers: { accept: 'application/json' } });
       data = await res.json().catch(() => null);
+      useClock(data);
       if (!res.ok) {
         const ours = data && (data.error === 'not-available' || data.error === 'unavailable');
         return fail(ours ? data.message : 'This link is no longer available.', ours ? data.business : null);
@@ -615,6 +624,7 @@
     const em = Math.floor((h + l - 7 * mm + 114) / 31);
     const ed = ((h + l - 7 * mm + 114) % 31) + 1;
     for (const off of [-2, -1, 0, 1]) out.add(key(em, ed + off));
+    if (y === 2026 || y === 2027) out.add(key(4, y === 2026 ? 27 : 26)); // the extra Anzac Day holiday
     const firstMonday = (m) => 1 + ((8 - dow(m, 1)) % 7);
     out.add(key(6, firstMonday(6) + 7));
     out.add(key(10, firstMonday(10)));
@@ -1154,6 +1164,7 @@
     try {
       const res = await fetch(`${base}?q=${encodeURIComponent(token)}`, { headers: { accept: 'application/json' } });
       data = await res.json().catch(() => null);
+      useClock(data);
       if (!res.ok) {
         const ours = data && (data.error === 'not-available' || data.error === 'unavailable' || data.error === 'not-available-yet');
         if (ours && data.error === 'not-available-yet') {
@@ -1538,7 +1549,7 @@
       return `<div class="card"><h2>Inspection agreement</h2>
         <p class="note">This was already signed in person, so there is nothing more to do here.</p></div>`;
     }
-    const when = a.scheduledAt ? `<p class="note">Booked for ${esc(fmtWhen(a.scheduledAt))}${a.address ? `, at ${esc(a.address)}` : ''}.</p>` : '';
+    const when = a.scheduledAt ? `<p class="note">Booked for ${esc(inSydney(a.scheduledAt, { day: 'numeric', month: 'long', year: 'numeric' }))}${a.address ? `, at ${esc(a.address)}` : ''}.</p>` : '';
     const terms = (a.terms || []).map((t) => (t.small
       ? `<p class="term term-small"><strong>${esc(t.heading)}.</strong> ${esc(t.text)}</p>`
       : `<h3 class="term-h">${esc(t.heading)}</h3><p class="term">${esc(t.text)}</p>`)).join('');
@@ -1668,7 +1679,7 @@
       visitRows.push(`<div class="row"><dt>Visit</dt><dd>${esc(fmtDate(d.visit.date || d.visit.completedAt))}</dd></div>`);
     }
     if (d.visit.scheduledAt) {
-      visitRows.push(`<div class="row"><dt>Next appointment</dt><dd>${esc(fmtDate(d.visit.scheduledAt))}</dd></div>`);
+      visitRows.push(`<div class="row"><dt>Next appointment</dt><dd>${esc(inSydney(d.visit.scheduledAt, { day: 'numeric', month: 'long', year: 'numeric' }))}</dd></div>`);
     }
     if (d.visit.nextDueAt) {
       visitRows.push(`<div class="row"><dt>Next inspection due</dt><dd>${esc(fmtDate(d.visit.nextDueAt))}</dd></div>`);

@@ -94,6 +94,7 @@ import {
 import {
   blocksFrom, hoursOf, jobsFrom, readPaged, readWindowOf, timesChecker, timesView, TIMES as BOOKING,
 } from '../_shared/client-booking.js';
+import '../_shared/availability.js';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -152,6 +153,9 @@ const SIGNED_URL_MINUTES = 10;
 // Rows come back from PostgREST untyped, and every read of one in this file is
 // narrowed by hand immediately below the comment saying what it may contain.
 type Row = Record<string, any>;
+// v255: a business's state, clock and public holidays (availability.js).
+// deno-lint-ignore no-explicit-any
+const Places = (globalThis as any).Availability;
 
 // The client's own IP, as the platform saw it. Behind a proxy the header is a
 // list and the first entry is the client; the rest are hops.
@@ -316,7 +320,7 @@ async function handleGet(req: Request) {
     .eq('org_id', job.org_id)
     .not('client_emailed_at', 'is', null);
   if (invoiceError) console.error('[client-portal] could not read invoices:', invoiceError.message);
-  const invoice = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: now });
+  const invoice = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: now, timeZone: biz.timeZone });
 
   // v236 (Tal, 17 Dec 2026: "yes do it"): "Next appointment" only once the
   // client has been told that time, as on their own page (?c=). The client's
@@ -382,6 +386,8 @@ async function handleGet(req: Request) {
     // Plus the brand (v196): the page draws itself in the business's colour
     // with its logo at the top. Both are the business's own, nothing private.
     business: { name: biz.name, phone: biz.phone, email: biz.email, logo: biz.logo || '', colour: biz.colour || '' },
+    // v255: the clock every time on the page is read on.
+    timeZone: biz.timeZone,
     // v246 (PROD-2): how to pay, only beside an invoice that is owed.
     pay: invoice && (invoice.state === 'due' || invoice.state === 'overdue') ? paymentView(await loadPayment(admin, job.org_id)) : null,
     client: { name: job.name || '', address: job.address || '' },
@@ -615,7 +621,7 @@ async function quoteGate(req: Request): Promise<QuoteGate> {
   if (!row) return none(json(REFUSAL, 404));
   // Read for the quote's own business, for its name, phone and brand only.
   const b = await loadBusiness(admin, row.org_id, BUSINESS_ENV);
-  const biz = { name: b.name, phone: b.phone, email: b.email, logo: b.logo || '', colour: b.colour || '' };
+  const biz = { name: b.name, phone: b.phone, email: b.email, logo: b.logo || '', colour: b.colour || '', timeZone: b.timeZone };
   // Taken back (a draft thrown away), or a link past its life: the same
   // refusal as any other, with who to call.
   if (row.removed_at || (row.link_expires_at && Number(row.link_expires_at) < Date.now())) {
@@ -627,7 +633,7 @@ async function quoteGate(req: Request): Promise<QuoteGate> {
 async function handleQuoteGet(req: Request) {
   const g = await quoteGate(req);
   if (g.fail) return g.fail;
-  const quote = quoteView(g.row, Date.now());
+  const quote = quoteView(g.row, Date.now(), g.biz.timeZone);
   if (!quote) {
     return json({ error: 'not-available', message: refusalWords('not-ready', g.biz), business: { name: g.biz.name, phone: g.biz.phone || '' } }, 404);
   }
@@ -635,6 +641,7 @@ async function handleQuoteGet(req: Request) {
   return json({
     business: { name: g.biz.name, phone: g.biz.phone, email: g.biz.email, logo: g.biz.logo, colour: g.biz.colour },
     quote,
+    timeZone: g.biz.timeZone,
   });
 }
 
@@ -653,10 +660,10 @@ async function handleQuotePost(req: Request) {
   // chase noted, the office's notes) between the read and the answer is
   // read again and the answer tried once more against what is there now.
   for (let attempt = 0; attempt < 2; attempt++) {
-    const problem = checkAnswer({ row, action, name: body.name, nowMs: now, revision: seen });
+    const problem = checkAnswer({ row, action, name: body.name, nowMs: now, revision: seen, timeZone: g.biz.timeZone });
     if (problem) {
       const status = problem === 'need-name' || problem === 'bad-request' ? 400 : 409;
-      return json({ error: problem, message: refusalWords(problem, g.biz), quote: quoteView(row, now) }, status);
+      return json({ error: problem, message: refusalWords(problem, g.biz), quote: quoteView(row, now, g.biz.timeZone) }, status);
     }
     const answer = {
       ...answerFrom({ row, action, name: body.name, reason: body.reason, nowMs: now, revision: seen }),
@@ -681,15 +688,15 @@ async function handleQuotePost(req: Request) {
       return json({ error: 'unavailable', message: 'Something went wrong. Please try again shortly.' }, 500);
     }
     const after = Array.isArray(written) && written[0] ? written[0] as Row : null;
-    if (after) return json({ answered: { kind: answer.kind, name: answer.name, at: now }, quote: quoteView(after, now) });
+    if (after) return json({ answered: { kind: answer.kind, name: answer.name, at: now }, quote: quoteView(after, now, g.biz.timeZone) });
     const { data: again } = await admin.from('quotes').select(QUOTE_COLUMNS).eq('id', g.row.id).maybeSingle();
     if (!again) break;
     row = again as Row;
   }
   // Still not written: answered or sent again meanwhile (said as it now
   // stands), or changed twice in a moment ('busy': try again).
-  const problem = checkAnswer({ row, action, name: body.name, nowMs: now, revision: seen }) || 'busy';
-  return json({ error: problem, message: refusalWords(problem, g.biz), quote: quoteView(row, now) }, problem === 'need-name' || problem === 'bad-request' ? 400 : 409);
+  const problem = checkAnswer({ row, action, name: body.name, nowMs: now, revision: seen, timeZone: g.biz.timeZone }) || 'busy';
+  return json({ error: problem, message: refusalWords(problem, g.biz), quote: quoteView(row, now, g.biz.timeZone) }, problem === 'need-name' || problem === 'bad-request' ? 400 : 409);
 }
 
 // ---------------------------------------------------------------------------
@@ -787,7 +794,7 @@ const timesReading = new Map<string, Promise<Row>>();
 async function diaryFor(link: Row, now: number): Promise<Row> {
   const org = String(link.org_id);
   const { data: biz, error: bizError } = await admin.from('organisations')
-    .select('order_times_on, working_hours, services')
+    .select('order_times_on, working_hours, services, state, address')
     .eq('id', org)
     .maybeSingle();
   if (bizError) {
@@ -797,7 +804,9 @@ async function diaryFor(link: Row, now: number): Promise<Row> {
     return { unreadable: true };
   }
   if (!biz || biz.order_times_on !== true) return { off: true };
-  const w = readWindowOf(now);
+  // v255: the business's own clock and public holidays.
+  const state = Places.stateOf(biz);
+  const w = readWindowOf(now, Places.zoneOf(state));
   // The bookings the times are worked out around, every one, a page at a
   // time in a fixed order.
   const { rows: jobs, error: jobsError, tooMany: jobsTooMany } = await readPaged((from: number, to: number) => admin.from('jobs')
@@ -839,10 +848,11 @@ async function diaryFor(link: Row, now: number): Promise<Row> {
     services: biz.services ?? null,
     diary: {
       jobs: jobsFrom(jobs),
-      blocks: blocksFrom(blocks, w.blocksFrom, w.blocksTo),
+      blocks: blocksFrom(blocks, w.blocksFrom, w.blocksTo, Places.zoneOf(state)),
       team: teamError ? [] : ((team || []) as Row[]).map((r) => String(r.email || '')),
       recent: recentError ? [] : ((recent || []) as Row[]).map((r) => String(r.assigned_to || '')),
       hours: hoursOf(biz.working_hours),
+      state,
     },
   };
 }
@@ -1248,7 +1258,7 @@ async function handleClientGet(req: Request) {
   const owed = (view.invoices || []).some((i: any) => i && (i.state === 'due' || i.state === 'overdue'));
   const pay = owed ? paymentView(await loadPayment(admin, org)) : null;
 
-  return json({ ...view, pay, ordering, orders, times });
+  return json({ ...view, timeZone: biz.timeZone, pay, ordering, orders, times });
 }
 
 Deno.serve(async (req) => {

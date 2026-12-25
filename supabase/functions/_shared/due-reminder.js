@@ -213,9 +213,10 @@ export function clientOptedOut(job, jobs, emails) {
 // The start of today in Sydney, as epoch ms: the "once a day" for the daily
 // send (organisations.due_reminders_last_run). A run claims the day only when
 // the last run was before this. Works in Deno and the browser (Intl).
-export function sydneyDayStart(now) {
+// v255: `timeZone` is the business's own clock.
+export function sydneyDayStart(now, timeZone) {
   const parts = new Intl.DateTimeFormat('en-AU', {
-    timeZone: 'Australia/Sydney', hourCycle: 'h23',
+    timeZone: timeZone || 'Australia/Sydney', hourCycle: 'h23',
     hour: '2-digit', minute: '2-digit', second: '2-digit',
   }).formatToParts(new Date(now));
   const get = (type) => Number((parts.find((p) => p.type === type) || {}).value || 0);

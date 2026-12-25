@@ -1941,7 +1941,7 @@
     assert(/const paid = !!num\(i\.paid_at\) \|\| upper\(i\.xero_status\) === 'PAID'/.test(shared), 'cash marked paid reads as paid');
     for (const fn of ['client-portal', 'portal-chat']) {
       const src = await (await fetch(`../supabase/functions/${fn}/index.ts`, { cache: 'reload' })).text();
-      assert(/jobInvoice\(\{ job, invoices: invoices \|\| \[\], nowMs: (now|Date\.now\(\)) \}\)/.test(src), `${fn}: the newest invoice the client was emailed (v235)`);
+      assert(/jobInvoice\(\{ job, invoices: invoices \|\| \[\], nowMs: (now|Date\.now\(\)), timeZone: biz\.timeZone \}\)/.test(src), `${fn}: the newest invoice the client was emailed (v235)`);
       assert(!/function invoiceTotalCents|const invoiceSent|const invoicePaid/.test(src), `${fn}: no second copy of the rules`);
     }
     const fnSrc = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
@@ -13803,9 +13803,9 @@
     assert(/allRows\(/.test(sweep), 'every job is read, page after page (a cut-short list would hide a rebooking)');
 
     const day = fnText('claimTodaysRun');
-    assert(/\.select\('due_reminders_on'\)/.test(day) && /due_reminders_on !== true\) return 'switched-off'/.test(day), 'the switch is read, and anything but on is off');
+    assert(/\.select\('due_reminders_on, state, address'\)/.test(day) && /due_reminders_on !== true\) return 'switched-off'/.test(day), 'the switch is read, and anything but on is off');
     assert(/\.update\(\{ due_reminders_last_run: now \}\)/.test(day) && /\.eq\('due_reminders_on', true\)/.test(day)
-      && day.includes('.or(`due_reminders_last_run.is.null,due_reminders_last_run.lt.${sydneyDayStart(now)}`)'), 'the day is claimed by a conditional update, only while on');
+      && day.includes('.or(`due_reminders_last_run.is.null,due_reminders_last_run.lt.${sydneyDayStart(now, Places.zoneOf(Places.stateOf(org)))}`)'), 'the day is claimed by a conditional update, only while on');
     assert(/return 'switched-off';\s*\}/.test(day), 'a database without the switch (no migration 069) is off');
 
     const claim = fnText('claimReminder');
@@ -53065,7 +53065,7 @@
     assertEqual(P.answerFrom({ row: atPost, action: 'accept', name: 'Pat Client', nowMs: now, revision: 2 }).revision, 2, 'stamped with the copy they read');
     assert(/updated after you opened it/.test(P.refusalWords('changed', { name: 'Arcadian' })), 'the page says it was updated');
     const fn = await (await fetch('../supabase/functions/client-portal/index.ts', { cache: 'reload' })).text();
-    assert(/const seen = body\.revision;/.test(fn) && /checkAnswer\(\{ row, action, name: body\.name, nowMs: now, revision: seen \}\)/.test(fn), 'the function checks the copy the page showed');
+    assert(/const seen = body\.revision;/.test(fn) && /checkAnswer\(\{ row, action, name: body\.name, nowMs: now, revision: seen, timeZone: g\.biz\.timeZone \}\)/.test(fn), 'the function checks the copy the page showed');
     assert(/QUOTE_COLUMNS = '[^']*updated_at'/.test(fn) && /update = update\.eq\('updated_at', row\.updated_at\)/.test(fn), 'and writes only while the quote is as it read it');
     const page = await (await fetch('../portal.html', { cache: 'reload' })).text();
     assert(/revision: d\.quote\.revision/.test(page), 'the page sends the copy it shows');
@@ -55575,8 +55575,8 @@
     assertEqual(P.isoDay(Date.UTC(2026, 11, 14, 23, 30)), '2026-12-15', 'the Sydney day, for file names');
     assertEqual(P.when(Date.UTC(2026, 6, 1, 2, 5)), '1 Jul 2026, 12:05 pm AEST', 'winter: AEST');
     assertEqual(P.when(Date.UTC(2026, 11, 14, 13, 0)), '15 Dec 2026, 12:00 am AEDT', 'midnight');
-    assertEqual(P.TZ, 'Australia/Sydney', 'one stated zone');
-    assert(/Sydney time/.test(P.ZONE_NOTE) && /UTC/.test(P.ZONE_NOTE), 'the note the contents page carries');
+    assertEqual(P.zoneNow(), 'Australia/Sydney', 'one stated zone');
+    assert(/Sydney time/.test(P.zoneNote()) && /UTC/.test(P.zoneNote()), 'the note the contents page carries');
     const src = await (await fetch('../records-pack.js', { cache: 'reload' })).text();
     assert(!/\.get(Hours|Minutes|Date|Month|FullYear)\(\)/.test(src), 'nothing read from the device\'s own clock zone');
   });
@@ -56021,7 +56021,7 @@
     assert(/missingTable\(error as Row\)\) return json\(REFUSAL, 404\)/.test(body), 'before 076: the refusal');
     // v240: plus what the agent may order and their own orders (client-orders.js rules).
     // v241: and the free times to pick (start times only, client-booking.js).
-    assert(/const view = clientView\(/.test(body) && /return json\(\{ \.\.\.view, (pay, )?ordering, orders, times \}\);/.test(body), 'only what clientView gives, the ordering rules\' view, (v241) the free times and (v246 PROD-2) how to pay');
+    assert(/const view = clientView\(/.test(body) && /return json\(\{ \.\.\.view, timeZone: biz\.timeZone, (pay, )?ordering, orders, times \}\);/.test(body), 'only what clientView gives, the ordering rules\' view, (v241) the free times and (v246 PROD-2) how to pay');
     assert(/CLIENT_IN_CHUNK = 100/.test(fn) && /\.limit\(CLIENT_MAX_JOBS_READ\)/.test(body), 'bounded reads');
     const serve = fn.slice(end);
     assert(/if \(p\.has\('c'\) && !p\.has\('t'\) && !p\.has\('q'\)\) \{\s*if \(req\.method === 'GET'\) return handleClientGet\(req\);\s*if \(req\.method === 'POST'\) return handleClientOrder\(req\);\s*return json\(\{ error: 'bad-request', message: 'Not supported\.' \}, 405\);/.test(serve), '?c= alone: GET, and (v240) POST for an order only');
@@ -59247,7 +59247,7 @@
     const constant = (src, name) => { const m = new RegExp(`const ${name} = '([^']+)'`).exec(src); assert(m, `${name} is there`); return m[1]; };
     const get = fn.slice(fn.indexOf('async function handleGet('), fn.indexOf('function agreementApplies('));
     assert(/from\('invoices'\)\s*\.select\(CLIENT_INVOICE_COLUMNS\)\s*\.eq\('job_id', access\.job_id\)\s*\.eq\('org_id', job\.org_id\)\s*\.not\('client_emailed_at', 'is', null\);/.test(get), '?t=: this job, this job\'s business, emailed by the server only');
-    assert(/const invoice = invoiceError \? null : jobInvoice\(\{ job, invoices: invoices \|\| \[\], nowMs: now \}\);/.test(get), '?t=: the shared rule decides; a failed read shows none');
+    assert(/const invoice = invoiceError \? null : jobInvoice\(\{ job, invoices: invoices \|\| \[\], nowMs: now, timeZone: biz\.timeZone \}\);/.test(get), '?t=: the shared rule decides; a failed read shows none');
     assert(/^\s+invoice,$/m.test(get) && !/invoice: \{/.test(get), 'what the rule returns is what goes out');
     assert(!/invoiceSent|invoicePaid|billedToClient|emailed_at, paid_at, created_at/.test(fn), 'no second copy of the old rule');
     const gate = fn.slice(fn.indexOf('async function gate('), fn.indexOf('async function handleGet('));
@@ -64485,7 +64485,7 @@
     assert(!/searchParams/.test(body), 'nothing from the request');
     assert(!/select\('\*'\)/.test(body), 'named columns only');
     assert(/const org = String\(link\.org_id\);/.test(body), 'the business from the link');
-    assert(/from\('organisations'\)\s*\.select\('order_times_on, working_hours, services'\)\s*\.eq\('id', org\)/.test(body), 'the switch, hours and services of that business');
+    assert(/from\('organisations'\)\s*\.select\('order_times_on, working_hours, services, state, address'\)\s*\.eq\('id', org\)/.test(body), 'the switch, hours and services of that business');
     // v241 review R1-2: off (or before 082) is told apart from a diary that
     // could not be read.
     assert(/if \(columnMissing\(bizError as Row, 'order_times_on'\)\) return \{ off: true \};/.test(body) && /if \(!biz \|\| biz\.order_times_on !== true\) return \{ off: true \};/.test(body), 'off (or before 082): no times, said as off');
@@ -64514,7 +64514,7 @@
     assert(/state: state\.times \? \{ times: state\.times \} : state/.test(body), 'the diary itself is never kept');
     // Wired in: the GET's answer and the order.
     const get = fn.slice(fn.indexOf('async function handleClientGet'), fn.indexOf('Deno.serve('));
-    assert(/const times = await timesFor\(link as Row, ordering, now\);/.test(get) && /return json\(\{ \.\.\.view, (pay, )?ordering, orders, times \}\);/.test(get), 'the GET adds the times');
+    assert(/const times = await timesFor\(link as Row, ordering, now\);/.test(get) && /return json\(\{ \.\.\.view, timeZone: biz\.timeZone, (pay, )?ordering, orders, times \}\);/.test(get), 'the GET adds the times');
     const post = fn.slice(fn.indexOf('async function handleClientOrder'), fn.indexOf('async function handleClientGet'));
     assert(/times: timesCheckFor\(link as Row, ordering, now\),/.test(post), 'the order checks a picked time');
     assert(/const ORDER_COLUMNS = '[^']*requested_at'/.test(fn) && !/const ORDER_COLUMNS = '[^']*requested_tech/.test(fn), 'their orders: the time, never who');
@@ -70893,7 +70893,7 @@
     assert((sre.match(/\$\{howToPay\}/g) || []).length === 2, 'in the client\'s email and a copy sent to someone else');
     const cp = v246Ts(await v246Text('supabase/functions/client-portal/index.ts'));
     assert(/pay: invoice && \(invoice\.state === 'due' \|\| invoice\.state === 'overdue'\) \? paymentView\(await loadPayment\(admin, job\.org_id\)\) : null,/.test(cp), 'a job\'s page: only beside an owed invoice');
-    assert(/const pay = owed \? paymentView\(await loadPayment\(admin, org\)\) : null;/.test(cp) && cp.includes('return json({ ...view, pay, ordering, orders, times });'), 'the client page: only when one is owed');
+    assert(/const pay = owed \? paymentView\(await loadPayment\(admin, org\)\) : null;/.test(cp) && cp.includes('return json({ ...view, timeZone: biz.timeZone, pay, ordering, orders, times });'), 'the client page: only when one is owed');
 
     // The client page draws them, escaped; and still says where to look with none.
     const now = Date.now();
@@ -72983,6 +72983,141 @@
       const src = M === win.Invoicing ? 'invoicing.js' : 'quotes.js';
       const text = await (await fetch(`../${src}?v254=${Date.now()}`, { cache: 'no-store' })).text();
       assert(/return line\.ask\(window\.Common\.numberScope\(/.test(text), `${src} asks through it (${first})`);
+    }
+  });
+
+  // ---------- v255: every state and territory (audit DATA-4, PROD-10) ----------
+  test('(v255 fix DATA-4) public holidays: every state and territory matches the Fair Work lists for 2026 and 2027', async () => {
+    // From fairwork.gov.au, read 25 Dec 2026: the state-wide and capital-city
+    // days, less part-days and the days only part of a state keeps.
+    const FAIR_WORK = {
+      ACT2026: '01-01 01-26 03-09 04-03 04-04 04-05 04-06 04-25 04-27 06-01 06-08 10-05 12-25 12-26 12-28',
+      ACT2027: '01-01 01-26 03-08 03-26 03-27 03-28 03-29 04-25 04-26 05-31 06-14 10-04 12-25 12-26 12-27 12-28',
+      NSW2026: '01-01 01-26 04-03 04-04 04-05 04-06 04-25 04-27 06-08 10-05 12-25 12-26 12-28',
+      NSW2027: '01-01 01-26 03-26 03-27 03-28 03-29 04-25 04-26 06-14 10-04 12-25 12-26 12-27 12-28',
+      NT2026: '01-01 01-26 04-03 04-04 04-05 04-06 04-25 05-04 06-08 08-03 12-25 12-26 12-28',
+      NT2027: '01-01 01-26 03-26 03-27 03-28 03-29 04-26 05-03 06-14 08-02 12-25 12-26 12-27 12-28',
+      QLD2026: '01-01 01-26 04-03 04-04 04-05 04-06 04-25 05-04 10-05 12-25 12-26 12-28',
+      QLD2027: '01-01 01-26 03-26 03-27 03-28 03-29 04-26 05-03 10-04 12-25 12-26 12-27 12-28',
+      SA2026: '01-01 01-26 03-09 04-03 04-04 04-05 04-06 04-25 06-08 10-05 12-25 12-26 12-28',
+      SA2027: '01-01 01-26 03-08 03-26 03-27 03-28 03-29 04-25 06-14 10-04 12-25 12-26 12-27 12-28',
+      TAS2026: '01-01 01-26 03-09 04-03 04-06 04-25 06-08 12-25 12-28',
+      TAS2027: '01-01 01-26 03-08 03-26 03-28 03-29 04-25 06-14 12-25 12-27 12-28',
+      VIC2026: '01-01 01-26 03-09 04-03 04-04 04-05 04-06 04-25 06-08 09-25 11-03 12-25 12-26 12-28',
+      VIC2027: '01-01 01-26 03-08 03-26 03-27 03-28 03-29 04-25 06-14 11-02 12-25 12-26 12-27 12-28',
+      WA2026: '01-01 01-26 03-02 04-03 04-05 04-06 04-25 04-27 06-01 09-28 12-25 12-26 12-28',
+      WA2027: '01-01 01-26 03-01 03-26 03-28 03-29 04-25 04-26 06-07 09-27 12-25 12-26 12-27 12-28',
+    };
+    // Kept as well, on purpose: 25 April and 26 December themselves, Easter
+    // Sunday in Tasmania, and the AFL Friday (2027's date was not yet set).
+    const ALSO = { TAS2026: '04-05 12-26', TAS2027: '12-26', NT2027: '04-25', QLD2027: '04-25', VIC2027: '09-24' };
+    const A = globalThis.Availability || (await import('../supabase/functions/_shared/availability.js'), globalThis.Availability);
+    for (const [k, days] of Object.entries(FAIR_WORK)) {
+      const state = k.slice(0, -4);
+      const want = days.split(' ').concat((ALSO[k] || '').split(' ')).filter(Boolean).sort().join(' ');
+      assertEqual(A.holidaysFor(state, Number(k.slice(-4))).map((d) => d.slice(5)).join(' '), want, k);
+    }
+    assertEqual(Object.keys(FAIR_WORK).length, 16, 'eight states, two years');
+    const one = await (await fetch('../availability.js', { cache: 'no-store' })).text();
+    const two = await (await fetch('../supabase/functions/_shared/availability.js', { cache: 'no-store' })).text();
+    assert(one === two, 'the app and the server use the same rules');
+  });
+
+  test('(v255 fix DATA-4) a business\'s state: what it chose, else its address, else NSW; and the clock that goes with it', async () => {
+    await import('../supabase/functions/_shared/availability.js');
+    const A = globalThis.Availability;
+    const from = {
+      '1 Example St, Perth WA 6000': 'WA', '2 X Rd, Cairns QLD': 'QLD', '3 Y St, Adelaide South Australia': 'SA',
+      '4 Z St, Hobart TAS 7000, Australia': 'TAS', '12 Mitchell St, Darwin 0800': 'NT', 'Shop 1, Civic 2601': 'ACT',
+      '9 Smith St, Broome Western Australia': 'WA', '1 Main St, Sydney, New South Wales, Australia': 'NSW',
+      '5 Victoria St, Camden': '', '': '',
+    };
+    for (const [a, want] of Object.entries(from)) assertEqual(A.stateFromAddress(a), want, a || 'no address');
+    assertEqual(A.stateOf({ state: 'QLD', address: 'Perth WA 6000' }), 'QLD', 'what it chose wins');
+    assertEqual(A.stateOf({ address: 'Perth WA 6000' }), 'WA', 'else its address');
+    assertEqual(A.stateOf(null), 'NSW', 'else NSW, as before');
+    const zones = { NSW: 11, VIC: 11, TAS: 11, ACT: 11, SA: 10.5, QLD: 10, NT: 9.5, WA: 8 };
+    const noon = Date.UTC(2027, 0, 15, 0, 0, 0);
+    for (const [s, h] of Object.entries(zones)) {
+      const p = A.zoneCalendar(A.zoneOf(s)).parts(noon);
+      assertEqual(p.h + p.min / 60, h, `${s} in January`);
+    }
+    const { businessFrom } = await import('../supabase/functions/_shared/business.js');
+    assertEqual(businessFrom({ name: 'X', state: 'WA' }, {}).timeZone, 'Australia/Perth', 'the server\'s record of the business carries it');
+    assertEqual(businessFrom({ name: 'X' }, {}).timeZone, 'Australia/Sydney', 'and Sydney\'s when nothing says');
+  });
+
+  test('(v255 fix DATA-4) online booking: a Perth business offers its own working hours and skips WA\'s holidays, not NSW\'s', async () => {
+    const B = await import('../supabase/functions/_shared/client-booking.js');
+    const A = globalThis.Availability;
+    const perth = A.zoneCalendar('Australia/Perth');
+    const run = (state, now) => B.freeTimes({ diary: { jobs: [], blocks: [], team: [], hours: null, state }, durationMins: 60, nowMs: now });
+    const dayIn = (zone, ms) => { const p = A.zoneCalendar(zone).parts(ms); return `${p.m + 1}-${p.d}`; };
+    // Looking from 25 February 2027: WA's Labour Day is Monday 1 March.
+    const now = Date.UTC(2027, 1, 24, 23, 0, 0); // 7am in Perth
+    const wa = run('WA', now);
+    assert(wa.length > 50, 'times are offered');
+    for (const s of wa) {
+      const p = perth.parts(s.at); const mins = p.h * 60 + p.min;
+      assert(mins >= 480 && mins + 60 <= 1020, `8am to 5pm in Perth: ${new Date(s.at).toISOString()}`);
+    }
+    const waDays = new Set(wa.map((s) => dayIn('Australia/Perth', s.at)));
+    const nswDays = new Set(run('NSW', now).map((s) => dayIn('Australia/Sydney', s.at)));
+    assert(!waDays.has('3-1') && waDays.has('3-2'), 'closed on WA\'s Labour Day');
+    assert(nswDays.has('3-1'), 'an ordinary Monday in NSW');
+    const view = B.timesView({ diary: { jobs: [], blocks: [], team: [], hours: null, state: 'WA' }, services: [{ id: 'x' }], allServices: null, nowMs: now });
+    assertEqual([...new Set(view.x.map((t) => perth.parts(t).h))].sort((a, b) => a - b).join(), '8,12', 'a morning and an afternoon, on Perth\'s clock');
+  });
+
+  test('(v255 fix) the day-before text says the time on the business\'s clock, not the server\'s', async () => {
+    const S = await import('../supabase/functions/_shared/reminder-sms.js');
+    // 9am Tuesday 16 March 2027 in Sydney is 10pm Monday on the server.
+    const at = Date.UTC(2027, 2, 15, 22, 0, 0);
+    const now = Date.UTC(2027, 2, 15, 4, 0, 0);
+    assertEqual(S.whenPhrase(at, now, 'Australia/Sydney'), 'tomorrow at 9am', 'Sydney');
+    assertEqual(S.whenPhrase(at, now, 'Australia/Perth'), 'tomorrow at 6am', 'Perth');
+    const got = S.composeReminder({ businessName: 'Test Pest', timeZone: 'Australia/Sydney', now, job: { name: 'Ada', client_phone: '0491570156', scheduled_at: at, job_type: 'termite' } });
+    assert(/tomorrow at 9am/.test(JSON.stringify(got)), 'in the message itself');
+    const fn = await (await fetch('../supabase/functions/send-client-message/index.ts', { cache: 'no-store' })).text();
+    assertEqual((fn.match(/composeReminder\(\{\s*businessName: biz\.smsName, timeZone: biz\.timeZone/g) || []).length, 3, 'every text the server writes is given it');
+    assert(!fn.includes('Australia/Sydney'), 'and no email is fixed to Sydney');
+  });
+
+  test('(v255 fix PROD-10) Settings: the owner picks a state and it is saved; the pack, the kept copies and online booking all follow it', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh, save: win.Org.save };
+    let profile = { ...real.get(), name: 'West Pest', address: '1 Example St, Perth WA 6000', email: 'office@west.test', state: '', stateSupported: true };
+    let saved = null;
+    try {
+      win.Org.get = () => ({ ...profile });
+      win.Org.refresh = async () => ({ ...profile });
+      win.Org.save = async (c) => { saved = c; profile = { ...profile, ...c }; return { ...profile }; };
+      assertEqual(win.Org.state(), 'WA', 'not chosen yet: read from its address');
+      assertEqual(win.Org.timeZone(), 'Australia/Perth', 'and its clock');
+      const at = Date.UTC(2027, 0, 15, 0, 0, 0);
+      assert(/8:00 am \S+$/.test(win.RecordsPack.when(at)), `the records pack, on Perth's clock: ${win.RecordsPack.when(at)}`);
+      assert(/^Perth time/.test(win.RecordsPack.zoneNote()), 'and it says so');
+      assert(win.ClientOrders.timesSettingsSection().node.textContent.includes('Times are Perth time.'), 'online booking says so');
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('business-state'), 'the state picker'); const pick = doc.getElementById('business-state');
+      assertEqual(pick.value, 'WA', 'starts on the state in the address');
+      assertEqual(pick.options.length, 8, 'every state and territory');
+      pick.value = 'QLD';
+      pick.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert(/Brisbane time.*Queensland's public holidays/.test(doc.getElementById('business-state-hint').textContent), 'says what it does');
+      assert(pick.getBoundingClientRect().height >= 40, 'big enough to tap');
+      [...doc.querySelectorAll('#business-panel button')].find((b) => /^Save/.test(b.textContent.trim())).click();
+      await waitFor(() => saved, 'saved');
+      assertEqual(saved.state, 'QLD', 'the state goes with the rest');
+      assert(/10:00 am \S+$/.test(win.RecordsPack.when(at)), 'the pack follows a change of state straight away');
+      // The server's row carries it, only when the column is there.
+      const src = await (await fetch('../org.js', { cache: 'no-store' })).text();
+      assert(/if \(org\.stateSupported && 'state' in changes\) row\.state =/.test(src), 'never sent to a database without the column');
+    } finally {
+      win.Org.get = real.get; win.Org.refresh = real.refresh; win.Org.save = real.save;
+      const left = doc.getElementById('business-panel');
+      if (left) left.remove();
     }
   });
 

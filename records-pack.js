@@ -39,8 +39,8 @@
 //                                  kept (full size), named by the report's own
 //                                  section and question, and the time
 //
-// TIMES     Every time is Sydney time with its zone written after it (AEDT or
-//           AEST), whatever the device's clock is set to; the spreadsheets
+// TIMES     Every time is on the business's own clock (v255) with its zone
+//           written after it, whatever the device's clock is set to; the spreadsheets
 //           also give UTC.
 //             voice-notes/         voice notes, when there are any
 //
@@ -83,8 +83,10 @@
   // The first sentence of the contents page, always. What it says about the
   // report PDF depends on the report: see reportStatement().
   const STATEMENT = 'Copies made by Scope from the records kept for this job.';
-  const TZ = 'Australia/Sydney';
-  const ZONE_NOTE = 'Sydney time, with the zone after each time (AEDT in summer, AEST in winter). The spreadsheets also give each time in UTC.';
+  // v255: the business's own clock (org.js timeZone).
+  const clockNow = () => (window.Org && window.Org.clockName ? window.Org.clockName() : 'Sydney');
+  const zoneNow = () => (window.Org && window.Org.timeZone ? window.Org.timeZone() : 'Australia/Sydney');
+  const zoneNote = () => `${clockNow()} time, with the zone after each time. The spreadsheets also give each time in UTC.`;
 
   const esc = (s) => (window.Common && window.Common.escapeHtml ? window.Common.escapeHtml(String(s == null ? '' : s)) : String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'));
@@ -122,18 +124,21 @@
     return s || (fallback == null ? 'file' : fallback);
   }
 
-  // Sydney time, never the device's own zone (a laptop on UTC or a phone set
+  // The business's clock, never the device's own zone (a laptop on UTC or a phone set
   // to Brisbane would otherwise move every time with nothing to show it).
   let zoneFmt = null;
+  let zoneFor = '';
   function zoned(ms) {
-    if (!zoneFmt) {
+    const TZ = zoneNow();
+    if (!zoneFmt || zoneFor !== TZ) {
+      zoneFor = TZ;
       zoneFmt = new Intl.DateTimeFormat('en-AU', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
         hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short' });
     }
     const o = {};
     for (const x of zoneFmt.formatToParts(new Date(Number(ms)))) o[x.type] = x.value;
     const hour = Number(o.hour) % 24;
-    return { y: o.year, m: o.month, d: o.day, hour, min: o.minute, zone: o.timeZoneName || 'Sydney time' };
+    return { y: o.year, m: o.month, d: o.day, hour, min: o.minute, zone: o.timeZoneName || `${clockNow()} time` };
   }
   const isoDay = (ms) => { const z = zoned(ms); return `${z.y}-${z.m}-${z.d}`; };
   const hhmm = (ms) => { const z = zoned(ms); return `${pad(z.hour)}${z.min}`; };
@@ -1080,7 +1085,7 @@
       + '<h2>This pack</h2>' + kv([
         ['Made by', me.email && me.email !== me.name ? `${me.name} (${me.email})` : me.name],
         ['Made', `${when(made)} (${isoUtc(made)})`],
-        ['Times in this pack', ZONE_NOTE],
+        ['Times in this pack', zoneNote()],
         ['Made with', `Scope ${appBuild || '(build not known)'}`],
         ['Files', `${files.length + 1}, with ${nPhotos} photo${nPhotos === 1 ? '' : 's'}`],
       ])
@@ -1169,7 +1174,7 @@
 
   window.RecordsPack = {
     mayMake, safeName, packName, fmtSize, photoItems, historyRows, historyCsv, csvCell, build, record, packsOf, packLine,
-    messageRows, reportStatement, keptStatement, serverRecords, EVENT_WORDS, STATEMENT, ZONE_NOTE, TZ, FAILED, when, isoDay, Cancelled, _io: io,
+    messageRows, reportStatement, keptStatement, serverRecords, EVENT_WORDS, STATEMENT, zoneNote, zoneNow, FAILED, when, isoDay, Cancelled, _io: io,
   };
 
   // =========================================================================

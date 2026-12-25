@@ -27,6 +27,8 @@
 
 // The GSM 03.38 basic alphabet, plus the extension characters that cost two
 // septets each. Anything not in here forces UCS-2.
+import './availability.js';
+
 const GSM7_BASIC =
   '@£$¥èéùìòÇ\nØø\rÅå'
   + 'Δ_ΦΓΛΩΠΨΣΘΞÆæßÉ'
@@ -169,21 +171,26 @@ function hasRodentStations(lastReport) {
 
 // "tomorrow at 10am" reads better in a reminder than a date does, and the
 // message only ever goes out the day before, so the word is always true.
-export function whenPhrase(scheduledAtMs, nowMs) {
+//
+// v255: read on the business's clock (`timeZone`). It read the clock of
+// whatever ran it, and the server keeps UTC, so a 9am job in Sydney was
+// texted as "today at 10pm". No timeZone: this device's own clock.
+export function whenPhrase(scheduledAtMs, nowMs, timeZone) {
   if (!scheduledAtMs) return 'soon';
-  const when = new Date(scheduledAtMs);
-  const h = when.getHours();
-  const m = when.getMinutes();
+  const cal = globalThis.Availability.zoneCalendar(timeZone);
+  const when = cal.parts(scheduledAtMs);
+  const h = when.h;
+  const m = when.min;
   const h12 = h % 12 === 0 ? 12 : h % 12;
   const time = m === 0 ? `${h12}${h < 12 ? 'am' : 'pm'}`
     : `${h12}.${String(m).padStart(2, '0')}${h < 12 ? 'am' : 'pm'}`;
 
-  const startOfDay = (ts) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
-  const days = Math.round((startOfDay(scheduledAtMs) - startOfDay(nowMs == null ? Date.now() : nowMs)) / 86400000);
+  const dayNumber = (p) => Date.UTC(p.y, p.m, p.d) / 86400000;
+  const days = dayNumber(when) - dayNumber(cal.parts(nowMs == null ? Date.now() : nowMs));
   if (days === 0) return `today at ${time}`;
   if (days === 1) return `tomorrow at ${time}`;
   const DOW = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  return `${DOW[when.getDay()]} at ${time}`;
+  return `${DOW[when.dow]} at ${time}`;
 }
 
 // Straight quotes and plain hyphens only - see the note at the top of this
@@ -241,7 +248,7 @@ export function composeReminder(opts) {
   const job = o.job || {};
   const phone = normaliseAuMobile(job.client_phone || job.clientPhone);
   const visitKind = visitKindFor(job, o.lastReport);
-  const when = whenPhrase(job.scheduled_at || job.scheduledAt, o.now);
+  const when = whenPhrase(job.scheduled_at || job.scheduledAt, o.now, o.timeZone);
   const composed = reminderSms({ businessName: o.businessName, visitKind, when });
   return {
     sendable: phone.ok,

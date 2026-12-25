@@ -31,15 +31,15 @@ export function gsm7(text) {
     .replace(/[^\n\r !"#$%&'()*+,\-./0-9:;<=>?@A-Z_a-z£¥èéùìòÇØøÅåÆæßÉÄÖÑÜ§¿äöñüà]/g, '');
 }
 
-// "Tue 2 Dec, 9am" in Sydney time, or '' for no time.
-export function whenText(ms) {
+// "Tue 2 Dec, 9am" on the business's clock (v255; Sydney's when none), or '' for no time.
+export function whenText(ms, timeZone) {
   if (!ms) return '';
   const d = new Date(Number(ms));
   if (Number.isNaN(d.getTime())) return '';
   // Built from parts: engines disagree on whether "Wed, 2 Dec" has a comma.
   const parts = {};
   for (const p of new Intl.DateTimeFormat('en-AU', {
-    weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Australia/Sydney',
+    weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: timeZone || 'Australia/Sydney',
   }).formatToParts(d)) parts[p.type] = p.value;
   const mins = parts.minute && parts.minute !== '00' ? `:${parts.minute}` : '';
   const ampm = String(parts.dayPeriod || '').replace(/\./g, '').toLowerCase();
@@ -68,11 +68,11 @@ export function safeAppUrl(url) {
 }
 
 // job: { name, address, scheduled_at, job_type }
-export function composeTechAlert({ job, businessName, smsName, recipientName, assignedBy, appUrl }) {
+export function composeTechAlert({ job, businessName, smsName, recipientName, assignedBy, appUrl, timeZone }) {
   const j = job || {};
   const who = clean(j.name) || 'a client';
   const suburb = suburbOf(j.address);
-  const when = whenText(j.scheduled_at);
+  const when = whenText(j.scheduled_at, timeZone);
   const service = SERVICE[j.job_type] || 'Job';
   const link = safeAppUrl(appUrl);
   const first = clean(recipientName).split(' ')[0];

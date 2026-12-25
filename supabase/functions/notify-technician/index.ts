@@ -174,7 +174,7 @@ Deno.serve(async (req) => {
     const from = fromLine(biz, RESEND_FROM_ADDRESS);
     const msg = composeTechAlert({
       job, businessName: biz.name, smsName: biz.smsName, recipientName: member.name,
-      assignedBy: (role && role.display_name) || '', appUrl: body.appUrl,
+      assignedBy: (role && role.display_name) || '', appUrl: body.appUrl, timeZone: biz.timeZone,
     });
 
     const done = await alreadySent(jobId, assignee);

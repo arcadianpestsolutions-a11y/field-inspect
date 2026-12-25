@@ -655,7 +655,7 @@
 
   function walkTime(ms) {
     try {
-      return new Date(ms).toLocaleTimeString('en-AU', { timeZone: 'Australia/Sydney', hour: 'numeric', minute: '2-digit' });
+      return new Date(ms).toLocaleTimeString('en-AU', { timeZone: window.Org && window.Org.timeZone ? window.Org.timeZone() : 'Australia/Sydney', hour: 'numeric', minute: '2-digit' });
     } catch (e) { return ''; }
   }
 

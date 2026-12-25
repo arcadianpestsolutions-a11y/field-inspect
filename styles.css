@@ -2510,7 +2510,8 @@ body:has(.demo-banner) .view { height: auto; flex: 1; min-height: 0; }
   text-transform: uppercase;
   color: var(--text-dim);
 }
-.business-field input {
+.business-field input,
+.business-field select {
   padding: 11px 12px;
   background: var(--bg);
   border: 1px solid var(--border);

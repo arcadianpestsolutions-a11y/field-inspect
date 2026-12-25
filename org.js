@@ -99,7 +99,14 @@
     // they have. paymentSupported: whether the server has the columns.
     paymentSupported: false, gstRegistered: true,
     payBsb: '', payAccountName: '', payAccountNumber: '', payNote: '', payTermsDays: 14,
+    // v255 (migration 089, audit DATA-4 and PROD-10): the state or territory
+    // the business works in ('' until chosen: read from its address, else
+    // NSW). Its clock and public holidays come from it: see state() and
+    // timeZone(). stateSupported: whether the server has the column.
+    stateSupported: false, state: '',
   };
+  // availability.js holds the states, their clocks and their holidays.
+  const P = () => window.Availability;
   const EMPTY_ME = { displayName: '', licenceNumber: '', phone: '', address: '' };
 
   // v246 review (R1-2): what the database's refusal of a name another
@@ -162,6 +169,8 @@
     // v246 (PROD-2): GST and how to pay, with a made-up bank account.
     paymentSupported: true, gstRegistered: true,
     payBsb: '000-000', payAccountName: 'Sample Pest Co', payAccountNumber: '00000000', payNote: '', payTermsDays: 14,
+    // v255: and the state.
+    stateSupported: true, state: 'NSW',
   };
   // Opened with &as=sub the demo is a subcontractor of the made-up business
   // (subcontractor.js): the business stays the provider, they are the inspector.
@@ -453,6 +462,13 @@
     // Refreshes from the server. Best-effort and never throws: the app must
     // open on a cached profile when there is no signal, and an org that
     // cannot be refreshed is not a reason to stop working.
+    // v255: the business's state ('NSW'...), always one: what it chose, else
+    // its address's, else NSW. And the clock that goes with it, for a time
+    // that must read the same whatever this device is set to.
+    state() { return P() ? P().stateOf(window.Org.get()) : 'NSW'; },
+    timeZone() { return P() ? P().zoneOf(P().stateOf(window.Org.get())) : 'Australia/Sydney'; },
+    clockName() { return P() ? P().clockOf(P().stateOf(window.Org.get())) : 'Sydney'; },
+
     async refresh() {
       const client = window.supabaseClient;
       if (!client) return { ...org };
@@ -525,6 +541,9 @@
             payAccountNumber: typeof orgRow.pay_account_number === 'string' ? orgRow.pay_account_number : '',
             payNote: typeof orgRow.pay_note === 'string' ? orgRow.pay_note : '',
             payTermsDays: Number.isInteger(orgRow.pay_terms_days) ? orgRow.pay_terms_days : 14,
+            // v255 (migration 089): the state it works in.
+            stateSupported: Object.prototype.hasOwnProperty.call(orgRow, 'state'),
+            state: P() ? P().cleanState(orgRow.state) : '',
           };
           write(ORG_KEY, org);
         } else if (window.Sync && window.Sync.isActiveSubcontractor && window.Sync.isActiveSubcontractor()) {
@@ -727,6 +746,9 @@
         row.pay_note = String(changes.payNote || '').trim().slice(0, 200);
         row.pay_terms_days = Number.isInteger(days) && days >= 0 && days <= 120 ? days : 14;
       }
+      // v255 (migration 089): the state, only from Settings and only to a
+      // database that has the column.
+      if (org.stateSupported && 'state' in changes) row.state = (P() && P().cleanState(changes.state)) || null;
       const { data, error } = await client
         .from('organisations').update(row).eq('id', org.id).select('id');
       // v246 review (R1-2, migration 085 section C): a name another

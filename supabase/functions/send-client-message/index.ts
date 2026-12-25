@@ -75,6 +75,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.117.3';
 // textable number are covered by the suite rather than living only here,
 // where nothing on this machine can run them.
 import { composeReminder } from '../_shared/reminder-sms.js';
+import '../_shared/availability.js';
 import { isNumberOptedOut } from '../_shared/sms-inbound.js';
 // The timing rules for the annual re-inspection reminder, which used to live
 // in a second function of their own. See _shared/due-reminder.js.
@@ -179,7 +180,12 @@ const BUSINESS_ENV = {
   SMS_SENDER_ID: Deno.env.get('SMS_SENDER_ID') || '',
 };
 
+// v255: a business's state and clock (availability.js).
+// deno-lint-ignore no-explicit-any
+const Places = (globalThis as any).Availability;
+
 type Biz = {
+  timeZone: string;
   name: string; smsName: string; abn: string; phone: string;
   email: string; replyTo: string; address: string; fromRecord: boolean;
   logo: string; colour: string;
@@ -245,18 +251,19 @@ function esc(s: string): string {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function whenText(epochMs: number | null): string {
+// v255: both on the business's own clock.
+function whenText(epochMs: number | null, timeZone: string): string {
   if (!epochMs) return '';
   return new Date(epochMs).toLocaleString('en-AU', {
     weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
-    hour: 'numeric', minute: '2-digit', timeZone: 'Australia/Sydney',
+    hour: 'numeric', minute: '2-digit', timeZone,
   });
 }
 
-function dateText(epochMs: number | null): string {
+function dateText(epochMs: number | null, timeZone: string): string {
   if (!epochMs) return '';
   return new Date(epochMs).toLocaleDateString('en-AU', {
-    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Australia/Sydney',
+    day: 'numeric', month: 'long', year: 'numeric', timeZone,
   });
 }
 
@@ -320,7 +327,7 @@ function serviceLabel(jobType: string | null): string {
 function composeDueReminder(job: JobRow, biz: Biz, due: DueEmail): { subject: string; body: string } {
   const greeting = job.name ? `Hi ${esc(job.name)},` : 'Hi,';
   const where = job.address ? ` at ${esc(job.address)}` : '';
-  const when = `<strong>${esc(dateText(job.next_due_at))}</strong>`;
+  const when = `<strong>${esc(dateText(job.next_due_at, biz.timeZone))}</strong>`;
   const pest = due.document === 'general_pest';
   const what = pest ? 'yearly pest treatment' : 'yearly termite inspection';
   const book = 'Reply to this email or give us a call and we\'ll book a time that suits you.';
@@ -366,7 +373,7 @@ function compose(kind: string, job: JobRow, biz: Biz, due: DueEmail | null = nul
         subject: `Your ${service} is booked — ${biz.name}`,
         body: `<p>${greeting}</p>
           <p>Your ${service}${where} is booked for
-          <strong>${esc(whenText(job.scheduled_at))}</strong>.</p>
+          <strong>${esc(whenText(job.scheduled_at, biz.timeZone))}</strong>.</p>
           <p>Someone needs to be home to let us in, and it helps if we can get
           to the meter box, the subfloor access and under the sinks.</p>
           <p>If that time no longer suits, reply to this email or give us a call
@@ -378,7 +385,7 @@ function compose(kind: string, job: JobRow, biz: Biz, due: DueEmail | null = nul
         subject: `Reminder: we're coming tomorrow — ${biz.name}`,
         body: `<p>${greeting}</p>
           <p>Just a reminder that we're booked for your ${service}${where}
-          <strong>tomorrow, ${esc(whenText(job.scheduled_at))}</strong>.</p>
+          <strong>tomorrow, ${esc(whenText(job.scheduled_at, biz.timeZone))}</strong>.</p>
           <p>Please make sure we can get to the meter box, the subfloor access
           and under the sinks, and that any pets are secured.</p>
           <p>If something has come up, reply to this email or call us.</p>`,
@@ -473,7 +480,7 @@ function refuse(kind: string, job: JobRow, now: number, biz: Biz, optedOut: Set<
     // reason distinguishes a landline from a typo, because they mean
     // different things to whoever works through the list afterwards: one is
     // fixable, the other is a client who will always need a phone call.
-    const composed = composeReminder({ businessName: biz.smsName, job });
+    const composed = composeReminder({ businessName: biz.smsName, timeZone: biz.timeZone, job });
     if (!composed.sendable) return composed.reason as string;
     if (!numberAllowed(composed.to, biz.tests.sms)) return 'not-on-test-list';
   } else {
@@ -577,7 +584,7 @@ async function lastReportFor(job: JobRow): Promise<Record<string, unknown> | nul
 
 async function sendSmsOne(kind: string, job: JobRow, triggeredBy: string | null, biz: Biz, automatic = false) {
   const lastReport = await lastReportFor(job);
-  const composed = composeReminder({ businessName: biz.smsName, job, lastReport });
+  const composed = composeReminder({ businessName: biz.smsName, timeZone: biz.timeZone, job, lastReport });
   if (!composed.sendable) {
     // refuse() already asked this question. Reaching here means the row
     // changed underneath us between the check and the send.
@@ -701,14 +708,14 @@ async function sweepOneOrg(
     for (const j of sendable) {
       const row: Record<string, unknown> = {
         jobId: j.id, name: j.name,
-        when: whenText(subjectValue(kind, j)),
+        when: whenText(subjectValue(kind, j), biz.timeZone),
       };
       if (sms) {
         // The exact words, the exact number, and what the carrier will bill
         // for. A message that goes to a real client is not something to find
         // out the wording of afterwards.
         const composed = composeReminder({
-          businessName: biz.smsName, job: j, lastReport: await lastReportFor(j),
+          businessName: biz.smsName, timeZone: biz.timeZone, job: j, lastReport: await lastReportFor(j),
         });
         row.channel = 'sms';
         row.to = composed.to;
@@ -922,7 +929,7 @@ function refuseDue(job: JobRow, now: number, optedOut: Set<string>, ctx: DueCont
 // 'already-ran-today'. The day is claimed by a conditional update, so of
 // several runs at once exactly one gets it.
 async function claimTodaysRun(orgId: string, now: number): Promise<string | null> {
-  const { data: org, error } = await admin.from('organisations').select('due_reminders_on').eq('id', orgId).maybeSingle();
+  const { data: org, error } = await admin.from('organisations').select('due_reminders_on, state, address').eq('id', orgId).maybeSingle();
   if (error) {
     console.warn('[send-client-message] reminder emails: could not read the switch, so nothing was sent:', error.message);
     return 'switched-off';
@@ -932,7 +939,7 @@ async function claimTodaysRun(orgId: string, now: number): Promise<string | null
     .update({ due_reminders_last_run: now })
     .eq('id', orgId)
     .eq('due_reminders_on', true)
-    .or(`due_reminders_last_run.is.null,due_reminders_last_run.lt.${sydneyDayStart(now)}`)
+    .or(`due_reminders_last_run.is.null,due_reminders_last_run.lt.${sydneyDayStart(now, Places.zoneOf(Places.stateOf(org)))}`)
     .select('id');
   if (claimError) throw new Error(`Could not record today's run, so nothing was sent: ${claimError.message}`);
   return data && data.length ? null : 'already-ran-today';
@@ -1053,7 +1060,7 @@ async function sweepDueReminders(orgId: string, dryRun: boolean, triggeredBy: st
     const wouldSend = verdicts.filter((v) => !v.reason).map((v) => {
       const due = dueEmailOf(v.job);
       return {
-        jobId: v.job.id, name: v.job.name, when: whenText(v.job.next_due_at),
+        jobId: v.job.id, name: v.job.name, when: whenText(v.job.next_due_at, biz.timeZone),
         channel: 'email', to: v.job.client_email, step: due.step, document: due.document,
         subject: composeDueReminder(v.job, biz, due).subject,
       };

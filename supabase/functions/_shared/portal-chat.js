@@ -78,11 +78,11 @@ export function firstName(full) {
 }
 
 const money = (cents) => `$${((Number(cents) || 0) / 100).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-const day = (v) => {
+const day = (v, timeZone) => {
   if (!v) return '';
   const d = typeof v === 'number' ? new Date(v) : new Date(String(v).length <= 10 ? `${v}T00:00:00` : String(v));
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Australia/Sydney' });
+  return d.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: timeZone || 'Australia/Sydney' });
 };
 
 const DOCS = {
@@ -102,8 +102,10 @@ export function factsFor(ctx) {
   out.push(`Service: ${service}.`);
   if (c.client && c.client.address) out.push(`Property: ${str(c.client.address, 200)}.`);
   const v = c.visit || {};
-  if (v.completedAt) out.push(`The visit was completed on ${day(v.completedAt)}.`);
-  else if (v.scheduledAt) out.push(`The visit is booked for ${day(v.scheduledAt)}${typeof v.scheduledAt === 'number' ? ` at ${new Date(v.scheduledAt).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit', timeZone: 'Australia/Sydney' })}` : ''}.`);
+  // v255: the business's own clock.
+  const zone = (c.business && c.business.timeZone) || undefined;
+  if (v.completedAt) out.push(`The visit was completed on ${day(v.completedAt, zone)}.`);
+  else if (v.scheduledAt) out.push(`The visit is booked for ${day(v.scheduledAt, zone)}${typeof v.scheduledAt === 'number' ? ` at ${new Date(v.scheduledAt).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit', timeZone: zone || 'Australia/Sydney' })}` : ''}.`);
   else if (v.date) out.push(`Visit date: ${day(v.date)}.`);
   // v236 review (U1): no time here is not "nothing booked". A time the client
   // has not been told is kept from the assistant (jobNextVisit), so it must

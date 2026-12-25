@@ -5408,6 +5408,33 @@
       wrap.appendChild(input);
       card.appendChild(wrap);
     }
+    // v255 (migration 089): the state or territory. The owner's, once the
+    // server has the column.
+    let stateSelect = null;
+    if (window.Availability && isAdminUser() && !isSubUser() && (current.stateSupported || window.IS_DEMO)) {
+      const wrap = document.createElement('label');
+      wrap.className = 'business-field';
+      wrap.appendChild(Object.assign(document.createElement('span'), { className: 'business-label', textContent: 'State or territory' }));
+      stateSelect = document.createElement('select');
+      stateSelect.id = 'business-state';
+      for (const [k, s] of Object.entries(window.Availability.STATES)) {
+        stateSelect.appendChild(Object.assign(document.createElement('option'), { value: k, textContent: s.name }));
+      }
+      stateSelect.value = window.Org.state();
+      const why = document.createElement('p');
+      why.className = 'business-hint';
+      why.id = 'business-state-hint';
+      const drawWhy = () => {
+        const s = window.Availability.STATES[stateSelect.value];
+        why.textContent = `Clients are told times in ${s.clock} time, and online booking skips ${s.name}'s public holidays. `
+          + 'Local show days are not included: use Block out time for those.';
+      };
+      stateSelect.addEventListener('change', drawWhy);
+      drawWhy();
+      wrap.appendChild(stateSelect);
+      card.appendChild(wrap);
+      card.appendChild(why);
+    }
     // v246 review (R2-3): with no business email nothing can be emailed for
     // the business (reports, invoices, reminders, the new-order alert: the
     // server refuses or skips them). Said under the box while it is blank.
@@ -5873,6 +5900,7 @@
         changes.assistantEnabled = assistantToggle.checked;
         changes.assistantNotes = assistantNotes.value.trim();
       }
+      if (stateSelect) changes.state = stateSelect.value;
       if (current.logoSupported) changes.logoDataUrl = logoValue;
       if (current.colourSupported) changes.brandColour = colourValue;
       if (referralInput) {

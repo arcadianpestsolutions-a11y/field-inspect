@@ -13,13 +13,13 @@
 //
 // WHAT IS WORKED OUT, AND HOW (availability.js 'strict', the policy written
 // for a member of the public picking a slot):
-//   - From tomorrow (Sydney) for TIMES.horizonDays days, and never sooner
+//   - From tomorrow (on the business's own clock, v255) for TIMES.horizonDays days, and never sooner
 //     than availability.js's own lead time (a day).
 //   - Inside the business's working hours (organisations.working_hours,
 //     v228); a business that never set them gets availability.js's public
 //     hours (Mon-Fri 8am-5pm, Sat 8am-12pm), not the diary's 7am-6pm. Never
-//     on an NSW public holiday (v241 review R3-241-1: availability.js
-//     nswHolidays, with the Monday after a weekend one, Easter, the King's
+//     on a public holiday of the business's state (v255; v241 review
+//     R3-241-1: availability.js holidaysFor, with the Monday after a weekend one, Easter, the King's
 //     Birthday and Labour Day; it was the fixed dates only).
 //   - Never over a booked job, nor time blocked out (v200, unavailability)
 //     for the business or that person.
@@ -57,6 +57,8 @@
 import './availability.js';
 
 const A = globalThis.Availability;
+// The clock when a caller names none. v255: the business's own is passed in
+// (diary.state, or a timeZone).
 export const TZ = 'Australia/Sydney';
 export const TIMES = Object.freeze({
   horizonDays: 21,
@@ -146,11 +148,11 @@ export function jobsFrom(rows) {
 
 // Blocked-out time (unavailability rows: person_email, starts_at, ends_at,
 // repeat_weekly, deleted_at) between from and to, as [{ person, from, to }].
-// A weekly block repeats on its weekday at the same Sydney time, stepped by
+// A weekly block repeats on its weekday at the same time of day, stepped by
 // the calendar so the clocks changing does not move it (as
 // unavailability.js occurrences does on a phone).
-export function blocksFrom(rows, from, to) {
-  const cal = A.zoneCalendar(TZ);
+export function blocksFrom(rows, from, to, timeZone) {
+  const cal = A.zoneCalendar(timeZone || TZ);
   const out = [];
   for (const b of Array.isArray(rows) ? rows : []) {
     if (!b || b.deleted_at != null) continue;
@@ -205,9 +207,9 @@ export function diariesOf({ team, jobs, blocks, recent }) {
   return [{ person: '', jobs: all, blocked: out }];
 }
 
-// The window looked at: tomorrow (Sydney) to TIMES.horizonDays later.
-export function windowOf(nowMs) {
-  const cal = A.zoneCalendar(TZ);
+// The window looked at: tomorrow (the business's) to TIMES.horizonDays later.
+export function windowOf(nowMs, timeZone) {
+  const cal = A.zoneCalendar(timeZone || TZ);
   const t = cal.parts(num(nowMs) || Date.now());
   return { from: cal.at(t.y, t.m, t.d + 1, 0), to: cal.at(t.y, t.m, t.d + 1 + TIMES.horizonDays, 0) };
 }
@@ -215,8 +217,8 @@ export function windowOf(nowMs) {
 // the drive), and, read apart (v241 review R1-1: only who, so the weeks
 // before never crowd out the bookings), who jobs were given to in the
 // TIMES.lookBackDays before.
-export function readWindowOf(nowMs) {
-  const w = windowOf(nowMs);
+export function readWindowOf(nowMs, timeZone) {
+  const w = windowOf(nowMs, timeZone);
   const now = num(nowMs) || Date.now();
   const jobsFrom = w.from - DAY;
   return { jobsFrom, jobsTo: w.to + DAY, recentFrom: Math.min(jobsFrom, now - TIMES.lookBackDays * DAY), blocksFrom: w.from - DAY, blocksTo: w.to + DAY };
@@ -241,28 +243,30 @@ export async function readPaged(page, max) {
   }
 }
 
-// The days no time is offered on between two moments: every NSW public
-// holiday of the years they span (availability.js nswHolidays).
-export function closedDatesFor(fromMs, toMs) {
-  const cal = A.zoneCalendar(TZ);
+// The days no time is offered on between two moments: every public holiday,
+// in the business's state (NSW when none is named), of the years they span
+// (availability.js holidaysFor).
+export function closedDatesFor(fromMs, toMs, state) {
+  const cal = A.zoneCalendar(A.zoneOf(state));
   const out = [];
-  for (let y = cal.parts(fromMs).y; y <= cal.parts(toMs).y; y++) out.push(...A.nswHolidays(y));
+  for (let y = cal.parts(fromMs).y; y <= cal.parts(toMs).y; y++) out.push(...A.holidaysFor(state, y));
   return out;
 }
 
 // Every free start for a job of `durationMins`, as [{ at, person }], earliest
 // first. `diary` is { jobs (jobsFrom), blocks (blocksFrom), team (emails),
-// hours (hoursOf) }.
+// hours (hoursOf), state (v255: its clock and public holidays) }.
 export function freeTimes({ diary, durationMins, nowMs }) {
   const now = num(nowMs) || Date.now();
   const d = diary && typeof diary === 'object' ? diary : {};
   const jobs = Array.isArray(d.jobs) ? d.jobs : [];
   const blocks = Array.isArray(d.blocks) ? d.blocks : [];
-  const { from, to } = windowOf(now);
+  const timeZone = A.zoneOf(d.state);
+  const { from, to } = windowOf(now, timeZone);
   const config = {
     slotStepMins: TIMES.stepMins,
-    timeZone: TZ,
-    closedDates: A.NSW_FIXED_CLOSURES.concat(closedDatesFor(from, to)),
+    timeZone,
+    closedDates: closedDatesFor(from, to, d.state),
   };
   if (d.hours) config.hours = d.hours;
   const byStart = new Map();
@@ -280,8 +284,8 @@ export function freeTimes({ diary, durationMins, nowMs }) {
 
 // A short choice from every free start: each day's first morning time and
 // first afternoon time, earliest days first, at most TIMES.max.
-export function pickTimes(all) {
-  const cal = A.zoneCalendar(TZ);
+export function pickTimes(all, timeZone) {
+  const cal = A.zoneCalendar(timeZone || TZ);
   const days = new Map();
   for (const s of Array.isArray(all) ? all : []) {
     const p = cal.parts(s.at);
@@ -312,7 +316,7 @@ export function timesView({ diary, services, allServices, nowMs }) {
     const id = String(s && s.id != null ? s.id : '').trim();
     if (!id) continue;
     const len = lengthFor(allServices, id);
-    if (!byLength.has(len)) byLength.set(len, pickTimes(freeTimes({ diary, durationMins: len, nowMs })));
+    if (!byLength.has(len)) byLength.set(len, pickTimes(freeTimes({ diary, durationMins: len, nowMs }), A.zoneOf(diary && diary.state)));
     out[id] = byLength.get(len).slice();
   }
   return out;
@@ -331,7 +335,7 @@ export function checkTime({ at, serviceId, diary, allServices, nowMs, shown }) {
   const free = freeTimes({ diary, durationMins: lengthFor(allServices, serviceId), nowMs });
   const hit = free.find((s) => s.at === t);
   if (!hit) return { ok: false };
-  const offered = (Array.isArray(shown) && shown.includes(t)) || pickTimes(free).includes(t);
+  const offered = (Array.isArray(shown) && shown.includes(t)) || pickTimes(free, A.zoneOf(diary && diary.state)).includes(t);
   return offered ? { ok: true, person: hit.person } : { ok: false };
 }
 

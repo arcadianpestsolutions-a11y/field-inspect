@@ -627,12 +627,14 @@
     // working hours are set; never within a day), shorter. R1-3: the times
     // are Sydney's.
     const WH = window.WorkingHours;
+    // v255: the business's own clock and public holidays.
+    const clock = window.Org && window.Org.clockName ? window.Org.clockName() : 'Sydney';
     const hoursSet = !!(WH && WH.isSet && WH.isSet());
     node.appendChild(el('p', { class: 'business-hint', id: 'business-order-times-hint', text:
       'A client you let order from their client page can also pick a time: a few free times in the next three weeks, '
       + 'worked out from your diary, working hours and blocked-out time, with a drive allowed either side of each job. '
       + (hoursSet ? '' : 'Until you set your working hours, that is Mon\u2013Fri 8am\u20135pm and Sat 8am\u201312pm. ')
-      + 'Never within a day, never on a public holiday. Times are Sydney time. They see only the times, never your other jobs. '
+      + 'Never within a day, never on a public holiday. Times are ' + clock + ' time. They see only the times, never your other jobs. '
       + 'A time they pick is a request: it is not held, and nothing is booked until you book the order. '
       + 'Off until you tick it.' }));
     const label = el('label', { class: 'business-toggle' });

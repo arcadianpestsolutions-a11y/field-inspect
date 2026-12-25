@@ -49,11 +49,12 @@ export function totalsOf(lines, gstRegistered) {
 // A calendar date as YYYY-MM-DD, in Sydney: the business's own day. The
 // Edge Function runs in UTC, and before 10 or 11am Sydney time UTC is still
 // yesterday, so a quote valid "until today" would have read as expired
-// overnight.
-export function sydneyDay(ms) {
+// overnight. v255: `timeZone` is the business's own clock; Sydney's when a
+// caller names none.
+export function sydneyDay(ms, timeZone) {
   const d = new Date(Number.isFinite(ms) ? ms : Date.now());
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d);
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timeZone || 'Australia/Sydney', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d);
     const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
     const out = `${get('year')}-${get('month')}-${get('day')}`;
     if (/^\d{4}-\d{2}-\d{2}$/.test(out)) return out;
@@ -72,10 +73,10 @@ export const lastSent = (row) => { const l = sentCopiesOf(row); return l.length 
 export const revisionOf = (row) => { const c = lastSent(row); return c ? (Number(c.revision) || sentCopiesOf(row).length) : 0; };
 
 // Ended: the last copy sent says it held until a day before today.
-export function isExpired(row, nowMs) {
+export function isExpired(row, nowMs, timeZone) {
   const c = lastSent(row);
   const until = c ? str(c.validUntil) : '';
-  return !!(isDay(until) && until < sydneyDay(nowMs));
+  return !!(isDay(until) && until < sydneyDay(nowMs, timeZone));
 }
 
 // The answer that counts: the newest of the client's and the office's for
@@ -103,7 +104,7 @@ function lineView(l) {
 
 // What the page is told about a quote: the last copy sent and nothing else.
 // null when nothing has been sent yet (a link handed out early).
-export function quoteView(row, nowMs) {
+export function quoteView(row, nowMs, timeZone) {
   if (!row || row.removed_at || row.removedAt) return null;
   const copy = lastSent(row);
   if (!copy) return null;
@@ -125,7 +126,7 @@ export function quoteView(row, nowMs) {
     gstRegistered: t.gstRegistered,
     notes: str(copy.notes).slice(0, 4000),
     terms: str(copy.terms).slice(0, 4000),
-    expired: !answer && !booked && isExpired(row, nowMs),
+    expired: !answer && !booked && isExpired(row, nowMs, timeZone),
     answer: answer ? { kind: answer.kind, name: str(answer.name).slice(0, MAX_NAME_CHARS), at: Number(answer.at) || null } : null,
     booked,
   };
@@ -136,12 +137,12 @@ export function quoteView(row, nowMs) {
 // answer is only ever taken for the copy the client read. Sent again since
 // the page was opened (a new price): 'changed', and the page shows the new
 // copy to be read first.
-export function checkAnswer({ row, action, name, nowMs, revision }) {
+export function checkAnswer({ row, action, name, nowMs, revision, timeZone }) {
   if (action !== 'accept' && action !== 'decline') return 'bad-request';
   if (!row || row.removed_at || row.removedAt || !lastSent(row)) return 'not-ready';
   if (row.booked_job_id || row.bookedJobId) return 'already-answered';
   if (responseOf(row)) return 'already-answered';
-  if (isExpired(row, nowMs)) return 'expired';
+  if (isExpired(row, nowMs, timeZone)) return 'expired';
   const seen = Math.floor(Number(revision));
   if (!Number.isFinite(seen) || seen !== revisionOf(row)) return 'changed';
   if (action === 'accept' && str(name).length < 2) return 'need-name';

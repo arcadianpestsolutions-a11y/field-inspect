@@ -124,7 +124,7 @@ async function gate(req: Request): Promise<Gate> {
   // error means off. The assistant is never on by accident.
   const { data: org, error: orgError } = await admin
     .from('organisations')
-    .select('name, trading_name, phone, email, portal_assistant_enabled, portal_assistant_notes, referral_credit_cents')
+    .select('name, trading_name, phone, email, portal_assistant_enabled, portal_assistant_notes, referral_credit_cents, address, state')
     .eq('id', job.org_id)
     .maybeSingle();
   if (orgError) console.warn('[portal-chat] organisation (is migration 037 run?)', orgError.message);
@@ -175,7 +175,7 @@ async function contextFor(g: Gate) {
     .eq('job_id', job.id)
     .eq('org_id', job.org_id)
     .not('client_emailed_at', 'is', null);
-  const inv = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: Date.now() });
+  const inv = invoiceError ? null : jobInvoice({ job, invoices: invoices || [], nowMs: Date.now(), timeZone: biz.timeZone });
   const invoice = inv ? { number: inv.number, totalCents: inv.totalCents, paid: inv.paid, dueDate: inv.dueDate } : null;
 
   // v236: the booked time only once the client has been told it, the page's
@@ -209,7 +209,7 @@ async function contextFor(g: Gate) {
   }
 
   return {
-    business: { name: biz.name, phone: biz.phone, email: biz.email, referralCreditCents: biz.referralCreditCents },
+    business: { name: biz.name, phone: biz.phone, email: biz.email, referralCreditCents: biz.referralCreditCents, timeZone: biz.timeZone },
     notes: (org && org.portal_assistant_notes) || '',
     client: { name: job.name || '', address: job.address || '' },
     visit: {
