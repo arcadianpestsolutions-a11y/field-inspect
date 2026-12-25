@@ -73121,6 +73121,93 @@
     }
   });
 
+  // ---------- v256: each state's pesticide record rules (audit PROD-10) ----------
+  async function v256In(state, fn) {
+    const win = frame.contentWindow;
+    const real = win.Org.state;
+    win.Org.state = () => state;
+    try { return await fn(win); } finally { win.Org.state = real; }
+  }
+  const v256Report = (address) => ({
+    jobId: 'v256', documentType: 'general_pest', finalizedAt: new Date(2026, 10, 20, 12).getTime(),
+    sections: { clientDetails: { inspectionDate: '2026-11-20', propertyAddress: address }, chemicals: { products: [{ productName: 'Test Spray' }] } },
+  });
+
+  test('(v256 fix PROD-10) a signed pesticide record is held 5 years in Queensland and 7 in South Australia, by the business or the property, and never under 3', async () => {
+    const cases = [
+      ['NSW', '1 A St, Camden NSW 2570', '2029-11-20', 'NSW law says that record must be kept for 3 years'],
+      ['QLD', '1 A St, Cairns QLD 4870', '2031-11-20', 'Queensland law says that record must be kept for 5 years'],
+      ['SA', '', '2033-11-20', 'South Australian law says that record must be kept for 7 years'],
+      ['NSW', '1 A St, Coolangatta QLD 4225', '2031-11-20', 'Queensland law says that record must be kept for 5 years'],
+      ['SA', '1 A St, Mildura VIC 3500', '2033-11-20', 'South Australian law says that record must be kept for 7 years'],
+      ['NT', '1 A St, Darwin NT 0800', '2029-11-20', 'Scope keeps that record for 3 years'],
+    ];
+    for (const [state, address, until, words] of cases) {
+      await v256In(state, (win) => {
+        const C = win.ChemRegister;
+        const r = v256Report(address);
+        assertEqual(C.isoDay(C.retainedUntil(r, null)), until, `${state}: ${address || 'no address'}`);
+        assertEqual(C.keepWords(r, null), words, `${state}: said so`);
+        const keep = win.ReportAssurance.retention(r, null, new Date(2029, 10, 19).getTime());
+        assert(keep && keep.chemical && !keep.grace, `${state}: the job cannot be deleted before then`);
+      });
+    }
+  });
+
+  test('(v256 fix PROD-10) the NSW Regulation is named only in NSW: the check before signing elsewhere calls it a pesticide record, and still lists the same items', async () => {
+    const check = (state, address) => v256In(state, (win) => win.StandardCheck.check(v256Report(address), { id: 'v256', jobType: 'pest_treatment', address }));
+    const nsw = await check('NSW', '1 A St, Camden NSW 2570');
+    assertEqual(nsw.doc.cite, 'NSW Pesticides Regulation', 'in NSW');
+    for (const [state, address] of [['WA', ''], ['WA', '1 A St, Perth WA 6000'], ['NSW', '1 A St, Coolangatta QLD 4225']]) {
+      const r = await check(state, address);
+      assert(!/NSW/.test(`${r.doc.cite} ${r.doc.citeThe} ${r.doc.doneWords} ${r.line}`), `${state} ${address}: NSW is not named`);
+      assertEqual(r.items.map((i) => i.id).join(), nsw.items.map((i) => i.id).join(), 'the same list');
+    }
+    assertEqual((await check('WA', '1 A St, Camden NSW 2570')).doc.cite, 'NSW Pesticides Regulation', 'a NSW property is, whoever does it');
+  });
+
+  test('(v256 fix PROD-10) address search asks the NSW property register only for a NSW address', async () => {
+    const asked = async (state, query) => v256In(state, async (win) => {
+      const real = win.fetch;
+      let nsw = 0;
+      win.fetch = async (url) => { if (/nsw\.gov\.au/.test(String(url))) nsw += 1; return new win.Response(JSON.stringify(/nominatim/.test(String(url)) ? [] : { features: [] }), { status: 200, headers: { 'content-type': 'application/json' } }); };
+      try { await win.Geo.searchAddressCandidates(query, {}); } finally { win.fetch = real; }
+      return nsw > 0;
+    });
+    assertEqual(await asked('NSW', '12 Argyle Street Camden'), true, 'a NSW business');
+    assertEqual(await asked('WA', '12 Argyle Street Perth'), false, 'not a business in Perth');
+    assertEqual(await asked('NSW', '12 Argyle Street Brisbane QLD 4000'), false, 'nor an address in Queensland');
+    assertEqual(await asked('QLD', '12 Argyle Street Tweed Heads NSW 2485'), true, 'but a NSW address, whoever asks');
+  });
+
+  test('(v256 fix PROD-10) north of the Tropic a termite rate is not filled in for the technician, and the row says why; south of it nothing changes', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const N = win.PestProducts.northOfTropic;
+    for (const [address, lat, want] of [
+      ['1 A St, Cairns QLD 4870', undefined, true], ['1 A St, Darwin NT 0800', undefined, true], ['1 A St, Broome WA 6725', undefined, true],
+      ['1 A St, Brisbane QLD 4000', undefined, false], ['1 A St, Alice Springs NT 0870', undefined, false], ['1 A St, Perth WA 6000', undefined, false],
+      ['1 A St, Camden NSW 2570', undefined, false], ['', undefined, false], ['1 A St', -16.92, true], ['1 A St, Cairns QLD 4870', -34.05, false],
+    ]) assertEqual(N(address, lat), want, `${address} ${lat}`);
+    const job = await win.DB.addJob({ name: 'North Rate Job', address: '3 Label Rate St, Cairns QLD 4870', jobType: 'termite', preferredDocumentType: 'termite_monitoring' });
+    try {
+      await openProductRow(win, doc, job, 'Activity Found', 'Biflex Ultra');
+      const row = productField(doc, 'Dilution rate');
+      const rate = row.querySelector('select');
+      assertEqual(rate.value, '', 'nothing is filled in');
+      assert(![...rate.options].some((o) => /label maximum/.test(o.textContent)), 'and none is called the maximum');
+      const note = doc.querySelector('.product-card .product-rate-warn');
+      assert(note && !note.classList.contains('hidden') && /north of the Tropic/.test(note.textContent), 'the row says why');
+      setTextInput(win, productField(doc, 'Total mix applied *').querySelector('input'), '100 L');
+      assertEqual(productField(doc, 'Concentrate used *').querySelector('input').value, '', 'nor is the concentrate worked out');
+      pickOption(win, rate, /^1 L \/ 100 L/);
+      assertEqual(productField(doc, 'Concentrate used *').querySelector('input').value, '1 L', 'until the technician chooses');
+    } finally {
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

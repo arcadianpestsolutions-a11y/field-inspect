@@ -4052,10 +4052,12 @@
     'inspectorSignature', 'clientSignature', 'agreementSignature',
   ]);
 
+  const inNswBusiness = () => !(window.Org && window.Org.state) || window.Org.state() === 'NSW';
   const WHY_IT_MATTERS = {
     coverPhoto: 'The report cover prints a blank band without it.',
-    windSpeed: 'Required by the NSW Pesticides Regulation for outdoor spraying.',
-    windDirection: 'Required by the NSW Pesticides Regulation for outdoor spraying.',
+    // v256: the NSW Regulation is named only to a NSW business.
+    get windSpeed() { return inNswBusiness() ? 'Required by the NSW Pesticides Regulation for outdoor spraying.' : 'Part of the pesticide record for outdoor spraying.'; },
+    get windDirection() { return this.windSpeed; },
     temperature: 'Recorded with the pesticide application.',
     inspectionTime: 'The regulation requires both a start and a finish time.',
     applicationFinishTime: 'The regulation requires both a start and a finish time.',
@@ -7127,7 +7129,8 @@
   function standardSignWords(result) {
     const n = result.missingCount;
     return `${result.doc.title}: ${n} of ${result.total} still needed. You can still sign. `
-      + `The report will not say it was checked against ${result.doc.cite === 'NSW Pesticides Regulation' ? 'the Regulation' : result.doc.cite}.`;
+      + (result.doc.guide ? 'The report names no regulation for a property outside NSW.'
+        : `The report will not say it was checked against ${result.doc.cite === 'NSW Pesticides Regulation' ? 'the Regulation' : result.doc.cite}.`);
   }
 
   // The card. `view`: { result, listed, elsewhere }; opts: { id, onGo(where),
@@ -8516,6 +8519,16 @@
     return { retic: !!field && field.id === 'refillProducts' };
   }
 
+  // v256: a termite rate is not filled in, or called the label's highest,
+  // north of the Tropic: the ones on file are for the south.
+  const NORTH_RATE_NOTE = 'This property is north of the Tropic of Capricorn. The termite rates here are the labels\' rates for the south, and some labels ask for a stronger mix up here. Check the label, then choose or type the rate.';
+  function northRates() {
+    const P = window.PestProducts;
+    if (!P || !P.northOfTropic) return false;
+    const details = (currentReport && currentReport.sections && currentReport.sections.clientDetails) || {};
+    return P.northOfTropic((currentJob && currentJob.address) || details.propertyAddress || '', currentJob && currentJob.addressLat);
+  }
+
   function sameRateText(a, b) {
     const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
     return !!norm(a) && norm(a) === norm(b);
@@ -8553,7 +8566,8 @@
     const before = autoConcentrate(previousName, product.totalMixApplied, product.dilutionRate);
     const concentrateOurs = concentrateIsAuto(product, before);
     rateTypedRows.delete(product);
-    const rate = P.defaultRate(product.productName, productRateKind(), productRateOpts(field));
+    const best = P.defaultRate(product.productName, productRateKind(), productRateOpts(field));
+    const rate = best && best.use === 'termite' && northRates() ? null : best;
     if (rate) {
       product.dilutionRate = rate.label;
       const worked = P.concentrateFor(product.totalMixApplied, rate.mlPerL);
@@ -8770,7 +8784,9 @@
         // technician has typed their own figure over it.
         function labelRateRow(rates, concentrateInput, mixInput) {
           const kind = productRateKind();
-          const best = P.defaultRate(product.productName, kind, productRateOpts(field));
+          const north = northRates() && rates.some((r) => r.use === 'termite');
+          const highest = P.defaultRate(product.productName, kind, productRateOpts(field));
+          const best = north && highest && highest.use === 'termite' ? null : highest;
           const row = document.createElement('div');
           row.className = 'product-card-field';
           row.appendChild(Object.assign(document.createElement('label'), { textContent: 'Dilution rate' }));
@@ -8842,7 +8858,7 @@
           const rateNote = document.createElement('p');
           rateNote.className = 'field-note field-note-warn product-rate-warn hidden';
           const checkRate = () => {
-            const w = !typedBox.classList.contains('hidden') && P.rateWarning ? P.rateWarning(typedBox.value, rates) : '';
+            const w = !typedBox.classList.contains('hidden') && P.rateWarning ? P.rateWarning(typedBox.value, north ? [] : rates) : (north ? NORTH_RATE_NOTE : '');
             rateNote.textContent = w;
             rateNote.classList.toggle('hidden', !w);
           };

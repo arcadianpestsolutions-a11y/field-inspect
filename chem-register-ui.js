@@ -27,7 +27,8 @@
     { key: 'this-quarter', label: 'This quarter' },
     { key: 'this-fy', label: 'This financial year' },
     { key: 'last-fy', label: 'Last financial year' },
-    { key: 'last-3-years', label: 'Last 3 years (the legal minimum)' },
+    // v256: as long as the business's state asks (5 in Queensland, 7 in SA).
+    { key: 'last-3-years', get label() { const s = R().businessState(); return `Last ${R().yearsIn(s)} years${['TAS', 'ACT', 'NT'].includes(s) ? '' : ' (the legal minimum)'}`; } },
     { key: 'all', label: 'Everything' },
     { key: 'custom', label: 'Pick dates…' },
   ];
@@ -36,7 +37,7 @@
   function rangeFor(key) {
     if (key === 'last-3-years') {
       const now = new Date();
-      const from = new Date(now.getFullYear() - 3, now.getMonth(), now.getDate()).getTime();
+      const from = new Date(now.getFullYear() - R().yearsIn(R().businessState()), now.getMonth(), now.getDate()).getTime();
       return { from, to: new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1 };
     }
     return window.Reporting.periodRange(key);
@@ -115,7 +116,7 @@
       }
       parts.push('</ul>');
     }
-    parts.push(`<p class="business-note">Kept for ${R().RETENTION_YEARS} years: a signed report with chemicals on it cannot be deleted until ${R().RETENTION_YEARS} years after the service date. The spreadsheet has every column the NSW record needs; the printed page has the main ones.</p>`);
+    parts.push(`<p class="business-note">Kept for ${R().yearsIn(R().businessState())} years: a signed report with chemicals on it cannot be deleted until ${R().yearsIn(R().businessState())} years after the service date. The spreadsheet has ${R().businessState() === 'NSW' ? 'every column the NSW record needs' : 'the main details of a pesticide record'}; the printed page has the main ones.</p>`);
     bodyEl.innerHTML = parts.join('');
   }
 

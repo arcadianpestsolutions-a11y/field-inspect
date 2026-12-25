@@ -509,7 +509,13 @@
     const results = await res.json();
 
     const topHasHouseNumber = !!(results[0] && results[0].address && results[0].address.house_number);
-    if (!topHasHouseNumber && /^\d/.test(query.trim())) {
+    // v256: the NSW register only for a NSW address (or, when the search
+    // names no state, a business in NSW or the ACT): it would offer somebody
+    // in Perth a street of the same name in NSW.
+    const A = window.Availability;
+    const named = A && A.stateFromAddress ? A.stateFromAddress(query) : '';
+    const nsw = named ? named === 'NSW' : ['NSW', 'ACT'].includes(window.Org && window.Org.state ? window.Org.state() : 'NSW');
+    if (nsw && !topHasHouseNumber && /^\d/.test(query.trim())) {
       const extra = await nswPropertyCandidates(query.trim()).catch(() => []);
       if (extra.length) return [...extra, ...results];
     }

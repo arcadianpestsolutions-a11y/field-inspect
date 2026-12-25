@@ -19,12 +19,36 @@
 // spreadsheet with one product per row is the one that can be sorted and
 // totalled. The job-level answers (times, address, wind) repeat on each row.
 //
-// KEPT FOR 3 YEARS. A signed report with an applied product cannot be deleted
-// for 3 years from its service date: see retainedUntil, used by Delete job.
+// KEPT FOR 3 YEARS, OR LONGER WHERE THE LAW SAYS (v256). A signed report with
+// an applied product cannot be deleted for 3 years from its service date, 5
+// in Queensland, 7 in South Australia: see retainedUntil, used by Delete job.
 (() => {
   'use strict';
 
   const RETENTION_YEARS = 3;
+  // v256 (audit PROD-10): longer by law. Queensland: Medicines and Poisons
+  // (Pest Management Activities) Regulation 2021, 5 years. South Australia:
+  // Controlled Substances (Pesticides) Regulations 2017, 7 years. NSW,
+  // Victoria and WA ask 3; for the others Scope keeps the same 3.
+  const LONGER = { QLD: 5, SA: 7 };
+  const LAW = { NSW: 'NSW law', VIC: 'Victorian law', WA: 'Western Australian law', QLD: 'Queensland law', SA: 'South Australian law' };
+  const yearsIn = (state) => LONGER[state] || RETENTION_YEARS;
+  const businessState = () => (window.Org && window.Org.state ? window.Org.state() : 'NSW');
+  // The state whose rule holds a record: the business's or the property's,
+  // whichever keeps it longer.
+  function keepState(report, job) {
+    const mine = businessState();
+    const A = window.Availability;
+    const details = (report && report.sections && report.sections.clientDetails) || {};
+    const there = A && A.stateFromAddress ? A.stateFromAddress(details.propertyAddress || (job && job.address) || '') : '';
+    return there && yearsIn(there) > yearsIn(mine) ? there : mine;
+  }
+  const keepYears = (report, job) => yearsIn(keepState(report, job));
+  // "NSW law says that record must be kept for 3 years"
+  function keepWords(report, job) {
+    const s = keepState(report, job);
+    return LAW[s] ? `${LAW[s]} says that record must be kept for ${yearsIn(s)} years` : `Scope keeps that record for ${yearsIn(s)} years`;
+  }
 
   // Field ids that hold products which were NOT applied.
   const NOT_APPLIED = new Set(['productsProposed']);
@@ -203,7 +227,7 @@
     if (!report || !report.finalizedAt || !appliedProductLists(report).length) return null;
     const day = serviceDayMs(report, job);
     const d = new Date(day == null ? report.finalizedAt : day);
-    return new Date(d.getFullYear() + RETENTION_YEARS, d.getMonth(), d.getDate()).getTime();
+    return new Date(d.getFullYear() + keepYears(report, job), d.getMonth(), d.getDate()).getTime();
   }
   function isRetained(report, job, nowMs) {
     const until = retainedUntil(report, job);
@@ -211,7 +235,7 @@
   }
 
   window.ChemRegister = {
-    RETENTION_YEARS, COLUMNS, build, rowsForReport, appliedProductLists, summarise, toCsv,
+    RETENTION_YEARS, keepYears, keepWords, yearsIn, businessState, COLUMNS, build, rowsForReport, appliedProductLists, summarise, toCsv,
     retainedUntil, isRetained, isoDay, dayMs,
   };
 })();

@@ -396,6 +396,20 @@
     return highest(rates.filter((r) => r.use === kind)) || highest(rates);
   }
 
+  // v256 (national): the termite rates here are the labels' rates for south
+  // of the Tropic of Capricorn; some labels ask for a stronger mix north of
+  // it. True when the property is up there: by its map position, else by its
+  // postcode (Queensland from 4700, the NT but for Alice Springs, WA from
+  // 6707). An address that says neither: not known, so false.
+  const TROPIC = -23.4364;
+  function northOfTropic(address, lat) {
+    if (typeof lat === 'number' && Number.isFinite(lat) && lat !== 0) return lat > TROPIC;
+    const m = /\b(\d{4})\s*$/.exec(String(address == null ? '' : address).trim());
+    if (!m) return false;
+    const pc = Number(m[1]);
+    return (pc >= 4700 && pc <= 4999) || (pc >= 800 && pc <= 899 && !(pc >= 870 && pc <= 873)) || (pc >= 6707 && pc <= 6770);
+  }
+
   // Litres in what the technician typed for the total mix: "8 L", "8",
   // "8000 mL", "8 litres", "1.5L". null when it is not a volume ("35 g").
   function litresFrom(text) {
@@ -463,6 +477,6 @@
   window.PEST_PRODUCTS = PEST_PRODUCTS;
   window.PestProducts = {
     isReadyToUse, activeFor, productLabel, READY_TO_USE, treatmentFromProducts, isListed, needsConcentrate, isTermiteProduct,
-    ratesFor, defaultRate, concentrateFor, litresFrom, mlPerLFrom, rateWarning, MAX_ML_PER_L,
+    ratesFor, defaultRate, northOfTropic, concentrateFor, litresFrom, mlPerLFrom, rateWarning, MAX_ML_PER_L,
   };
 })();

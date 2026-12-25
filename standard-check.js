@@ -444,14 +444,22 @@
     // The line for this report: the NSW Regulation's only for a property
     // in NSW (R3-6).
     let line = doc.line;
+    let named = doc;
     let noLine = '';
     if (doc.id === 'nsw_pesticides' && line) {
       const address = str((sections.clientDetails || {}).propertyAddress) || str(job && job.address);
       if (!inNsw(address)) { line = ''; noLine = 'The property is not shown as in NSW, so the report will not name the NSW Regulation.'; }
+      // v256: known to be in another state (its address, else the business's):
+      // the same list, not called the NSW Regulation's.
+      const A = window.Availability;
+      const state = (A && A.stateFromAddress && A.stateFromAddress(address)) || (window.Org && window.Org.state ? window.Org.state() : 'NSW');
+      if (!line && state !== 'NSW') {
+        named = { ...doc, guide: true, cite: 'pesticide record', citeThe: 'the main details of a pesticide record (your state may ask for more)', what: 'this treatment', doneWords: 'The main details of a pesticide record are recorded.' };
+      }
     } else if (!line && doc.id === 'as3660_1_cert') {
       noLine = 'Scope\'s list follows AS 3660.2. Until it is checked against AS 3660.1, the report does not name a Standard.';
     }
-    return { doc, items, total: items.length, missingCount: left.length, line, noLine, complete: items.length > 0 && !left.length && !!line };
+    return { doc: named, items, total: items.length, missingCount: left.length, line, noLine, complete: items.length > 0 && !left.length && !!line };
   }
 
   // What to list, apart from the items already marked "Needed" where it is

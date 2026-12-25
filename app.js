@@ -3900,7 +3900,7 @@
       const msg = keep.certificate
         ? `This job can't be deleted until ${until}. Its Certificate of Installation is signed, and its terms promise a copy is kept for ${keep.years} years. The system it records is still at the property.`
         : keep.chemical
-          ? `This job can't be deleted until ${until}. Its signed report records chemicals applied, and NSW law says that record must be kept for ${window.ChemRegister.RETENTION_YEARS} years.`
+          ? `This job can't be deleted until ${until}. Its signed report records chemicals applied, and ${window.ChemRegister.keepWords(held, heldJob)}.`
           : `This job can't be deleted until ${until}. Its report is signed, and signed reports are kept for ${window.ReportAssurance.KEEP_YEARS} years: the terms on every report and the agreement clients sign both say so.`;
       const title = keep.certificate ? 'Certificates are kept' : (keep.chemical ? 'Kept for the chemical register' : 'Signed reports are kept');
       await alertKept(msg, title);
