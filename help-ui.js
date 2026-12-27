@@ -42,7 +42,7 @@
       'Home shows what needs doing, today\'s jobs and what happened this week. Click any line to open it.',
       'The bar across the top goes to every part of Scope, and is there on every screen.',
       'The search box finds a client, job or invoice by name, address, phone or invoice number.',
-      '+ New job is at the top right. Back (or the ← arrow) brings you back to Home.',
+      '+ New job is near the top of every screen. Back (or the ← arrow) brings you back to Home.',
     ] },
     { id: 'jobs', title: 'Jobs and Today', points: [
       'Tap New Job. Only the client\'s name is needed; choose the kind of job and add the address if you have it.',
@@ -52,7 +52,7 @@
     ] },
     { id: 'job', title: 'A job', points: [
       'Start inspection opens the walk-through. If the client has not signed the agreement yet, it opens first, with the inspection type picked from the booking.',
-      'The 👤 name at the top assigns the job to someone on your team; they get a text or an email.',
+      'The 👤 name at the top assigns the job to someone on your team; they get an email, and a text once texting is set up.',
       'Booking, the repeat plan and messages to the client are folded into one line on the job screen: tap it to open them.',
       // v219 (Tal: a technician deletes a photo until the report is signed).
       'A wrong photo? Tap it, then 🗑 to delete it. Once the report is signed, only the office can delete it.',
@@ -61,7 +61,7 @@
       'It starts with a photo of the front of the property: that becomes the report cover.',
       // v229 (Option A): the house details on the photo's screen.
       'Under the front photo, the house details are chips, already chosen from last visit or the photo where Scope knows them. Change anything that is different, then tap Looks right.',
-      'Each area is one screen. Tap Issue where something is wrong and the camera opens for the photo, then tap Rest are OK: it ticks the rest and moves on to the next area.',
+      'Each area is one screen. Tap Issue where something is wrong and the camera opens for the photo, then tap Rest are OK (All OK if nothing is wrong): it ticks the rest and moves on to the next area.',
       'Rows under "Only if here" need no tap: leave them blank when the house has none.',
       'Found something first? Take the photo, then tap what it shows.',
       'Leave for now keeps every photo and answer; Start inspection carries on from where you stopped.',
@@ -71,7 +71,7 @@
       'At the end of a termite inspection, Check and sign is one page: what the walk filled in (tap a line to change it), your answers as chips, and Sign. Anything still needed is in red.',
       '"None found" is one tap for live termites, a nest, termite damage, borers and decay. Tap it only when none was found anywhere.',
       'On other reports, Finish and open report lists what is still unanswered. "Answer them one at a time" asks each question on its own screen.',
-      'Skip anything you cannot answer yet. Sign and finish appears once the rest are done.',
+      'Skip anything you cannot answer yet. You can tap Sign and finish once everything it needs is answered.',
       'Tick "Keep my signature on this phone" once, and next time signing is one tap.',
       'Once signed, "Send the report to the client" is at the top of the report.',
     ] },
@@ -81,34 +81,78 @@
       'Block out time marks when someone cannot work. Booking into it asks first.',
       'The Assistant can find free times and suggest bookings, which you confirm.',
     ] },
-    { id: 'enquiries', title: 'Enquiries', points: [
-      'New enquiries from calls, the web form and texts land here.',
+    { id: 'enquiries', title: 'Enquiries', part: 'enquiries', office: true, points: [
+      'Someone rings or emails about work? Tap + New enquiry and type in what they told you, so nobody is forgotten.',
+      'Enquiries are only the ones you add. Texts sent back by clients show under Reminders in the diary, and in the client\'s history.',
       '"Won — book it as a job" turns an enquiry into a job, with its details filled in.',
     ] },
-    { id: 'invoice', title: 'Invoices', points: [
-      'Lines come from your price list; you can change any of them.',
-      'If a number has to be changed (below zero, or over the limit), the app says why.',
-      'Mark as paid asks how it was paid. If Xero is connected, the invoice goes there too.',
+    { id: 'invoice', title: 'Invoices', part: 'invoices', office: true, points: [
+      'A new invoice starts with the job\'s service and its price, or what you last charged for it. You can change any line.',
+      'Owners set the services and their prices in More > Settings.',
+      'Mark as paid asks how it was paid. It does not tell Xero: record the payment there too.',
+      'To put an invoice in Xero, connect Xero and tap Send to Xero as draft on the invoice.',
     ] },
-    { id: 'team', title: 'Team, settings and offline', points: [
+    { id: 'signed', title: 'After a report is signed', office: true, points: [
+      'You can still correct a signed report. Scope asks for a reason, and the report\'s history keeps what changed, when and by whom.',
+      'Scope keeps a copy of the report as it was signed, and another after changes. Owners can open them from the report\'s history.',
+      'Owners: Records pack, on a signed job, makes one file with the report, photos, history, agreement, chemicals and invoices. Use it if a job is ever disputed.',
+    ] },
+    { id: 'clients', title: 'Clients', office: true, points: [
+      'More > Clients has everyone you have worked for. Tap a client for their jobs, messages and locations.',
+      'A client can have many locations: open the client to add, edit or remove them. An address from one of their jobs can be saved as a location too.',
+      'Owners: Import contacts brings clients in from a spreadsheet. It shows possible duplicates and you choose Same client, Different client or Skip.',
+      'Owners: a client page is one link showing that client their visits, reports, quotes and invoices. Make it on the client, then send it yourself.',
+      'Booked by phone? Tap Client has been told on the job. A visit shows on the client\'s page only once they know the time.',
+    ] },
+    { id: 'quotes', title: 'Quotes', office: true, points: [
+      'More > Quotes, then + New quote. Add services, products or your own lines, then send it.',
+      'The client can accept from the link in their email. If they tell you instead, tap Record an answer.',
+      'An accepted quote cannot be changed. Tap Book the job to turn it into a booking.',
+    ] },
+    { id: 'followups', title: 'Follow-ups', part: 'followups', office: true, points: [
+      'More > Follow-ups lists clients due or overdue for their next service, and quotes waiting for an answer.',
+      'Call, text or email from there, then log what happened, or Snooze it for later.',
+      'Call and Text open your own phone. Nothing is sent until you send it there.',
+    ] },
+    { id: 'chemicals', title: 'Chemicals', office: true, points: [
+      'Put what you used on the treatment report, under Chemicals / Products Used. The chemical register fills itself from there.',
+      'More > Chemical register is your pesticide record. It says when a report is not signed or a detail is missing.',
+      'More > Chemical stock works out what is left: your last count, plus deliveries, less what the reports say was used. It shows what is running low.',
+    ] },
+    { id: 'team', title: 'Team and working offline', points: [
       'More > Team: each person\'s name, mobile and licence number. The mobile is where job texts go.',
       // v247 (audit PROD-3): what inviting and removing do.
       'Owners: Invite someone (on Team) makes a link you send them yourself. It works once, for 7 days.',
       'Remove from team signs the person out on every phone and computer, gives their open jobs to whoever you choose, and deletes the business\'s work from their phone when it next has signal. Their reports stay.',
       'Log out asks whether to keep the business\'s work on this phone or remove it, and says if anything has not uploaded yet.',
-      'More > Settings: business details, logo and colour, and What you use to hide parts you do not need.',
       'Scope works without signal after the first visit: everything saves on the phone and sends when the signal returns.',
+    ] },
+    { id: 'settings', title: 'Settings and your data', office: true, points: [
+      'More > Settings has your own two-step login: Scope then asks for a code from your phone as well as your password.',
+      'Owners: Settings also has business details, logo and colour, services and prices, and What you use, which hides parts you do not need.',
+      'Owners: State or territory sets your clock and public holidays, and how long pesticide records are kept.',
+      'Owners: Report templates adds your own questions to a report. Reports already started keep the form they began with.',
+      'Owners: More > Saved reports has Export everything, with photos: a copy of your data to keep yourself. Use Wi-Fi.',
+    ] },
+    { id: 'subs', title: 'Subcontractors', office: true, points: [
+      'Owners: More > Subcontractors. Save your agreement first, then send them the sign-up link and approve them when they apply.',
+      'They see only the jobs you give them, and work under your business name.',
+      'Their finished report comes to you to check. You send it to the client.',
     ] },
   ];
 
   const VIEW_TOPIC = {
     'view-joblist': 'jobs', 'view-job': 'job', 'view-report': 'report', 'view-report-section': 'report', 'view-check-sign': 'report',
     'view-scheduler': 'diary', 'view-leads': 'enquiries', 'view-invoice': 'invoice', 'view-home': 'home',
+    'view-lead': 'enquiries', 'view-clients': 'clients', 'view-client': 'clients', 'view-quotes': 'quotes', 'view-quote': 'quotes',
+    'view-chem-register': 'chemicals', 'view-chem-stock': 'chemicals', 'view-archive': 'settings',
   };
   // On a PC there is a mouse, not a finger: "Click", not "Tap" (usability
   // review, v208).
   const onDesk = () => !!(document.body && document.body.classList.contains('desk'));
-  const forScreen = (text) => (onDesk() ? text.replace(/\bTap\b/g, 'Click').replace(/\btap\b/g, 'click') : text);
+  // v257: on a PC these are in the bar across the top, not under More.
+  const forScreen = (text) => (onDesk() ? text.replace(/\bTap\b/g, 'Click').replace(/\btap\b/g, 'click')
+    .replace(/More > (Clients|Follow-ups|Team|Settings)\b/g, '$1').replace(/More > Saved reports\b/g, 'Reports') : text);
   function topicFor() {
     const modal = document.getElementById('inspection-modal');
     if (modal && !modal.classList.contains('hidden')) return 'walk';
@@ -128,13 +172,22 @@
     return node;
   }
 
+  // v257: help only for what this person has. `part` is a part of Scope the
+  // business can switch off (parts.js); `office` is not for a subcontractor,
+  // who has none of those screens.
+  function shown(t) {
+    if (t.deskOnly && !onDesk()) return false;
+    if (t.office && isSub()) return false;
+    return !(t.part && window.Parts && window.Parts.isOn && !window.Parts.isOn(t.part));
+  }
+
   function open(topicId) {
     const want = topicId || topicFor();
     const old = document.getElementById('help-panel');
     if (old) old.remove();
     const list = el('div', { class: 'help-list' });
     // The screen's own topic first and open; the rest folded beneath it.
-    const ordered = TOPICS.filter((t) => !t.deskOnly || onDesk()).sort((a, b) => (b.id === want) - (a.id === want));
+    const ordered = TOPICS.filter(shown).sort((a, b) => (b.id === want) - (a.id === want));
     for (const t of ordered) {
       const d = el('details', { class: 'help-topic', 'data-topic': t.id });
       if (t.id === want) d.open = true;

@@ -29353,6 +29353,7 @@
       const panel = doc.getElementById('help-panel');
       assertEqual(panel.querySelector('.help-topic').dataset.topic, 'home', 'opened from Home, it starts with Home');
       assert(/Click any line to open it/.test(panel.textContent), 'saying what Home is for');
+      assert(!/More > (Clients|Follow-ups|Team|Settings|Saved reports)/.test(panel.textContent) && /More > Quotes/.test(panel.textContent), 'and only what is under More on a PC is said to be there (v257)');
       assert(!/\bTap\b|\btap\b/.test(panel.textContent), 'and "click", not "tap", on a PC');
       win.NavHistory.escape();
       await waitFor(() => !doc.getElementById('help-panel'), 'closed');
@@ -73205,6 +73206,63 @@
     } finally {
       win.hideAllAppViews();
       await win.DB.deleteJob(job.id);
+    }
+  });
+
+  test('(v257 fix HELP) Help says what the app does: no web form or texts in Enquiries, paid is not sent to Xero, and every button it names is a real one', async () => {
+    const win = frame.contentWindow;
+    const T = win.HelpUI.TOPICS;
+    const text = (id) => T.find((x) => x.id === id).points.join(' ');
+    assert(!/web form/i.test(text('enquiries')) && /\+ New enquiry/.test(text('enquiries')), 'enquiries are added by hand');
+    assert(/does not tell Xero/.test(text('invoice')) && !/goes there too|price list/.test(text('invoice')), 'paid stays in Scope');
+    assertEqual(new Set(T.map((x) => x.id)).size, T.length, 'no topic twice');
+    // A button renamed in the app has to be renamed in Help too.
+    const files = {};
+    const read = async (f) => { if (!files[f]) files[f] = await (await fetch(`../${f}`)).text(); return files[f]; };
+    const named = [
+      ['enquiries', '+ New enquiry', 'index.html'], ['invoice', 'Send to Xero as draft', 'invoice-ui.js'], ['invoice', 'Mark as paid', 'index.html'],
+      ['walk', 'Rest are OK', 'photo-walk.js'], ['walk', 'All OK', 'photo-walk.js'], ['walk', 'Looks right', 'report.js'],
+      ['report', 'Sign and finish', 'index.html'], ['signed', 'Records pack', 'records-pack.js'],
+      ['clients', 'Import contacts', 'clients-ui.js'], ['clients', 'Client has been told', 'booking-notice.js'],
+      ['quotes', '+ New quote', 'quotes-ui.js'], ['quotes', 'Record an answer', 'quotes-ui.js'], ['quotes', 'Book the job', 'quotes-ui.js'],
+      ['followups', 'Snooze', 'followups-ui.js'], ['settings', 'State or territory', 'app.js'], ['settings', 'Report templates', 'report-templates.js'],
+      ['settings', 'Export everything, with photos', 'export-all.js'], ['settings', 'What you use', 'parts.js'], ['settings', 'Saved reports', 'index.html'],
+      ['team', 'Invite someone', 'team-ui.js'], ['team', 'Remove from team', 'team-ui.js'],
+    ];
+    for (const [id, words, file] of named) {
+      assert(text(id).includes(words), `Help > ${id} names "${words}"`);
+      assert((await read(file)).includes(words), `"${words}" is on a screen (${file})`);
+    }
+  });
+
+  test('(v257 fix HELP) Help leaves out parts the business switched off, and the office topics for a subcontractor', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { isOn: win.Parts.isOn, isSub: win.Subcontractor.isSub };
+    const ids = () => {
+      const p = win.HelpUI.open('jobs');
+      const out = Array.from(p.querySelectorAll('.help-topic')).map((x) => x.dataset.topic);
+      p.remove();
+      return out;
+    };
+    try {
+      win.Parts.isOn = () => true;
+      const all = ids();
+      for (const id of ['invoice', 'enquiries', 'followups', 'quotes', 'clients', 'signed', 'settings']) assert(all.includes(id), `${id} is in Help`);
+      win.Parts.isOn = (id) => !['invoices', 'enquiries', 'followups'].includes(id);
+      const off = ids();
+      assert(!['invoice', 'enquiries', 'followups'].some((id) => off.includes(id)), 'switched off: not in Help');
+      assert(off.includes('quotes'), 'the rest stay');
+      win.Parts.isOn = () => true;
+      win.Subcontractor.isSub = () => true;
+      const sub = ids();
+      assert(sub.includes('walk') && sub.includes('report'), 'a subcontractor has the inspection help');
+      assert(!['quotes', 'clients', 'invoice', 'settings', 'subs'].some((id) => sub.includes(id)), 'and none of the office topics');
+    } finally {
+      win.Parts.isOn = real.isOn;
+      win.Subcontractor.isSub = real.isSub;
+      const left = doc.getElementById('help-panel');
+      if (left) left.remove();
     }
   });
 
