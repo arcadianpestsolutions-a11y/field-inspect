@@ -1432,7 +1432,7 @@
     const r = pushed && pushed.result;
     if (r === 'refused' || r === 'skipped') {
       return "Scope would not accept this invoice from your login, so it cannot go to Xero. "
-        + 'Most likely its job is now assigned to someone else. Ask the office to check that job.';
+        + 'Most likely its job is now assigned to someone else. Ask the owner to check that job.';
     }
     if (r === 'error' && pushed.jobNotThere) {
       return "This invoice's job has not uploaded yet, so the invoice cannot go to Xero. Try again in a minute.";

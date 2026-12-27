@@ -51,11 +51,23 @@
       'Tap a job to open it. Start on a termite inspection in Today starts it straight away.',
     ] },
     { id: 'job', title: 'A job', points: [
-      'Start inspection opens the walk-through. If the client has not signed the agreement yet, it opens first, with the inspection type picked from the booking.',
+      'Start inspection (Start treatment on a spray job) opens the walk-through. If the client has not signed the agreement yet, it opens first, with the inspection type picked from the booking.',
       'The 👤 name at the top assigns the job to someone on your team; they get an email, and a text once texting is set up.',
       'Booking, the repeat plan and messages to the client are folded into one line on the job screen: tap it to open them.',
       // v219 (Tal: a technician deletes a photo until the report is signed).
-      'A wrong photo? Tap it, then 🗑 to delete it. Once the report is signed, only the office can delete it.',
+      'A wrong photo? Tap it, then 🗑 to delete it. Once the report is signed, only the owner can delete it.',
+      'Someone else\'s job? Tap the 👤 name, then Ask the owner for it. Do that before you start: work on a job that is not yours cannot upload.',
+    ] },
+    // v259 (confused-technician test, 27 Dec 2026): the muddles people get
+    // into, and the button that gets them out. Always second in the list.
+    { id: 'stuck', title: 'I\'m stuck', points: [
+      'Left the visit, or finished too soon? Open the job from Jobs, then tap Continue inspection (Add more photos on a treatment).',
+      'Can\'t sign? The report lists what is still needed. Tap a line to go to it.',
+      'Don\'t know an answer? Tap Skip, or go back. What you have answered is kept.',
+      'Says not uploaded? Your work is on this phone. Stay logged in and open Scope where there is signal.',
+      'Wrong thing on a signed report? Open the part, change it and give a reason.',
+      'Screen not responding? Close Scope and open it again. Saved answers and photos stay on the phone.',
+      'Still stuck? Tap Report a problem below, or ring the owner.',
     ] },
     { id: 'walk', title: 'The walk-through', points: [
       'It starts with a photo of the front of the property: that becomes the report cover.',
@@ -65,7 +77,8 @@
       'With signal, Scope sends the photos you take to an AI service, which suggests answers. You check every one.',
       'Rows under "Only if here" need no tap: leave them blank when the house has none.',
       'Found something first? Take the photo, then tap what it shows.',
-      'Leave for now keeps every photo and answer; Start inspection carries on from where you stopped.',
+      'Leave for now keeps every photo and answer; Continue inspection on the job carries on from where you stopped. On a treatment the button is Add more photos.',
+      'Finish and open report ends the visit. Finished too soon? Tap Continue inspection or Add more photos on the job.',
     ] },
     { id: 'report', title: 'Finishing and sending the report', points: [
       // v229 (Option A): one page at the end of a termite inspection.
@@ -124,7 +137,7 @@
       'More > Team: each person\'s name, mobile and licence number. The mobile is where job texts go.',
       // v247 (audit PROD-3): what inviting and removing do.
       'Owners: Invite someone (on Team) makes a link you send them yourself. It works once, for 7 days.',
-      'Remove from team signs the person out on every phone and computer, gives their open jobs to whoever you choose, and deletes the business\'s work from their phone when it next has signal. Their reports stay.',
+      'Owners: Remove from team signs the person out on every phone and computer, gives their open jobs to whoever you choose, and deletes the business\'s work from their phone when it next has signal. Their reports stay.',
       'Log out asks whether to keep the business\'s work on this phone or remove it, and says if anything has not uploaded yet.',
       'Scope works without signal after the first visit: everything saves on the phone and sends when the signal returns.',
     ] },
@@ -135,7 +148,7 @@
       'Owners: Report templates adds your own questions to a report. Reports already started keep the form they began with.',
       'Owners: More > Saved reports has Export everything, with photos: a copy of your data to keep yourself. Use Wi-Fi.',
     ] },
-    { id: 'subs', title: 'Subcontractors', office: true, points: [
+    { id: 'subs', title: 'Subcontractors', office: true, owner: true, points: [
       'Owners: More > Subcontractors. Save your agreement first, then send them the sign-up link and approve them when they apply.',
       'They see only the jobs you give them, and work under your business name.',
       'Their finished report comes to you to check. You send it to the client.',
@@ -176,9 +189,15 @@
   // v257: help only for what this person has. `part` is a part of Scope the
   // business can switch off (parts.js); `office` is not for a subcontractor,
   // who has none of those screens.
+  // v259: and nothing about what only an owner can do, for anyone else.
+  const isOwner = () => !isSub() && !(window.Team && window.Team.amAdmin && !window.Team.amAdmin());
+  function pointsFor(t) {
+    return t.points.filter((p) => (isOwner() || !/^Owners: /.test(p)) && !(isSub() && /Report a problem/.test(p)));
+  }
   function shown(t) {
     if (t.deskOnly && !onDesk()) return false;
     if (t.office && isSub()) return false;
+    if (t.owner && !isOwner()) return false;
     return !(t.part && window.Parts && window.Parts.isOn && !window.Parts.isOn(t.part));
   }
 
@@ -188,12 +207,13 @@
     if (old) old.remove();
     const list = el('div', { class: 'help-list' });
     // The screen's own topic first and open; the rest folded beneath it.
-    const ordered = TOPICS.filter(shown).sort((a, b) => (b.id === want) - (a.id === want));
+    const rank = (t) => (t.id === want ? 0 : t.id === 'stuck' ? 1 : 2);
+    const ordered = TOPICS.filter(shown).sort((a, b) => rank(a) - rank(b));
     for (const t of ordered) {
       const d = el('details', { class: 'help-topic', 'data-topic': t.id });
       if (t.id === want) d.open = true;
       d.appendChild(el('summary', { text: t.title }));
-      d.appendChild(el('ul', {}, t.points.map((p) => el('li', { text: forScreen(p) }))));
+      d.appendChild(el('ul', {}, pointsFor(t).map((p) => el('li', { text: forScreen(p) }))));
       list.appendChild(d);
     }
     const close = el('button', { type: 'button', class: 'btn btn-secondary full', id: 'help-close', text: 'Close' });
@@ -483,13 +503,29 @@
     }
   }
 
+  // v259: on a phone, More goes back to the job list before its sheet opens,
+  // so Help always answered for the job list. The screen is noted first.
+  let cameFrom = '';
+  let cameAt = 0;
   function wire() {
+    document.addEventListener('click', (e) => {
+      const at = e.target && e.target.closest ? e.target : null;
+      if (!at) return;
+      // The tab presses the other one itself, by then on the job list.
+      if (at.closest('#tab-more')) { cameFrom = topicFor(); cameAt = Date.now(); }
+      else if (at.closest('#open-more-btn') && Date.now() - cameAt > 1500) cameFrom = topicFor();
+    }, true);
+    document.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.help-q')) open();
+    });
     const btn = document.getElementById('open-help-btn');
     if (btn) {
       btn.addEventListener('click', () => {
         const sheet = document.getElementById('more-sheet');
         if (sheet) sheet.classList.add('hidden');
-        open();
+        const from = onDesk() ? '' : cameFrom;
+        cameFrom = '';
+        open(from);
       });
     }
     document.addEventListener('scope-org', () => { renderWelcome(); });

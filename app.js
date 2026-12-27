@@ -310,6 +310,90 @@
     return !!me && assigned.toLowerCase() === (me.email || '').toLowerCase();
   }
 
+  // v259 (confused-technician test, 27 Dec 2026): a job that is someone
+  // else's, for a person who is known to be someone else. Not when nobody is
+  // known to be signed in: that is no reason to stop someone on their own job.
+  function isOthersJob(job) {
+    const me = (window.Sync && window.Sync.currentUser && window.Sync.currentUser()) || null;
+    return !!job && !!(me && me.email) && !isSubUser() && !canEditJob(job);
+  }
+  const whoseJob = (job) => (window.technicianDisplayName ? window.technicianDisplayName(job.assignedTo) : job.assignedTo);
+  // Their own login, when the owner can be asked to give them this job.
+  function askableFor(job) {
+    const T = window.Team;
+    const me = T && T.me ? T.me() : '';
+    return me && window.JobRequests && T.canAsk && T.canAsk(job, me) ? me : '';
+  }
+  // Jobs they chose to start anyway, so the question is asked once.
+  const othersJobOk = new Set();
+
+  // A whole inspection could be done on someone else's job with nothing on
+  // the screen to say it would never upload. Resolves true to go on.
+  function askOthersJob(job) {
+    return new Promise((resolve) => {
+      const old = document.getElementById('others-job-panel');
+      if (old) old.remove();
+      const who = whoseJob(job);
+      const me = askableFor(job);
+      const asked = !!(window.JobRequests && window.JobRequests.mineFor && window.JobRequests.mineFor(job.id));
+      const panel = document.createElement('section');
+      panel.id = 'others-job-panel';
+      panel.className = 'modal';
+      const card = document.createElement('div');
+      card.className = 'business-card';
+      const h = document.createElement('h2');
+      h.textContent = `This is ${who}'s job`;
+      const p = document.createElement('p');
+      p.textContent = 'Work you do here stays on this phone. It cannot upload unless the owner gives you the job. '
+        + (me ? (asked ? 'You have asked the owner for a change to this job. Wait for their answer before you start.' : 'Ask for it before you start.')
+          : 'Ring the owner before you go on.');
+      card.append(h, p);
+      const finish = (v) => { panel.remove(); resolve(v); };
+      const button = (id, text, kind, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.id = id;
+        b.className = `btn ${kind} full`;
+        b.style.marginTop = '10px';
+        b.textContent = text;
+        b.addEventListener('click', fn);
+        card.appendChild(b);
+      };
+      if (me && !asked) {
+        button('others-job-ask', 'Ask the owner', 'btn-primary', () => {
+          finish(false);
+          window.JobRequests.ask(job, me).then(async () => {
+            if (currentJobId === job.id) window.JobRequests.renderJobLine(await DB.getJob(job.id));
+          }).catch((err) => console.warn('[job] could not ask the owner:', err.message || err));
+        });
+      }
+      button('others-job-go', 'Carry on anyway', 'btn-outline', () => { othersJobOk.add(job.id); finish(true); });
+      button('others-job-cancel', 'Cancel', 'btn-secondary', () => finish(false));
+      panel.appendChild(card);
+      document.body.appendChild(panel);
+      if (window.Dialog && window.Dialog.armTapGuard) window.Dialog.armTapGuard();
+    });
+  }
+
+  // The same thing said at the top of the job and of its report.
+  function othersJobNote(job, id) {
+    const old = document.getElementById(id);
+    if (old) old.remove();
+    if (canEditJob(job)) return null;
+    const note = document.createElement('p');
+    note.id = id;
+    note.className = 'job-readonly-notice';
+    note.textContent = `This is ${whoseJob(job)}'s job. You can look, but changes you make will not upload unless the owner gives you the job.`;
+    return note;
+  }
+  window.showOthersJobOnReport = async function (jobId) {
+    const job = await DB.getJob(jobId);
+    const main = document.querySelector('#view-report main');
+    if (!job || !main) return;
+    const note = othersJobNote(job, 'report-readonly-notice');
+    if (note) main.insertBefore(note, main.firstChild);
+  };
+
   // A subcontractor of the business signed in (subcontractor.js, v166). Like
   // isAdminUser this is a courtesy: migration 048 is what actually limits them
   // to the jobs they were given.
@@ -353,7 +437,7 @@
 
   const officeOrHost = () => (isSubUser()
     ? (window.Subcontractor && window.Subcontractor.hostName ? window.Subcontractor.hostName() : 'the business')
-    : 'the office');
+    : 'the owner');
 
   // Why a photo can't be deleted, said plainly. `count` > 1 for several.
   // `late`: the report was signed after Delete was tapped, while the Undo
@@ -373,8 +457,8 @@
         : { title: 'Report already submitted', text: `You've submitted this report, so its photos can't be deleted now. Ask ${officeOrHost()} to send the report back first.` };
     }
     return late
-      ? { title: many ? 'Photos not deleted' : 'Photo not deleted', text: `The report was signed before the delete went through, so the ${many ? 'photos stay' : 'photo stays'} on the job. Ask the office to delete ${it}.` }
-      : { title: 'Report is signed', text: `This report is signed, so photos can't be deleted from your phone. Ask the office to delete ${it}.` };
+      ? { title: many ? 'Photos not deleted' : 'Photo not deleted', text: `The report was signed before the delete went through, so the ${many ? 'photos stay' : 'photo stays'} on the job. Ask ${officeOrHost()} to delete ${it}.` }
+      : { title: 'Report is signed', text: `This report is signed, so photos can't be deleted from your phone. Ask ${officeOrHost()} to delete ${it}.` };
   }
 
   async function sayPhotoDeleteRefused(rule, count, late) {
@@ -974,18 +1058,9 @@
   // script would otherwise silently drop the one warning that explains why
   // nothing is saving.
   function renderJobPermissions(job) {
-    const existing = document.getElementById('job-readonly-notice');
-    if (existing) existing.remove();
-
     if (deleteJobBtn) deleteJobBtn.classList.toggle('hidden', !isAdminUser());
-    if (canEditJob(job)) return;
-
-    const notice = document.createElement('p');
-    notice.id = 'job-readonly-notice';
-    notice.className = 'job-readonly-notice';
-    const who = window.technicianDisplayName ? window.technicianDisplayName(job.assignedTo) : job.assignedTo;
-    notice.textContent = `Read only — this job is assigned to ${who}. You can look at everything here, `
-      + 'but changes you make will not be saved. Ask for it to be reassigned to you first.';
+    const notice = othersJobNote(job, 'job-readonly-notice');
+    if (!notice) return;
     const jobMain = viewJob.querySelector('.content') || viewJob;
     jobMain.insertBefore(notice, jobMain.firstChild);
   }
@@ -4064,7 +4139,14 @@
       // there is nothing "below" any more, so the message stopped matching
       // the actual UI. index.html's own default text for this element is
       // already correct; this used to override it with the wrong one.
-      galleryEmptyEl.textContent = 'No photos yet for this job. Photos and notes are taken during the visit (the green Start button).';
+      // v259: once the visit is over there is no Start button to point at.
+      const waysBack = Array.from(viewJob.querySelectorAll('button')).filter((b) => !b.classList.contains('hidden'));
+      const back = waysBack.map((b) => (/(Add more photos|Continue inspection)$/.exec(b.textContent.trim()) || [])[1]).find(Boolean);
+      if (startInspectionBtn && !startInspectionBtn.classList.contains('hidden')) {
+        galleryEmptyEl.textContent = 'No photos yet for this job. Photos and notes are taken during the visit (the green Start button).';
+      } else {
+        galleryEmptyEl.textContent = back ? `No photos yet for this job. Tap ${back} above to take some.` : 'No photos on this job.';
+      }
       show(galleryEmptyEl);
     } else if (visible.length === 0) {
       galleryEmptyEl.textContent = 'No photos in this area yet.';
@@ -4434,6 +4516,12 @@
     // The job this tap was FOR; everything below acts on this job or on nothing.
     const startJobId = currentJobId;
     if (startInspectionInProgress) return;
+    // v259: someone else's job is asked about first (askOthersJob).
+    if (startJobId && !othersJobOk.has(startJobId)) {
+      const theJob = await DB.getJob(startJobId).catch(() => null);
+      if (isOthersJob(theJob) && !(await askOthersJob(theJob))) return;
+      if (startInspectionInProgress || currentJobId !== startJobId) return;
+    }
     startInspectionInProgress = true;
     // Coming back to an inspection whose report is already open (v178).
     let resuming = false;
@@ -5255,7 +5343,24 @@
   };
   // Not passed the click itself: finishInspection's argument is its options.
   finishInspectionBtn.addEventListener('click', () => finishInspection());
-  inspectionFinishBtn.addEventListener('click', () => finishInspection());
+  // v259: with nothing taken yet, Finish is most likely a slip, so it asks.
+  let askingToFinish = false;
+  inspectionFinishBtn.addEventListener('click', async () => {
+    if (askingToFinish || finishInspectionInProgress) return;
+    askingToFinish = true;
+    try {
+      const jobId = currentJobId;
+      const taken = await DB.getCaptures(jobId).catch(() => null);
+      if (taken && !taken.length) {
+        const ok = await askConfirm('You have not taken any photos on this job. You can still add some later from the job.',
+          { title: 'Finish with no photos?', okLabel: 'Finish anyway', cancelLabel: 'Go back' });
+        if (!ok || currentJobId !== jobId || inspectionModal.classList.contains('hidden')) return;
+      }
+    } finally {
+      askingToFinish = false;
+    }
+    finishInspection();
+  });
 
   // A way out that is not "Finish" (v186). The break-it test found the front-
   // photo step had only Take photo, Gallery and Finish: Back said "finish or

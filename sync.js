@@ -761,7 +761,7 @@
       return `Invoice ${(inv && inv.number) || ''} is kept on this phone for now. ${words} It then sends by itself.`.replace(/\s{2,}/g, ' ');
     }
     return `Invoice ${(inv && inv.number) || ''} is saved on this device only. Scope would not accept it from your login, `
-      + 'most likely because its job is now assigned to someone else. Ask the office to check that job.';
+      + 'most likely because its job is now assigned to someone else. Ask the owner to check that job.';
   }
   // v216 review: a technician's invoice on a job nobody is assigned to was
   // refused while this phone thought the owner allowed it, most likely

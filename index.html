@@ -307,6 +307,7 @@
     <!-- Hidden until a second technician exists (see renderAssignedToTag in
          app.js) — a solo business has nobody to reassign a job to. -->
     <button id="assigned-to-btn" class="link-btn hidden" aria-label="Reassign this job"></button>
+    <button type="button" class="icon-btn help-q" aria-label="Help">?</button>
     <button id="delete-job-btn" class="icon-btn" aria-label="Delete job">🗑</button>
   </header>
 
@@ -441,6 +442,7 @@
     <input id="inspection-gallery-input" type="file" accept="image/*" multiple class="hidden" />
   </div>
   <button id="inspection-finish-btn" class="btn btn-primary generate-form-btn" aria-label="Finish the inspection and open the report">Finish and open report</button>
+  <button type="button" class="help-q inspection-help-btn">Help</button>
 </section>
 
 <!-- ============ CAPTURE DETAIL MODAL ============ -->
@@ -472,6 +474,7 @@
       <h1 id="report-title">Termite Inspection Report</h1>
       <span id="report-subtitle" class="subtitle"></span>
     </div>
+    <button type="button" class="icon-btn help-q" aria-label="Help">?</button>
     <button id="report-export-btn" class="icon-btn" aria-label="Export PDF" title="Export PDF">⤓</button>
   </header>
 
@@ -523,6 +526,7 @@
       <h1 id="section-title">Section</h1>
       <span id="section-subtitle" class="subtitle"></span>
     </div>
+    <button type="button" class="icon-btn help-q" aria-label="Help">?</button>
   </header>
 
   <main class="content">

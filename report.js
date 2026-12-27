@@ -2333,6 +2333,8 @@
       }
       hideAllAppViews();
       show(viewReport);
+      // v259: said on the report too when the job is someone else's (app.js).
+      if (window.showOthersJobOnReport) window.showOthersJobOnReport(jobId).catch(() => {});
       // Best-effort and deliberately not awaited: the report must open at once
       // even when the address lookups are slow or the site has no signal.
       autoPopulateSiteFields().catch((err) => console.warn('[report] site auto-fill failed:', err.message || err));
@@ -6572,6 +6574,7 @@
     v.innerHTML = '<header class="topbar">'
       + '<button id="check-sign-back-btn" class="icon-btn" aria-label="Back to the report">←</button>'
       + '<div class="topbar-title"><h1 id="check-sign-title">Check and sign</h1><span id="check-sign-subtitle" class="subtitle"></span></div>'
+      + '<button type="button" class="icon-btn help-q" aria-label="Help">?</button>'
       + '</header><main class="content" id="check-sign-body"></main>';
     // Built here, not in index.html, for the reason renderPreflight gives.
     viewReport.parentNode.insertBefore(v, viewReport.nextSibling);

@@ -10636,8 +10636,8 @@
       assert(!doc.getElementById('view-job').classList.contains('hidden'), 'the job still opens');
       const notice = doc.getElementById('job-readonly-notice');
       assert(notice, 'but it must say plainly that edits will not be kept');
-      assert(/read only/i.test(notice.textContent), `got: ${notice && notice.textContent}`);
-      assert(/reassign/i.test(notice.textContent), 'and what to do about it');
+      assert(/will not upload/i.test(notice.textContent), `got: ${notice && notice.textContent}`);
+      assert(/owner gives you the job/i.test(notice.textContent), 'and what to do about it');
     });
   });
 
@@ -26962,7 +26962,7 @@
     const W = frame.contentWindow.InvoiceUI.xeroPushWords;
     assert(typeof W === 'function', 'the words are shared');
     const refused = W({ result: 'refused' });
-    assert(/would not accept this invoice from your login/.test(refused) && /Ask the office to check that job\./.test(refused), `refused by the server: says so, and what to do (${refused})`);
+    assert(/would not accept this invoice from your login/.test(refused) && /Ask the owner to check that job\./.test(refused), `refused by the server: says so, and what to do (${refused})`);
     assertEqual(W({ result: 'skipped' }), refused, 'refused before: the same');
     assertEqual(W({ result: 'error', jobNotThere: true }), "This invoice's job has not uploaded yet, so the invoice cannot go to Xero. Try again in a minute.", 'its job is not up yet');
     assertEqual(W({ result: 'waiting' }), 'This invoice gets its number once you are online. Try again when you have signal.', 'no number yet');
@@ -41854,7 +41854,7 @@
         win.confirm = real.confirm;
       });
       const helpJob = win.HelpUI.TOPICS.find((t) => t.id === 'job');
-      assert(helpJob.points.some((p) => /^A wrong photo\? Tap it, then .+ to delete it\. Once the report is signed, only the office can delete it\.$/.test(p)), 'Help on the job screen says so');
+      assert(helpJob.points.some((p) => /^A wrong photo\? Tap it, then .+ to delete it\. Once the report is signed, only the owner can delete it\.$/.test(p)), 'Help on the job screen says so');
     } finally {
       win.confirm = real.confirm; win.alert = real.alert;
       await v219Tidy(win, doc, [a.job, b.job]);
@@ -41902,14 +41902,14 @@
         assert(!doc.getElementById('detail-delete').classList.contains('hidden'), 'Delete can still be found, not quietly missing');
         doc.getElementById('detail-delete').click();
         await waitFor(() => said.length === 1, 'it says why');
-        assertEqual(said[0], "Report is signed\n\nThis report is signed, so photos can't be deleted from your phone. Ask the office to delete it.", 'in plain words');
+        assertEqual(said[0], "Report is signed\n\nThis report is signed, so photos can't be deleted from your phone. Ask the owner to delete it.", 'in plain words');
         doc.getElementById('detail-modal').classList.add('hidden');
 
         await v219Select(doc, [a.one.id, a.two.id]);
         assert(!doc.getElementById('selection-delete-btn').classList.contains('hidden'), 'the Select bar\'s Delete too');
         doc.getElementById('selection-delete-btn').click();
         await waitFor(() => said.length === 2, 'it says why for several');
-        assertEqual(said[1], "Report is signed\n\nThis report is signed, so photos can't be deleted from your phone. Ask the office to delete them.", 'for several');
+        assertEqual(said[1], "Report is signed\n\nThis report is signed, so photos can't be deleted from your phone. Ask the owner to delete them.", 'for several');
         await wait(150);
         assertEqual(asked, 0, 'no question is asked: there is nothing to decide');
         assertEqual(calls.length, 0, 'the server is not asked');
@@ -42034,7 +42034,7 @@
         await sign(Date.now()); // signed on another phone, say
         await win.UndoDelete.flush();
         await waitFor(() => said.length === 1, 'it says so');
-        assertEqual(said[0], 'Photo not deleted\n\nThe report was signed before the delete went through, so the photo stays on the job. Ask the office to delete it.', 'in plain words');
+        assertEqual(said[0], 'Photo not deleted\n\nThe report was signed before the delete went through, so the photo stays on the job. Ask the owner to delete it.', 'in plain words');
         assert(await v219Has(win, a.job.id, a.two.id), 'the photo is still on the job');
         assert(!(await win.DB.isDeleted('captures', a.two.id)), 'with no marker');
         await waitFor(() => v219Tile(doc, a.two.id), 'and back on screen');
@@ -42047,7 +42047,7 @@
         await sign(Date.now());
         await win.UndoDelete.flush();
         await waitFor(() => said.length === 2, 'said for several');
-        assertEqual(said[1], 'Photos not deleted\n\nThe report was signed before the delete went through, so the photos stay on the job. Ask the office to delete them.', 'for several');
+        assertEqual(said[1], 'Photos not deleted\n\nThe report was signed before the delete went through, so the photos stay on the job. Ask the owner to delete them.', 'for several');
         assertEqual((await win.DB.getCaptures(a.job.id)).length, 2, 'both kept');
         assertEqual((await win.DB.getReport(a.job.id)).sections.findings.damagePhotos.length, 1, 'and the signed report keeps its photo');
         assertEqual(calls.length, 0, 'the server was never asked');
@@ -42074,7 +42074,7 @@
         doc.getElementById('detail-delete').click();
         await waitFor(() => calls.length === 1, 'the server is asked');
         await waitFor(() => said.length === 1, 'and its no is said');
-        assertEqual(said[0], "Photo not deleted\n\nThat photo couldn't be deleted from this phone, so it's back on the job. Ask the office to delete it.", 'in plain words');
+        assertEqual(said[0], "Photo not deleted\n\nThat photo couldn't be deleted from this phone, so it's back on the job. Ask the owner to delete it.", 'in plain words');
         const back = (await win.DB.getCaptures(a.job.id)).find((c) => c.id === a.two.id);
         assert(back && back.photoBlob && back.photoBlob.size === 3, 'the photo is back on the phone, with its picture');
         assert(!(await win.DB.isDeleted('captures', a.two.id)), 'and no marker tells other phones to remove it');
@@ -42100,7 +42100,7 @@
         doc.getElementById('selection-delete-btn').click();
         await waitFor(() => calls.length === 2, 'the server is asked about both');
         await waitFor(() => said.length === 3, 'said');
-        assertEqual(said[2], "Photos not deleted\n\nThose photos couldn't be deleted from this phone, so they're back on the job. Ask the office to delete them.", 'once, for both');
+        assertEqual(said[2], "Photos not deleted\n\nThose photos couldn't be deleted from this phone, so they're back on the job. Ask the owner to delete them.", 'once, for both');
         await waitFor(() => v219Tile(doc, a.one.id) && v219Tile(doc, a.two.id), 'both back on screen');
         await wait(450);
         assertEqual(said.length, 3, 'and only once');
@@ -42170,7 +42170,7 @@
         win.showJobListView();
         win.dispatchEvent(new win.CustomEvent('scope:photo-delete-refused', { detail: { id: a.one.id, jobId: a.job.id, restored: false, late: true } }));
         await waitFor(() => said.length === 1, 'then said');
-        assertEqual(said[0], "Photo not deleted\n\nA photo on V219 Offline Refused couldn't be deleted from this phone, so it's back on the job. Ask the office to delete it.", 'naming the job');
+        assertEqual(said[0], "Photo not deleted\n\nA photo on V219 Offline Refused couldn't be deleted from this phone, so it's back on the job. Ask the owner to delete it.", 'naming the job');
       }, () => ({ status: 'offline' }));
 
       // Once the server has a delete, where the photo sat is not kept.
@@ -70186,7 +70186,7 @@
     const job = await win.DB.addJob({ name: 'V245 Refused Invoice Job', address: '5 Refused St' });
     await win.DB.saveInvoice({ id: 'v245-r23-invoice', jobId: job.id, number: 'INV-2026-0042', lines: [] });
     const inv = await win.DB.getInvoice('v245-r23-invoice');
-    const words = 'Invoice INV-2026-0042 is saved on this device only. Scope\'s server would not take it from your login, most likely because its job is now assigned to someone else. Ask the office to check that job.';
+    const words = 'Invoice INV-2026-0042 is saved on this device only. Scope\'s server would not take it from your login, most likely because its job is now assigned to someone else. Ask the owner to check that job.';
     try {
       syncBar.classList.remove('hidden');
       // The first refusal: said, and kept with the invoice (as sync.js's
@@ -70203,7 +70203,7 @@
       await win.SyncState.refreshRecords();
       assertEqual(doc.getElementById('sync-status-text').textContent, '1 invoice not backed up yet. It is safe on this phone', 'the bar counts it');
       assert(!detail().classList.contains('hidden') && detail().textContent === words, 'and the sentence is under it');
-      assert(/Ask the office to check that job\.$/.test(detail().textContent), 'with the next step');
+      assert(/Ask the owner to check that job\.$/.test(detail().textContent), 'with the next step');
       // Kept on the phone for the next start: the stamp, why and the sentence only.
       const saved = SW.saved()[`invoices|${inv.id}`];
       assert(saved && saved.why === 'refused' && saved.words === words, 'kept for the next start');
@@ -73313,6 +73313,135 @@
     }
   });
 
+  test('(v259 fix OTHERS) starting someone else\'s job asks first, and the job and its report say it will not upload', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const modal = doc.getElementById('inspection-modal');
+    const job = await win.DB.addJob({ name: 'V259 Others Job', jobType: 'pest_treatment' });
+    await win.DB.updateJob(job.id, { assignedTo: 'someone.else@example.com' });
+    const own = await win.DB.addJob({ name: 'V259 Own Job', jobType: 'pest_treatment' });
+    await win.DB.updateJob(own.id, { assignedTo: 'tech@example.com' });
+    try {
+      await asTechnician(win, 'tech@example.com', async () => {
+        await win.showJobViewById(job.id);
+        await wait(200);
+        const notice = doc.getElementById('job-readonly-notice');
+        assert(notice, 'the note is there');
+        assertEqual(notice.parentNode.firstElementChild, notice, 'above everything else on the job');
+        doc.getElementById('start-inspection-btn').click();
+        await waitFor(() => doc.getElementById('others-job-panel'), 'asked first');
+        const panel = doc.getElementById('others-job-panel');
+        assert(/stays on this phone/.test(panel.textContent), 'says what happens to the work');
+        assert(modal.classList.contains('hidden'), 'nothing started');
+        doc.getElementById('others-job-cancel').click();
+        await wait(150);
+        assert(!doc.getElementById('others-job-panel') && modal.classList.contains('hidden'), 'Cancel leaves the job as it was');
+        assertEqual((await win.DB.getJob(job.id)).status, 'new', 'not started');
+        await win.ReportUI.openReview(job.id);
+        await waitFor(() => doc.getElementById('report-readonly-notice'), 'the report says it too');
+        assert(doc.getElementById('report-readonly-notice'), 'said on the report');
+
+        await win.ReportUI.openReview(own.id);
+        await wait(200);
+        assert(!doc.getElementById('report-readonly-notice'), 'not on a report of their own');
+        await win.showJobViewById(own.id);
+        doc.getElementById('start-inspection-btn').click();
+        await waitFor(() => !modal.classList.contains('hidden'), 'their own job starts straight away');
+        assert(!modal.classList.contains('hidden') && !doc.getElementById('others-job-panel'), 'with nothing asked');
+      });
+    } finally {
+      const left = doc.getElementById('others-job-panel');
+      if (left) left.remove();
+      modal.classList.add('hidden');
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.DB.deleteJob(own.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('(v259 fix NOPHOTO) Finish with no photos asks first, and the job then points at a button that is there', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const modal = doc.getElementById('inspection-modal');
+    const real = win.Dialog.confirm;
+    const job = await win.DB.addJob({ name: 'V259 No Photos', jobType: 'pest_treatment' });
+    let answer = false;
+    const asked = [];
+    try {
+      win.Dialog.confirm = (msg, opts) => { asked.push(opts && opts.title); return Promise.resolve(answer); };
+      await win.showJobViewById(job.id);
+      doc.getElementById('start-inspection-btn').click();
+      await waitFor(() => !modal.classList.contains('hidden'), 'started');
+      await wait(300);
+      doc.getElementById('inspection-finish-btn').click();
+      await wait(300);
+      assert(asked.includes('Finish with no photos?'), 'asked');
+      assert(!modal.classList.contains('hidden'), 'Go back stays on the visit');
+      answer = true;
+      doc.getElementById('inspection-finish-btn').click();
+      await waitFor(() => navView(doc) === 'view-report', 'Finish anyway opens the report');
+      assertEqual(navView(doc), 'view-report', 'finished');
+      await win.showJobViewById(job.id);
+      await wait(200);
+      const hint = doc.getElementById('gallery-empty').textContent;
+      assert(/Tap Add more photos above/.test(hint) && !/green Start/.test(hint), `the hint names the button there is (${hint})`);
+    } finally {
+      win.Dialog.confirm = real;
+      modal.classList.add('hidden');
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
+  test('(v259 fix HELPHERE) Help is on the job, the visit and the report, opens on that screen\'s topic, and More answers for the screen you were on', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const modal = doc.getElementById('inspection-modal');
+    const job = await win.DB.addJob({ name: 'V259 Help Here' });
+    const first = () => { const p = doc.getElementById('help-panel'); const t = p && p.querySelector('.help-topic'); const id = t ? t.dataset.topic : ''; if (p) p.remove(); return id; };
+    const amAdmin = win.Team.amAdmin;
+    try {
+      await win.showJobViewById(job.id);
+      doc.querySelector('#view-job .help-q').click();
+      assertEqual(first(), 'job', 'on the job');
+      modal.classList.remove('hidden');
+      doc.querySelector('#inspection-modal .help-q').click();
+      const over = doc.getElementById('help-panel');
+      assert(over && !modal.contains(over), 'laid over the visit, which stays open');
+      assertEqual(first(), 'walk', 'on the visit');
+      modal.classList.add('hidden');
+      await win.ReportUI.openReview(job.id);
+      doc.querySelector('#view-report .help-q').click();
+      assertEqual(first(), 'report', 'on the report');
+      assert(doc.querySelector('#view-report-section .help-q'), 'and on a question');
+      await win.Scheduler.open();
+      await waitFor(() => navView(doc) === 'view-scheduler', 'the diary');
+      if (!doc.body.classList.contains('desk')) {
+        doc.getElementById('tab-more').click();
+        await wait(200);
+        doc.getElementById('open-help-btn').click();
+        assertEqual(first(), 'diary', 'through More, still the diary');
+      }
+      win.Team.amAdmin = () => false;
+      const p = win.HelpUI.open('job');
+      const ids = Array.from(p.querySelectorAll('.help-topic')).map((x) => x.dataset.topic);
+      assertEqual(ids[1], 'stuck', 'I\'m stuck comes second');
+      assert(!ids.includes('subs') && !/Owners:/.test(p.textContent), 'a technician is not told what only an owner can do');
+      const stuck = win.HelpUI.TOPICS.find((t) => t.id === 'stuck').points.join(' ');
+      const app = await (await fetch('../app.js')).text();
+      for (const words of ['Continue inspection', 'Add more photos']) assert(stuck.includes(words) && app.includes(words), `"${words}" is the button's name`);
+    } finally {
+      win.Team.amAdmin = amAdmin;
+      first();
+      modal.classList.add('hidden');
+      win.hideAllAppViews();
+      await win.DB.deleteJob(job.id);
+      await win.showJobListView();
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler
@@ -73350,6 +73479,17 @@
           const W = frame.contentWindow;
           if (W && W.Services && typeof W.Services.rememberPick === 'function') W.Services.rememberPick('');
         } catch (e) { /* the app is not loaded yet: nothing remembered */ }
+        // v259: Finish asks when no photo was taken. The tests that finish an
+        // empty visit are about what comes next, so it is answered "Finish
+        // anyway" for them; the v259 NOPHOTO test answers it itself.
+        try {
+          const W = frame.contentWindow;
+          if (W && W.confirm && !W.confirm.v259) {
+            const was = W.confirm;
+            W.confirm = (m) => (/^Finish with no photos\?/.test(String(m)) ? true : was.call(W, m));
+            W.confirm.v259 = true;
+          }
+        } catch (e) { /* not loaded yet */ }
         try {
           await t.fn();
           results.push({ name: t.name, pass: true });
