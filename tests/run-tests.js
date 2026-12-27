@@ -73470,6 +73470,72 @@
     assert(/distant: 'Well away from the building'/.test(app) && /rootRisk && tree\.proximityToStructure !== 'distant'/.test(app), 'in plain words, with no root warning for a tree far away');
   });
 
+  test('(v260 fix CAL) calendar import: Back straight after an answer goes back quietly, with nothing failing behind it, and the answer is kept', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const wasDemo = win.IS_DEMO;
+    const bad = [];
+    const onBad = (e) => { bad.push(String((e.reason && e.reason.message) || e.reason)); };
+    win.IS_DEMO = true;
+    win.addEventListener('unhandledrejection', onBad);
+    try {
+      await c242Setup(win);
+      await c242Open(win, doc);
+      const file = c242File(win, 'Jobs.ics', c242ScreenIcs());
+      c242Pick(win, doc, file);
+      await waitFor(() => doc.getElementById('calendar-import-counts'), 'the preview');
+      doc.querySelector('#calendar-import-possibles input[data-choice="same"]').click();
+      doc.getElementById('calendar-import-back-btn').click();
+      await waitFor(() => win.CalendarImportUI.state().step === 'pick', 'back at step 1');
+      await wait(400);
+      assertEqual(bad.join(' / '), '', 'nothing failed behind the screen');
+      assertEqual(win.CalendarImportUI.state().step, 'pick', 'still at step 1');
+      c242Pick(win, doc, file);
+      await waitFor(() => doc.getElementById('calendar-import-counts'), 'the preview again');
+      assert(doc.querySelector('#calendar-import-possibles input[data-choice="same"]:checked'), 'the answer was kept');
+    } finally {
+      win.removeEventListener('unhandledrejection', onBad);
+      win.IS_DEMO = wasDemo;
+      await c242Cleanup(win);
+    }
+  });
+
+  test('(v260 fix SECT) a report section still opening when the person goes Back does not open on top of the screen they went to', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V260 Section Back', address: '2 Quick St', jobType: 'termite' });
+    const real = win.DB.getSectionDraft;
+    const shown = () => Array.from(doc.querySelectorAll('section.view')).filter((v) => !v.classList.contains('hidden')).map((v) => v.id).join();
+    let letGo = null;
+    try {
+      await win.ReportUI.openReview(job.id);
+      await win.ReportUI.openArchive();
+      await win.ReportUI.openReview(job.id);
+      assertEqual(shown(), 'view-report', 'on the report, opened from Saved reports');
+      win.DB.getSectionDraft = (...a) => new Promise((res) => { letGo = () => res(real.apply(win.DB, a)); });
+      const row = doc.querySelector('#view-report li.report-section-item');
+      assert(row, 'the report lists its sections');
+      row.click();
+      await waitFor(() => letGo, 'the section is on its way');
+      doc.getElementById('report-back-btn').click();
+      await waitFor(() => shown() === 'view-archive', 'back at Saved reports');
+      letGo();
+      await wait(400);
+      assertEqual(shown(), 'view-archive', 'still there, and nothing on top');
+      // And it opens as always when nobody leaves.
+      win.DB.getSectionDraft = real;
+      await win.ReportUI.openReview(job.id);
+      doc.querySelector('#view-report li.report-section-item').click();
+      await waitFor(() => shown() === 'view-report-section', 'the section opens');
+    } finally {
+      win.DB.getSectionDraft = real;
+      if (letGo) letGo();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      win.hideAllAppViews();
+      if (win.showJobListView) win.showJobListView();
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

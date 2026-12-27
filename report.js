@@ -6083,6 +6083,7 @@
   }
 
   async function openSectionEditor(sectionId, opts) {
+    const cameFrom = visibleViewId();
     // Every way in except the Finish step itself is the whole section.
     if (!(opts && opts.finish)) finishRun = null;
     // v229: set again by Check and sign once it has opened this.
@@ -6188,6 +6189,11 @@
     applyFinishChrome();
     renderCurrentSectionFields();
 
+    // v260: the section takes a moment to open. If the person went somewhere
+    // else meanwhile (Back, another screen), they stay there: it used to open
+    // on top of that screen, both showing at once.
+    const now = visibleViewId();
+    if (cameFrom && now && now !== cameFrom && !['view-report', 'view-report-section'].includes(now)) return;
     hide(viewReport);
     show(viewReportSection);
   }

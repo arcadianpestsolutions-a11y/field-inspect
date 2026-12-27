@@ -316,7 +316,7 @@
         st.leaveCals = parsed.cals.length > 1 ? parsed.cals.map((c) => c.idx) : [];
       }
       Object.assign(st, { fileName: String(file.name || 'calendar.ics').slice(0, 120), fileKey, parsed, occ: null, cals: parsed.cals, zipNote, listing: '', listShown: 0, bringShown: 0 });
-      await replan();
+      if (!(await replan())) return;
       await goTo('preview');
     } catch (e) {
       if (stale()) return;
@@ -346,14 +346,20 @@
   async function planNow(fresh) {
     const [jobs, clients] = await Promise.all([DB.getJobs(), DB.getClients()]);
     const own = ownEmails();
+    // v260: Back was tapped while the diary was being read, and the file
+    // has been put away. There is nothing left to match.
+    if (!st.parsed) return null;
     if (fresh || !st.occ) st.occ = CI.occurrences(st.parsed, { now: Date.now(), own });
     return { plan: CI.plan(st.parsed, { jobs, clients, services: services(), choices: st.choices, own, leaveCals: st.leaveCals, occ: st.occ }), jobs };
   }
   async function replan(fresh) {
-    const { plan, jobs } = await planNow(fresh);
+    const got = await planNow(fresh);
+    if (!got) return false;
+    const { plan, jobs } = got;
     st.plan = plan;
     st.team = teamChoices(jobs);
     if (st.assignTo === null) st.assignTo = me();
+    return true;
   }
   function teamChoices(jobs) {
     const T = window.Team;
@@ -644,8 +650,7 @@
       do {
         redrawAgain = false;
         // eslint-disable-next-line no-await-in-loop
-        await replan();
-        if (st.step !== 'preview') return;
+        if (!(await replan()) || st.step !== 'preview') return;
         const y = window.scrollY;
         // eslint-disable-next-line no-await-in-loop
         await draw();
