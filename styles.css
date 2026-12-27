@@ -1345,6 +1345,7 @@ select {
 .photo-field-grid { display: flex; flex-wrap: wrap; gap: 8px; }
 .photo-field-tile { position: relative; width: 84px; height: 84px; border-radius: 10px; overflow: hidden; }
 .photo-field-tile img { width: 100%; height: 100%; object-fit: cover; }
+.photo-field-missing { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; padding: 22px 4px 4px; box-sizing: border-box; font-size: 11px; line-height: 1.2; text-align: center; color: var(--text); background: var(--border); }
 .photo-field-remove {
   position: absolute;
   top: 3px;

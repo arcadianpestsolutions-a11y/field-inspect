@@ -4436,13 +4436,16 @@
     };
   }
 
-  function remoteSwmsToLocal(rs) {
+  // v260: the photos this device holds stay on it, as for a report above. The
+  // server's copy has only where they are kept.
+  function remoteSwmsToLocal(rs, existingLocal) {
     return {
       id: rs.id,
       jobId: rs.job_id || null,
       title: rs.title || 'Safe Work Method Statement',
       siteAddress: rs.site_address || '',
-      sections: rs.sections || {},
+      sections: Object.fromEntries(Object.entries(mergeRemoteSections(rs.sections || {}, existingLocal ? existingLocal.sections || {} : {}))
+        .filter(([id]) => rs.sections && rs.sections[id])),
       signedAt: rs.signed_at || null,
       reviewDueAt: rs.review_due_at || null,
       schemaVersion: rs.schema_version || null,
@@ -4711,7 +4714,14 @@
       }
 
 
-      for (const report of await DB.getAllReports()) {
+      const holders = (await DB.getAllReports()).map((r) => ({
+        rec: r, again: () => DB.getReport(r.jobId), put: (x) => DB.putReportRaw(x),
+      }));
+      // v260: and a SWMS's photos, which never came down to a second phone.
+      for (const s of await DB.getAllSwms()) {
+        holders.push({ rec: s, again: () => DB.getSwms(s.id), put: (x) => DB.putSwmsRaw(x) });
+      }
+      for (const { rec: report, again, put } of holders) {
         const got = new Map();
         for (const sectionId of Object.keys(report.sections || {})) {
           const values = report.sections[sectionId] || {};
@@ -4730,7 +4740,7 @@
         // been saved meanwhile (an edit, or the send's own "sent" marks). The
         // pictures go onto the copy as it is now, not the one read before
         // they started, which put that older copy back over the newer save.
-        const fresh = await DB.getReport(report.jobId).catch(() => null);
+        const fresh = await again().catch(() => null);
         if (!fresh || !fresh.sections) continue;
         for (const values of Object.values(fresh.sections)) {
           for (const val of Object.values(values || {})) {
@@ -4738,7 +4748,7 @@
             for (const entry of val) if (entry && typeof entry === 'object' && !entry.blob && got.has(entry.path)) entry.blob = got.get(entry.path);
           }
         }
-        await DB.putReportRaw(fresh);
+        await put(fresh);
       }
     } catch (e) {
       console.warn('[sync] media download pass failed:', e.message || e);

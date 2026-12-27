@@ -211,6 +211,16 @@
   // throw anything away.
   let openedAs = '';
 
+  // A copy to edit, so Back can throw the changes away. A photo itself is kept
+  // as it is: v260, a copy made through JSON turned it into an empty object, and
+  // a section with a photo in it could never be opened again.
+  function copyValues(v) {
+    if (v instanceof Blob) return v;
+    if (Array.isArray(v)) return v.map(copyValues);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, copyValues(x)]));
+    return v;
+  }
+
   function openSection(sectionId) {
     const section = findSection(sectionId);
     if (!section) return;
@@ -221,7 +231,7 @@
     // time would overwrite an answer with the schema's suggestion each time
     // the technician came back to check something.
     pendingValues = saved
-      ? JSON.parse(JSON.stringify(saved))
+      ? copyValues(saved)
       : utils().defaultValuesForSection(section, window.Org);
 
     sectionTitleEl.textContent = section.title;

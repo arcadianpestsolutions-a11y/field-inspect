@@ -73536,6 +73536,76 @@
     }
   });
 
+  test('(v260 fix SWMS) a SWMS section with a photo in it opens again with the photo kept, and says when a photo is not here yet', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const cv = doc.createElement('canvas'); cv.width = 8; cv.height = 8;
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+    const st = await win.DB.createSwms({ jobId: null, title: 'V260 photo statement', siteAddress: '' });
+    const photos = async () => (await win.DB.getSwms(st.id)).sections.swmsPreStart.preStartPhotos;
+    const openIt = async () => {
+      await win.SwmsUI.openStatement(st.id);
+      doc.querySelector('#swms-section-list [data-section-id="swmsPreStart"], [data-section-id="swmsPreStart"]').click();
+      await waitFor(() => doc.querySelectorAll('#swms-section-fields .photo-field-tile').length === 2, 'the section opens with both photos');
+    };
+    try {
+      st.sections = { ...(st.sections || {}), swmsPreStart: { preStartPhotos: [{ id: 'v260-here', blob }, { id: 'v260-away', path: 'x/y.jpg' }] } };
+      await win.DB.saveSwms(st);
+      await openIt();
+      const tiles = doc.querySelectorAll('#swms-section-fields .photo-field-tile');
+      assert(tiles[0].querySelector('img'), 'the photo on this phone is shown');
+      assert(/not on this device yet/.test(tiles[1].textContent), 'the other one says it is not here yet');
+      doc.getElementById('swms-section-save-btn').click();
+      await waitFor(() => !doc.getElementById('swms-section-fields').offsetParent, 'saved');
+      const kept = await photos();
+      assert(kept[0].blob instanceof win.Blob && kept[0].blob.size === blob.size, 'the photo itself is still there after Save');
+      assertEqual(kept[1].path, 'x/y.jpg', 'and where the other one is kept');
+      await openIt();
+    } finally {
+      await win.DB.deleteSwms(st.id).catch(() => {});
+      win.hideAllAppViews();
+      if (win.showJobListView) win.showJobListView();
+    }
+  });
+  test('(v260 fix SWMS) SWMS photos come down to a second phone, and a newer copy from the server does not drop the ones held', async () => {
+    const src = await (await fetch('/sync.js')).text();
+    const pull = src.slice(src.indexOf('async function pullMissingMedia()'), src.indexOf('// ---------- Full two-way sync'));
+    assert(/DB\.getAllSwms\(\)/.test(pull) && /DB\.putSwmsRaw\(/.test(pull), 'the photo download covers SWMS');
+    const at = src.indexOf('function remoteSwmsToLocal(rs, existingLocal)');
+    assert(at > 0 && /mergeRemoteSections\(rs\.sections/.test(src.slice(at, at + 500)), 'and the photos held here are carried over');
+  });
+  test('(v260 fix BLANK) Check and sign stays on screen until the question it opens is drawn', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V260 No Blank', address: '3 Quick St', jobType: 'termite' });
+    const real = win.DB.getSectionDraft;
+    const shown = () => Array.from(doc.querySelectorAll('section.view')).filter((v) => !v.classList.contains('hidden')).map((v) => v.id).join();
+    let letGo = null;
+    try {
+      await win.ReportUI.prefillFieldValue(job.id, 'clientDetails', 'weather', 'Fine');
+      const r = await win.DB.getReport(job.id);
+      r.sections.walkthrough = { ...(r.sections.walkthrough || {}), set: 2 };
+      await win.DB.saveReport(r);
+      assert(await win.ReportUI.openCheckAndSign(job.id), 'Check and sign opens');
+      assertEqual(shown(), 'view-check-sign', 'on Check and sign');
+      const find = () => Array.from(doc.querySelectorAll('#view-check-sign .cs-answer, #view-check-sign .cs-more')).find((b) => b.tagName === 'BUTTON' && b.offsetParent && /^(Answer|Add details)$/.test(b.textContent.trim())); await waitFor(find, 'a question to open'); const btn = find();
+      win.DB.getSectionDraft = (...a) => new Promise((res) => { letGo = () => res(real.apply(win.DB, a)); });
+      btn.click();
+      await waitFor(() => letGo, 'the question is on its way');
+      assertEqual(shown(), 'view-check-sign', 'the page is still there while it opens');
+      assert(doc.getElementById('view-check-sign').inert, 'and takes no second tap');
+      letGo();
+      await waitFor(() => shown() === 'view-report-section', 'then the question, alone');
+      assert(!doc.getElementById('view-check-sign').inert, 'the page takes taps again');
+    } finally {
+      win.DB.getSectionDraft = real;
+      if (letGo) letGo();
+      await win.DB.deleteJob(job.id).catch(() => {});
+      win.hideAllAppViews();
+      if (win.showJobListView) win.showJobListView();
+    }
+  });
+
   async function runAll() {
     // Two concurrent runs share `results` and the test database, so they
     // interleave into nonsense: counts drift mid-run and every scheduler

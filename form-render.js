@@ -420,13 +420,22 @@
         photos.forEach((p, idx) => {
           const tile = document.createElement('div');
           tile.className = 'photo-field-tile';
-          const img = document.createElement('img');
-          // Revoked when the tile goes, so a long form does not leak a blob
-          // URL per photo per redraw.
-          const url = URL.createObjectURL(p.blob);
-          img.src = url;
-          img.addEventListener('load', () => URL.revokeObjectURL(url), { once: true });
-          tile.appendChild(img);
+          if (p.blob instanceof Blob) {
+            const img = document.createElement('img');
+            // Revoked when the tile goes, so a long form does not leak a blob
+            // URL per photo per redraw.
+            const url = URL.createObjectURL(p.blob);
+            img.src = url;
+            img.addEventListener('load', () => URL.revokeObjectURL(url), { once: true });
+            tile.appendChild(img);
+          } else {
+            // v260: taken on another phone and not here yet. It says so; it
+            // used to stop the whole section from opening.
+            const missing = document.createElement('span');
+            missing.className = 'photo-field-missing';
+            missing.textContent = 'Photo not on this device yet';
+            tile.appendChild(missing);
+          }
           const del = document.createElement('button');
           del.type = 'button';
           del.className = 'photo-field-remove';

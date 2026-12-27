@@ -6195,6 +6195,7 @@
     const now = visibleViewId();
     if (cameFrom && now && now !== cameFrom && !['view-report', 'view-report-section'].includes(now)) return;
     hide(viewReport);
+    if (viewCheckSign) hide(viewCheckSign);
     show(viewReportSection);
   }
 
@@ -6667,12 +6668,18 @@
   // One question, on its own screen, then back to the page. `preset` puts an
   // answer on that screen first, not saved until Save ("I cut or drilled
   // something" opens the invasive question at Yes, to ask the permission).
+  // v260: Check and sign stays on screen, but takes no taps, until the question
+  // is drawn. It used to go first, and left nothing on screen for a moment.
+  async function fromCheck(open) {
+    const page = viewCheckSign;
+    if (page) page.inert = true;
+    try { await open(); } finally { if (page) page.inert = false; }
+  }
   async function askOne(sectionId, fieldId, preset) {
     if (!currentReport || currentReport.finalizedAt || !findSection(sectionId)) return;
     const jobId = currentJobId;
     finishRun = { fieldId: null, history: [], skipped: new Set(), busy: false, only: true };
-    if (viewCheckSign) hide(viewCheckSign);
-    await finishShow(sectionId, fieldId);
+    await fromCheck(() => finishShow(sectionId, fieldId));
     if (currentJobId !== jobId || !finishRun) return;
     sectionReturnToCheck = jobId;
     if (preset) {
@@ -6684,8 +6691,7 @@
   async function openSectionFromCheck(sectionId) {
     if (!currentReport || !findSection(sectionId)) return;
     const jobId = currentJobId;
-    if (viewCheckSign) hide(viewCheckSign);
-    await openSectionEditor(sectionId);
+    await fromCheck(() => openSectionEditor(sectionId));
     if (currentJobId === jobId) sectionReturnToCheck = jobId;
   }
 

@@ -514,7 +514,7 @@
     i.autocomplete = 'off';
     for (const [k, v] of Object.entries(attrs || {})) i.setAttribute(k, v);
     i.disabled = readOnly;
-    i.addEventListener('input', () => { if (!readOnly) onInput(i.value); });
+    i.addEventListener('input', () => { if (!readOnly && current) onInput(i.value); });
     return i;
   }
 
@@ -740,7 +740,7 @@
       t.maxLength = 4000;
       t.value = value || '';
       t.disabled = readOnly;
-      t.addEventListener('input', () => { if (!readOnly) set(t.value); });
+      t.addEventListener('input', () => { if (!readOnly && current) set(t.value); });
       const wrap = make('label', 'field-row');
       wrap.append(make('span', 'field-label', label), t);
       if (hint) wrap.appendChild(make('span', 'quote-hint', hint));
