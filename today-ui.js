@@ -138,7 +138,7 @@
   }
 
   // ---------- Rendering ----------
-  const STATUS_WORD = { new: 'New', in_progress: 'In progress', review: 'Report review', completed: 'Done' };
+  const STATUS_WORD = { new: 'New', in_progress: 'In progress', review: 'Report to finish', completed: 'Done' };
 
   function openJob(job) {
     if (window.showJobViewById) window.showJobViewById(job.id);

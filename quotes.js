@@ -534,7 +534,7 @@
     const pushed = S && typeof S.pushQuote === 'function' ? await Promise.resolve(S.pushQuote(saved)).catch(() => 'failed') : 'offline';
     if (pushed === 'refused') {
       const say = window.Common && window.Common.toast;
-      if (say) say(`Scope's server did not take the booking on ${saved.number || 'the quote'}. Tell the office this job is booked, so it is not booked twice.`);
+      if (say) say(`The booking did not save on ${saved.number || 'the quote'}. Tell the office this job is booked, so it is not booked twice.`);
     }
     return saved;
   }

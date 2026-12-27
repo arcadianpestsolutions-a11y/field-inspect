@@ -1431,18 +1431,18 @@
   function xeroPushWords(pushed) {
     const r = pushed && pushed.result;
     if (r === 'refused' || r === 'skipped') {
-      return "Scope's server would not take this invoice from your login, so it cannot go to Xero. "
+      return "Scope would not accept this invoice from your login, so it cannot go to Xero. "
         + 'Most likely its job is now assigned to someone else. Ask the office to check that job.';
     }
     if (r === 'error' && pushed.jobNotThere) {
-      return "This invoice's job has not reached Scope's cloud yet, so the invoice cannot go to Xero. Try again in a minute.";
+      return "This invoice's job has not uploaded yet, so the invoice cannot go to Xero. Try again in a minute.";
     }
     if (r === 'waiting') return 'This invoice gets its number once you are online. Try again when you have signal.';
-    return "This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.";
+    return "This invoice has to upload before it can go to Xero. Try again when you have signal.";
   }
 
   xeroBtn.addEventListener('click', async () => {
-    if (!window.Xero) { toast('Xero is not configured.'); return; }
+    if (!window.Xero) { toast('Xero is not set up.'); return; }
     const totals = I.computeTotals(current);
     if (totals.totalCents <= 0) { toast('Add at least one line with an amount before sending to Xero.'); return; }
     if (!String(current.clientName || '').trim()) { toast('Enter who the invoice is billed to first.'); return; }

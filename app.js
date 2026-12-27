@@ -675,7 +675,7 @@
       // Reading 'Synced' here would be a lie a technician acts on, so the
       // bar says which half failed and the detail line explains it.
       statusPart = 'Some items not backed up';
-    } else if (status.state === 'error') statusPart = 'Sync error — will retry';
+    } else if (status.state === 'error') statusPart = 'Could not sync, will try again';
     else statusPart = 'Not synced yet';
     syncStatusText.textContent = (loggedInEmail ? 'Signed in as ' + loggedInEmail : '') + (statusPart ? ' · ' + statusPart : '');
 
@@ -824,7 +824,7 @@
     b.className = 'card job-next-visit';
     b.textContent = next.scheduledAt
       ? `📅 Next visit booked: ${new Date(next.scheduledAt).toLocaleString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })} ›`
-      : '📅 Next visit raised, not booked a time yet ›';
+      : '📅 Next visit added, no time booked yet ›';
     b.addEventListener('click', () => showJobView(next.id));
     const host = viewJob.querySelector('.content') || viewJob;
     host.insertBefore(b, host.firstChild);
@@ -1081,7 +1081,7 @@
           .from('comms_opt_outs').delete().eq('id', row.dataset.optOutId).select('id');
         if (error) { toast('Could not turn it back on — check your connection.'); return; }
         if (!removed || !removed.length) {
-          await window.Dialog.alert('Only an admin can turn messages back on for someone who texted STOP.', { title: 'Ask an admin' });
+          await window.Dialog.alert('Only the owner can turn messages back on for someone who texted STOP.', { title: 'Ask the owner' });
           return;
         }
         // Every job this person has, not just this one: the endpoint flagged
@@ -1575,7 +1575,7 @@
       h.textContent = 'Set up a repeat plan';
       const p = document.createElement('p');
       p.className = 'app-dialog-message';
-      p.textContent = 'How often should this property be visited? The next visit is raised by itself each time one is finished.';
+      p.textContent = 'How often should this property be visited? Each time a visit is finished, the next one is added for you to book.';
       const grid = document.createElement('div');
       grid.className = 'plan-interval-grid';
       let done = false;
@@ -1629,7 +1629,7 @@
       // report set a due date comes back through Follow-ups instead.
       planText.textContent = (job.status === 'completed' && job.nextDueAt)
         ? `🔁 On a plan: ${planWords(n)}. Next due ${fmtDate(job.nextDueAt)}: it will show in Follow-ups to book.`
-        : `🔁 On a plan: ${planWords(n)}. The next visit is raised automatically.`;
+        : `🔁 On a plan: ${planWords(n)}. The next visit is added when this one is finished.`;
       planBtn.textContent = 'Stop plan';
     } else {
       // Says what the due date (if any) will do, so it does not read as the
@@ -1697,7 +1697,7 @@
 
     if (job.recurrenceMonths) {
       if (!await askConfirm(
-        'This property will stop coming back on its own. Visits already raised stay where they are.',
+        'No more visits will be added for this property. Visits already added stay where they are.',
         { title: 'Stop the recurring plan?', okLabel: 'Stop plan', danger: true })) return;
       await DB.updateJob(jobId, { recurrenceMonths: null });
       toast('Plan stopped');
@@ -2043,7 +2043,7 @@
 
     if (job.status === 'review' || job.status === 'completed') {
       show(viewReportBtn);
-      viewReportBtn.textContent = job.status === 'completed' ? '✓ View Finalized Report' : '📄 Open Report';
+      viewReportBtn.textContent = job.status === 'completed' ? '✓ View signed report' : '📄 Open Report';
       // In review, the report IS the next step, so it looks like one. Once the
       // report is finalized it is just a place to look, and goes quiet.
       const reportIsNext = job.status === 'review';
@@ -3434,7 +3434,7 @@
         // An offboarded customer booking again is a customer again (v162).
         if (existing && existing.archivedAt && window.FollowUpsUI) {
           await DB.saveClient(Object.assign({}, existing, { archivedAt: null, archivedReason: '' }));
-          toast(`${existing.name || 'This customer'} was offboarded, and is back on your books.`);
+          toast(`${existing.name || 'This client'} was a past client, and is back on your books.`);
         }
       }
     } catch (err) {
@@ -4079,7 +4079,7 @@
     const waiting = signedIn ? currentCaptures.filter(notUploaded).length : 0;
     const safety = !signedIn ? 'saved on this device' : (waiting ? `saved on this device · ${waiting} not uploaded yet` : 'saved on this device and backed up');
     galleryCountEl.textContent = currentCaptures.length
-      ? `${visible.length === currentCaptures.length ? currentCaptures.length : visible.length + ' of ' + currentCaptures.length} capture${currentCaptures.length === 1 ? '' : 's'} · ${safety}`
+      ? `${visible.length === currentCaptures.length ? currentCaptures.length : visible.length + ' of ' + currentCaptures.length} ${currentCaptures.length === 1 ? 'photo or note' : 'photos and notes'} · ${safety}`
       : '';
 
     if (currentCaptures.length > 0) show(gallerySelectToggle);
@@ -4212,7 +4212,7 @@
 
   selectionZoneBtn.addEventListener('click', () => {
     if (!selectedCaptureIds.size) return;
-    bulkZoneHint.textContent = `Set the area for ${selectedCaptureIds.size} selected capture${selectedCaptureIds.size === 1 ? '' : 's'}.`;
+    bulkZoneHint.textContent = `Set the area for ${selectedCaptureIds.size} selected item${selectedCaptureIds.size === 1 ? '' : 's'}.`;
     bulkZoneInput.value = '';
     show(bulkZoneModal);
     bulkZoneInput.focus();
@@ -4260,7 +4260,7 @@
       await DB.updateCapture(id, { zone });
     }
     hide(bulkZoneModal);
-    toast(`Area updated for ${count} capture${count === 1 ? '' : 's'}`);
+    toast(`Area updated for ${count} item${count === 1 ? '' : 's'}`);
     exitSelectMode();
     await renderGallery();
   });
@@ -4299,18 +4299,18 @@
       : '';
     if (signed) {
       reason = (await askPrompt(
-        `Delete ${n} selected capture${n === 1 ? '' : 's'}?${inReportLine} The report's history will show it.\n\nGive a reason (recorded with the change):`,
+        `Delete ${n} selected item${n === 1 ? '' : 's'}?${inReportLine} The report's history will show it.\n\nGive a reason (recorded with the change):`,
         '',
         { title: 'Delete photos from a signed report', okLabel: 'Delete', multiline: true, placeholder: 'e.g. Wrong photos: taken at the house next door' },
       ) || '').trim();
       if (!reason) { toast('Not deleted. A reason is needed to change a signed report.'); return; }
-    } else if (!await askConfirm(`Delete ${n} selected capture${n === 1 ? '' : 's'}?${inReportLine}`,
-      { title: 'Delete captures', okLabel: 'Delete', danger: true })) return;
+    } else if (!await askConfirm(`Delete ${n} selected item${n === 1 ? '' : 's'}?${inReportLine}`,
+      { title: 'Delete photos and notes', okLabel: 'Delete', danger: true })) return;
     exitSelectMode();
     await window.UndoDelete.start({
       kind: 'capture',
       ids,
-      message: `${n} capture${n === 1 ? '' : 's'} deleted`,
+      message: `${n} item${n === 1 ? '' : 's'} deleted`,
       commit: async () => {
         // v219: asked again now. The delete waited out the Undo bar, and the
         // report may have been signed meanwhile (here, or on another phone).
@@ -4613,7 +4613,7 @@
             if (!(window.ReportUI && window.ReportUI.recordInteriorObstructions)) return false;
             try {
               const saved = await window.ReportUI.recordInteriorObstructions(startJobId, list);
-              if (!saved) { toast('This report is finalized, so the inside notes were not changed.'); return true; }
+              if (!saved) { toast('This report is signed, so the inside notes were not changed.'); return true; }
               toast(list.length ? 'Inside notes added to the report.' : 'Saved: nothing blocked the view inside.');
               return true;
             } catch (err) {
@@ -4626,7 +4626,7 @@
             if (!(window.ReportUI && window.ReportUI.recordAccessAnswer)) return true;
             try {
               const saved = await window.ReportUI.recordAccessAnswer(startJobId, area, value);
-              if (!saved) { toast('This report is finalized, so that answer was not written into it.'); return true; }
+              if (!saved) { toast('This report is signed, so that answer was not written into it.'); return true; }
               toast('Saved to the report.');
               return true;
             } catch (err) {
@@ -5389,7 +5389,7 @@
     hint.className = 'business-hint';
     hint.textContent = 'These appear on every report and invoice you issue. '
       + 'Changing them here changes what new documents say — reports already '
-      + 'finalized keep the details they were signed with. (The name, logo and '
+      + 'signed keep the details they had then. (The name, logo and '
       + 'colour at the top of a report are kept for reports signed from this update on.)';
     card.appendChild(hint);
 
@@ -5810,7 +5810,7 @@
       copyAllBtn.type = 'button';
       copyAllBtn.className = 'btn btn-outline full hidden';
       copyAllBtn.id = 'business-sharepoint-copy-all';
-      copyAllBtn.textContent = 'Copy all finalised jobs to SharePoint';
+      copyAllBtn.textContent = 'Copy all signed jobs to SharePoint';
       copyAllBtn.addEventListener('click', async () => {
         copyAllBtn.disabled = true;
         try {
@@ -5823,13 +5823,13 @@
         } catch (e) {
           toast(`Copy stopped: ${e.message || e}`);
         }
-        copyAllBtn.textContent = 'Copy all finalised jobs to SharePoint';
+        copyAllBtn.textContent = 'Copy all signed jobs to SharePoint';
         copyAllBtn.disabled = false;
       });
       card.append(head, state, copyAllBtn);
       window.SharePoint.status({ fresh: true }).then((s) => {
         if (s.configured && !s.error) {
-          state.textContent = 'Connected. Finalised reports, sent invoices and job photos are copied into each client\'s folder automatically.';
+          state.textContent = 'Connected. Signed reports, sent invoices and job photos are copied into each client\'s folder automatically.';
           copyAllBtn.classList.remove('hidden');
         } else if (s.error) {
           state.textContent = `Not working yet: ${s.error}`;
@@ -5968,11 +5968,31 @@
     // later), and the logo and colour, which are not boxes.
     function settingsNow() {
       const boxes = Array.from(card.querySelectorAll('input, textarea, select'))
-        .filter((i) => i.type !== 'file' && !i.readOnly)
+        .filter((i) => i.type !== 'file' && !i.readOnly && i.id !== 'settings-jump')
         .map((i) => (i.type === 'checkbox' || i.type === 'radio' ? i.checked : i.value));
       return JSON.stringify([boxes, logoValue, colourValue]);
     }
     const settingsAtOpen = settingsNow();
+    // v258: Settings is one long page. This goes straight to a part of it; it
+    // only scrolls, so nothing typed is lost.
+    const parts = Array.from(card.querySelectorAll('.business-subhead'));
+    const jumpWrap = document.createElement('label');
+    jumpWrap.className = 'business-field';
+    jumpWrap.appendChild(Object.assign(document.createElement('span'), { className: 'business-label', textContent: 'Go to' }));
+    const jump = document.createElement('select');
+    jump.id = 'settings-jump';
+    jump.appendChild(new Option('Choose a part of Settings', ''));
+    parts.forEach((p, i) => jump.appendChild(new Option(p.textContent, String(i))));
+    jump.addEventListener('change', () => {
+      const to = jump.value === '' ? null : parts[Number(jump.value)];
+      jump.value = '';
+      if (!to) return;
+      to.tabIndex = -1;
+      to.scrollIntoView({ block: 'start' });
+      to.focus({ preventScroll: true });
+    });
+    jumpWrap.appendChild(jump);
+    h.insertAdjacentElement('afterend', jumpWrap);
     document.body.appendChild(panel);
     const start = opts && typeof opts.focus === 'string' && inputs[opts.focus] ? inputs[opts.focus] : inputs.name;
     start.focus();
@@ -6303,15 +6323,15 @@
     } else {
       const question = inReport
         ? `Delete this photo? It is also in the report, under ${where}, and will be taken out of the report too.`
-        : 'Delete this capture?';
-      if (!await askConfirm(question, { title: inReport ? 'Delete photo' : 'Delete capture', okLabel: 'Delete', danger: true })) return;
+        : 'Delete this photo or note?';
+      if (!await askConfirm(question, { title: inReport ? 'Delete photo' : 'Delete it?', okLabel: 'Delete', danger: true })) return;
     }
     hide(detailModal);
     currentDetailCaptureId = null;
     await window.UndoDelete.start({
       kind: 'capture',
       ids: [captureId],
-      message: inReport ? 'Photo deleted, and taken out of the report' : 'Capture deleted',
+      message: inReport ? 'Photo deleted, and taken out of the report' : 'Deleted',
       // The owner: out of the report first; if that fails, the photo is
       // still on the job. Anyone else: see deletePhotoFromJob.
       commit: async () => {
@@ -6368,7 +6388,7 @@
     const why = String(reason || '').trim();
     return {
       title: 'Not deleted',
-      text: `Not deleted: the server is keeping this job.${why ? ` ${why}` : ''} It is back in your job list.`,
+      text: `Not deleted: Scope has to keep this job.${why ? ` ${why}` : ''} It is back in your job list.`,
     };
   }
   window.addEventListener('scope:job-delete-refused', async (e) => {
@@ -6384,7 +6404,7 @@
     const d = (e && e.detail) || {};
     const what = { reports: 'report', invoices: 'invoice', clients: 'client', leads: 'lead', swms: 'safety statement' }[d.table] || 'record';
     jobsComingBackUntil = Date.now() + 3 * 60000;
-    toast(`Not deleted: the server is keeping this ${what}. It is back on this device.`);
+    toast(`Not deleted: Scope has to keep this ${what}. It is back on this device.`);
   });
   // v248 (audit DATA-5): a job was deleted elsewhere while this phone still
   // held work the server never had. It is now a job of its own.

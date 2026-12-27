@@ -386,7 +386,7 @@
     card.appendChild(el('p', 'business-hint terms-advice',
       'Scope\'s wording is a starting point, not legal advice. Have a solicitor read your terms before you rely on them.'));
     const agreement = el('p', 'business-hint terms-agreement',
-      'The agreement clients accept before a visit is set on Scope\'s server and is not changed here.');
+      'The agreement clients accept before a visit is set by Scope and is not changed here.');
     agreement.id = 'terms-agreement-note';
     card.appendChild(agreement);
     if (!editable) {

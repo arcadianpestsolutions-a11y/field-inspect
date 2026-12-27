@@ -29,7 +29,7 @@
     // Client is newer than the deployed function: the feature shipped but
     // the server side hasn't been deployed yet.
     if (/unknown action/i.test(raw)) {
-      return 'This AI feature is not switched on yet — the app has it, the server still needs updating. Nothing you did wrong.';
+      return 'This AI feature is not switched on yet — tell Scope support in Help > Report a problem. It is nothing you did wrong.';
     }
     // The AI provider turned Scope's own key away (v147). Checked before the
     // sign-in case below, because it also carries a 401 and used to tell the
@@ -47,7 +47,7 @@
     }
     if (/\b404\b|not found/i.test(raw)) {
       // v246 (audit PROD-15): no "deployed"; the problem log has the detail.
-      return 'The AI could not be reached on Scope\'s server. Your photos are saved on this device. Try again later, or tell Scope support in Help > Report a problem.';
+      return 'The AI could not be reached. Your photos are saved on this device. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/timeout|timed out|\b504\b|deadline/i.test(raw)) {
       return 'The AI took too long to answer. Try again, or with fewer photos at once.';
@@ -60,7 +60,7 @@
     // HTTP status to whoever wrote the code and nothing at all to the person
     // holding the phone, so it never ships as-is.
     if (/non-2xx status code/i.test(raw)) {
-      return 'The AI service rejected that request. If it keeps happening, the server may need updating.';
+      return 'The AI service rejected that request. If it keeps happening, tell Scope support in Help > Report a problem.';
     }
     return raw;
   }

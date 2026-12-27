@@ -1550,7 +1550,7 @@
         const note = document.createElement('p');
         note.className = 'plan-field-signed';
         note.id = 'plan-signed-note';
-        note.textContent = 'This certificate is signed. A change to the plan is an amendment: you will be asked why when you save this page, and it goes in the history.';
+        note.textContent = 'This certificate is signed. If you change the plan, you will be asked why when you save this page, and it goes in the history.';
         wrapEl.appendChild(note);
       }
     }
@@ -1586,7 +1586,7 @@
       values()[dataId] = JSON.stringify(out);
       if (host.changed) host.changed();
       draw();
-      toast(signed() ? 'Plan changed. Save this page to record the amendment.' : 'Marked-up plan added. Save this page to keep it.');
+      toast(signed() ? 'Plan changed. Save this page to keep the change.' : 'Marked-up plan added. Save this page to keep it.');
     }
 
     async function openSaved(openedBy) {

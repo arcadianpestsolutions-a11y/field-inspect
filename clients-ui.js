@@ -181,7 +181,7 @@
       // On a phone the due column is hidden: an overdue one is said here.
       late && !offboarded(client) ? `overdue since ${fmtDate(due)}` : '',
       places.length ? where : (client.address || ''),
-      offboarded(client) ? `Offboarded${client.archivedReason ? ': ' + client.archivedReason : ''}` : '',
+      offboarded(client) ? `Past client${client.archivedReason ? ': ' + client.archivedReason : ''}` : '',
     ].filter(Boolean).join(' · ');
     const last = lastAtOf(client, s);
     const col = (cls, text, title) => `<span class="client-col ${cls}"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(text || '')}</span>`;
@@ -210,7 +210,7 @@
     for (const client of next) {
       if (offboarded(client) && !headedOffboarded) {
         headedOffboarded = true;
-        html += '<li class="clients-offboarded-heading">Offboarded customers</li>';
+        html += '<li class="clients-offboarded-heading">Past clients</li>';
       }
       html += rowHtml(client);
     }
@@ -239,7 +239,7 @@
     if (moreObserver) { moreObserver.disconnect(); moreObserver = null; }
 
     subtitleEl.textContent = allClients.length
-      ? `${active.length.toLocaleString('en-AU')} ${active.length === 1 ? 'client' : 'clients'}${gone ? ` · ${gone} offboarded` : ''}`
+      ? `${active.length.toLocaleString('en-AU')} ${active.length === 1 ? 'client' : 'clients'}${gone ? ` · ${gone} past` : ''}`
       : '';
 
     listEl.innerHTML = '';
@@ -255,7 +255,7 @@
       t.type = 'button';
       t.id = 'clients-offboarded-toggle';
       t.className = 'link-btn clients-offboarded-toggle';
-      t.textContent = showOffboarded ? 'Hide offboarded customers' : `Show offboarded customers (${gone})`;
+      t.textContent = showOffboarded ? 'Hide past clients' : `Show past clients (${gone})`;
       t.addEventListener('click', () => { showOffboarded = !showOffboarded; renderList(); });
       listEl.appendChild(t);
     };
@@ -359,7 +359,7 @@
         if (done) await openClient(id);
       });
     }
-    b.textContent = offboarded(current) ? 'Bring back as a customer' : 'Offboard customer';
+    b.textContent = offboarded(current) ? 'Bring back as a client' : 'Move to past clients';
     // A client just made with + New client has nothing in it yet: nobody to
     // offboard (usability review, v208). It shows once a detail is saved.
     const blank = !['name', 'phone', 'email', 'address'].some((k) => String(current[k] || '').trim());
@@ -372,7 +372,7 @@
         note.className = 'client-offboarded-note';
         fieldsEl.parentNode.insertBefore(note, fieldsEl);
       }
-      note.textContent = `Offboarded ${fmtDate(current.archivedAt)}${current.archivedReason ? ' — ' + current.archivedReason : ''}. `
+      note.textContent = `Past client since ${fmtDate(current.archivedAt)}${current.archivedReason ? ' — ' + current.archivedReason : ''}. `
         + 'Hidden from your client list and Follow-ups, and not sent due reminders.';
     } else if (note) {
       note.remove();
@@ -1059,7 +1059,7 @@
       .map((v) => String(v || '').trim()).filter(Boolean).join(', ');
     const adding = !!madeHere && current.id === madeHere;
     const answer = await askConfirm(
-      `Possible duplicate: ${seen}. ${who} ${what}${match.archivedAt ? ' (offboarded)' : ''}. `
+      `Possible duplicate: ${seen}. ${who} ${what}${match.archivedAt ? ' (a past client)' : ''}. `
         + `Open that client, or ${adding ? 'add this one anyway' : 'save this one anyway'}?`,
       { title: 'Possible duplicate', okLabel: 'Open that client', cancelLabel: adding ? 'Add anyway' : 'Save anyway', dismissValue: null },
     );

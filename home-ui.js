@@ -450,7 +450,7 @@
 
   const TODAY_SHOWN = 6;
   // The same words the Today screen uses for a job that has been started.
-  const STATUS_FLAG = { in_progress: 'In progress', review: 'Report review', completed: 'Done' };
+  const STATUS_FLAG = { in_progress: 'In progress', review: 'Report to finish', completed: 'Done' };
   // v213: a person's initials on their colour, beside their name.
   function personDot(person) {
     const T = window.Team;

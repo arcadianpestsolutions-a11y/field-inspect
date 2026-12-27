@@ -95,7 +95,7 @@
       const text = [
         `Scope export, ${day}, part ${part}${last ? ' (the last)' : ''}`,
         '',
-        'scope-records.json (in part 1) holds every record. Scope can read it back: Archive, Restore from a backup file.',
+        'scope-records.json (in part 1) holds every record. Scope can read it back: Saved reports, Restore from a backup file.',
         '',
         'In this part:', ...lines.map((l) => `  ${l}`),
         ...(last ? ['', missing.length ? `Not included (${missing.length}):` : 'Nothing was missing.', ...missing.map((m) => `  ${m}`)] : []),

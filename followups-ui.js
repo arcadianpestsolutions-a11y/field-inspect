@@ -181,7 +181,7 @@
     const oldLate = groups.imported.filter((i) => i.level === 'overdue').length;
     if (sub) {
       const bits = [];
-      if (lateVisits) bits.push(`${plural(lateVisits, 'customer')} overdue`);
+      if (lateVisits) bits.push(`${plural(lateVisits, 'client')} overdue`);
       if (toSend) bits.push(`${plural(toSend, 'reminder')} to send`);
       if (oldLate) bits.push(`${n(oldLate)} due from your old system`);
       sub.textContent = bits.length ? bits.join(' · ') : 'Nobody overdue';
@@ -217,14 +217,14 @@
     }
     if (!shown.length) {
       list.appendChild(el('p', 'empty-hint', {
-        overdue: 'Nobody is overdue. Customers appear here the day their next service falls due.',
+        overdue: 'Nobody is overdue. Clients appear here the day their next service falls due.',
         soon: 'Nobody falls due in the next 30 days.',
         later: 'No client reminders are set beyond the next 30 days, and none were sent lately.',
         snoozed: 'Nobody is snoozed.',
         imported: 'No clients from your old system are due.',
         reviews: 'Nobody to ask just now. Clients show here for 14 days after their report is sent or their invoice is paid.',
         quotes: 'No quotes to book or chase. Accepted quotes show here, and sent ones with no answer after a few days.',
-        cleanup: 'Nobody looks inactive. Customers show here after "not interested", "moved away", months of no reply, or two years with no work.',
+        cleanup: 'Nobody looks inactive. Clients show here after "not interested", "moved away", months of no reply, or two years with no work.',
       }[tab]));
       return;
     }
@@ -242,7 +242,7 @@
       return;
     }
     if (tab === 'cleanup') {
-      list.appendChild(el('p', 'followups-hint', 'These customers look finished with. Offboarding hides them from your client list and follow-ups and stops their reminders. Their jobs and reports are kept, and you can bring them back any time.'));
+      list.appendChild(el('p', 'followups-hint', 'These clients look finished with. Moving them to past clients hides them from your client list and follow-ups and stops their reminders. Their jobs and reports are kept, and you can bring them back any time.'));
       for (const s of shown) list.appendChild(cleanupCard(s));
       return;
     }
@@ -266,7 +266,7 @@
 
   function nameOf(item) {
     const job = item.job || {};
-    return (item.client && window.Clients ? window.Clients.labelFor(item.client) : '') || job.name || job.address || 'Customer';
+    return (item.client && window.Clients ? window.Clients.labelFor(item.client) : '') || job.name || job.address || 'Client';
   }
   const phoneOf = (item) => String((item.client && item.client.phone) || (item.job && item.job.clientPhone) || '').trim();
 
@@ -316,7 +316,7 @@
     if (item.level === 'snoozed') row2.appendChild(btn('Unsnooze', 'btn-secondary', () => saveClientFollowUp(item, (f) => { delete f.snoozedUntil; return f; }), 'followup-unsnooze'));
     else row2.appendChild(btn('Snooze', 'btn-secondary', () => snoozeClient(item, c), 'followup-snooze'));
     row2.appendChild(btn('Open client', 'btn-secondary', () => { if (window.ClientsUI) window.ClientsUI.openClient(client.id); }, 'followup-open-client'));
-    row2.appendChild(btn('Offboard', 'btn-secondary followup-offboard', () => offboardClient(client.id), 'followup-offboard'));
+    row2.appendChild(btn('Move to past clients', 'btn-secondary followup-offboard', () => offboardClient(client.id), 'followup-offboard'));
     c.appendChild(row2);
     return c;
   }
@@ -410,7 +410,7 @@
     row2.appendChild(btn('Log a call', 'btn-secondary', () => logCall(item, c), 'followup-log'));
     if (item.level === 'snoozed') row2.appendChild(btn('Unsnooze', 'btn-secondary', () => unsnooze(item), 'followup-unsnooze'));
     else row2.appendChild(btn('Snooze', 'btn-secondary', () => snooze(item, c), 'followup-snooze'));
-    row2.appendChild(btn('Offboard', 'btn-secondary followup-offboard', () => offboardFromItem(item), 'followup-offboard'));
+    row2.appendChild(btn('Move to past clients', 'btn-secondary followup-offboard', () => offboardFromItem(item), 'followup-offboard'));
     c.appendChild(row2);
     return c;
   }
@@ -545,7 +545,7 @@
     row2.appendChild(btn('Change date', 'btn-secondary', async () => { if (await SR.changeDate(job.id)) await after(); }, 'svc-reminder-change'));
     row2.appendChild(btn('Remove', 'btn-secondary', async () => { if (await SR.remove(job.id)) await after(); }, 'svc-reminder-remove'));
     row2.appendChild(btn('Log a call', 'btn-secondary', () => logCall(item, c), 'followup-log'));
-    row2.appendChild(btn('Offboard', 'btn-secondary followup-offboard', () => offboardFromItem(item), 'followup-offboard'));
+    row2.appendChild(btn('Move to past clients', 'btn-secondary followup-offboard', () => offboardFromItem(item), 'followup-offboard'));
     c.appendChild(row2);
     return c;
   }
@@ -688,13 +688,13 @@
   async function offboardClient(clientId, reason) {
     const client = await DB.getClient(clientId);
     if (!client) return false;
-    const label = window.Clients ? window.Clients.labelFor(client) : (client.name || 'This customer');
+    const label = window.Clients ? window.Clients.labelFor(client) : (client.name || 'This client');
     const why = reason || await pickReason(label);
     if (!why) return false;
     const ok = reason ? await askConfirm(
       `${label} will be hidden from your client list and Follow-ups, and will not be sent due reminders. `
       + 'Their jobs and reports are kept, and you can bring them back from Clients any time.',
-      { title: `Offboard ${label}?`, okLabel: 'Offboard' }) : true;
+      { title: `Move ${label} to past clients?`, okLabel: 'Move' }) : true;
     if (!ok) return false;
     const now = Date.now();
     await DB.saveClient(Object.assign({}, client, { archivedAt: now, archivedReason: why }));
@@ -716,7 +716,7 @@
       if (f !== (job.followUp || null)) patch.followUp = f;
       if (Object.keys(patch).length) await DB.updateJob(job.id, patch);
     }
-    toast(mute ? `${label} offboarded. Automated messages are off for them.` : `${label} offboarded.`);
+    toast(mute ? `${label} is now a past client. Automated messages are off for them.` : `${label} is now a past client.`);
     await afterChange();
     return true;
   }
@@ -729,7 +729,7 @@
       const overlay = el('div', 'tester-feedback');
       overlay.setAttribute('role', 'dialog');
       const box = el('div', 'tester-feedback-card');
-      box.appendChild(el('h2', '', `Offboard ${label}?`));
+      box.appendChild(el('h2', '', `Move ${label} to past clients?`));
       box.appendChild(el('p', 'tester-feedback-sub', 'They are hidden from your client list and Follow-ups and are not sent due reminders. Their jobs and reports are kept, and you can bring them back from Clients any time.'));
       box.appendChild(el('p', 'tester-feedback-label', 'Why?'));
       const done = (v) => { overlay.remove(); resolve(v); };
@@ -762,7 +762,7 @@
       }
       if (Object.keys(patch).length) await DB.updateJob(job.id, patch);
     }
-    toast(`${window.Clients ? window.Clients.labelFor(next) : 'Customer'} is back on your books.`);
+    toast(`${window.Clients ? window.Clients.labelFor(next) : 'Client'} is back on your books.`);
     await afterChange();
     return true;
   }
@@ -770,12 +770,12 @@
   function cleanupCard(s) {
     const c = el('div', 'followup-card followup-cleanup');
     const head = el('div', 'followup-head');
-    head.append(el('span', 'followup-name', window.Clients ? window.Clients.labelFor(s.client) : (s.client.name || 'Customer')));
+    head.append(el('span', 'followup-name', window.Clients ? window.Clients.labelFor(s.client) : (s.client.name || 'Client')));
     head.append(el('span', 'followup-when', plural(s.jobs, 'job')));
     c.appendChild(head);
     c.appendChild(el('div', 'followup-chase', s.reason));
     const row = el('div', 'followup-actions');
-    row.appendChild(btn('Offboard', 'btn-primary', () => offboardClient(s.client.id), 'cleanup-offboard'));
+    row.appendChild(btn('Move to past clients', 'btn-primary', () => offboardClient(s.client.id), 'cleanup-offboard'));
     row.appendChild(btn('Open client', 'btn-secondary', () => { if (window.ClientsUI) window.ClientsUI.openClient(s.client.id); }, 'cleanup-open'));
     c.appendChild(row);
     return c;
@@ -830,7 +830,7 @@
       // Red only for customers overdue; a reminder to send is not one (v210 review).
       bar.classList.toggle('followups-banner-bad', c.overdue > 0);
       const parts = [];
-      if (c.overdue) parts.push(`${plural(c.overdue, 'customer')} overdue for their service`);
+      if (c.overdue) parts.push(`${plural(c.overdue, 'client')} overdue for their service`);
       if (c.reminders) parts.push(`${plural(c.reminders, 'reminder')} to send`);
       if (c.soon) parts.push(`${n(c.soon)} due in the next 30 days`);
       document.getElementById('followups-banner-text').textContent = `📞 ${parts.join(' · ')}`;

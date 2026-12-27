@@ -80,10 +80,10 @@
     const raw = String((err && err.message) || err || '');
     if (/client_acceptances|acceptance_requested_at/i.test(raw)) {
       // v246 (audit PROD-15): plain words; the detail is in the problem log.
-      return 'Client acceptance is not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.';
+      return 'Client acceptance is not ready yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/relation .* does not exist|could not find the table|schema cache/i.test(raw)) {
-      return 'Client links are not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.';
+      return 'Client links are not ready yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/not authenticated|jwt|permission denied|42501/i.test(raw)) return 'Sign in again, then try creating the link.';
     if (/failed to fetch|networkerror|load failed/i.test(raw) || navigator.onLine === false) {
@@ -328,7 +328,7 @@
       liveRow.agreement_requested_at = was;
       if (agreeBox) agreeBox.checked = !!was;
       hintEl.textContent = /agreement_requested_at|kind/i.test(String((e && e.message) || ''))
-        ? 'The inspection agreement is not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.'
+        ? 'The inspection agreement is not ready yet. Try again later, or tell Scope support in Help > Report a problem.'
         : errorText(e);
     }
   }

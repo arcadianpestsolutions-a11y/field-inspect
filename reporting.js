@@ -183,8 +183,10 @@
     // report being finalised. Its status alone is not enough: 'completed' has
     // no date on it, so it cannot be put in a period.
     const doneAt = (job) => {
-      if (job.inspectionEndedAt) return job.inspectionEndedAt;
       const rep = reports.find((r) => r.jobId === job.id);
+      // v258: the walk is closed but the report is not signed: not finished.
+      if (rep && !rep.finalizedAt) return null;
+      if (job.inspectionEndedAt) return job.inspectionEndedAt;
       return (rep && rep.finalizedAt) || null;
     };
     const completed = jobs.filter((j) => inRange(doneAt(j), range));

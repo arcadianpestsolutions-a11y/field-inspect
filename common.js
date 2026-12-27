@@ -64,8 +64,8 @@
     if (window.IS_DEMO || !S || typeof S.isAdmin !== 'function') return true;
     if (typeof S.currentUser === 'function' && !S.currentUser()) return true;
     if (S.isAdmin()) return true;
-    const say = `Only an admin can delete ${what}. Ask whoever runs Scope for your business to delete it.`;
-    if (window.Dialog) await window.Dialog.alert(say, { title: 'Ask an admin' });
+    const say = `Only the owner can delete ${what}. Ask them to delete it.`;
+    if (window.Dialog) await window.Dialog.alert(say, { title: 'Ask the owner' });
     else toast(say);
     return false;
   }

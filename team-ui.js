@@ -153,7 +153,7 @@
     try {
       res = await client().rpc('team_member_set_permission', { p_user: row.userId, p_key: key, p_allowed: allowed });
     } catch (e) {
-      throw new Error('Not changed: Scope could not reach the server. Try again when you have signal.');
+      throw new Error('Not changed: Scope could not connect. Try again when you have signal.');
     }
     const { data, error } = res || {};
     if (error) {
@@ -162,7 +162,7 @@
       // takeUnassigned yet (22023, "Scope does not know that permission.").
       const unknownKey = error.code === '22023' && /does not know that permission/i.test(String(error.message || ''));
       if (Pm.functionMissing(error) || unknownKey) throw new Error('Permissions cannot be changed yet: the server needs one more update. Nothing was changed.');
-      if (/fetch|network/i.test(String(error.message || ''))) throw new Error('Not changed: Scope could not reach the server. Try again when you have signal.');
+      if (/fetch|network/i.test(String(error.message || ''))) throw new Error('Not changed: Scope could not connect. Try again when you have signal.');
       throw new Error(error.message || 'Not changed. Try again.');
     }
     return cleanPerms(data);
@@ -481,7 +481,7 @@
     }
     let res;
     try { res = await client().rpc('team_invite_cancel', { p_invite: inv.id }); } catch (e) {
-      throw new Error('Not cancelled: Scope could not reach the server. Try again when you have signal.');
+      throw new Error('Not cancelled: Scope could not connect. Try again when you have signal.');
     }
     const { error } = res || {};
     if (error) throw new Error(error.message || 'Not cancelled. Try again.');
@@ -522,14 +522,14 @@
     try {
       res = await client().rpc('team_member_remove', { p_user: row.userId, p_jobs_to: to });
     } catch (e) {
-      throw new Error('Nobody was removed: Scope could not reach the server. Try again when you have signal.');
+      throw new Error('Nobody was removed: Scope could not connect. Try again when you have signal.');
     }
     const { data, error } = res || {};
     if (error) {
       if (/team_member_remove|function .* does not exist|PGRST202/i.test(`${error.message} ${error.code}`)) {
         throw new Error('Removing someone needs one more update on Scope\'s server. Nobody was removed.');
       }
-      if (/fetch|network/i.test(String(error.message || ''))) throw new Error('Nobody was removed: Scope could not reach the server. Try again when you have signal.');
+      if (/fetch|network/i.test(String(error.message || ''))) throw new Error('Nobody was removed: Scope could not connect. Try again when you have signal.');
       throw new Error(error.message || 'Nobody was removed. Try again.');
     }
     // The jobs that moved reach this phone with the next sync.
@@ -564,7 +564,7 @@
     for (const p of removalPoints(name)) what.appendChild(el('li', { text: p }));
     const jobsLine = jobs.length
       ? `${jobs.length} open ${jobs.length === 1 ? 'job is' : 'jobs are'} given to ${name} on this phone. Give ${jobs.length === 1 ? 'it' : 'them'} to:`
-      : `No open jobs are given to ${name} on this phone. Any on the server go to:`;
+      : `No open jobs are given to ${name} on this phone. Any others go to:`;
     const go = el('button', { type: 'button', class: 'btn btn-danger full', id: 'team-remove-confirm', text: `Remove ${name}` });
     const keep = el('button', { type: 'button', class: 'btn btn-secondary full', id: 'team-remove-cancel', text: 'Keep them on the team' });
     const card = el('div', { class: 'business-card team-remove-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'team-remove-title' }, [

@@ -98,7 +98,7 @@
       return {
         tone: 'never',
         text: total
-          ? `No backup has been made from ${thisDevice()}. ${plural(total, 'record', 'records')} exist only in this app${window.IS_DEMO ? '' : ' and the cloud'}.`
+          ? `No backup has been made from ${thisDevice()}. ${plural(total, 'record', 'records')} are only in this app${window.IS_DEMO ? '' : ' and online'}.`
           : `No backup has been made from ${thisDevice()}.`,
       };
     }

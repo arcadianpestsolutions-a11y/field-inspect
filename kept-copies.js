@@ -577,7 +577,7 @@
     // file there is read back and compared first (uploadPending).
     async upload(path, blob) {
       const sc = window.supabaseClient;
-      if (!sc || !sc.storage) return { ok: false, error: { message: 'Scope\'s cloud is not set up on this device' } };
+      if (!sc || !sc.storage) return { ok: false, error: { message: 'this device is not connected to Scope' } };
       try {
         const { error } = await sc.storage.from(BUCKET).upload(path, blob, { upsert: false, contentType: 'application/pdf' });
         if (!error) return { ok: true };
@@ -709,7 +709,7 @@
         // eslint-disable-next-line no-await-in-loop
         await putLocal({ ...fresh, fails, refused, nextAt: Date.now() + wait });
         if ((refused && fails === 1) || (!refused && fails === 3)) {
-          note(new Error(`A signed copy of a report has not uploaded after ${fails} ${fails === 1 ? 'try' : 'tries'}: ${(r.error && r.error.message) || 'no answer from the server'}`), 'kept copy: upload');
+          note(new Error(`A signed copy of a report has not uploaded after ${fails} ${fails === 1 ? 'try' : 'tries'}: ${(r.error && r.error.message) || 'no answer from Scope'}`), 'kept copy: upload');
         }
         if (answeredErr(r.error)) { inARow = 0; continue; }
         inARow += 1;
@@ -769,7 +769,7 @@
     if (!blob) {
       if (window.IS_DEMO) return { blob: null, reason: 'missing', why: `${name} is not on this device.` };
       if (o.cloud === false || !io.online() || !io.signedIn()) {
-        return { blob: null, reason: 'offline', why: `${name} is kept in Scope's cloud. Sign in with signal to open it.` };
+        return { blob: null, reason: 'offline', why: `${name} is kept online. Sign in with signal to open it.` };
       }
       try { blob = await io.download(e.path); } catch (err) { blob = null; }
       from = 'cloud';

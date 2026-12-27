@@ -180,7 +180,7 @@
       <button id="login-btn" class="btn btn-primary full">Log In</button>
       <p id="login-error" class="login-error hidden" role="alert"></p>
       <button id="login-forgot" type="button" class="link-btn login-forgot">Forgot password?</button>
-      <p class="login-hint">Don't have an account yet? Ask your admin to set one up for you.</p>
+      <p class="login-hint">Don't have an account yet? Ask the owner of your business to invite you.</p>
       <p id="build-version-label" class="build-version-label"></p>
     </div>
   </main>
@@ -242,7 +242,7 @@
         <button class="status-filter-chip active" data-status="all">All</button>
         <button class="status-filter-chip" data-status="new">New</button>
         <button class="status-filter-chip" data-status="in_progress">In Progress</button>
-        <button class="status-filter-chip" data-status="review">Review</button>
+        <button class="status-filter-chip" data-status="review">To finish</button>
         <button class="status-filter-chip" data-status="completed">Completed</button>
         <button class="status-filter-chip" data-status="due">Due</button>
       </div>
@@ -382,7 +382,7 @@
     </div>
 
     <div id="gallery" class="gallery"></div>
-    <p id="gallery-empty" class="empty-hint">No captures yet for this job. Photos and notes are captured during Start and Finish Inspection.</p>
+    <p id="gallery-empty" class="empty-hint">No photos or notes on this job yet. You take them in the inspection.</p>
   </main>
 
   <div id="selection-bar" class="action-bar selection-bar hidden">
@@ -422,7 +422,8 @@
       <!-- Landscape, and said first. The cover is a wide block on an A4 page,
            so a portrait shot gets letterboxed with the house small in the
            middle — and a house is wider than it is tall anyway. -->
-      <span class="inspection-prompt-sub"><strong>Turn the phone sideways.</strong> This becomes the report cover, and fills in most of the property details for you.</span>
+      <span class="inspection-prompt-sub"><strong>Turn the phone sideways.</strong> This becomes the report cover, and fills in most of the property details for you to check.</span>
+      <span class="inspection-prompt-sub inspection-prompt-ai">Your photos go to an AI service, which suggests answers for you to check.</span>
     </div>
     <!-- Guided walk (photo-walk.js): one step at a time after the front photo. -->
     <div id="inspection-walk" class="inspection-walk hidden" aria-live="polite"></div>
@@ -447,14 +448,14 @@
   <header class="detail-header">
     <button id="detail-close" class="icon-btn light" aria-label="Close">✕</button>
     <span id="detail-zone" class="detail-zone-label"></span>
-    <button id="detail-delete" class="icon-btn light" aria-label="Delete capture">🗑</button>
+    <button id="detail-delete" class="icon-btn light" aria-label="Delete">🗑</button>
   </header>
   <div class="detail-body" id="detail-body">
-    <button id="detail-prev" class="detail-nav-btn detail-nav-prev" aria-label="Previous capture">‹</button>
+    <button id="detail-prev" class="detail-nav-btn detail-nav-prev" aria-label="Previous">‹</button>
     <div class="detail-photo-zoom-wrap" id="detail-photo-zoom-wrap">
-      <img id="detail-photo" class="detail-photo hidden" alt="Capture photo" />
+      <img id="detail-photo" class="detail-photo hidden" alt="The photo" />
     </div>
-    <button id="detail-next" class="detail-nav-btn detail-nav-next" aria-label="Next capture">›</button>
+    <button id="detail-next" class="detail-nav-btn detail-nav-next" aria-label="Next">›</button>
     <div id="detail-audio-wrap" class="detail-audio-wrap hidden">
       <audio id="detail-audio" controls></audio>
     </div>
@@ -478,11 +479,11 @@
     <div class="card ai-draft-card">
       <div class="row spread">
         <div>
-          <strong>AI Draft</strong>
+          <strong>AI suggestions</strong>
           <p class="ai-draft-hint">Have AI read your photos and suggest answers for you to review.</p>
         </div>
       </div>
-      <button id="ai-draft-btn" class="btn btn-outline full">🤖 Generate AI Draft</button>
+      <button id="ai-draft-btn" class="btn btn-outline full">🤖 Suggest answers from the photos</button>
     </div>
 
     <div id="schema-mismatch-notice" class="card schema-mismatch hidden"></div>
@@ -629,7 +630,7 @@
       <button id="sop-discard-btn" class="btn btn-secondary full">Discard the draft</button>
       <button id="sop-reviewed-btn" class="btn btn-outline full">Reviewed: no changes needed</button>
       <button id="sop-print-btn" class="btn btn-outline full">Print / save as PDF</button>
-      <p id="sop-admin-note" class="empty-hint sop-admin-note hidden">Only an admin can approve changes.</p>
+      <p id="sop-admin-note" class="empty-hint sop-admin-note hidden">Only the owner can approve changes.</p>
     </div>
     <h2 id="sop-signed-title" class="business-heading">Read and signed</h2>
     <ul id="sop-signed" class="sop-small-list"></ul>
@@ -824,7 +825,7 @@
   <header class="topbar">
     <button id="business-back-btn" class="icon-btn" aria-label="Back">←</button>
     <div class="topbar-title">
-      <h1>Business</h1>
+      <h1>Business figures</h1>
       <span id="business-period-label" class="subtitle"></span>
     </div>
   </header>
@@ -992,7 +993,7 @@
       <h1>Diary</h1>
     </div>
     <button id="reminders-open" class="icon-btn labelled" aria-label="Tomorrow's reminders" title="Tomorrow's reminders"><span aria-hidden="true">🔔</span><span class="icon-label" aria-hidden="true">Reminders</span></button>
-    <button id="calendar-feed-open" class="icon-btn labelled" aria-label="Calendar feed" title="Subscribe from another calendar"><span aria-hidden="true">🔗</span><span class="icon-label" aria-hidden="true">Calendar</span></button>
+    <button id="calendar-feed-open" class="icon-btn labelled" aria-label="Calendar link" title="See your jobs in another calendar"><span aria-hidden="true">🔗</span><span class="icon-label" aria-hidden="true">Calendar</span></button>
     <button id="agent-open" class="icon-btn labelled" aria-label="Booking assistant" title="Booking assistant"><span aria-hidden="true">💬</span><span class="icon-label" aria-hidden="true">Assistant</span></button>
   </header>
 
@@ -1039,16 +1040,16 @@
        to. See calendar-feed.js — this only holds the markup it drives. -->
   <div id="calendar-feed-panel" class="agent-panel hidden">
     <div class="agent-head">
-      <span class="agent-title">Calendar feed</span>
+      <span class="agent-title">Calendar link</span>
       <button id="calendar-feed-close" class="icon-btn" aria-label="Close">✕</button>
     </div>
     <p id="calendar-feed-hint" class="calendar-feed-hint">Loading…</p>
     <div class="calendar-feed-url-row">
-      <input id="calendar-feed-url" type="text" class="hidden" readonly aria-label="Calendar feed link" />
+      <input id="calendar-feed-url" type="text" class="hidden" readonly aria-label="Calendar link address" />
       <button id="calendar-feed-copy" class="btn btn-secondary hidden">Copy</button>
     </div>
-    <button id="calendar-feed-generate" class="btn btn-outline full hidden">Generate link</button>
-    <button id="calendar-feed-regenerate" class="btn btn-outline full hidden">Regenerate link</button>
+    <button id="calendar-feed-generate" class="btn btn-outline full hidden">Make a link</button>
+    <button id="calendar-feed-regenerate" class="btn btn-outline full hidden">Make a new link</button>
   </div>
 
   <main class="content">
@@ -1200,8 +1201,8 @@
 
     <div id="ai-accuracy" class="ai-accuracy hidden"></div>
 
-    <button id="export-data-btn" class="btn btn-outline full">⬇ Export All Data</button>
-    <p class="empty-hint">Saves every job, report, invoice, quote, client, enquiry, stock record and safety statement as a file you keep yourself — a backup independent of the cloud. Photos aren't in it: they are kept on each phone and in your cloud storage, with no separate backup.</p>
+    <button id="export-data-btn" class="btn btn-outline full">⬇ Export records only (no photos)</button>
+    <p class="empty-hint">Saves every job, report, invoice, quote, client, enquiry, stock record and safety statement as one small file you keep yourself. Photos aren't in it, and there is no separate backup of them: to keep your own copy, use Export everything, with photos.</p>
 
     <button id="error-log-btn" class="btn btn-outline full">Copy problem log</button>
     <p id="error-log-hint" class="empty-hint">Nothing has gone wrong on this device.</p>

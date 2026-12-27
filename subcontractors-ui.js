@@ -325,7 +325,7 @@
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'subcontractors: open');
       toast(/fetch|network/i.test(String(e.message || e))
-        ? 'Could not reach the server. Try again when you have signal.'
+        ? 'Could not connect to Scope. Try again when you have signal.'
         : (e.message || 'Subcontractors could not be loaded.'));
       return;
     }

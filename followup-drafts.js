@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
 // followup-drafts.js - Follow-ups > Drafts (v231): a text and an email ready
-// for each customer to chase today, written by Scope's AI, checked and sent
+// for each client to chase today, written by Scope's AI, checked and sent
 // by a person.
 //
 // WHY       Tal, 15 Dec 2026, step 2 of his list: "AI follow-up drafts". His
@@ -250,7 +250,7 @@
     const g = S && S.greeting ? S.greeting(job || {}, client) : '';
     return /^Hi (?!there$)/.test(g) ? g.slice(3) : '';
   };
-  const labelOf = (client, fallback) => (client && window.Clients && window.Clients.labelFor ? window.Clients.labelFor(client) : '') || fallback || 'Customer';
+  const labelOf = (client, fallback) => (client && window.Clients && window.Clients.labelFor ? window.Clients.labelFor(client) : '') || fallback || 'Client';
   const monthsSince = (ts, now) => (num(ts) ? Math.max(0, Math.min(600, Math.round((now - ts) / (30.44 * DAY)))) : null);
 
   // Chased lately: a message opened (or a call logged) in the last 7 days.
@@ -619,7 +619,7 @@
     const focus = keptFocus || focusOf(list);
     list.textContent = '';
     const day = readDay();
-    list.appendChild(el('p', 'followups-hint', 'A text and an email for each customer to chase today, ready to check. '
+    list.appendChild(el('p', 'followups-hint', 'A text and an email for each client to chase today, ready to check. '
       + 'Change the words if you like, then open them in your own Messages or email and press send there. Nothing is sent by Scope.'));
     const bar = el('div', 'fdraft-bar');
     const state = el('p', 'fdraft-state', statusWords(day, entries));
@@ -648,7 +648,7 @@
       // Everything opened or skipped today: done, not "nobody" (R2-8).
       list.appendChild(el('p', 'empty-hint', done.length
         ? 'All done for today. Overdue and the other tabs still list everyone due, to call or book.'
-        : 'Nobody to chase today. Drafts are written for customers due for a visit, quotes with no answer, overdue invoices and review requests.'));
+        : 'Nobody to chase today. Drafts are written for clients due for a visit, quotes with no answer, overdue invoices and review requests.'));
     }
     entries.forEach((entry, i) => list.appendChild(card(entry, i, day, mod, after)));
     if (done.length) {
@@ -657,14 +657,14 @@
       box.appendChild(el('h3', 'fdraft-done-title', 'Done today'));
       done.sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
       for (const [key, d] of done) {
-        const line = el('p', 'fdraft-done-line', `${d.name || 'Customer'}: ${VIA_DONE[d.via] || 'Done'} by ${whoLabel(d.by)} at ${timeLabel(d.at)}`);
+        const line = el('p', 'fdraft-done-line', `${d.name || 'Client'}: ${VIA_DONE[d.via] || 'Done'} by ${whoLabel(d.by)} at ${timeLabel(d.at)}`);
         line.dataset.key = key;
         // A skip can be undone the same day (v231 review R2-5).
         if (d.via === 'skipped') {
           const back = el('button', 'btn btn-secondary fdraft-back', 'Bring back');
           back.type = 'button';
           back.dataset.action = 'draft-bring-back';
-          back.setAttribute('aria-label', `Bring back ${d.name || 'this customer'}`);
+          back.setAttribute('aria-label', `Bring back ${d.name || 'this client'}`);
           back.addEventListener('click', async () => { if (bringBack(key) && after) await after(); });
           const row = el('div', 'fdraft-done-row');
           row.append(line, back);
@@ -913,7 +913,7 @@
     const node = el('div', 'fdraft-settings');
     node.appendChild(el('h3', 'business-subhead', 'Follow-up drafts'));
     node.appendChild(el('p', 'business-hint',
-      'Each day, the first time you open Follow-ups, Scope\'s AI writes a text and an email for each customer to chase: visits due, quotes with no answer, overdue invoices and review requests. '
+      'Each day, the first time you open Follow-ups, Scope\'s AI writes a text and an email for each client to chase: visits due, quotes with no answer, overdue invoices and review requests. '
       + 'You read each one and send it from your own phone or email. Nothing is sent by itself. '
       + 'Scope\'s AI is never given names, addresses, phone numbers or emails: those are filled in on this device.'));
     const toggle = el('label', 'business-toggle');

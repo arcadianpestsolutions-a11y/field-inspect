@@ -57,12 +57,12 @@
   const RETRY_MS = 60000;
 
   const WORDS = {
-    needsCloud: "Square needs Scope's cloud. Sign in first.",
+    needsCloud: "Sign in first to use Square.",
     noSignal: 'Goes to Square when you have signal.',
     noSignalCancel: 'The Square copy is cancelled when you have signal.',
     notAnswering: "Square isn't answering. Scope will try again shortly.",
-    refused: "Scope's server would not take this invoice from your login, so it did not go to Square.",
-    unreachable: "Could not reach Scope's server. It will try again when you have signal.",
+    refused: "Scope would not accept this invoice from your login, so it did not go to Square.",
+    unreachable: "Could not connect to Scope. It will try again when you have signal.",
     draft: 'Only a sent invoice goes to Square.',
     paid: 'This invoice is already paid, so it does not go to Square.',
     setupStaff: "Square isn't working yet. Tell the business owner.",
@@ -721,7 +721,7 @@
     const state = document.createElement('p');
     state.className = 'business-hint';
     state.id = 'business-square-state';
-    state.textContent = cur.squareSupported ? 'Checking Square…' : 'Needs a Scope server update first. Ask whoever looks after Scope\'s server.';
+    state.textContent = cur.squareSupported ? 'Checking Square…' : 'Not ready yet. Ask Scope support in Help > Report a problem.';
 
     const field = (labelText, id, value) => {
       const wrap = document.createElement('label');

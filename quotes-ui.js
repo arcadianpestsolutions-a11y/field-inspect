@@ -1071,7 +1071,7 @@
     let q = await store();
     if (!q.number) {
       q = await Q().numberQuote(q).catch(() => q);
-      if (!q.number) { toast('The quote gets its number from Scope’s server. Try again with signal.'); return; }
+      if (!q.number) { toast('A new quote needs signal to get its number. Try again when you have some.'); return; }
       current = JSON.parse(JSON.stringify(q));
       openedText = snapshotOf(current);
     }
@@ -1109,7 +1109,7 @@
       // never had it), and the quote is as it was.
       await Q().save({ ...kept, sentCopies: Q().sentCopies(fresh), linkToken: kept.linkToken, linkExpiresAt: kept.linkExpiresAt });
       if (current && current.id === kept.id) { await reloadCurrent(); }
-      toast(pushed === 'refused' ? Q().WHY_NOT.off : 'Could not reach Scope’s server, so nothing was sent. Try again with signal.');
+      toast(pushed === 'refused' ? Q().WHY_NOT.off : 'Could not connect to Scope, so nothing was sent. Try again with signal.');
       return;
     }
     const sendBtn = document.getElementById('quote-send-btn');

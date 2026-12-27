@@ -794,7 +794,7 @@
     words.setAttribute('aria-live', 'polite');
     body.appendChild(words);
     body.appendChild(safeLine());
-    body.appendChild(button('Stop', 'btn-secondary full', () => { st.stop = true; const b = document.getElementById('contacts-import-stop'); if (b) { b.disabled = true; b.textContent = 'Stopping after this batch…'; } }, 'contacts-import-stop'));
+    body.appendChild(button('Stop', 'btn-secondary full', () => { st.stop = true; const b = document.getElementById('contacts-import-stop'); if (b) { b.disabled = true; b.textContent = 'Stopping in a moment…'; } }, 'contacts-import-stop'));
   }
 
   function showProgress() {
@@ -1003,11 +1003,11 @@
     lines.push('Nothing was sent to anyone, and no jobs or reminders were made.');
     if (r.offline) {
       lines.push(window.IS_DEMO ? 'This is the demo, so they stay on this device.'
-        : 'Saved on this device. They go to Scope\'s cloud the next time it syncs.');
+        : 'Saved on this device. They upload the next time Scope syncs.');
     }
     // v214 review: said, not dropped.
-    if (r.slow) lines.push(`${plural(r.slow, 'client')} took too long to reach Scope's cloud. ${r.slow === 1 ? 'It is' : 'They are'} saved on this device and ${r.slow === 1 ? 'goes' : 'go'} up at the next sync.`);
-    if (r.notSent) lines.push(`Scope's cloud did not take ${plural(r.notSent, 'client')} just now. ${r.notSent === 1 ? 'It is' : 'They are'} saved on this device, and Scope tries again at the next sync.`);
+    if (r.slow) lines.push(`${plural(r.slow, 'client')} took too long to upload. ${r.slow === 1 ? 'It is' : 'They are'} saved on this device and ${r.slow === 1 ? 'uploads' : 'upload'} at the next sync.`);
+    if (r.notSent) lines.push(`${plural(r.notSent, 'client')} did not upload just now. ${r.notSent === 1 ? 'It is' : 'They are'} saved on this device, and Scope tries again at the next sync.`);
     const p = el('div', 'import-done-words');
     p.id = 'contacts-import-done-words';
     for (const t of lines) p.appendChild(el('p', '', t));
@@ -1026,7 +1026,7 @@
   // gone there are removed here, so an undo can never be half done without
   // a word, or come back at the next sync. Their tombstones then go up in
   // batches, so every other device removes them too.
-  const NEEDS_SIGNAL = 'Undo needs signal: it checks Scope\'s cloud first, so a client someone has booked a job for since is never removed. Try again when you are online.';
+  const NEEDS_SIGNAL = 'Undo needs signal: it checks Scope online first, so a client someone has booked a job for since is never removed. Try again when you are online.';
   let undoing = false;
   async function undo(batchId) {
     if (!canImport()) { toast('Only the business owner can undo an import.'); return false; }
@@ -1042,7 +1042,7 @@
         const mine = clients.filter((c) => c && c.importBatch === batchId).map((c) => c.id);
         const r = await S.clientsWithJobsOnServer(mine);
         if (r.offline) { toast(NEEDS_SIGNAL); return false; }
-        if (!r.ok) { toast('Scope\'s cloud could not be checked just now, so nothing was removed. Try again in a moment.'); return false; }
+        if (!r.ok) { toast('Scope could not connect just now, so nothing was removed. Try again in a moment.'); return false; }
         withJobsThere = Array.from(r.ids || []);
       }
       const u = CI.undoPlan(clients, jobs, batchId, withJobsThere, { savedUntil: Number((readMemory()[batchId] || {}).savedUntil) || 0 });
@@ -1100,7 +1100,7 @@
       remember(batchId, { undoneAt: Date.now(), removed: gone, notRemoved, sitesRemoved: sitesGone });
       const sitesSaid = sitesGone ? ` ${plural(sitesGone, 'location')} taken off clients already in Scope.` : '';
       toast(notRemoved
-        ? `${plural(gone, 'client')} removed.${sitesSaid} ${plural(notRemoved, 'client')} could not be removed from Scope's cloud just now and ${notRemoved === 1 ? 'is' : 'are'} kept. Try Undo again later.`
+        ? `${plural(gone, 'client')} removed.${sitesSaid} ${plural(notRemoved, 'client')} could not be removed just now and ${notRemoved === 1 ? 'is' : 'are'} kept. Try Undo again later.`
         : (!gone && sitesGone ? `${plural(sitesGone, 'location')} taken off clients already in Scope.` : `${plural(gone, 'client')} removed.${sitesSaid}`));
       reset();
       await draw();

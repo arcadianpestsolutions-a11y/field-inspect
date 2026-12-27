@@ -54,7 +54,7 @@
     const raw = String((err && err.message) || err || '');
     if (/relation .* does not exist|could not find the table|schema cache/i.test(raw)) {
       // v246 (audit PROD-15): plain words; the detail goes to the problem log.
-      return 'The calendar link is not ready on Scope’s server yet. Try again later, or tell Scope support in Help > Report a problem.';
+      return 'The calendar link is not ready yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (/not authenticated|jwt|permission denied|42501/i.test(raw)) {
       return 'Sign in again, then try generating the link.';
@@ -137,14 +137,14 @@
       copyBtn.classList.remove('hidden');
       regenerateBtn.classList.remove('hidden');
       generateBtn.classList.add('hidden');
-      hintEl.textContent = 'Add this as a "subscribe by URL" calendar in Google Calendar, Outlook, or Apple Calendar. '
+      hintEl.textContent = 'Copy this link. In Google Calendar, Outlook or Apple Calendar, choose to add or subscribe to a calendar from a link (some call it a URL), and paste it. '
         + 'It updates on its own — most calendar apps check every 12–24 hours, not instantly.';
     } else {
       urlInput.classList.add('hidden');
       copyBtn.classList.add('hidden');
       regenerateBtn.classList.add('hidden');
       generateBtn.classList.remove('hidden');
-      hintEl.textContent = 'Generate a link, then add it to any calendar app as a URL subscription. '
+      hintEl.textContent = 'Make a link to see your Scope jobs in the calendar on your phone or computer. '
         + 'Anyone with this link can see booked jobs’ names and addresses — treat it like a password.';
     }
   }
@@ -164,7 +164,7 @@
       const token = await loadCurrentToken();
       render(token);
     } catch (e) {
-      hintEl.textContent = 'Calendar feed isn’t set up on the server yet.';
+      hintEl.textContent = 'The calendar link could not be loaded. Try again when you have signal.';
     }
   }
 

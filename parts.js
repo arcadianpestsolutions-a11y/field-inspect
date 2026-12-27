@@ -40,7 +40,7 @@
   const PARTS = [
     { id: 'invoices', label: 'Invoices and Xero', blurb: 'The Invoice button on a job. Leave it off if you invoice from your accounts package.', hides: ['#view-invoice-btn'] },
     { id: 'enquiries', label: 'Enquiries', blurb: 'The Enquiries tab: people who have asked for a quote or a call back.', hides: ['#tab-leads', '#open-leads-btn'] },
-    { id: 'followups', label: 'Follow-ups', blurb: 'Customers due or overdue for their next service, and the line about them on the home screen.', hides: ['#open-followups-btn', '#followups-banner'] },
+    { id: 'followups', label: 'Follow-ups', blurb: 'Clients due or overdue for their next service, and the line about them on the home screen.', hides: ['#open-followups-btn', '#followups-banner'] },
     { id: 'referrals', label: 'Referrals', blurb: 'Who sends you work, and what they are owed for it.', hides: ['#open-referrals-btn'] },
     { id: 'swms', label: 'Safety statements', blurb: 'Safe work method statements, for builders and commercial sites.', hides: ['#open-swms-btn'] },
     { id: 'sops', label: 'SOP library', blurb: 'Your written procedures.', hides: ['#open-sops-btn'] },

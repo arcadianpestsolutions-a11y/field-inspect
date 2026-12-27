@@ -248,7 +248,7 @@
     const { error } = await window.supabaseClient.from('comment_templates').insert(row);
     // v246 (audit PROD-15): plain words, with the detail in the problem log.
     if (error && /relation|does not exist/i.test(error.message) && window.ErrorLog) window.ErrorLog.note(error, 'comments: save');
-    if (error) throw new Error(/relation|does not exist/i.test(error.message) ? 'Your own comments cannot be saved on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.' : error.message);
+    if (error) throw new Error(/relation|does not exist/i.test(error.message) ? 'Your own comments cannot be saved yet. Try again later, or tell Scope support in Help > Report a problem.' : error.message);
     rows.push(row);
     keep();
     return row;

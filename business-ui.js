@@ -250,7 +250,7 @@
         ${tile('Jobs finished', String(w.completed), summary.periodLabel)}
         ${tile('Termite', String(w.byType.termite), 'inspections and treatments')}
         ${tile('General pest', String(w.byType.pest_treatment), 'treatments')}
-        ${tile('Reports finalised', String(w.reportsFinalised), 'signed off')}
+        ${tile('Reports signed', String(w.reportsFinalised), '')}
       </div>`);
 
     // ---- v231: signed with items the Standard asks for missing ----

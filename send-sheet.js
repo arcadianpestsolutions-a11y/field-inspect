@@ -398,7 +398,7 @@
       return { oldServer: false, clientId: String(d.id || ''), sends, failed };
     }
     const sends = d.id ? [{ email: a.to || '', role: 'client', id: String(d.id), sentAt: at }] : [];
-    const failed = wantedOthers.map((r) => ({ ...r, error: 'the email server has not been updated yet' }));
+    const failed = wantedOthers.map((r) => ({ ...r, error: 'Scope cannot email extra addresses yet' }));
     return { oldServer: true, clientId: String(d.id || ''), sends, failed };
   }
 
@@ -410,7 +410,7 @@
     if (!out.failed.length) { toast(`${Word} emailed to ${listWords(got) || 'the client'}`); return 'toast'; }
     let words;
     if (out.oldServer) {
-      words = `${Word} emailed to ${got[0] || 'the client'} only. NOT sent to ${listWords(out.failed.map(roleWords))}: the email server has not been updated for extra addresses yet. For now, save the PDF and email it to them yourself.`;
+      words = `${Word} emailed to ${got[0] || 'the client'} only. NOT sent to ${listWords(out.failed.map(roleWords))}: Scope cannot email extra addresses yet. For now, save the PDF and email it to them yourself.`;
     } else {
       words = `${got.length ? `${Word} emailed to ${listWords(got)}. ` : ''}NOT sent to ${out.failed.map((f) => `${roleWords(f)}: ${shortError(f.error)}`).join('; ')}. Check the address. Sending again sends everyone a new copy.`;
     }

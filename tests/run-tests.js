@@ -1280,7 +1280,7 @@
     const win = frame.contentWindow;
     const text = win.ClientLink.errorText({ message: 'Could not find the table \'public.client_access\' in the schema cache' });
     // v246 (audit PROD-15): plain words and who to tell, no file name.
-    assert(/not ready on Scope's server yet/.test(text) && /Scope support/.test(text) && !/migration|\.sql/.test(text), `it says it is a setup step and who to tell, got: ${text}`);
+    assert(/not ready yet/.test(text) && /Scope support/.test(text) && !/migration|\.sql/.test(text), `it says it is a setup step and who to tell, got: ${text}`);
     assert(/No connection/.test(win.ClientLink.errorText({ message: 'Failed to fetch' })));
     assert(/Sign in again/.test(win.ClientLink.errorText({ message: 'permission denied for table' })));
   });
@@ -8647,7 +8647,7 @@
         `${reason} must state plainly whether anything went out: ${msg}`);
       // A dead end is worse than a problem. Each one names the next move,
       // or says explicitly that there is nothing to do.
-      assert(/add one|check it|schedule it|syncs|phone them|changing the/i.test(msg),
+      assert(/add one|check it|schedule it|has uploaded|phone them|changing the/i.test(msg),
         `${reason} must tell the technician what happens next: ${msg}`);
     }
 
@@ -11936,7 +11936,7 @@
       asked.length = 0;
       await win.openBusinessDetails();
       assert(doc.getElementById('business-squareOn').disabled, 'a database without migration 058: it cannot be turned on');
-      assertEqual(doc.getElementById('business-square-state').textContent, 'Needs a Scope server update first. Ask whoever looks after Scope\'s server.', 'and says why, in words Tal can act on');
+      assertEqual(doc.getElementById('business-square-state').textContent, 'Not ready yet. Ask Scope support in Help > Report a problem.', 'and says why, in words Tal can act on');
       saveBtn().click();
       await waitFor(() => saved, 'saved');
       assert(!('squareOn' in saved), 'nothing about Square is sent');
@@ -12932,7 +12932,7 @@
       });
       assert(pushes.includes(inv.id), 'it is sent up to the cloud first');
       assertEqual(created, 0, 'no signal: not sent to Xero');
-      assertEqual(said[said.length - 1], "This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.", 'and says why');
+      assertEqual(said[said.length - 1], "This invoice has to upload before it can go to Xero. Try again when you have signal.", 'and says why');
       // v210 (v209 check R3): the server refused it: said plainly, not "no signal".
       pushResult = 'refused';
       const refusedSaid = await catchToasts(win, async (heard) => {
@@ -13232,7 +13232,7 @@
       new Error("Could not find the table 'public.calendar_feed' in the schema cache"));
     // v246 (audit PROD-15): the fix is Scope's, so it says who to tell; a
     // migration file means nothing to another business's office.
-    assert(/not ready on Scope’s server/.test(msg) && /Scope support/.test(msg) && !/migration|\.sql/i.test(msg), `it says it is a setup problem and who to tell: ${msg}`);
+    assert(/not ready yet/.test(msg) && /Scope support/.test(msg) && !/migration|\.sql/i.test(msg), `it says it is a setup problem and who to tell: ${msg}`);
     assert(!/schema cache/i.test(msg), 'the raw Postgres string never reaches the technician');
   });
 
@@ -14053,7 +14053,7 @@
         await win.openBusinessDetails();
         const tOld = doc.getElementById('business-remindersOn');
         tOld.click();
-        await waitFor(() => doc.getElementById('business-reminders-count').textContent === 'Needs a Scope server update first. Ask whoever looks after Scope\'s server.',
+        await waitFor(() => doc.getElementById('business-reminders-count').textContent === 'Not ready yet. Ask Scope support in Help > Report a problem.',
           `${what}: says the server needs the update (${doc.getElementById('business-reminders-count').textContent})`);
         assert(!tOld.checked, `${what}: and it cannot be turned on`);
         doc.getElementById('business-panel').remove();
@@ -14076,7 +14076,7 @@
       profile.remindersSupported = false; profile.remindersOn = false; saved = null;
       await win.openBusinessDetails();
       assert(doc.getElementById('business-remindersOn').disabled, 'it cannot be turned on');
-      assertEqual(doc.getElementById('business-reminders-state').textContent, 'Needs a Scope server update first. Ask whoever looks after Scope\'s server.', 'and says why');
+      assertEqual(doc.getElementById('business-reminders-state').textContent, 'Not ready yet. Ask Scope support in Help > Report a problem.', 'and says why');
       saveBtn().click();
       await waitFor(() => saved, 'saved');
       assert(!('remindersOn' in saved), 'nothing about reminder emails is sent');
@@ -16120,7 +16120,7 @@
     const none = BK().describe(null, new Date(2031, 4, 20), { jobs: [{}, {}], reports: [{}], clients: [{}] });
     assertEqual(none.tone, 'never');
     assert(/No backup has been made from this device/.test(none.text), none.text);
-    assert(/4 records exist only in this app and the cloud/.test(none.text), `the stakes, not just the fact: ${none.text}`);
+    assert(/4 records are only in this app and online/.test(none.text), `the stakes, not just the fact: ${none.text}`);
     assertEqual(BK().describe(null, new Date(), {}).text, 'No backup has been made from this device.', 'and nothing alarming when there is nothing to lose (v211: "device", or "computer" on a PC)');
   });
 
@@ -18625,7 +18625,7 @@
     assert(btn.classList.contains('btn-primary') && !btn.classList.contains('btn-outline'), 'it is the primary action in review');
     await win.DB.updateJob(job.id, { status: 'completed' });
     await win.showJobViewById(job.id);
-    await waitFor(() => /Finalized/.test(doc.getElementById('view-report-btn').textContent), 'completed wording');
+    await waitFor(() => /View signed report/.test(doc.getElementById('view-report-btn').textContent), 'completed wording');
     assert(btn.classList.contains('btn-outline') && !btn.classList.contains('btn-primary'), 'and a plain outline button once it is done');
     await win.DB.deleteJob(job.id);
   });
@@ -18722,7 +18722,7 @@
     // A report only exists in the database once a section has been saved, so make one.
     await win.DB.saveReport({ jobId: job.id, sections: {}, documentType: 'timber_pest_inspection', finalizedAt: Date.now() });
     await win.ReportUI.openReview(job.id);
-    await waitFor(() => /^✓ Signed and finalized \d/.test(doc.getElementById('report-progress-text').textContent), 'it says finalized');
+    await waitFor(() => /^✓ Signed \d/.test(doc.getElementById('report-progress-text').textContent), 'it says finalized');
     // v198: what comes next is at the top: Send was below all eleven sections.
     const next = doc.getElementById('report-next-btn');
     assert(!next.classList.contains('hidden') && /Send the report to the client/.test(next.textContent), `the button sends the report: ${next.textContent}`);
@@ -18768,7 +18768,7 @@
     // Signed: it is a line at the end of the report, not a bar over it.
     await win.DB.saveReport({ jobId: job.id, sections: fillRequired(win, win.REPORT_SCHEMA), documentType: 'timber_pest_inspection', finalizedAt: Date.now(), auditLog: [] });
     await win.ReportUI.openReview(job.id);
-    await waitFor(() => /Finalized/.test(btn.textContent), 'the report is signed');
+    await waitFor(() => /Report signed/.test(btn.textContent), 'the report is signed');
     main.scrollTop = 0;
     assert(!inView(), 'a signed report does not carry a dead bar over its sections');
     win.localStorage.removeItem('scope-report-sections-open:test');
@@ -18930,7 +18930,7 @@
       doc.getElementById('selection-delete-btn').click();
       await waitFor(() => doc.querySelectorAll('.capture-tile').length === 1, 'one photo is hidden at once');
       assertEqual((await win.DB.getCaptures(job.id)).length, 1, 'every read agrees');
-      assertEqual(doc.getElementById('undo-text').textContent, '1 capture deleted', 'the bar says what happened');
+      assertEqual(doc.getElementById('undo-text').textContent, '1 item deleted', 'the bar says what happened');
       doc.getElementById('undo-btn').click();
       await waitFor(() => doc.querySelectorAll('.capture-tile').length === 2, 'Undo brings the photo back');
       win.confirm = realConfirm;
@@ -21299,7 +21299,7 @@
     assertEqual(done.schemaVersion, win.REPORT_SCHEMA_VERSION, 'signed against the question set of the day it was signed');
     assertEqual(done.sections.findings.susceptibility, 'LOW', 'with the answers given on the way');
     assertEqual(done.sections.acknowledgement.ackStatus, 'Client not on site', 'including the client not being there');
-    await waitFor(() => /^✓ Signed and finalized \d/.test(doc.getElementById('report-progress-text').textContent), 'the card says finalized');
+    await waitFor(() => /^✓ Signed \d/.test(doc.getElementById('report-progress-text').textContent), 'the card says finalized');
     win.hideAllAppViews();
     await win.DB.deleteJob(job.id);
   });
@@ -22193,7 +22193,7 @@
     try {
       win.Sync = Object.assign({}, original || {}, { currentUser: () => ({ id: 't1', email: 'tech@example.com' }), isAdmin: () => false });
       assertEqual(await win.Common.adminOnlyDelete('a client'), false, 'a technician does not delete');
-      assert(said.length === 1 && /Only an admin can delete a client/.test(said[0][0]) && said[0][1] === 'Ask an admin', 'and is told who can');
+      assert(said.length === 1 && /Only the owner can delete a client/.test(said[0][0]) && said[0][1] === 'Ask the owner', 'and is told who can');
       win.Sync = Object.assign({}, original || {}, { currentUser: () => ({ id: 'a1', email: 'boss@example.com' }), isAdmin: () => true });
       assertEqual(await win.Common.adminOnlyDelete('a client'), true, 'an admin does');
       win.Sync = Object.assign({}, original || {}, { currentUser: () => null, isAdmin: () => false });
@@ -24599,7 +24599,7 @@
     const report = await (await fetch('../report.js', { cache: 'reload' })).text();
     const jl = await (await fetch('../job-layout.js', { cache: 'reload' })).text();
     assert(report.includes('window.Motion.expand(reportSectionList)') && jl.includes('window.Motion.expand(node)'), 'the whole-document list and the job’s folded booking open with it');
-    assert(report.includes("toast(asSub ? `Submitted to ${subHost}` : 'Report finalized');\n    // v199") && report.includes('window.Motion.successTick()'), 'signing a report shows the tick');
+    assert(report.includes("toast(asSub ? `Submitted to ${subHost}` : 'Report signed');\n    // v199") && report.includes('window.Motion.successTick()'), 'signing a report shows the tick');
     const idx = await (await fetch('../index.html', { cache: 'reload' })).text();
     const sw = await (await fetch('../sw.js', { cache: 'reload' })).text();
     assert(idx.includes('<script src="motion.js"></script>') && sw.includes("'./motion.js'"), 'loaded, and cached for a start with no signal');
@@ -26962,11 +26962,11 @@
     const W = frame.contentWindow.InvoiceUI.xeroPushWords;
     assert(typeof W === 'function', 'the words are shared');
     const refused = W({ result: 'refused' });
-    assert(/would not take this invoice from your login/.test(refused) && /Ask the office to check that job\./.test(refused), `refused by the server: says so, and what to do (${refused})`);
+    assert(/would not accept this invoice from your login/.test(refused) && /Ask the office to check that job\./.test(refused), `refused by the server: says so, and what to do (${refused})`);
     assertEqual(W({ result: 'skipped' }), refused, 'refused before: the same');
-    assertEqual(W({ result: 'error', jobNotThere: true }), "This invoice's job has not reached Scope's cloud yet, so the invoice cannot go to Xero. Try again in a minute.", 'its job is not up yet');
+    assertEqual(W({ result: 'error', jobNotThere: true }), "This invoice's job has not uploaded yet, so the invoice cannot go to Xero. Try again in a minute.", 'its job is not up yet');
     assertEqual(W({ result: 'waiting' }), 'This invoice gets its number once you are online. Try again when you have signal.', 'no number yet');
-    const offline = "This invoice has to reach Scope's cloud before it can go to Xero. Try again when you have signal.";
+    const offline = "This invoice has to upload before it can go to Xero. Try again when you have signal.";
     assertEqual(W({ result: 'offline' }), offline, 'no signal: as before');
     assertEqual(W({ result: 'error' }), offline, 'any other failure: as before');
     for (const r of ['refused', 'skipped', 'waiting', 'offline']) assert(!/RLS|42501|row-level|policy/i.test(W({ result: r })), `${r}: plain words, no database talk`);
@@ -27951,7 +27951,7 @@
       win.Desk.update();
       assertEqual(items(), 'home,today,jobs,diary,leads,clients,followups,money,stations,reports,team,help,settings,more', 'the owner, with every part on, sees every door');
       assertEqual(['home', 'today', 'jobs', 'diary', 'leads', 'clients', 'followups', 'money', 'stations', 'reports', 'team', 'help', 'settings', 'more'].map(label).join(','),
-        'Home,Today,Jobs,Diary,Enquiries,Clients,Follow-ups,Money,Stations,Reports,Team,Help,Settings,More', 'each with its name under the icon');
+        'Home,Today,Jobs,Diary,Enquiries,Clients,Follow-ups,Figures,Stations,Reports,Team,Help,Settings,More', 'each with its name under the icon');
       assert(doc.querySelectorAll('#desk-bar .desk-item svg.desk-icon').length === 14, 'and an icon');
       const placeholder = () => doc.getElementById('desk-search-input').placeholder;
       // The hint as drawn: it fits inside the box, not cut off part way.
@@ -27971,7 +27971,7 @@
 
       await asTechnician(win, 'tech@example.com', async () => {
         win.Desk.update();
-        assertEqual(items(), 'home,today,jobs,diary,leads,clients,followups,stations,reports,help,settings,more', 'a technician: no Money and no Team');
+        assertEqual(items(), 'home,today,jobs,diary,leads,clients,followups,stations,reports,help,settings,more', 'a technician: no Figures and no Team');
         // v209: they invoice their own jobs, so those invoices are searched.
         assertEqual(placeholder(), 'Search clients, jobs, invoices', 'and their own jobs\' invoices are searched for them');
         win.Sync = { ...win.Sync, techInvoicingReady: () => false };
@@ -29340,7 +29340,7 @@
       doc.getElementById('home-tile-new-client').click();
       await waitFor(() => navView(doc) === 'view-client' && doc.activeElement && doc.activeElement.closest && doc.activeElement.closest('#client-fields [data-field-row="name"]'), 'New client: the cursor is in Name');
       const offboard = doc.getElementById('client-offboard-btn');
-      assert(!offboard || offboard.offsetParent === null, 'and no "Offboard customer" on a client with nothing in it yet');
+      assert(!offboard || offboard.offsetParent === null, 'and no "Move to past clients" on a client with nothing in it yet');
       doc.getElementById('client-back-btn').click();
       await waitFor(() => navView(doc) === 'view-home', 'back on Home');
       doc.getElementById('home-tile-new-enquiry').click();
@@ -31978,7 +31978,7 @@
       await S.tell('report', old);
       assertEqual(alerts.length, 1, 'a message that stays until it is read, not a toast');
       assert(alerts[0].startsWith('Not everyone got it'), `titled plainly: ${alerts[0]}`);
-      assert(alerts[0].includes('Report emailed to client@home.test only. NOT sent to agent@realty.test and the office (office@biz.test): the email server has not been updated for extra addresses yet. For now, save the PDF and email it to them yourself.'),
+      assert(alerts[0].includes('Report emailed to client@home.test only. NOT sent to agent@realty.test and the office (office@biz.test): Scope cannot email extra addresses yet. For now, save the PDF and email it to them yourself.'),
         `who got it, and who did NOT: ${alerts[0]}`);
       // A v212 server, one address refused.
       const part = S.outcome({ success: true, id: 're_c', partial: true, results: [
@@ -33672,7 +33672,7 @@
       try {
         return await b212Toasts(win, doc, async (seen) => {
           doc.getElementById('section-save-btn').click();
-          await waitFor(() => seen.some((t) => /Amendment recorded/.test(t)), `the amendment is recorded (${seen.join(' | ')})`);
+          await waitFor(() => seen.some((t) => /Change saved in the history/.test(t)), `the amendment is recorded (${seen.join(' | ')})`);
         });
       } finally { win.prompt = realPrompt; }
     };
@@ -35185,7 +35185,7 @@
     assertEqual(a.put.length, 1, 'this phone takes who has it on the server (v213 build: kept saying it was Ana\'s, refused on every sync)');
     assertEqual(a.put[0].assignedTo, V213_BEN, 'Ben, in lower case');
     assertEqual(a.put[0].notes, 'gate code 1234', 'and keeps everything else of its own');
-    assertEqual(a.toasts.join(' | '), 'V213F Kowalski is Ben\'s job now: it was changed on another phone first. Your change to it was not saved to the cloud.', 'said in plain words');
+    assertEqual(a.toasts.join(' | '), 'V213F Kowalski is Ben\'s job now: it was changed on another phone first. Your change to it was not uploaded.', 'said in plain words');
     assertEqual((a.statuses[a.statuses.length - 1] || {}).state, 'partial', 'the sync line says not everything is saved');
     assert(a.events.length === 1 && a.events[0].type === 'scope-job-refused' && a.events[0].detail.assignedTo === V213_BEN, 'the open screens are told, to draw it again');
     assertEqual(a.sent.length, 1, 'sent once');
@@ -35194,8 +35194,8 @@
     await b.api.pushJob(local);
     await b.api.pushJob(local);
     assertEqual(b.put.length, 0, 'nothing to take from the server');
-    assertEqual(b.toasts.length, 1, '"Not saved to the cloud", said once, not on every sync');
-    assert(/^Not saved to the cloud/.test(b.toasts[0] || ''), `in the usual words (${b.toasts[0]})`);
+    assertEqual(b.toasts.length, 1, '"Not uploaded", said once, not on every sync');
+    assert(/^Not uploaded/.test(b.toasts[0] || ''), `in the usual words (${b.toasts[0]})`);
     assertEqual(b.statuses.filter((s) => s.state === 'partial').length, 2, 'while the sync line keeps saying it');
     await b.api.pushJob({ ...local, updatedAt: 6 });
     assertEqual(b.toasts.length, 2, 'a newer change, refused too, is said again');
@@ -38399,7 +38399,7 @@
       assertEqual(left, 'F214 Undo A,F214 Undo D', 'A (job on the server) and D (the server kept it) stay; B and C go');
       assertEqual(calls[2], `tombs:clients:${[by('B').id, by('C').id].sort().join(',')}`, 'tombstones for the two removed, in one go');
       assert(await win.DB.isDeleted('clients', by('B').id) && !(await win.DB.isDeleted('clients', by('D').id)), 'a tombstone for each removed client only');
-      assert(said.includes('2 clients removed. 1 client could not be removed from Scope\'s cloud just now and is kept. Try Undo again later.'), `it says what happened: ${said.join(' / ')}`);
+      assert(said.includes('2 clients removed. 1 client could not be removed just now and is kept. Try Undo again later.'), `it says what happened: ${said.join(' / ')}`);
     } finally {
       win.Sync = realSync;
       win.confirm = realConfirm;
@@ -38556,7 +38556,7 @@
       await b214ToPreview(win, doc, b214File(win, 'f214-cloud.csv', b214Csv(['Name,Email', 'F214 Cloud One,c1.f214@example.test', 'F214 Cloud Two,c2.f214@example.test'])));
       await b214Import(win, doc);
       const words = doc.getElementById('contacts-import-done-words').textContent;
-      assert(/Scope's cloud did not take 2 clients just now\. They are saved on this device, and Scope tries again at the next sync\./.test(words), `said, not dropped: ${words}`);
+      assert(/2 clients did not upload just now\. They are saved on this device, and Scope tries again at the next sync\./.test(words), `said, not dropped: ${words}`);
       assertEqual((await win.DB.getClients()).filter((c) => /^F214 Cloud /.test(c.name)).length, 2, 'and they are kept on this device');
     } finally {
       win.Sync = realSync;
@@ -38946,7 +38946,7 @@
       await waitFor(() => !doc.getElementById('finalize-report-btn').disabled, 'the plan can be signed');
       doc.getElementById('finalize-report-btn').click();
       await waitFor(async () => (await win.DB.getJob(jobId)).status === 'completed'
-        && /Finalized/.test(doc.getElementById('finalize-report-btn').textContent), 'the plan is signed');
+        && /Report signed/.test(doc.getElementById('finalize-report-btn').textContent), 'the plan is signed');
     } finally { win.confirm = realConfirm; }
   }
 
@@ -40975,7 +40975,7 @@
       await win.showJobViewById(job.id);
       await waitFor(() => doc.getElementById('job-request-line'), 'the job says so');
       const line = () => (doc.getElementById('job-request-line') || {}).textContent || '';
-      assert(/Waiting to send: give to Ben\. It goes to the owner once this job has synced\./.test(line()), `why it waits (${line()})`);
+      assert(/Waiting to send: give to Ben\. It goes to the owner once this job has uploaded\./.test(line()), `why it waits (${line()})`);
       // The job's own sync gets there: the next sync sends the request, once.
       onServer.add(job.id);
       await catchToasts(win, async () => { await R.sync(); });
@@ -41876,7 +41876,7 @@
         doc.getElementById('selection-delete-btn').click();
         await waitFor(async () => (await win.DB.getCaptures(a.job.id)).length === 0, 'both photos are deleted');
         win.confirm = real.confirm;
-        assert(/Delete 2 selected captures\? One of them is also in the report/.test(asked), `asked first: ${asked}`);
+        assert(/Delete 2 selected items\? One of them is also in the report/.test(asked), `asked first: ${asked}`);
         await waitFor(async () => (await win.DB.getReport(a.job.id)).sections.findings.damagePhotos.length === 0, 'and out of the report');
       });
     } finally {
@@ -42008,7 +42008,7 @@
       doc.getElementById('detail-delete').click();
       await waitFor(async () => !(await v219Has(win, a.job.id, a.two.id)), 'deleted');
       win.confirm = real.confirm;
-      assertEqual(asked, 'Delete capture\n\nDelete this capture?', 'asked as before');
+      assertEqual(asked, 'Delete it?\n\nDelete this photo or note?', 'asked as before');
     } finally {
       win.confirm = real.confirm;
       await v219Tidy(win, doc, [a.job]);
@@ -45162,7 +45162,7 @@
     assertEqual(paid.reason, 'Invoice 1042 is paid, and paid invoices are kept.', 'the paid-invoice guard too');
     const silent = await ask({ data: [], error: null }, { data: [{ id: 'j1' }], error: null });
     assertEqual(silent.status, 'refused', 'nothing deleted and still there: refused (row-level rules say no without an error)');
-    assert(/admin/.test(silent.reason), 'said as: only an admin deletes a job');
+    assert(/Only the owner/.test(silent.reason), 'said as: only the owner deletes a job');
     assertEqual((await ask({ data: [], error: null }, { data: [], error: null })).status, 'gone', 'never on the server, or already gone');
     assertEqual((await ask(new TypeError('Failed to fetch'))).status, 'offline', 'no signal, thrown');
     assertEqual((await ask({ data: null, error: { message: 'TypeError: Failed to fetch' } })).status, 'offline', 'no signal, answered');
@@ -45244,8 +45244,8 @@
     assert(R && typeof R.text === 'function', 'the words are reachable');
     const t = R.text('This report is signed and is kept for 3 years from signing (until 12 Dec 2029).');
     assertEqual(t.title, 'Not deleted', 'the title');
-    assertEqual(t.text, 'Not deleted: the server is keeping this job. This report is signed and is kept for 3 years from signing (until 12 Dec 2029). It is back in your job list.', 'the sentence');
-    assertEqual(R.text('').text, 'Not deleted: the server is keeping this job. It is back in your job list.', 'with no reason');
+    assertEqual(t.text, 'Not deleted: Scope has to keep this job. This report is signed and is kept for 3 years from signing (until 12 Dec 2029). It is back in your job list.', 'the sentence');
+    assertEqual(R.text('').text, 'Not deleted: Scope has to keep this job. It is back in your job list.', 'with no reason');
   });
 
   test('Uploads (v224): only the report PDF is ever replaced; a photo already stored counts as uploaded', async () => {
@@ -51249,7 +51249,7 @@
       assertEqual(rep.sections.acknowledgement.ackStatus, 'Client not on site', 'the client recorded as not on site');
       assert(rep.signOff && /I personally inspected/.test(rep.signOff.statement), 'the tick recorded as the sign-off');
       assert(!doc.querySelector('.app-dialog'), 'and no dialog asked the tick a second time');
-      await waitFor(() => /Signed and finalized/.test(doc.getElementById('report-progress-text').textContent), 'the report says it is signed');
+      await waitFor(() => /^✓ Signed \d/.test(doc.getElementById('report-progress-text').textContent), 'the report says it is signed');
     } finally {
       win.Org.inspector = realInspector;
       if (win.AI) win.AI.analyzeInspectionPhotos = realRead;
@@ -53031,7 +53031,7 @@
       win.Sync.pushQuote = async () => 'refused';
       said.length = 0;
       await Q.bookedAs(own.id, { id: 'v230r-own-job' });
-      assert(/did not take the booking/.test(said.join('|')) && /Tell the office/.test(said.join('|')), `a refused booking is said: ${said.join('|')}`);
+      assert(/The booking did not save/.test(said.join('|')) && /Tell the office/.test(said.join('|')), `a refused booking is said: ${said.join('|')}`);
       // An older phone's copy does not unbook it (the server keeps it, 075; this phone takes it).
       const SQ = win.SyncQuotes;
       const booked = { ...own, bookedJobId: 'j-booked', bookedAt: 123, officeResponse: { kind: 'accepted', name: 'By Phone', at: 5, revision: 1, source: 'office' } };
@@ -56324,7 +56324,7 @@
       fake.o.missing = true;
       await win.ClientsUI.openClient(client.id);
       // v246 (audit PROD-15): "not ready on Scope's server yet", naming nobody.
-      await waitFor(() => { const t = (doc.getElementById('client-page-link-error') || {}).textContent || ''; return /not ready on Scope's server yet/.test(t) && !/\bTal\b/.test(t); }, 'before the server has it');
+      await waitFor(() => { const t = (doc.getElementById('client-page-link-error') || {}).textContent || ''; return /not ready yet/.test(t) && !/\bTal\b/.test(t); }, 'before the server has it');
       fake.o.missing = false;
     } finally {
       win.confirm = realConfirm;
@@ -58099,7 +58099,7 @@
       const kept = Array.from(body.querySelectorAll('.audit-kept'));
       assert(/^Version 2 kept — changed .+ (AEDT|AEST)/.test(kept[0].textContent), `newest first: ${kept[0].textContent}`);
       assert(/^Signed copy 1 kept — signed .+ (AEDT|AEST)/.test(kept[1].textContent), kept[1].textContent);
-      assert(/Kept by .+, .+\. A PDF of the report exactly as it was then\. Once it is in Scope's cloud, nobody using Scope can change or delete it\./.test(kept[1].textContent), 'who, when, and what it is (v234 review R3-3: only what is true)');
+      assert(/Kept by .+, .+\. A PDF of the report exactly as it was then\. Once it has uploaded, nobody using Scope can change or delete it\./.test(kept[1].textContent), 'who, when, and what it is (v234 review R3-3: only what is true)');
       assert(!kept[0].classList.contains('audit-amendment') && !/AMENDED/.test(kept[0].textContent), 'not flagged as an amendment');
       assert(!doc.getElementById('kept-none'), 'no "none kept" note');
       // Open, by a real tap: the exact file.
@@ -58880,7 +58880,7 @@
       await frameViewport(win, 375);
       const body = await v234History(win, doc, recs[1].jobId);
       await waitFor(() => body.querySelector('.kept-conflict'), 'the history says so');
-      assert(/a different file already has its name in Scope's cloud, so it was not uploaded/.test(body.querySelector('.kept-conflict').textContent), body.querySelector('.kept-conflict').textContent);
+      assert(/a different file with the same name is already online, so it was not uploaded/.test(body.querySelector('.kept-conflict').textContent), body.querySelector('.kept-conflict').textContent);
       const card = doc.getElementById('audit-trail-card');
       assert(card.scrollWidth <= card.clientWidth + 1, 'it fits');
     } finally {
@@ -66378,7 +66378,7 @@
       const archivedAt = Date.now() - 86400000 * 30;
       await (await win.DB.saveClientsBatch([{ id: 'c242-arch', name: 'Ken Lowe', email: 'ken.c242@example.com', phone: '', address: '', sites: [], archivedAt, archivedReason: 'moved away', createdAt: Date.now(), updatedAt: Date.now() }])).pushed;
       await c242ToPreview(win, doc, c242Ics([...c242Ev('UID:r19-3', 'DTSTART;TZID=Australia/Sydney:20270312T090000', 'DURATION:PT1H', 'SUMMARY:Termite inspection - Ken Lowe', 'DESCRIPTION:ken.c242@example.com')]));
-      await waitFor(() => /offboarded and come back on your books/.test((doc.getElementById('calendar-import-rows') || {}).textContent || ''), 'said on the booking').catch(async (e) => {
+      await waitFor(() => /a past client and come back on your books/.test((doc.getElementById('calendar-import-rows') || {}).textContent || ''), 'said on the booking').catch(async (e) => {
         const it = (win.CalendarImportUI.state().plan.items || [])[0] || {};
         const kens = (await win.DB.getClients()).filter((c) => /ken/i.test(c.name || '') || /ken\.c242/.test(c.email || '')).map((c) => `${c.id}:${c.email}:${c.archivedAt}`);
         throw new Error(`${e.message} :: state ${it.state} match ${JSON.stringify(it.match && { id: it.match.client.id, how: it.match.how, sure: it.match.sure })} kens ${kens.join(' ')} rows ${((doc.getElementById('calendar-import-rows') || {}).textContent || '').slice(0, 300)}`);
@@ -67104,7 +67104,7 @@
       await p243Choose(win, doc, await p243Photo(win));
       await p243Mark(win, doc);
       await p243Save(win, doc);
-      assert(doc.getElementById('plan-signed-note') && /amendment/.test(doc.getElementById('plan-signed-note').textContent), 'it says a change is an amendment');
+      assert(doc.getElementById('plan-signed-note') && /asked why/.test(doc.getElementById('plan-signed-note').textContent), 'it says you will be asked why');
       assert(!doc.getElementById('plan-remove-btn'), 'no Remove on a signed certificate');
       const before = await win.DB.getReport(job.id);
       let asked = '';
@@ -67115,7 +67115,7 @@
         await wait(150);
       });
       assert(/Builder's plan, marked up/.test(asked), `it names what is changing (${asked.slice(0, 160)})`);
-      assert(told.some((t) => /a reason is required/.test(t)), 'no reason: not saved');
+      assert(told.some((t) => /A reason is needed/.test(t)), 'no reason: not saved');
       let r = await win.DB.getReport(job.id);
       assertEqual(JSON.stringify(r.sections.systemDiagram.builderPlanData || ''), JSON.stringify(before.sections.systemDiagram.builderPlanData || ''), 'nothing changed');
       win.prompt = () => 'The builder sent the final slab plan';
@@ -67925,10 +67925,10 @@
       await p243Save(win, doc);
       let asked = '';
       win.prompt = (m) => { asked = m; return 'The builder sent the slab plan'; };
-      const said = await catchToasts(win, async (got) => { await b212SaveSection(doc); await waitFor(() => got.some((t) => /Amendment recorded/.test(t)), 'the amendment is recorded'); });
-      assert(/You are amending: Builder's plan, marked up\./.test(asked), `named once (${asked.slice(0, 200)})`);
+      const said = await catchToasts(win, async (got) => { await b212SaveSection(doc); await waitFor(() => got.some((t) => /Change saved in the history/.test(t)), 'the amendment is recorded'); });
+      assert(/You are changing: Builder's plan, marked up\./.test(asked), `named once (${asked.slice(0, 200)})`);
       assert(!/Builder's plan marks/.test(asked), 'not its marks as a second thing');
-      assert(said.some((t) => /^Amendment recorded \(1 field\)\./.test(t)), said.join(' | '));
+      assert(said.some((t) => /^Change saved in the history \(1 answer\)\./.test(t)), said.join(' | '));
     } finally {
       win.prompt = realPrompt;
       await p243Leave(win, doc);
@@ -71323,7 +71323,7 @@
     // What each one says now: plain words, and who to tell.
     const told = /Scope support/;
     const page = win.ClientPageLink.problemOf({ code: '42P01', message: 'relation "client_links" does not exist' });
-    assert(/not ready on Scope's server yet/.test(page) && told.test(page) && /Help > Report a problem/.test(page), `client page: ${page}`);
+    assert(/not ready yet/.test(page) && told.test(page) && /Help > Report a problem/.test(page), `client page: ${page}`);
     const feed = win.CalendarFeedMessages.feedErrorText(new win.Error('Could not find the table public.calendar_feed in the schema cache'));
     assert(!/migration|\.sql/.test(feed) && told.test(feed), `calendar link: ${feed}`);
     for (const e of [new win.Error('column client_acceptances.signed_at does not exist'), new win.Error('relation "client_access" does not exist')]) {
@@ -73262,6 +73262,53 @@
       win.Parts.isOn = real.isOn;
       win.Subcontractor.isSub = real.isSub;
       const left = doc.getElementById('help-panel');
+      if (left) left.remove();
+    }
+  });
+
+  test('(v258 fix DONE) a job whose report is started and not signed is not "finished, not invoiced", on the PC home page and in Business figures', async () => {
+    const win = frame.contentWindow;
+    const now = Date.now();
+    const jobs = ['draft', 'signed', 'none'].map((id) => ({ id, status: 'review', createdAt: now - 9e6, inspectionEndedAt: now - 36e5 }));
+    const reports = [{ id: 'r1', jobId: 'draft' }, { id: 'r2', jobId: 'signed', finalizedAt: now - 18e5 }];
+    const home = win.Home.build({ jobs, reports, invoices: [], clients: [], leads: [] }, now, { invoices: true }).lists.notInvoiced.map((x) => x.job.id).sort();
+    assertEqual(home.join(), 'none,signed', 'PC home');
+    const sum = win.Reporting.summarise({ now, period: 'this-month', jobs, reports, invoices: [] });
+    assertEqual(sum.notInvoiced.jobs.map((x) => x.id || x.jobId).sort().join(), 'none,signed', 'Business figures say the same');
+  });
+
+  test('(v258 fix WORDS) the camera says photos go to an AI service, partner pairing is not offered, and the old office words are off the main screens', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    assert(/Your photos go to an AI service/.test(doc.getElementById('inspection-prompt').textContent), 'said before the first photo');
+    assert(/AI service/.test(win.HelpUI.TOPICS.find((x) => x.id === 'walk').points.join(' ')), 'and in Help');
+    win.PartnersUI.refreshMenu();
+    assert(doc.getElementById('open-partners-btn').classList.contains('hidden'), 'pairing does nothing yet, so More does not offer it');
+    const page = await (await fetch('../index.html', { cache: 'reload' })).text();
+    const seen = page.replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]+>/g, ' ');
+    for (const old of [/finali[sz]ed/i, /offboard/i, /\bcaptures?\b/i, /the cloud/i, /your admin/i, /Export All Data/]) assert(!old.test(seen), `not on the page: ${old}`);
+  });
+
+  test('(v258 fix SETTINGS) Go to at the top of Settings lists every part, moves to the one chosen, and is not itself a change', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const real = { get: win.Org.get, refresh: win.Org.refresh };
+    try {
+      win.Org.refresh = async () => ({ id: 'org-jump-test', name: 'Jump Co' });
+      win.Org.get = () => ({ id: 'org-jump-test', name: 'Jump Co' });
+      await win.openBusinessDetails();
+      await waitFor(() => doc.getElementById('settings-jump'), 'Settings opens');
+      const jump = doc.getElementById('settings-jump');
+      const heads = Array.from(doc.querySelectorAll('#business-panel .business-subhead'));
+      assert(heads.length > 5, `parts (${heads.length})`);
+      assertEqual(Array.from(jump.options).slice(1).map((o) => o.textContent).join('|'), heads.map((h) => h.textContent).join('|'), 'every part, in order');
+      jump.value = String(heads.length - 1);
+      jump.dispatchEvent(new win.Event('change'));
+      assertEqual(doc.activeElement, heads[heads.length - 1], 'the last part has the focus');
+      assertEqual(jump.value, '', 'ready to use again');
+    } finally {
+      Object.assign(win.Org, real);
+      const left = doc.getElementById('business-panel');
       if (left) left.remove();
     }
   });

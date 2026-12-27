@@ -355,7 +355,7 @@
       } catch (e) {
         if (window.ErrorLog) window.ErrorLog.note(e, 'subcontractor: save my details');
         note.textContent = /fetch|network/i.test(String(e.message || e))
-          ? 'Could not reach the server. Try again when you have signal.'
+          ? 'Could not connect to Scope. Try again when you have signal.'
           : (e.message || 'Those details were not saved.');
         save.disabled = false;
       }

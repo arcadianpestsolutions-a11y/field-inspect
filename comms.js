@@ -50,7 +50,7 @@
       'Not sent. This client has asked not to receive automated email. '
       + 'You can still phone them, or send a report yourself from the report screen.',
     'follow-up-stopped':
-      'Not sent. This customer has been offboarded, so they are not reminded that they are due. '
+      'Not sent. This is a past client, so they are not reminded that they are due. '
       + 'To chase them, phone them, or bring them back from their client record.',
     'no-email-on-file':
       'Not sent. There is no email address on this job. Add one in the job '
@@ -78,13 +78,13 @@
       'Not sent. This job has no appointment time yet, so there is nothing to '
       + 'confirm. Schedule it first.',
     'job-not-found':
-      'Not sent. This job has not reached the cloud yet. It will send once '
-      + 'the job syncs.',
+      'Not sent. This job has not uploaded yet. It will send once '
+      + 'the job has uploaded.',
   };
 
   function refusalText(reason) {
     return REFUSALS[reason]
-      || 'Not sent. The server declined to send this message and did not say why.';
+      || 'Not sent. The message was refused, and no reason was given. Tell Scope support in Help > Report a problem.';
   }
 
   // supabase-js flattens every non-2xx into the same sentence and keeps the
@@ -106,7 +106,7 @@
     const text = String(detail || '');
     if (/not\s*found|404/i.test(text)) {
       // v246 (audit PROD-15): no server part named; the problem log has it.
-      return 'Automated email is not switched on yet on Scope\'s server. '
+      return 'Automated email is not switched on yet. '
         + 'Nothing was lost — the job is saved. Tell Scope support in Help > Report a problem.';
     }
     if (/not authenticated|401|jwt/i.test(text)) {
@@ -146,10 +146,10 @@
       + 'emailed (they show in Follow-ups to phone), nor anyone with no email or who asked not to be emailed. '
       + 'General pest services signed before this update have no yearly due date, so they are not counted or emailed.',
     toggle: 'Email clients 9 and 11 months after a general pest service or termite inspection, unless they\'ve rebooked',
-    needsServer: 'Needs a Scope server update first. Ask whoever looks after Scope\'s server.',
+    needsServer: 'Not ready yet. Ask Scope support in Help > Report a problem.',
     check: 'Check who would get one',
     checking: 'Checking…',
-    noCloud: 'Needs Scope\'s cloud. Sign in first.',
+    noCloud: 'Sign in first.',
     failed: 'Could not check who would get one just now. Try again in a minute.',
     saveToTurnOn: 'Tap or click Save to turn them on.',
   };
@@ -319,7 +319,7 @@
     try {
       const r = await comms.sendSweep(REMINDER_SWEEP);
       if (!r || !r.ok) {
-        note((r && r.message) || 'no answer from the server', 'reminder emails: daily send');
+        note((r && r.message) || 'no answer from Scope', 'reminder emails: daily send');
         return { ran: true, ok: false };
       }
       if (r.halted) note(r.halted, 'reminder emails: daily send stopped');

@@ -26,12 +26,12 @@
   function fatalSyncText(err) {
     const msg = (err && (err.message || err.details)) || String(err || '');
     if (err && err.code === '42501') {
-      return 'Signed in, but this account cannot reach the cloud records yet. '
+      return 'Signed in, but this account cannot reach your business\'s records yet. '
         + 'Everything you do is saved on this device in the meantime. '
-        + `This needs fixing on the server (${msg}).`;
+        + `Tell Scope support in Help > Report a problem (${msg}).`;
     }
     if (/fetch|network|Failed to fetch|NetworkError/i.test(msg)) {
-      return 'Could not reach the server. Your work is saved on this device '
+      return 'Could not connect to Scope. Your work is saved on this device '
         + 'and will back up on its own once you have signal.';
     }
     if (/JWT|token|session|expired/i.test(msg)) {
@@ -63,13 +63,13 @@
     const denied = failed.filter((f) => f.error && f.error.code === '42501');
     if (denied.length === failed.length) {
       return `Your ${what} are saved on this device but aren't backing up yet — `
-        + `the cloud account doesn't have permission to store them. Nothing is lost. `
-        + `This needs fixing on the server (${denied.map((f) => f.table).join(', ')}: 42501).`;
+        + `this login doesn't have permission to upload them. Nothing is lost. `
+        + `Tell Scope support in Help > Report a problem (${denied.map((f) => f.table).join(', ')}: 42501).`;
     }
     const offline = failed.some((f) => /fetch|network|Failed to fetch/i.test(
       (f.error && (f.error.message || f.error.details)) || ''));
     if (offline) {
-      return `Your ${what} are saved on this device. The server couldn't be reached, `
+      return `Your ${what} are saved on this device. Scope couldn't connect, `
         + `so they'll upload next time you have signal.`;
     }
     return `Your ${what} are saved on this device but didn't back up this time. `
@@ -502,7 +502,7 @@
     if (dropped) saveWaitingSoon();
     return out;
   }
-  const REFUSED_WORDS = 'The server would not take a change made on this phone. It is still saved here.';
+  const REFUSED_WORDS = 'A change made on this phone was refused. It is still saved here.';
   // What a finished sync says. A table that did not sync at all, or a record
   // the server refused, leaves it "partial" with the reason; a record that
   // only failed to send is counted by the bar ("1 job still to upload"), as
@@ -760,7 +760,7 @@
         || 'Nobody is assigned to this job, and you\'re set to invoice only jobs given to you. Ask the owner to give you this job.';
       return `Invoice ${(inv && inv.number) || ''} is kept on this phone for now. ${words} It then sends by itself.`.replace(/\s{2,}/g, ' ');
     }
-    return `Invoice ${(inv && inv.number) || ''} is saved on this device only. Scope's server would not take it from your login, `
+    return `Invoice ${(inv && inv.number) || ''} is saved on this device only. Scope would not accept it from your login, `
       + 'most likely because its job is now assigned to someone else. Ask the office to check that job.';
   }
   // v216 review: a technician's invoice on a job nobody is assigned to was
@@ -1237,13 +1237,13 @@
   // so the job is looked for, as for a photo.
   // deps: { client, restore(id, reason), markDeleted(table, id), removeFiles(id) }.
   // Resolves { status }: 'deleted' | 'gone' | 'refused' | 'offline' | 'unknown'.
-  const JOB_DELETE_NOT_ADMIN = 'Only an admin of the business can delete a job.';
+  const JOB_DELETE_NOT_ADMIN = 'Only the owner can delete a job.';
   function jobDeleteRefusal(err) {
     if (!err) return null;
     const code = String(err.code || '');
     if (code === 'P0001') {
       const words = String(err.message || '').trim();
-      return words && words.length <= 300 ? words : 'The server is keeping this job.';
+      return words && words.length <= 300 ? words : 'Scope has to keep this job.';
     }
     if (code === '42501' || /row-level security|permission denied/i.test(String(err.message || ''))) return JOB_DELETE_NOT_ADMIN;
     return null;
@@ -1362,7 +1362,7 @@
     const said = (s, what, err, refused) => {
       if (!note) return;
       if ((refused && s.fails === 1) || (!refused && s.fails === UPLOAD_NOTE_AFTER)) {
-        note(new Error(`${what} has not uploaded after ${s.fails} ${s.fails === 1 ? 'try' : 'tries'}: ${(err && err.message) || 'no answer from the server'}`), 'sync: photo upload');
+        note(new Error(`${what} has not uploaded after ${s.fails} ${s.fails === 1 ? 'try' : 'tries'}: ${(err && err.message) || 'no answer from Scope'}`), 'sync: photo upload');
       }
     };
     return {
@@ -1449,7 +1449,7 @@
     // The file is stored either way; a later normal save sends it again
     // (upsert) with its path.
     const notTaken = (keys, answer, what) => {
-      if (answer === 'refused') keys.forEach((k) => waits.failed(k, what, { message: 'the record was refused by the server' }, true));
+      if (answer === 'refused') keys.forEach((k) => waits.failed(k, what, { message: 'the record was refused' }, true));
       else if (answer === 'failed') keys.forEach((k) => waits.failed(k, what, null));
     };
 
@@ -3002,7 +3002,7 @@
   // sync line keeps saying it until it is sorted out.
   const refusalsSaid = new Set();
   function reportPolicyRefusal(table, id, stamp) {
-    const message = 'Not saved to the cloud — this job belongs to another technician. '
+    const message = 'Not uploaded: this job belongs to another technician. '
       + 'It is still on this device. Ask whoever it is assigned to, or have it reassigned to you.';
     console.warn(`[sync] ${table} ${id} refused by a row-level policy — not backed up.`);
     setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
@@ -3061,7 +3061,7 @@
       const name = window.Team && window.Team.shortName ? window.Team.shortName(theirs)
         : (window.Org && window.Org.nameFor ? window.Org.nameFor(theirs) : theirs);
       const what = local.name || local.address || 'A job';
-      const message = `${what} is ${name}'s job now: it was changed on another phone first. Your change to it was not saved to the cloud.`;
+      const message = `${what} is ${name}'s job now: it was changed on another phone first. Your change to it was not uploaded.`;
       console.warn(`[sync] job ${job.id} refused: it is ${theirs}'s on the server now.`);
       setStatus({ state: 'partial', lastSyncedAt: syncStatus.lastSyncedAt, error: message });
       if (window.appToast) window.appToast(message);

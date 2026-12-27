@@ -407,7 +407,7 @@
   const whoIs = (c) => (window.Clients && c && c.id ? window.Clients.labelFor(c) : (c && c.name) || 'them');
   function clientLine(item) {
     if (item.client) {
-      const back = item.client.archivedAt ? '. They were offboarded and come back on your books' : '';
+      const back = item.client.archivedAt ? '. They were a past client and come back on your books' : '';
       return `Client: ${whoIs(item.client)} (${CI.MATCH_WORDS[item.match.how] || 'matched'})${back}`;
     }
     if (item.person) {
@@ -936,7 +936,7 @@
     words.setAttribute('aria-live', 'polite');
     body.appendChild(words);
     body.appendChild(safeLine());
-    body.appendChild(button('Stop', 'btn-secondary full', () => { st.stop = true; const b = document.getElementById('calendar-import-stop'); if (b) { b.disabled = true; b.textContent = 'Stopping after this batch…'; } }, 'calendar-import-stop'));
+    body.appendChild(button('Stop', 'btn-secondary full', () => { st.stop = true; const b = document.getElementById('calendar-import-stop'); if (b) { b.disabled = true; b.textContent = 'Stopping in a moment…'; } }, 'calendar-import-stop'));
   }
   function showProgress() {
     const r = st.result;
@@ -1068,13 +1068,13 @@
     const lines = [];
     lines.push(`${plural(r.made || 0, 'booking')} brought in as ${r.made === 1 ? 'a job' : 'jobs'}.`);
     if (r.clients) lines.push(`${plural(r.clients, 'new client')} added.`);
-    if (r.back) lines.push(`${plural(r.back, 'offboarded client is', 'offboarded clients are')} back on your books.`);
+    if (r.back) lines.push(`${plural(r.back, 'past client is', 'past clients are')} back on your books.`);
     if (r.blocked && r.made) lines.push(`${plural(r.blocked, 'booking')} ${r.blocked === 1 ? 'falls' : 'fall'} in blocked-out time. The Diary marks ${r.blocked === 1 ? 'it' : 'them'}.`);
     if (r.stopped) lines.push(`Stopped after ${n(r.done)} of ${n(r.total)}. Choose the same file again to bring in the rest: nothing is brought in twice.`);
     if (r.failed) lines.push(`${r.failed} What was saved is kept. Choose the same file again to carry on: nothing is brought in twice.`);
     lines.push('Nothing was sent to anyone: no booking details, reminders or job alerts.');
-    if (window.IS_DEMO || r.offline) lines.push(window.IS_DEMO ? 'This is the demo, so they stay on this device.' : 'Saved on this device. They go to Scope\'s cloud the next time it syncs.');
-    if (r.slow) lines.push(`${plural(r.slow, 'record')} took too long to reach Scope's cloud. They are saved on this device and go up at the next sync.`);
+    if (window.IS_DEMO || r.offline) lines.push(window.IS_DEMO ? 'This is the demo, so they stay on this device.' : 'Saved on this device. They upload the next time Scope syncs.');
+    if (r.slow) lines.push(`${plural(r.slow, 'record')} took too long to upload. They are saved on this device and upload at the next sync.`);
     const p = el('div', 'import-done-words');
     p.id = 'calendar-import-done-words';
     for (const t of lines) p.appendChild(el('p', '', t));
@@ -1091,7 +1091,7 @@
   // job goes the way a job deleted by hand goes (DB.deleteJob: the server
   // decides, and refuses one with a signed report). A client this import
   // added goes too once it has no job left and nobody has worked on it.
-  const NEEDS_SIGNAL = 'Undo needs signal: it checks Scope\'s cloud first, so a job someone has started or moved since is never removed. Try again when you are online.';
+  const NEEDS_SIGNAL = 'Undo needs signal: it checks Scope online first, so a job someone has started or moved since is never removed. Try again when you are online.';
   const KEEP_WORDS = { started: 'started', report: 'has a report', photos: 'has photos', invoice: 'has an invoice', changed: 'moved or changed', told: 'client sent details' };
   let undoing = false;
   async function undo(batchId) {

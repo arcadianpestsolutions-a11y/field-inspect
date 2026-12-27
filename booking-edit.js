@@ -218,7 +218,7 @@
             ? await window.Dialog.prompt(
               `Take ${job.name || 'this job'} off the diary? The job, the client and any photos stay. Nothing is sent to the client.`,
               '',
-              { title: 'Cancel this booking', okLabel: 'Cancel booking', cancelLabel: 'Keep it', placeholder: 'Why? (optional, e.g. customer rang to cancel)' },
+              { title: 'Cancel this booking', okLabel: 'Cancel booking', cancelLabel: 'Keep it', placeholder: 'Why? (optional, e.g. client rang to cancel)' },
             )
             : (window.confirm('Cancel this booking?') ? '' : null);
           if (reason == null) return;

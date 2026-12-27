@@ -250,7 +250,9 @@
       if (recent(ended)) events.push({ kind: 'job_done', at: ended, job: j });
       if (o.invoices && (!ownIds || ownIds.has(j.id))) {
         const rep = reportByJob.get(j.id);
-        const doneAt = ended || num(rep && rep.finalizedAt);
+        // v258: a report started and not signed is not finished work yet
+        // (it shows under the reports to finish). Same rule as reporting.js.
+        const doneAt = rep && !rep.finalizedAt ? 0 : (ended || num(rep && rep.finalizedAt));
         if (doneAt && !invoiced.has(j.id)) notInvoiced.push({ job: j, doneAt });
       }
       if (o.followups) {

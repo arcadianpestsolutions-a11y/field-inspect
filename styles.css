@@ -2110,7 +2110,9 @@ body:has(.demo-banner) .view { height: auto; flex: 1; min-height: 0; }
   gap: 4px;
   align-items: center;
   text-align: center;
+  width: 420px;
   max-width: min(88vw, 420px);
+  box-sizing: border-box;
   padding: 14px 18px;
   border-radius: 14px;
   background: rgba(15, 23, 42, 0.86);
@@ -2125,6 +2127,7 @@ body:has(.demo-banner) .view { height: auto; flex: 1; min-height: 0; }
    2026). The hint comes back once the prompt has gone. */
 #inspection-modal.front-pending .inspection-stage-hint { display: none; }
 .inspection-prompt-title { font-size: 1rem; font-weight: 650; color: #f8fafc; }
+.inspection-prompt-ai { display: block; margin-top: 6px; }
 .inspection-prompt-sub { font-size: 0.8rem; line-height: 1.35; color: rgba(226, 232, 240, 0.82); }
 
 /* While that shot is outstanding the shutter is the only thing worth
@@ -5118,10 +5121,17 @@ button.import-count > span { max-width: 100%; min-width: 0; }
 @media (orientation: landscape) and (max-height: 500px) {
   #inspection-modal.front-pending .inspection-prompt {
     left: auto; right: 16px; transform: none;
-    top: calc(50px + var(--safe-top));
-    max-width: 44vw; padding: 10px 14px;
+    top: calc(8px + var(--safe-top));
+    max-width: 44vw; padding: 8px 12px; gap: 2px;
   }
+  /* v258: already sideways, so not told to turn it; the AI line needs the room. */
+  #inspection-modal.front-pending .inspection-prompt strong { display: none; }
+  #inspection-modal.front-pending .inspection-prompt-title { font-size: 0.9rem; }
+  #inspection-modal.front-pending .inspection-prompt-sub { font-size: 0.72rem; margin-top: 0; }
   #inspection-modal.front-pending .inspection-checklist-row { right: calc(44vw + 28px); }
+}
+@media (orientation: landscape) and (max-height: 350px) {
+  #inspection-modal.front-pending .inspection-prompt-sub:not(.inspection-prompt-ai) { display: none; }
 }
 /* OFF-6: "Turn off" (automated messages) was a 50 x 25 px link. */
 .comms-toggle { min-height: 44px; min-width: 44px; padding: 4px 8px; }

@@ -761,7 +761,7 @@
       // updates nothing and PostgREST reports success. Same silent shape the
       // sync layer already guards against.
       if (Array.isArray(data) && data.length === 0) {
-        throw new Error('Not saved — only an admin can change the business details.');
+        throw new Error('Not saved — only the owner can change the business details.');
       }
       org = { ...org, ...changes };
       write(ORG_KEY, org);

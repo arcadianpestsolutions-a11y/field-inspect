@@ -235,7 +235,7 @@ const JOB_STATUSES = ['new', 'in_progress', 'review', 'completed'];
 const JOB_STATUS_LABELS = {
   new: 'New',
   in_progress: 'Inspection In Progress',
-  review: 'Report Review',
+  review: 'Report to finish',
   completed: 'Completed',
 };
 // v226 (review RM226-2): a started spray job is a treatment, as its Leave

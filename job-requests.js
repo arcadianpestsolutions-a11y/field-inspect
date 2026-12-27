@@ -258,7 +258,7 @@
   // Why a request is still on the phone, in words: "It goes to the owner
   // ...". r.waitFor is what the last try ran into (sendOne).
   function waitWords(r) {
-    if (r && r.waitFor === 'job') return 'It goes to the owner once this job has synced.';
+    if (r && r.waitFor === 'job') return 'It goes to the owner once this job has uploaded.';
     if ((r && r.waitFor === 'update') || Date.now() < missingUntil) return 'It goes to the owner once the server has its update.';
     return 'It goes to the owner when you have signal.';
   }
@@ -328,7 +328,7 @@
           }
           r.status = 'closed';
           say(kind === 'nojob' && job && !job.deletedAt && lower(job.assignedTo) === r.fromAssignee
-            ? `${cap(theJob(job))} never reached the server, so your request about it was not sent.`
+            ? `${cap(theJob(job))} never uploaded, so your request about it was not sent.`
             : `${cap(theJob(job))} changed before your request got through, so it was not sent.`);
         } else if (kind === 'taken') {
           r.status = 'closed';

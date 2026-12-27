@@ -53,7 +53,7 @@
     }
     const raw = String((err && err.message) || err || '');
     return /unknown action|draft-report|trace-building/i.test(raw)
-      ? 'This AI feature is not switched on yet — the app has it, the server still needs updating.'
+      ? 'This AI feature is not switched on yet — tell Scope support in Help > Report a problem.'
       : raw;
   }
 
@@ -3572,7 +3572,7 @@
         // v234 review (R3-3): only what is true wherever it is now. Uploaded,
         // nobody using Scope can change or delete it; until then it is on
         // the device that made it (keptExtra says so on that device).
-        + `<span class="audit-meta">Kept by ${who}, ${when}. A PDF of the report exactly as it was then. Once it is in Scope's cloud, nobody using Scope can change or delete it.</span>`;
+        + `<span class="audit-meta">Kept by ${who}, ${when}. A PDF of the report exactly as it was then. Once it has uploaded, nobody using Scope can change or delete it.</span>`;
     }
     if (entry.event === 'emailed-copy' && window.KeptCopies) {
       const K = window.KeptCopies;
@@ -3587,7 +3587,7 @@
     if (entry.event === 'photo-backed-up') {
       const n = Number(entry.count) || 1;
       return `<strong>${n === 1 ? 'Photo' : `${n} photos`} backed up after signing</strong> — ${when}, from the phone of ${who}<br>`
-        + `<span class="audit-meta">Taken before the report was signed. The upload had failed on weak signal; only the cloud copy is new.</span>`;
+        + `<span class="audit-meta">Taken before the report was signed. The upload had failed on weak signal; only the uploaded copy is new.</span>`;
     }
     // v212: a certificate's fill points or station register, brought to a
     // service record (descriptions only), and the register a bait
@@ -3690,7 +3690,7 @@
     if (auditToggleBtn) {
       const events = `${log.length} event${log.length === 1 ? '' : 's'}`;
       auditToggleBtn.textContent = amendments
-        ? `🕓 History — ${events}, ${amendments} after finalizing`
+        ? `🕓 History — ${events}, ${amendments} after signing`
         : `🕓 History — ${events}`;
     }
 
@@ -3713,12 +3713,12 @@
       // file. v234 review (R3-7): the button saves the file (Downloads, or
       // the share sheet on an iPhone), so it says Save, not Open.
       return (K.isWaiting(entry.sha256) ? '<br><span class="audit-meta kept-waiting">On this device, waiting to upload.</span>' : '')
-        + (K.isConflict && K.isConflict(entry.sha256) ? '<br><span class="audit-meta kept-waiting kept-conflict">On this device only: a different file already has its name in Scope\'s cloud, so it was not uploaded. Keep this device until the owner has saved a copy.</span>' : '')
+        + (K.isConflict && K.isConflict(entry.sha256) ? '<br><span class="audit-meta kept-waiting kept-conflict">On this device only: a different file with the same name is already online, so it was not uploaded. Keep this device until the owner has saved a copy.</span>' : '')
         + (owner ? `<br><button type="button" class="btn btn-outline kept-copy-open" data-kept-open="${sha}">Save ${escapeHtml(K.label(entry))}</button>` : '');
     };
     const rows = [...log].sort((a, b) => b.at - a.at).map((entry) => (
       `<li class="audit-entry${entry.afterFinalize ? ' audit-amendment' : ''}${entry.event === 'copy-kept' ? ' audit-kept' : ''}">`
-      + (entry.afterFinalize ? '<span class="audit-flag">AMENDED AFTER FINALIZING</span>' : '')
+      + (entry.afterFinalize ? '<span class="audit-flag">CHANGED AFTER SIGNING</span>' : '')
       + auditEntryLine(entry)
       + keptExtra(entry)
       + '</li>'
@@ -3985,7 +3985,7 @@
     await DB.saveReport(currentReport);
     renderSectionList();
     const names = filled.map((f) => f.label).join(' and ');
-    toast(`Filled ${names} from the address — check before finalising.`);
+    toast(`Filled ${names} from the address — check before you sign.`);
   }
 
   // Picking a Job Category on Client Details prefills PPE (safety section)
@@ -4030,7 +4030,7 @@
     DB.saveReport(currentReport).catch((err) => console.warn('[report] job category prefill failed to save:', err.message || err));
     renderSectionList();
     const names = filled.map((f) => f.label).join(' and ');
-    toast(`${names} pre-filled for ${categoryLabel} — check before finalising.`);
+    toast(`${names} pre-filled for ${categoryLabel} — check before you sign.`);
   }
 
   // ---------- Pre-flight check ----------
@@ -4059,8 +4059,8 @@
     get windSpeed() { return inNswBusiness() ? 'Required by the NSW Pesticides Regulation for outdoor spraying.' : 'Part of the pesticide record for outdoor spraying.'; },
     get windDirection() { return this.windSpeed; },
     temperature: 'Recorded with the pesticide application.',
-    inspectionTime: 'The regulation requires both a start and a finish time.',
-    applicationFinishTime: 'The regulation requires both a start and a finish time.',
+    get inspectionTime() { return inNswBusiness() ? 'The NSW Pesticides Regulation requires both a start and a finish time.' : 'Part of the pesticide record: when you started and finished.'; },
+    get applicationFinishTime() { return this.inspectionTime; },
     products: 'The pesticide-use record is incomplete without it.',
     ppeUsed: 'Part of the safety record for a chemical application.',
     clientPhone: 'Needed to reach the client about the follow-up.',
@@ -4140,7 +4140,7 @@
       preflightCard.classList.remove('hidden');
       preflightCard.classList.add('preflight-clear');
       preflightBody.innerHTML =
-        '<p class="preflight-ok">✓ Nothing outstanding. Every required answer is in and every value looks sane.</p>';
+        '<p class="preflight-ok">✓ Nothing outstanding. Every required answer is in and every answer looks right.</p>';
       return items;
     }
 
@@ -4150,7 +4150,7 @@
     const heading = finishStep
       ? `${items.length} of your business details ${items.length === 1 ? 'is' : 'are'} blank, and print${items.length === 1 ? 's' : ''} on this report`
       : (complianceCount
-        ? `${items.length} to fix before sending — ${complianceCount} of them compliance`
+        ? `${items.length} to fix before sending — ${complianceCount} needed for your legal records`
         : `${items.length} to fix before sending`);
 
     const rows = items.map((item, i) => `
@@ -4309,7 +4309,7 @@
     // questions of the day it was signed, so it is not measured against today's.
     if (finalized) {
       const when = new Date(currentReport.finalizedAt).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
-      text.textContent = `✓ Signed and finalized ${when}`;
+      text.textContent = `✓ Signed ${when}`;
       card.querySelector('#report-progress-pct').textContent = '';
       card.querySelector('#report-progress-fill').style.width = '100%';
       card.querySelector('.progress-bar').setAttribute('aria-valuenow', '100');
@@ -4437,7 +4437,7 @@
     finalizeBtn.dataset.sectionsGreen = allRequiredGreen ? '1' : '0';
     finalizeBtn.disabled = !allRequiredGreen || !!currentReport.finalizedAt || walkBlocksFinalize();
     // v172: "Sign and finish", because this is the moment of signing.
-    finalizeBtn.textContent = currentReport.finalizedAt ? '✓ Report Finalized' : 'Sign and finish';
+    finalizeBtn.textContent = currentReport.finalizedAt ? '✓ Report signed' : 'Sign and finish';
     // The button stays on screen while the report is being written (the
     // wrapper is what sticks: styles.css). Once signed it is a plain line.
     const finalizeWrap = finalizeBtn.closest('.finalize-wrap');
@@ -4731,7 +4731,7 @@
     if (!fromCheckSign && !await askConfirm(
       checkFirst + (asSub
         ? `This signs the report as yours and gives it to ${subHost} to review and send to the client. You will not be able to change it after this unless they send it back to you.`
-        : 'You can still reopen sections to make corrections afterwards — each correction is recorded in the audit trail with a reason.'),
+        : 'You can still correct it afterwards. Each change needs a reason, and is kept in the report\'s history.'),
       asSub
         ? { title: `Sign and submit to ${subHost}?`, okLabel: 'Sign and submit', requireTick: statement || undefined }
         : { title: 'Sign and finish this report?', okLabel: 'Sign and finish', requireTick: statement || undefined })) return false;
@@ -4869,11 +4869,11 @@
     // there — that works, and raising a second job now would show the same
     // property twice. The plan recorded above only matters for the case that
     // flow cannot cover: a visit that completes with no report at all.
-    toast(asSub ? `Submitted to ${subHost}` : 'Report finalized');
+    toast(asSub ? `Submitted to ${subHost}` : 'Report signed');
     // v199: circle, then tick (motion.js). The toast above is the message.
     if (window.Motion) window.Motion.successTick();
     // v212: what signing did to the station register, said this once.
-    if (registerNote) toast(`${asSub ? `Submitted to ${subHost}` : 'Report finalized'}. ${registerNote}`);
+    if (registerNote) toast(`${asSub ? `Submitted to ${subHost}` : 'Report signed'}. ${registerNote}`);
     // A business trialling Scope is asked what it thought of this report
     // (tester.js). Not awaited: nothing about the report waits on it.
     if (window.Tester && window.Tester.active()) {
@@ -5602,7 +5602,7 @@
 
       await window.supabaseClient.schema('foreman').from('tasks').insert({
         org_id: membership.org_id,
-        title: `Send finalized report to ${who}`,
+        title: `Send signed report to ${who}`,
         description: `Job: ${job.name}${job.address ? ` (${job.address})` : ''}`,
         status: 'todo',
         source: 'manual',
@@ -9115,7 +9115,7 @@
       const note = document.createElement('p');
       note.className = 'photo-required-note';
       note.textContent = field.photoRequired === true
-        ? 'A photo is required here before the report can be finalized.'
+        ? 'A photo is required here before the report can be signed.'
         : 'A photo is required if anything outside the living space blocked the view. One photo can show several.';
       const toggle = document.createElement('button');
       toggle.type = 'button';
@@ -9649,15 +9649,15 @@
     if (currentReport.finalizedAt && changes.length) {
       const summary = named.slice(0, 3).map((c) => c.label).join(', ');
       reason = (await askPrompt(
-        `This report was finalized on ${fmtDate(currentReport.finalizedAt)}.\n\n`
-        + `You are amending: ${summary}${named.length > 3 ? ` and ${named.length - 3} more` : ''}.\n\n`
-        + 'Give a brief reason for the amendment (recorded in the report\'s audit trail):',
+        `This report was signed on ${fmtDate(currentReport.finalizedAt)}.\n\n`
+        + `You are changing: ${summary}${named.length > 3 ? ` and ${named.length - 3} more` : ''}.\n\n`
+        + 'Say why in a few words. It is kept in the report\'s history:',
         '',
-        { title: 'Reason for amendment', okLabel: 'Record amendment', multiline: true,
+        { title: 'Why the change?', okLabel: 'Save the change', multiline: true,
           placeholder: 'e.g. Corrected unit number after the client called' }
       ) || '').trim();
       if (!reason) {
-        toast('Amendment cancelled — a reason is required to change a finalized report.');
+        toast('Not changed. A reason is needed to change a signed report.');
         return null;
       }
     }
@@ -9796,7 +9796,7 @@
     renderSectionList();
     show(viewReport);
     const namedCount = (saved.named || saved.changes).length;
-    if (saved.reason) toast(`Amendment recorded (${namedCount} field${namedCount === 1 ? '' : 's'}).${saved.registerWords ? ` ${saved.registerWords}` : ''}`);
+    if (saved.reason) toast(`Change saved in the history (${namedCount} answer${namedCount === 1 ? '' : 's'}).${saved.registerWords ? ` ${saved.registerWords}` : ''}`);
 
     announceSectionChanges(saved.sectionsBefore, saved.section);
   });

@@ -268,7 +268,7 @@
     { id: 'leads', label: 'Enquiries', icon: TAB_ICON('leads'), leave: true, show: (w) => !w.sub && w.parts.enquiries, go: () => press('open-leads-btn') },
     { id: 'clients', label: 'Clients', icon: ICON.clients, leave: true, show: (w) => !w.sub, go: () => press('open-clients-btn') },
     { id: 'followups', label: 'Follow-ups', icon: ICON.followups, leave: true, show: (w) => !w.sub && w.parts.followups, go: () => press('open-followups-btn') },
-    { id: 'money', label: 'Money', icon: ICON.money, leave: true, show: (w) => w.admin && w.parts.figures, go: () => press('open-business-btn') },
+    { id: 'money', label: 'Figures', icon: ICON.money, leave: true, show: (w) => w.admin && w.parts.figures, go: () => press('open-business-btn') },
     { id: 'stations', label: 'Stations', icon: ICON.stations, leave: true, show: (w) => !w.sub && w.parts.stations, go: () => press('open-assets-btn') },
     { id: 'reports', label: 'Reports', icon: ICON.reports, leave: true, show: (w) => !w.sub, go: () => press('open-archive-btn') },
     { id: 'team', label: 'Team', icon: ICON.team, show: (w) => w.admin, go: () => press('open-team-btn') },

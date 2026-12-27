@@ -319,7 +319,7 @@
     const card = el('div', { class: 'business-card signout-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'signout-title' }, [
       el('h2', { id: 'signout-title', text: 'Log out' }),
       el('p', { class: 'business-hint', id: 'signout-keep-note', text: 'Logging out keeps this business\'s work on this phone, so it opens with no signal next time you sign in.' }),
-      canRemove ? el('p', { class: 'business-hint', id: 'signout-remove-note', text: 'If this phone is not yours to keep, or you are leaving the business, remove the data instead. It is all kept on Scope\'s server.' }) : null,
+      canRemove ? el('p', { class: 'business-hint', id: 'signout-remove-note', text: 'If this phone is not yours to keep, or you are leaving the business, remove the data instead. It is all kept safe online.' }) : null,
       waiting && canRemove ? el('p', { class: 'signout-waiting', id: 'signout-waiting', role: 'alert',
         text: `${waiting} on this phone ${/^1 [a-z ]+$/.test(waiting) ? 'has' : 'have'} not uploaded yet. Removing the data now loses ${/^1 [a-z ]+$/.test(waiting) ? 'it' : 'them'} for good. To keep ${/^1 [a-z ]+$/.test(waiting) ? 'it' : 'them'}, log out without removing, and sync when you have signal.` }) : null,
       el('div', { class: 'signout-actions' }, [keepBtn, removeBtn, stayBtn]),

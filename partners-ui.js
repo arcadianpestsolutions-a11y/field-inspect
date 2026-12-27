@@ -138,9 +138,13 @@
     return !!(window.Sync && window.Sync.isAdmin && window.Sync.isAdmin());
   };
 
+  // v258: pairing only records that two owners agreed; sharing jobs is not
+  // built. Not offered in More until it does something.
+  const OFFERED = false;
+
   function refreshMenu() {
     const more = document.getElementById('open-partners-btn');
-    if (more) more.classList.toggle('hidden', !isAdmin());
+    if (more) more.classList.toggle('hidden', !OFFERED || !isAdmin());
   }
 
   function el(tag, props, children) {
@@ -173,7 +177,7 @@
       status = await loadStatus();
     } catch (e) {
       if (window.ErrorLog) window.ErrorLog.note(e, 'partners: open');
-      toast(offline(e) ? 'Could not reach the server. Try again when you have signal.'
+      toast(offline(e) ? 'Could not connect to Scope. Try again when you have signal.'
         : (/does not exist|could not find the function|schema cache/i.test(String(e.message || '')) ? 'Partner businesses are not switched on for this database yet.'
           : (e.message || 'Partner business could not be loaded.')));
       return;
@@ -202,7 +206,7 @@
       const { data, error } = await c.rpc(name, args || {});
       if (error) {
         if (window.ErrorLog) window.ErrorLog.note(error, `partners: ${what}`);
-        say(offline(error) ? 'Could not reach the server. Try again when you have signal.' : (error.message || 'That did not save. Try again.'));
+        say(offline(error) ? 'Could not connect to Scope. Try again when you have signal.' : (error.message || 'That did not save. Try again.'));
         return null;
       }
       return data || {};
@@ -220,7 +224,7 @@
     card.appendChild(el('p', {
       class: 'business-hint partners-stage',
       id: 'partners-stage',
-      text: 'What pairing does today: it records that both businesses agreed. Sharing jobs and technicians between you is being built next, '
+      text: 'What pairing does today: it records that both businesses agreed. Sharing jobs and technicians between you is not built yet, '
         + 'so pairing now changes nothing on either business\'s jobs, clients or diary.',
     }));
     card.appendChild(message);

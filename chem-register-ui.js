@@ -89,7 +89,7 @@
         <div class="chem-summary-figure">${s.applications}</div>
         <div class="chem-summary-label">${s.applications === 1 ? 'application' : 'applications'} on ${s.jobs} ${s.jobs === 1 ? 'job' : 'jobs'}</div>
         <div class="chem-summary-range">${escapeHtml(rangeText())}</div>
-        ${s.unsignedJobs ? `<p class="chem-warn">⚠ ${s.unsignedJobs} ${s.unsignedJobs === 1 ? 'report is' : 'reports are'} not signed yet. The law gives you 48 hours to make the record: open ${s.unsignedJobs === 1 ? 'it' : 'them'} and sign.</p>` : ''}
+        ${s.unsignedJobs ? `<p class="chem-warn">⚠ ${s.unsignedJobs} ${s.unsignedJobs === 1 ? 'report is' : 'reports are'} not signed yet. ${R().businessState() === 'NSW' ? 'In NSW you have 48 hours to make the record' : 'The record is not finished until the report is signed'}: open ${s.unsignedJobs === 1 ? 'it' : 'them'} and sign.</p>` : ''}
         ${s.incomplete ? `<p class="chem-warn">⚠ ${s.incomplete} ${s.incomplete === 1 ? 'line is' : 'lines are'} missing the amount, the area, the date or a licence number.</p>` : ''}
       </div>`);
     if (!rows.length) {

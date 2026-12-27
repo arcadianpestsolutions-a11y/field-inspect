@@ -55,10 +55,10 @@
     if (text.length > MAX_BYTES) return { ok: false, reason: 'That file is far too big to be a Scope backup.' };
     let data;
     try { data = JSON.parse(text); } catch (e) {
-      return { ok: false, reason: 'That is not a Scope backup file (it could not be read). Choose the .json file that Export All Data made.' };
+      return { ok: false, reason: 'That is not a Scope backup file (it could not be read). Choose the .json file that Scope\'s export made.' };
     }
     if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.jobs)) {
-      return { ok: false, reason: 'That is not a Scope backup file. Choose the .json file that Export All Data made.' };
+      return { ok: false, reason: 'That is not a Scope backup file. Choose the .json file that Scope\'s export made.' };
     }
     const format = data.format == null ? 1 : data.format;
     if (!SUPPORTED_FORMATS.includes(format)) {
@@ -146,7 +146,7 @@
     if (p.totals.orphan) lines.push(`${plural(p.totals.orphan, ['report or invoice', 'reports or invoices'])} belong to jobs that are not here and will be left out.`);
     if (p.totals.invalid) lines.push(`${plural(p.totals.invalid, ['damaged entry', 'damaged entries'])} will be skipped.`);
     if ((m.templates && Object.keys(m.templates).length) || (m.orders && m.orders.length)) {
-      lines.push('The report templates and agent orders in the file are for you to keep. They live in the cloud and are not put back.');
+      lines.push('The report templates and agent orders in the file are for you to keep. They are kept online and are not put back.');
     }
     lines.push('Nothing on this phone will be deleted, and nothing newer here will be replaced by an older copy. Photos are not in backup files and are not touched.');
     return lines;

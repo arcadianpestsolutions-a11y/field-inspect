@@ -118,10 +118,10 @@
     const code = String((err && err.code) || '');
     if (code === '42P01' || code === 'PGRST205' || /relation .*client_links.* does not exist|could not find the table|schema cache/i.test(raw)) {
       // v246 (audit PROD-15): nobody named; the detail is in the problem log.
-      return 'Client pages are not ready on Scope\'s server yet. Try again later, or tell Scope support in Help > Report a problem.';
+      return 'Client pages are not ready yet. Try again later, or tell Scope support in Help > Report a problem.';
     }
     if (code === '23503' || /client_links_client_id_fkey/i.test(raw)) {
-      return 'This client has not reached Scope\'s server yet. Wait a minute for it to sync, then try again.';
+      return 'This client has not uploaded yet. Wait a minute, then try again.';
     }
     if (code === '42501' || /permission denied|row-level security|not one of your business/i.test(raw)) {
       return 'Only the owner can make or turn off a client page. Sign in as the owner and try again.';

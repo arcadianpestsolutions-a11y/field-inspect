@@ -62,6 +62,7 @@
       // v229 (Option A): the house details on the photo's screen.
       'Under the front photo, the house details are chips, already chosen from last visit or the photo where Scope knows them. Change anything that is different, then tap Looks right.',
       'Each area is one screen. Tap Issue where something is wrong and the camera opens for the photo, then tap Rest are OK (All OK if nothing is wrong): it ticks the rest and moves on to the next area.',
+      'With signal, Scope sends the photos you take to an AI service, which suggests answers. You check every one.',
       'Rows under "Only if here" need no tap: leave them blank when the house has none.',
       'Found something first? Take the photo, then tap what it shows.',
       'Leave for now keeps every photo and answer; Start inspection carries on from where you stopped.',
@@ -98,7 +99,7 @@
       'Owners: Records pack, on a signed job, makes one file with the report, photos, history, agreement, chemicals and invoices. Use it if a job is ever disputed.',
     ] },
     { id: 'clients', title: 'Clients', office: true, points: [
-      'More > Clients has everyone you have worked for. Tap a client for their jobs, messages and locations.',
+      'More > Clients has everyone you work for. Clients you no longer work for can be moved to past clients. Tap a client for their jobs, messages and locations.',
       'A client can have many locations: open the client to add, edit or remove them. An address from one of their jobs can be saved as a location too.',
       'Owners: Import contacts brings clients in from a spreadsheet. It shows possible duplicates and you choose Same client, Different client or Skip.',
       'Owners: a client page is one link showing that client their visits, reports, quotes and invoices. Make it on the client, then send it yourself.',
