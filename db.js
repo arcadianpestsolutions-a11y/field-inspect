@@ -629,6 +629,15 @@ const DB = {
     await reqToPromise(store.delete(id));
   },
 
+  // v261: deleted on another phone. These two were never taken off this one.
+  async deleteSwmsLocalOnly(id) {
+    const store = await tx('swms', 'readwrite');
+    await reqToPromise(store.delete(id));
+  },
+  async deleteLeadLocalOnly(id) {
+    const store = await tx('leads', 'readwrite');
+    await reqToPromise(store.delete(id));
+  },
   async deleteInvoiceLocalOnly(id) {
     const store = await tx('invoices', 'readwrite');
     await reqToPromise(store.delete(id));

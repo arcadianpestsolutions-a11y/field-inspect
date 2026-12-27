@@ -134,9 +134,8 @@
       if (window.DB.getAllReports) for (const r of await window.DB.getAllReports()) n += sectionPhotosWaiting(r && r.sections);
     } catch (e) { /* counted as none */ }
     try {
-      // A statement with no job is left out: the storage rules (042) take its
-      // photos nowhere, so "to upload" would never clear (v223 review).
-      if (window.DB.getAllSwms) for (const s of await window.DB.getAllSwms()) if (s && s.jobId) n += sectionPhotosWaiting(s.sections);
+      // v261: every statement's, now storage takes them with no job (090).
+      if (window.DB.getAllSwms) for (const s of await window.DB.getAllSwms()) n += sectionPhotosWaiting(s && s.sections);
     } catch (e) { /* counted as none */ }
     return n;
   }

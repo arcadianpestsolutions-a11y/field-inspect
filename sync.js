@@ -1422,6 +1422,9 @@
   // added meanwhile go too. They resolve 'ok', 'refused',
   // 'failed' or anything else for "not sent, nothing to say".
   // Resolves { uploaded, failed, records, stopped }.
+  // v261 (migration 090): a safety statement's photos are stored under the
+  // statement, not its job: most have none, and one that has outlives it.
+  const swmsFolder = (id) => `swms/${id}`;
   async function retryPendingUploadsWith(d) {
     const now = typeof d.now === 'function' ? d.now : () => Date.now();
     const state = d.state || new Map();
@@ -1592,9 +1595,8 @@
     });
     if (d.getAllSwms) {
       await sectioned({
-        // A statement with no job has nowhere the storage rules (042) take
-        // its photos, so it is not tried (and not counted as waiting).
-        table: 'swms', all: d.getAllSwms, idOf: (s) => s.id, folderOf: (s) => s.jobId || null,
+        // v261: under the statement itself, job or no job (migration 090).
+        table: 'swms', all: d.getAllSwms, idOf: (s) => s.id, folderOf: (s) => swmsFolder(s.id),
         get: d.getSwms, putRaw: d.putSwmsRaw, push: d.pushSwms, pushAgain: d.pushSwmsAgain,
       });
     }
@@ -2776,6 +2778,7 @@
     for (const t of pending) {
       if (t.table === 'clients' && clientIds.length > 1) continue;
       if (t.table === 'captures') continue; // below
+      if (t.table === 'swms') { await deleteSwmsRemote(t.recordId); continue; } // v261: with its photos
       await pushTombstone(t.table, t.recordId);
     }
     await flushPendingCaptureDeletes(pending);
@@ -2845,6 +2848,8 @@
     captures: (id) => DB.deleteCaptureLocalOnly(id),
     invoices: (id) => DB.deleteInvoiceLocalOnly(id),
     clients: (id) => (DB.deleteClientLocalOnly ? DB.deleteClientLocalOnly(id) : Promise.resolve()),
+    swms: (id) => (DB.deleteSwmsLocalOnly ? DB.deleteSwmsLocalOnly(id) : Promise.resolve()), // v261
+    leads: (id) => (DB.deleteLeadLocalOnly ? DB.deleteLeadLocalOnly(id) : Promise.resolve()), // v261
   };
 
   // A tombstone is only a defence if every device honours it. An older
@@ -2961,6 +2966,12 @@
         // (two-read) retention check runs only for new ones: tombstones are
         // never pruned, and every sync reads them all.
         if (!known && (row.table_name === 'jobs' || row.table_name === 'reports') && await isKeptLocally(row.record_id)) continue;
+        // v261: a statement or enquiry changed here after it was deleted
+        // there is newer work, and stays (as enforceTombstones has it).
+        if (!known && (row.table_name === 'swms' || row.table_name === 'leads')) {
+          const mine = await (row.table_name === 'swms' ? DB.getSwms(row.record_id) : DB.getLead(row.record_id)).catch(() => null);
+          if (mine && (mine.updatedAt || 0) > (row.deleted_at || 0)) continue;
+        }
         // v248 (audit DATA-5): work the server never had is moved to a job of
         // its own before anything is removed. If it cannot be, the job stays
         // as it is and the next sync tries again.
@@ -4458,15 +4469,27 @@
   async function pushSwms(swms, opts) {
     if (!isReady() || hostOnly()) return 'offline';
     try {
-      // Photos go through the same path a report's do, so a hazard photo is
-      // backed up exactly like an inspection photo. A SWMS with no job on it
-      // uses its own id as the storage folder, since there is no job to
-      // file it under.
-      // v223: keyed for the retry pass. (A statement with no job is refused
-      // by the storage rules (042), as before; the pass does not try it.)
-      const { sections, newPaths } = await sectionsForPush(swms.jobId || swms.id, swms.sections, `swms:${swms.id}`, !!(opts && opts.noUpload));
-      const { data, error } = await supabaseClient
-        .from('swms').upsert(localSwmsToRemote(swms, sections)).select('id');
+      const send = async (sections, at) => {
+        const row = { ...localSwmsToRemote(swms, sections), updated_at: at };
+        const res = await supabaseClient.from('swms').upsert(row).select('id');
+        // v261: its job was deleted. The statement stays, without it (the
+        // server does the same). A job still on this phone only waits.
+        if (res.error && String(res.error.code) === '23503' && row.job_id && !(await DB.getJob(row.job_id).catch(() => true))) {
+          return supabaseClient.from('swms').upsert({ ...row, job_id: null }).select('id');
+        }
+        return res;
+      };
+      const noUpload = !!(opts && opts.noUpload);
+      // v261: storage takes a statement's photo only once the server has the
+      // statement, so it goes first, stamped a moment earlier: a phone that
+      // reads it in between still takes the full one after.
+      if (!noUpload && pendingSectionPhotos(swms.sections).length) {
+        const first = await send((await sectionsForPush(swmsFolder(swms.id), swms.sections, null, true)).sections, (Number(swms.updatedAt) || 1) - 1);
+        if (first.error) throw first.error;
+        if (refusedByPolicy(first.data)) { reportPolicyRefusal('safe work method statement', swms.id); return 'refused'; }
+      }
+      const { sections, newPaths } = await sectionsForPush(swmsFolder(swms.id), swms.sections, `swms:${swms.id}`, noUpload);
+      const { data, error } = await send(sections, swms.updatedAt);
       if (error) throw error;
       if (refusedByPolicy(data)) { reportPolicyRefusal('safe work method statement', swms.id); return 'refused'; }
       if (newPaths.length) {
@@ -4496,6 +4519,10 @@
 
   async function deleteSwmsRemote(id) {
     if (!isReady()) return;
+    // v261: its photos first, while the server can still tell whose they are.
+    try {
+      if (window.Media) await window.Media.removeBlobs(await window.Media.listJobPaths(swmsFolder(id)));
+    } catch (e) { console.warn('[sync] a deleted statement\'s photos were not removed:', e.message || e); }
     try { await supabaseClient.from('swms').delete().eq('id', id); }
     catch (e) { console.warn('[sync] delete SWMS failed:', e.message || e); }
     await pushTombstone('swms', id);

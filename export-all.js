@@ -153,6 +153,28 @@
       }
       if (size >= limit) await flush(false);
     }
+
+    // v261: and the photos in the safety statements, which belong to no job.
+    for (const st of await window.DB.getAllSwms().catch(() => [])) {
+      check();
+      const who = st.siteAddress || st.title || 'Safety statement';
+      const folder = `safety statements/${RP.safeName(who, 40, 'Statement')} ${RP.safeName(st.id, 40, 'statement')}`;
+      let n = 0;
+      for (const values of Object.values(st.sections || {})) {
+        for (const list of Object.values(values || {})) {
+          if (!Array.isArray(list)) continue;
+          for (const p of list) {
+            if (!p || typeof p !== 'object' || !p.id) continue;
+            n += 1;
+            const blob = isBlob(p.blob) && p.blob.size ? p.blob : await fetchFile(p.path);
+            const ext = blob && /png/.test(blob.type) ? 'png' : blob && /webp/.test(blob.type) ? 'webp' : 'jpg';
+            if (blob) await add(`${folder}/photo ${String(n).padStart(2, '0')}.${ext}`, blob);
+            else missing.push(`Safety statement, ${who}: photo ${n} could not be downloaded.`);
+          }
+        }
+      }
+      if (size >= limit) await flush(false);
+    }
     await flush(true);
     return { parts: part - 1, files, missing };
   }

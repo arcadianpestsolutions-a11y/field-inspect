@@ -44732,7 +44732,7 @@
     const captures = new Map((opts.captures || []).map((c) => [c.id, { ...c }]));
     const reports = new Map((opts.reports || []).map((r) => [r.jobId, r]));
     const swms = new Map((opts.swms || []).map((s) => [s.id, s]));
-    const jobs = new Set(opts.jobs || ['j1', 'j2', 'j9', 'j-dead', 'j-sub']);
+    const jobs = new Set(opts.jobs || ['j1', 'j2', 'j9', 'j-dead', 'j-sub', 'swms']);
     const deleted = new Set(opts.deleted || []);
     const uploads = []; const pushed = []; const notes = []; const saved = [];
     let answer = opts.answer || (() => true);
@@ -44976,7 +44976,7 @@
     assertEqual(rig.notes.length, 1, 'once');
   });
 
-  test('Upload retry (v223): safety statement photos are sent again under their job; a statement with no job is not tried (storage would refuse it)', async () => {
+  test('Upload retry (v223): safety statement photos are sent again under the statement, job or no job (v261, migration 090)', async () => {
     const win = frame.contentWindow;
     const rig = v223Rig(win, {
       swms: [
@@ -44985,8 +44985,8 @@
       ],
     });
     await rig.run();
-    assertEqual(rig.uploads.join(' '), 'j9/report/hazards-photos-h1.jpg', 'only the one under a job');
-    assertEqual(rig.pushed.map((p) => `${p.table}:${p.id}`).join(' '), 'swms:sw1', 'and only it is sent');
+    assertEqual(rig.uploads.join(' '), 'swms/sw1/report/hazards-photos-h1.jpg swms/sw2/report/hazards-photos-h2.jpg', 'both, each under its own statement');
+    assertEqual(rig.pushed.map((p) => `${p.table}:${p.id}`).join(' '), 'swms:sw1 swms:sw2', 'and both are sent');
     const { uploadRefused } = win.SyncUploadRetry;
     assert(!uploadRefused({ status: 400, statusCode: '403', message: 'new row violates row-level security policy' }), 'a storage-rules refusal is not a day\'s wait: it is also what a job not on the server yet gets, and that clears when the job is sent');
   });
@@ -45000,7 +45000,7 @@
     assert(src.indexOf('window.SyncUploadRetry') < src.indexOf('if (window.IS_TEST || window.IS_DEMO) {'), 'the logic sits above the test guard, so this suite tests the real code');
     assert(!/pushUploadWaits\.due\(/.test(src), 'no normal save waits: a photo saved, or a report submitted, always tries its photos (v223 review)');
     assert(/sectionsForPush\(report\.jobId, report\.sections, `reports:\$\{report\.jobId\}`, !!\(opts && opts\.noUpload\)\)/.test(src), 'a report push tells the waits how each photo went');
-    assert(/sectionsForPush\(swms\.jobId \|\| swms\.id, swms\.sections, `swms:\$\{swms\.id\}`, !!\(opts && opts\.noUpload\)\)/.test(src), 'so does a safety statement');
+    assert(/sectionsForPush\(swmsFolder\(swms\.id\), swms\.sections, `swms:\$\{swms\.id\}`, noUpload\)/.test(src), 'so does a safety statement');
     assert(/if \(!photoPath && capture\.photoBlob\) \{\s*photoPath = await uploadOne\(kPhoto/.test(src) && /if \(!audioPath && capture\.audioBlob\) \{\s*audioPath = await uploadOne\(kAudio/.test(src), 'and a photo or voice note push');
     assert(/pushReport: \(rec\) => (tracked)?PushReport\(rec, \{ noUpload: true \}\)/i.test(src) && /pushCapture: \(rec\) => pushCapture\(rec, \{ noUpload: true \}\)/.test(src) && /pushSwms: \(rec\) => pushSwms\(rec, \{ noUpload: true \}\)/.test(src), 'the pass\'s own push uploads nothing more, so its three-failures stop holds');
     assert(/'online', \(\) => pushUploadWaits\.wake\(\)/.test(src), 'the signal coming back ends the waits');
@@ -45011,7 +45011,7 @@
     assert(/async function uploadWithReason/.test(media) && /window\.Media = \{[^}]*uploadWithReason/.test(media), 'media.js says why an upload failed');
   });
 
-  test('Upload retry (v223): the sync bar counts report photos on this phone only, and leaves out a statement with no job', async () => {
+  test('Upload retry (v223): the sync bar counts report photos on this phone only, and a safety statement\'s, job or no job (v261)', async () => {
     const win = frame.contentWindow;
     const job = await win.DB.addJob({ name: 'v223 pending report photos' });
     try {
@@ -45021,8 +45021,15 @@
     } finally {
       await win.DB.deleteJob(job.id);
     }
-    const src = await (await fetch('../sync-state.js', { cache: 'reload' })).text();
-    assert(/if \(s && s\.jobId\) n \+= sectionPhotosWaiting/.test(src), 'a safety statement counts only when it has a job');
+    const was = await win.SyncState.countPending();
+    const st = await win.DB.createSwms({ jobId: null, title: 'v261 counted' });
+    try {
+      st.sections = { swmsPreStart: { preStartPhotos: [{ id: 'a', blob: v223Blob(win) }, { id: 'b', path: 'swms/x/report/b.jpg' }] } };
+      await win.DB.saveSwms(st);
+      assertEqual((await win.SyncState.countPending()) - was, 1, 'a statement with no job counts its photo that has not uploaded, so the bar does not say all backed up');
+    } finally {
+      await win.DB.deleteSwms(st.id);
+    }
     const { uploadRefused } = win.SyncUploadRetry;
     assert(uploadRefused({ status: 413, message: 'x' }) && uploadRefused({ message: 'mime type image/heic is not supported' }) && uploadRefused({ statusCode: '415' }), 'too big or the wrong type is refused');
     assert(!uploadRefused({ message: 'Failed to fetch' }) && !uploadRefused(null) && !uploadRefused({ status: 500, message: 'Internal' }) && !uploadRefused({ status: 401, message: 'jwt expired' }), 'no signal, a server hiccup or an expired sign-in is not');
@@ -73603,6 +73610,106 @@
       await win.DB.deleteJob(job.id).catch(() => {});
       win.hideAllAppViews();
       if (win.showJobListView) win.showJobListView();
+    }
+  });
+
+  test('(v261 fix SWMS) a safety statement can be given its job, takes its address, and keeps an address someone wrote', async () => {
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const job = await win.DB.addJob({ name: 'V261 Job Client', address: '61 Link Rd, Camden', jobType: 'termite' });
+    const st = await win.DB.createSwms({ jobId: null });
+    const pick = doc.getElementById('swms-job-select');
+    const choose = async (v, until) => { pick.value = v; pick.dispatchEvent(new win.Event('change')); await waitFor(until, 'saved'); };
+    const title = () => doc.getElementById('swms-title').textContent;
+    try {
+      await win.SwmsUI.openStatement(st.id);
+      assertEqual(pick.value, '', 'no job to start with');
+      assertEqual(title(), 'Untitled statement');
+      await choose(job.id, () => title() === '61 Link Rd, Camden');
+      assertEqual((await win.DB.getSwms(st.id)).jobId, job.id, 'the job is kept');
+      doc.querySelector('#swms-section-list [data-section-id="swmsDetails"]').click();
+      const box = () => Array.from(doc.querySelectorAll('#swms-section-fields input')).find((i) => i.value === '61 Link Rd, Camden');
+      await waitFor(box, 'the address is already in Job and Site');
+      const rec = await win.DB.getSwms(st.id);
+      rec.sections = { swmsDetails: { siteAddress: '9 Written St' } }; rec.siteAddress = '9 Written St';
+      await win.DB.saveSwms(rec);
+      await win.SwmsUI.openStatement(st.id);
+      assertEqual(pick.value, job.id, 'the job is shown when it is opened again');
+      await choose('', () => /Not linked/.test(doc.getElementById('toast').textContent));
+      const after = await win.DB.getSwms(st.id);
+      assertEqual(after.jobId, null, 'and it can be taken off');
+      assertEqual(after.siteAddress, '9 Written St', 'the address someone wrote stays');
+      await win.DB.putSwmsRaw({ ...after, jobId: 'gone-from-here' });
+      await win.SwmsUI.openStatement(st.id);
+      assertEqual(pick.value, 'gone-from-here', 'a job not on this phone is kept, not dropped');
+      assert(/not on this phone/.test(pick.selectedOptions[0].textContent), 'and said');
+    } finally {
+      await win.DB.deleteSwms(st.id).catch(() => {});
+      await win.DB.deleteJob(job.id).catch(() => {});
+      win.hideAllAppViews();
+      if (win.showJobListView) win.showJobListView();
+    }
+  });
+  test('(v261 fix SWMS) the statement goes to the server before its photos, and its files go with it when it is deleted', async () => {
+    const src = await (await fetch('/sync.js')).text();
+    const push = src.slice(src.indexOf('async function pushSwms('), src.indexOf('async function deleteSwmsRemote('));
+    const first = push.indexOf('null, true)).sections, (Number(swms.updatedAt) || 1) - 1)');
+    assert(first > 0 && first < push.indexOf('`swms:${swms.id}`, noUpload)'), 'the row first, stamped earlier, then the photos');
+    assert(/'23503'/.test(push) && /DB\.getJob\(row\.job_id\)/.test(push), 'a statement whose job was deleted still saves');
+    const del = src.slice(src.indexOf('async function deleteSwmsRemote('), src.indexOf('async function deleteInvoiceRemote('));
+    assert(del.indexOf('removeBlobs(') > 0 && del.indexOf('removeBlobs(') < del.indexOf(".from('swms').delete()"), 'photos first, while the server knows whose they are');
+    assert(/t\.table === 'swms'\) \{ await deleteSwmsRemote/.test(src), 'also when it was deleted with no signal');
+    const sql = await (await fetch('/supabase-migration-090-statement-photos.sql')).text();
+    assert(/check \(id <> 'swms'\)/.test(sql), 'no job can take the folder\'s name');
+  });
+
+  test('(v261 fix SWMS) Export everything takes the photos in safety statements, and names one it could not get', async () => {
+    const win = frame.contentWindow;
+    const X = win.ExportAll;
+    const real = { ...X._io };
+    const st = await win.DB.createSwms({ jobId: null, title: 'V261 Export', siteAddress: '61 Export Rd' });
+    try {
+      st.sections = { swmsPreStart: { preStartPhotos: [
+        { id: 'a', blob: new win.Blob([new win.Uint8Array(50)], { type: 'image/jpeg' }) },
+        { id: 'b', path: 'swms/x/report/gone.jpg' }] } };
+      await win.DB.saveSwms(st);
+      X._io.records = async () => ({ format: 3, jobs: [], reports: [], orders: [] });
+      X._io.download = async () => null;
+      const saved = [];
+      const r = await X.run({ save: async (f) => { saved.push(f); } });
+      assert(/safety statements\/61 Export Rd [^\n]*\/photo 01\.jpg/.test(await saved[0].text()), 'the photo is in the zip');
+      assertEqual(r.missing.filter((m) => /61 Export Rd: photo 2 could not be downloaded/.test(m)).length, 1, 'the other is named');
+    } finally {
+      Object.assign(X._io, real);
+      await win.DB.deleteSwms(st.id).catch(() => {});
+    }
+  });
+
+  test('(v261 fix DELETE) a statement or enquiry deleted on another phone goes from this one too, unless it was changed here since', async () => {
+    const D = frame.contentWindow.DB;
+    const old = await D.createSwms({ jobId: null, title: 'V261 gone' });
+    const edited = await D.createSwms({ jobId: null, title: 'V261 edited since' });
+    const lead = await D.addLead({ name: 'V261 Gone Lead' });
+    const recorded = [];
+    // The real records and removers; only the marker itself is not written.
+    const DB2 = {
+      isDeleted: async () => false, recordRemoteDeletion: async (t, id) => { recorded.push(`${t}:${id}`); },
+      getSwms: (id) => D.getSwms(id), getLead: (id) => D.getLead(id),
+      deleteSwmsLocalOnly: (id) => D.deleteSwmsLocalOnly(id), deleteLeadLocalOnly: (id) => D.deleteLeadLocalOnly(id),
+    };
+    try {
+      const later = Date.now() + 5000;
+      const A = (await f214SyncSlice([['  const LOCAL_DELETERS = {', '  // A tombstone is only a defence'], ['  async function applyRemoteTombstones()', '  // ---------- Push (best effort']],
+        ['isReady', 'DB', 'fetchAllRows', 'supabaseClient', 'isKeptLocally', 'console'], '{ applyRemoteTombstones }', 'let deletionsTableMissing = false;'))(
+        () => true, DB2, async () => [
+          { table_name: 'swms', record_id: old.id, deleted_at: later }, { table_name: 'swms', record_id: edited.id, deleted_at: 5 }, { table_name: 'leads', record_id: lead.id, deleted_at: later },
+        ], {}, async () => false, f214Quiet);
+      assertEqual(await A.applyRemoteTombstones(), 2, 'two are removed');
+      assert(!(await D.getSwms(old.id)) && !(await D.getLead(lead.id)), 'the statement and the enquiry are gone');
+      assert(await D.getSwms(edited.id), 'the one changed since stays');
+      assertEqual(recorded.length, 2, 'and is not marked deleted, so it is sent up again');
+    } finally {
+      await D.deleteSwmsLocalOnly(old.id); await D.deleteSwmsLocalOnly(edited.id); await D.deleteLeadLocalOnly(lead.id);
     }
   });
 

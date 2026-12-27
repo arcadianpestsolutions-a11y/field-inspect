@@ -27,6 +27,7 @@
   const subtitleEl = el('swms-subtitle');
   const gateHintEl = el('swms-gate-hint');
   const sectionListEl = el('swms-section-list');
+  const jobSelect = document.getElementById('swms-job-select'); // v261; not in an older page
   const backBtn = el('swms-back-btn');
   const deleteBtn = el('swms-delete-btn');
   const sectionTitleEl = el('swms-section-title');
@@ -163,8 +164,39 @@
     if (madeThisVisit && madeThisVisit !== id) madeThisVisit = null;
     current = await DB.getSwms(id);
     if (!current) { toast('That statement is no longer here.'); return openList(); }
+    await renderJobPicker();
+    if (!current) return undefined; // left while the jobs were read
     renderSectionList();
     show(docView);
+  }
+
+  // ---------- which job it is for (v261) ----------
+  const jobLabel = (j) => [j.name, j.address].filter(Boolean).join(', ') || 'A job with no name';
+  async function renderJobPicker() {
+    if (!jobSelect) return;
+    const jobs = (await DB.getJobs().catch(() => [])).slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    if (!current) return;
+    jobSelect.innerHTML = '';
+    const add = (value, text) => jobSelect.appendChild(Object.assign(document.createElement('option'), { value, textContent: text }));
+    add('', 'No job, or used for many jobs');
+    if (current.jobId && !jobs.some((j) => j.id === current.jobId)) add(current.jobId, 'A job that is not on this phone');
+    jobs.forEach((j) => add(j.id, jobLabel(j)));
+    jobSelect.value = current.jobId || '';
+  }
+  if (jobSelect) {
+    jobSelect.addEventListener('change', async () => {
+      if (!current) return;
+      const job = jobSelect.value ? await DB.getJob(jobSelect.value).catch(() => null) : null;
+      if (!current) return;
+      const next = { ...current, jobId: jobSelect.value || null };
+      // The address follows the job until someone has written one, and never
+      // changes on a signed statement.
+      const written = ((current.sections || {}).swmsDetails || {}).siteAddress;
+      if (!written && !current.signedAt) next.siteAddress = (job && job.address) || '';
+      current = await DB.saveSwms(next);
+      renderSectionList();
+      toast(job ? `For ${job.name || 'that job'}` : 'Not linked to a job');
+    });
   }
 
   function renderSectionList() {
@@ -233,6 +265,9 @@
     pendingValues = saved
       ? copyValues(saved)
       : utils().defaultValuesForSection(section, window.Org);
+
+    // v261: the job's address is offered, not asked for again.
+    if (sectionId === 'swmsDetails' && !pendingValues.siteAddress && current.siteAddress) pendingValues.siteAddress = current.siteAddress;
 
     sectionTitleEl.textContent = section.title;
     sectionSubtitleEl.textContent = section.subtitle || '';

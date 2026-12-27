@@ -2620,6 +2620,8 @@ body:has(.demo-banner) .view { height: auto; flex: 1; min-height: 0; }
   margin-top: 2px;
 }
 .swms-intro { margin-bottom: 14px; }
+.swms-job-row { margin-bottom: 14px; }
+.swms-job-row select { width: 100%; min-height: 44px; margin-top: 4px; }
 
 /* ---- Desktop: one column, not a stretched phone -----------------------
    Scope is phone-first and stays that way — the technician is holding it in
