@@ -9264,8 +9264,10 @@
           // Proximity is often the whole decision — a susceptible tree ten
           // metres away matters far less than a moderate one against the
           // slab — so it goes on the card, not buried in the reasoning.
-          const prox = tree.proximityToStructure && tree.proximityToStructure !== 'not visible in frame'
-            ? `<div class="identify-pest-meta">${escapeHtml(tree.proximityToStructure)} the structure${tree.rootRisk ? ' · roots may lift paving or slab edges' : ''}</div>`
+          const where = { overhanging: 'Overhangs the building', adjacent: 'Right beside the building', nearby: 'Near the building', distant: 'Well away from the building' }[tree.proximityToStructure];
+          const roots = tree.rootRisk && tree.proximityToStructure !== 'distant';
+          const prox = where
+            ? `<div class="identify-pest-meta">${where}${roots ? ' · roots may lift paving or slab edges' : ''}</div>`
             : '';
           card.innerHTML = `
             <div class="identify-pest-name">${escapeHtml(tree.species)}</div>

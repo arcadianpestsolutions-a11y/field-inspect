@@ -1956,7 +1956,7 @@ select {
   gap: 10px;
 }
 .agent-confirm-text { display: flex; flex-direction: column; gap: 2px; font-size: 0.88rem; }
-.agent-confirm-addr { color: var(--text-dim); font-size: 0.78rem; }
+.agent-confirm-addr, .agent-confirm-why { color: var(--text-dim); font-size: 0.78rem; }
 .agent-confirm-outcome { font-size: 0.8rem; font-weight: 700; color: var(--accent); }
 
 .agent-input-row {

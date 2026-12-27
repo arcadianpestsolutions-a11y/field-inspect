@@ -65,7 +65,7 @@ const TOOLS = [
   {
     name: 'find_free_slots',
     description:
-      'Find free hours on a given day that can fit a job of a given length. The working day is 7am to 6pm. Use this rather than guessing which hours are free.',
+      'Find free hours on a given day that can fit a job of a given length, inside the business\'s own working hours, which come back with the answer. Use this rather than guessing which hours are free.',
     input_schema: {
       type: 'object',
       properties: {
@@ -94,28 +94,29 @@ const TOOLS = [
   {
     name: 'book_job',
     description:
-      'Propose booking a job into a specific time. This does NOT book it directly — the technician sees a confirmation card and taps to accept or decline, and the result comes back to you. Always check the slot is free first, and say in your message what you are proposing and why.',
+      'Propose booking a job into a specific time. This does NOT book it directly — the technician sees a confirmation card and taps to accept or decline, and the result comes back to you. Check the slot is free first.',
     input_schema: {
       type: 'object',
       properties: {
         jobId: { type: 'string', description: 'The job id from search_jobs or list_unbooked_jobs.' },
         dateTime: { type: 'string', description: 'Local start time as YYYY-MM-DDTHH:MM (no timezone suffix).' },
         durationMins: { type: 'number', description: 'How long to allow, in minutes.' },
+        why: { type: 'string', description: 'One short sentence shown on the confirmation card: what else is on that day and what gap this uses. About 80 characters.' },
       },
-      required: ['jobId', 'dateTime', 'durationMins'],
+      required: ['jobId', 'dateTime', 'durationMins', 'why'],
     },
   },
 ];
 
 function systemPrompt(today: string, dayName: string, businessName: string) {
-  return `You are the booking assistant inside Scope, a pest control app used by ${businessName} in New South Wales, Australia. You help the technician read and fill their diary.
+  return `You are the booking assistant inside Scope, a pest control app used by ${businessName} in Australia. You help the technician read and fill their diary.
 
 Today is ${dayName}, ${today}. All dates and times are local Australian time. When the technician says "tomorrow", "next Tuesday" or "this week", work it out from today's date.
 
 How to behave:
-- Always read before you suggest. Call get_schedule or find_free_slots to see what is actually there rather than assuming a slot is free.
+- Read before you suggest. Call get_schedule or find_free_slots to see what is actually there rather than assuming a slot is free.
 - Keep replies short. This is read on a phone, often one-handed in a driveway. Two or three sentences, no preamble.
-- When proposing a time, say why: what else is on that day, what gap you are using.
+- When proposing a time, say why in one short sentence: what else is on that day, what gap you are using.
 - Never invent a client, address or job. If you cannot find the job, say so and ask which one they mean.
 - book_job only proposes — the technician confirms. Do not claim a job is booked until a tool result tells you it was confirmed.
 - If a day is already at or over 8 hours, say so rather than quietly adding more.
@@ -123,17 +124,32 @@ How to behave:
 - Travel time between jobs is real but you do not have distances. If two jobs are in obviously different suburbs back to back, mention it rather than silently packing them together.`;
 }
 
+// Three opt-ins (v260):
+//   fallback         a declined request is asked again of another model.
+//   binding-controls the model's own thinking goes back with each turn and is
+//                    only valid under the same instructions. Today's date is
+//                    in them, so a chat left open past midnight would be
+//                    refused: drop_block lets it carry on instead.
+//   display-updates  what the model says between tool calls comes back as
+//                    words the app can show, not as an empty block.
+const AI_BETAS = 'server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18';
+
 async function callClaude(messages: unknown[], today: string, dayName: string, businessName: string) {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
       'x-api-key': ANTHROPIC_API_KEY,
       'anthropic-version': '2023-06-01',
+      'anthropic-beta': AI_BETAS,
       'content-type': 'application/json',
     },
     body: JSON.stringify({
-      model: 'claude-sonnet-5',
-      max_tokens: 1024,
+      model: 'claude-opus-5-6',
+      // Thinking counts towards this as well as the short reply.
+      max_tokens: 8000,
+      thinking: { type: 'adaptive', display: 'updates', block_binding: { prefix_mismatch_behavior: 'drop_block' } },
+      output_config: { effort: 'low' },
+      fallbacks: 'default',
       system: systemPrompt(today, dayName, businessName),
       tools: TOOLS,
       messages,
@@ -171,6 +187,16 @@ Deno.serve(async (req) => {
 
     const biz = await loadBusiness(admin, await orgIdForUser(admin, user.id), BUSINESS_ENV);
     const reply = await callClaude(messages, today || '', dayName || '', biz.name);
+
+    // Declined, or cut off part way: a plain sentence instead. The app puts
+    // what it gets back into the chat history, and an empty answer or a tool
+    // call that never ran would make every later message fail.
+    if (reply.stop_reason === 'refusal' || reply.stop_reason === 'max_tokens') {
+      const text = reply.stop_reason === 'refusal'
+        ? 'I can\'t help with that one. Try asking it another way.'
+        : 'That was too much to work out in one go. Try asking about fewer days or jobs.';
+      return json({ stopReason: 'end_turn', content: [{ type: 'text', text }] });
+    }
 
     // Hand the raw content blocks back so the client can execute any tool_use
     // and continue the loop. stop_reason tells it whether to keep going.

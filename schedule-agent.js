@@ -210,7 +210,7 @@
 
   // The write path. Renders a confirm card and resolves with whatever the
   // technician chose — the model is told plainly if they declined.
-  function toolBookJob({ jobId, dateTime, durationMins }) {
+  function toolBookJob({ jobId, dateTime, durationMins, why }) {
     return new Promise(async (resolve) => {
       const job = await DB.getJob(jobId);
       if (!job) { resolve({ booked: false, reason: 'No job with that id.' }); return; }
@@ -235,6 +235,13 @@
         t3.className = 'agent-confirm-addr';
         t3.textContent = job.address;
         text.appendChild(t3);
+      }
+      // v260: why this time, on the card itself.
+      if (typeof why === 'string' && why.trim()) {
+        const t4 = document.createElement('span');
+        t4.className = 'agent-confirm-why';
+        t4.textContent = why.trim().slice(0, 200);
+        text.appendChild(t4);
       }
       card.appendChild(text);
 
@@ -414,7 +421,9 @@
         const blocks = reply.content || [];
         history.push({ role: 'assistant', content: blocks });
 
-        const textOut = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+        // v260: a longer note before a tool call comes back as a thinking
+        // block with words in it. Empty ones are the AI's own working.
+        const textOut = blocks.map((b) => (b.type === 'text' ? b.text : b.type === 'thinking' ? b.thinking : '')).filter(Boolean).join('\n').trim();
         const toolUses = blocks.filter((b) => b.type === 'tool_use');
 
         if (textOut) { status.remove(); addBubble('assistant', textOut); status = null; }

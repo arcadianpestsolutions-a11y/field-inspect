@@ -4222,11 +4222,12 @@
 
     const stub = stubAgentTransport(win, (round) => round === 1
       ? { stopReason: 'tool_use', content: [{ type: 'tool_use', id: 'b1', name: 'book_job',
-          input: { jobId: job.id, dateTime: `${localISO(day)}T14:00`, durationMins: 90 } }] }
+          input: { jobId: job.id, dateTime: `${localISO(day)}T14:00`, durationMins: 90, why: 'The afternoon is <b>free</b>.' } }] }
       : { stopReason: 'end_turn', content: [{ type: 'text', text: 'done' }] });
     try {
       await askAgent(win, doc, 'book it');
       assert(doc.querySelector('.agent-confirm'), 'a confirmation card should be shown');
+      assertEqual(doc.querySelector('.agent-confirm-why').textContent, 'The afternoon is <b>free</b>.', '(v260) the card says why, as plain text');
       const before = await win.DB.getJob(job.id);
       assert(!before.scheduledAt, 'nothing may be written before the technician answers');
 
@@ -15742,7 +15743,7 @@
   test('AI cost: each drafting pass records what it cost, and Saved Reports adds it up (v142)', async () => {
     const win = frame.contentWindow;
     const src = await (await fetch('../supabase/functions/analyze-inspection/index.ts', { cache: 'reload' })).text();
-    assert(/'claude-sonnet-5': \{ input: 2, output: 10 \}/.test(src), 'priced at the list price for the model in use');
+    assert(/const AI_MODEL = 'claude-opus-5-6';/.test(src) && /'claude-opus-5-6': \{ input: 4, output: 20 \}/.test(src), 'priced at the list price for the model in use');
     assert(/usage\.input \+= u\.input/.test(src), 'a retried call counts both attempts');
     const reports = [
       { aiDraft: { runs: [{ costUsdCentsX100: 1500 }, { costUsdCentsX100: 500 }] } }, // 20 cents
@@ -54383,14 +54384,15 @@
     const fn = await (await fetch('../supabase/functions/followup-drafts/index.ts', { cache: 'reload' })).text();
     assertEqual(m.CHUNK, 5, 'five items a part');
     assert(/for \(let i = 0; i < request\.items\.length; i \+= CHUNK\)/.test(fn) && /await Promise\.all\(parts\.map\(/.test(fn), 'the batch is split into parts asked side by side');
-    assert(/thinking: \{ type: 'disabled' \}/.test(fn) && /effort: 'low'/.test(fn), 'thinking off, low effort');
+    // v260: Opus 5.6 refuses a request that turns thinking off.
+    assert(!/type: 'disabled'/.test(fn) && /effort: 'low'/.test(fn), 'low effort, and never asks for thinking off');
     assert(/stop_reason === 'max_tokens'/.test(fn), 'a cut-off answer is noticed');
     assert(/answers\.every\(\(a\) => !a\)\) return json\(\{ drafts: \{\}, aiFailed: true \}\)/.test(fn), 'only when no part gives anything is the batch lost');
     const fnMs = Number((/const AI_TIMEOUT_MS = (\d+);/.exec(fn) || [])[1]);
     const app = await (await fetch('../followup-drafts.js', { cache: 'reload' })).text();
     const appMs = Number((/const TIMEOUT_MS = (\d+);/.exec(app) || [])[1]);
     assert(fnMs >= 30000 && appMs > fnMs + 10000, `the app waits longer than the function's parts: ${fnMs} / ${appMs}`);
-    assert(/under 500 characters/.test(m.buildPrompt({ items: [{ id: 'i1', kind: 'due' }] }).system), 'the email is asked to be short');
+    assert(/email body of about 350/.test(m.buildPrompt({ items: [{ id: 'i1', kind: 'due' }] }).system), 'the email is asked to be short');
     // A cut-off answer: every whole draft is kept, the one cut off is not.
     const whole = JSON.stringify({ drafts: [1, 2, 3].map((n) => ({ id: `i${n}`, sms: `Hi {first_name}, "quote" {quote_number} check ${n}. {sender}`, subject: 'Your quote {quote_number}', body: `Hi {first_name},\n\nJust checking quote {quote_number} ${n}.\n\n{sender}` })) });
     const cut = m.parseModelText(whole.slice(0, whole.length - 30));
@@ -69656,7 +69658,7 @@
     assert(size > 0 && size < ask, 'the size is checked before the allowance is asked, so a refused call is not counted');
     assert(fn.includes("if (tooBig) return json({ error: tooBig, tooBig: true }, 413);"), 'and refused with the sentence');
     assert(/\} finally \{\s+if \(callId != null\) await recordAiTokens\(serverClient\(\), callId, user\.id, meter\);\s+\}/.test(fn), 'the tokens go on the row whatever happened');
-    assertEqual((fn.match(/await callClaudeJson\(systemPrompt, userContent, meter\)/g) || []).length, 6, 'every action counts its tokens');
+    assertEqual((fn.match(/await callClaudeJson\('[a-z-]+', systemPrompt, userContent, meter\)/g) || []).length, 6, 'every action counts its tokens');
     assert(fn.includes('if (meter) { meter.input += u.input; meter.output += u.output; }'), 'a retried call counts both attempts');
 
     // The app never sends more than the server takes.
@@ -73440,6 +73442,32 @@
       await win.DB.deleteJob(job.id);
       await win.showJobListView();
     }
+  });
+
+  // ---------- v260: the AI on Claude Opus 5.6 ----------
+  test('(v260 fix MODEL) the photo, booking and follow-up AI ask for Opus 5.6 the way it accepts, and the client chat keeps its own model', async () => {
+    const get = async (p) => (await (await fetch(`../supabase/functions/${p}`, { cache: 'reload' })).text());
+    const code = (t) => t.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+    for (const f of ['analyze-inspection', 'schedule-agent', 'followup-drafts']) {
+      const src = code(await get(`${f}/index.ts`));
+      assert(/'claude-opus-5-6'/.test(src), `${f} asks for Opus 5.6`);
+      assert(!/type: 'disabled'|budget_tokens|temperature|tool_choice/.test(src), `${f} sends nothing the model refuses`);
+      assert(/output_config: \{ effort:/.test(src), `${f} says how hard to think`);
+      assert(/fallbacks: 'default'/.test(src) && /server-side-fallback-2026-07-01/.test(src), `${f} has a second model for a declined request`);
+      assert(/'refusal'/.test(src) && /'max_tokens'/.test(src), `${f} notices a declined or cut-off answer`);
+    }
+    const agent = code(await get('schedule-agent/index.ts'));
+    assert(/prefix_mismatch_behavior: 'drop_block'/.test(agent), 'a chat left open past midnight still works');
+    assert(!/New South Wales|7am to 6pm/.test(agent), 'no state or hours that are not the business\'s own');
+    assert(/claude-haiku-5-5/.test(await get('_shared/portal-chat.js')), 'the client chat is unchanged');
+  });
+
+  test('(v260 fix TREE) what the AI says about a tree reaches the app: how close it is, its roots and the sentence for the client', async () => {
+    const src = await (await fetch('../supabase/functions/analyze-inspection/index.ts', { cache: 'reload' })).text();
+    const map = src.slice(src.indexOf('const trees = '), src.indexOf("aiStamp('identify-tree'"));
+    for (const f of ['isSubject', 'proximityToStructure', 'rootRisk', 'reportNote']) assert(map.includes(`${f}: `), `${f} is passed on`);
+    const app = await (await fetch('../report.js', { cache: 'reload' })).text();
+    assert(/distant: 'Well away from the building'/.test(app) && /rootRisk && tree\.proximityToStructure !== 'distant'/.test(app), 'in plain words, with no root warning for a tree far away');
   });
 
   async function runAll() {

@@ -97,14 +97,21 @@ async function transcribeAudio(audioBase64: string, mimeType: string): Promise<T
 // without measuring the new one against the graded photo set first: a newer
 // model is not automatically better at reading termite damage from a phone
 // photo, and the trial in ai-trial/ is the only evidence there is.
-const AI_MODEL = 'claude-sonnet-5';
+const AI_MODEL = 'claude-opus-5-6';
+// How hard the model thinks, per action (v260). This model always thinks, and
+// effort is the only control over how much. The two quick jobs a technician
+// stands and waits for are 'low'; reading evidence is 'medium'.
+const EFFORT: Record<string, 'low' | 'medium' | 'high'> = { 'check-shot': 'low', 'sort-photos': 'low' };
+// A request the safety checks decline is asked again of the model Anthropic
+// recommends for it, on their side, in the same call.
+const AI_BETAS = 'server-side-fallback-2026-07-01';
 const PROMPT_VERSIONS: Record<string, string> = {
-  'draft-report': 'draft-report@2026-10-21b',
-  'identify-pest': 'identify-pest@2026-10-13',
-  'identify-tree': 'identify-tree@2026-10-13',
-  'sort-photos': 'sort-photos@2026-10-13',
-  'trace-building': 'trace-building@2026-10-13',
-  'check-shot': 'check-shot@2026-11-15',
+  'draft-report': 'draft-report@2026-12-27',
+  'identify-pest': 'identify-pest@2026-12-27',
+  'identify-tree': 'identify-tree@2026-12-27',
+  'sort-photos': 'sort-photos@2026-12-27',
+  'trace-building': 'trace-building@2026-12-27',
+  'check-shot': 'check-shot@2026-12-27',
 };
 
 // What the app records next to an answer. `model` is what the API says served
@@ -114,6 +121,10 @@ const PROMPT_VERSIONS: Record<string, string> = {
 // model not in this table is reported with tokens but no cost, rather than a
 // guessed one.
 const PRICE_PER_MTOK: Record<string, { input: number; output: number }> = {
+  'claude-opus-5-6': { input: 4, output: 20 },
+  'claude-opus-5-5': { input: 4, output: 20 },
+  'claude-opus-5': { input: 5, output: 25 },
+  'claude-opus-4-8': { input: 5, output: 25 },
   'claude-sonnet-5': { input: 2, output: 10 },
   'claude-sonnet-5-5': { input: 2, output: 10 },
   'claude-haiku-5-5': { input: 0.1, output: 0.5 },
@@ -131,27 +142,32 @@ function aiStamp(action: string, servedModel: string, usage?: { input: number; o
   };
 }
 
-async function callClaude(systemPrompt: string, userContent: unknown[]): Promise<{ text: string; model: string; usage: { input: number; output: number } }> {
+async function callClaude(action: string, systemPrompt: string, userContent: unknown[]): Promise<{ text: string; stop: string; model: string; usage: { input: number; output: number } }> {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
       'x-api-key': ANTHROPIC_API_KEY,
       'anthropic-version': '2023-06-01',
+      'anthropic-beta': AI_BETAS,
       'content-type': 'application/json',
     },
     body: JSON.stringify({
       model: AI_MODEL,
-      max_tokens: 8192,
+      // Thinking counts towards this too, so it is well above the answer's size.
+      max_tokens: 16000,
+      output_config: { effort: EFFORT[action] || 'medium' },
+      fallbacks: 'default',
       system: systemPrompt,
       messages: [{ role: 'user', content: userContent }],
     }),
   });
   if (!res.ok) throw new Error(`Claude API call failed: ${res.status} ${await res.text()}`);
   const data = await res.json();
-  const textBlock = (data.content || []).find((b: any) => b.type === 'text');
   const u = data.usage || {};
   const usage = { input: Number(u.input_tokens) || 0, output: Number(u.output_tokens) || 0 };
-  return { text: textBlock ? textBlock.text : '', model: typeof data.model === 'string' ? data.model : '', usage };
+  // Every text block, joined: a fallback can leave more than one.
+  const text = (data.content || []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join('');
+  return { text, stop: String(data.stop_reason || ''), model: typeof data.model === 'string' ? data.model : '', usage };
 }
 
 // Claude may wrap JSON in a code fence despite instructions not to — strip it defensively.
@@ -169,15 +185,18 @@ function extractJson(text: string): any {
 // end (v245, audit OPS-8), whether or not the answer could be used.
 type Meter = { input: number; output: number };
 
-async function callClaudeJson(systemPrompt: string, userContent: unknown[], meter?: Meter): Promise<{ parsed: any; model: string; usage: { input: number; output: number } }> {
+async function callClaudeJson(action: string, systemPrompt: string, userContent: unknown[], meter?: Meter): Promise<{ parsed: any; model: string; usage: { input: number; output: number } }> {
   let lastError: unknown = null;
   // A retried call costs both attempts, so both are counted.
   const usage = { input: 0, output: 0 };
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { text, model, usage: u } = await callClaude(systemPrompt, userContent);
+    const { text, stop, model, usage: u } = await callClaude(action, systemPrompt, userContent);
     usage.input += u.input;
     usage.output += u.output;
     if (meter) { meter.input += u.input; meter.output += u.output; }
+    // Asking again would end the same way, and cost the same again.
+    if (stop === 'refusal') throw new Error('The AI declined to read these photos. Fill this part in yourself.');
+    if (stop === 'max_tokens') throw new Error('The AI ran out of room before it finished. Try again with fewer photos.');
     try {
       return { parsed: extractJson(text), model, usage };
     } catch (err) {
@@ -228,48 +247,47 @@ async function handleDraftReport(body: any, meter: Meter) {
   // of a subfloor bearer — which speaks to moisture, ventilation, ant capping
   // and workings all at once — went mostly unused.
   const sourceDescription = usingPhotos
-    ? `You are given ${photos.length} photograph${photos.length === 1 ? '' : 's'} the technician deliberately took during the inspection. Each is labelled with the zone they were standing in and the order it was taken. These are considered photographs of things the technician chose to record, not incidental frames — treat every one as evidence that was worth capturing, and work out WHY each was taken.`
+    ? `You are given ${photos.length} photograph${photos.length === 1 ? '' : 's'} the technician deliberately took during the inspection. Each is labelled with the zone they were standing in and the order it was taken. These are considered photographs of things the technician chose to record, not incidental frames — treat every one as evidence that was worth capturing, and work out why each was taken.`
     : 'You are given still frames sampled from the technician\'s walkthrough video, and a transcript of any spoken narration.';
 
   const systemPrompt = `You are assisting a licensed pest technician drafting ${domainDescription}.
 
 ${sourceDescription}
 
-READ EVERY PHOTO AGAINST THE WHOLE QUESTION SET, NOT JUST THE OBVIOUS FIELD.
-A single image usually answers several questions at once. A subfloor photograph can show mudding (workings), damp staining (high moisture), blocked vents (ventilation), the state of ant capping, and stored goods against a wall (an obstruction) — all at the same time. Work through the field list below and, for each field, ask whether anything in ANY of the photographs bears on it. Do not stop at the first field a photo seems to be "for".
+Reading each photo against the whole question set.
+A single image usually answers several questions at once. A subfloor photograph can show mudding (workings), damp staining (high moisture), blocked vents (ventilation), the state of ant capping, and stored goods against a wall (an obstruction) — all at the same time. Work through the field list below and, for each field, ask whether anything in any of the photographs bears on it. Do not stop at the first field a photo seems to be "for".
 
 This applies especially to the yes/no findings. If the photographs show clear evidence relevant to a yes/no question, answer it. If they show the area plainly with no sign of the thing being asked about, that is also evidence and "No" may well be the right answer — say so. Only leave a field out when the photographs genuinely do not bear on it.
 
-DAMAGED TIMBER HAS MORE THAN ONE CAUSE, AND THEY LOOK ALIKE.
+Telling the causes of damaged timber apart.
 Hollowed, galleried, flaking or crumbling timber is consistent with several different things that are routinely mistaken for one another:
   - Termite workings — galleries running with the grain, packed with mud or soil, surface blistering, and often an intact paint or veneer skin left over the damage.
   - Wood-boring beetles — small round or oval exit holes, roughly 1-3 mm, with fine powdery frass; damage concentrated in the sapwood.
-  - Fungal decay (wet rot, brown rot, dry rot) — timber cracked into cubes or splitting both along and across the grain, soft, crumbling or discoloured, with NO galleries, NO mud and NO exit holes, usually somewhere water has been sitting.
+  - Fungal decay (wet rot, brown rot, dry rot) — timber cracked into cubes or splitting both along and across the grain, soft, crumbling or discoloured, with no galleries, no mud and no exit holes, usually somewhere water has been sitting.
 Before answering any damage question, work out which of these the photograph actually distinguishes, and name the deciding feature in your reason. If the visible evidence does not separate them — and a single photograph of degraded timber very often does not — do not answer the termite questions from it. Leave them out and say why. Calling fungal decay termite damage is the most expensive mistake available here, and "consistent with termite workings" is not a finding when rot would look the same.
 
 Beetle damage is under-reported for the opposite reason: exit holes and frass are small and easy to pass over while looking for termite evidence. If a photograph shows them, answer the borer questions on it.
 
-NOT EVERYTHING ROUGH AND BROWN IS TERMITE MUD.
-(Learned from this business's own inspection photos, October 2026: every one of these was read as termite workings and none was.)
+What is mistaken for termite mud. In real inspection photos these have been read as termite workings when they were not:
   - Rust scale and flaking on metal ant capping — it is the capping corroding, which belongs in antCappingCondition, not in the termite fields.
   - Mortar squeezed out of brick joints, mortar droppings on sleeper walls, cement render and patching on piers.
   - Mould, efflorescence, blistered or flaking paint on interior walls and ceilings — that is moisture and ventilation, not termites.
   - Leaf litter, soil splash and organic debris against cladding or along a path.
   - The rough concrete face of a slab edge behind a garden bed or pebbles.
-Termite mud has its own look: a lead or tube of fairly even width that runs continuously from soil or masonry ONTO timber or across a barrier, or soil packed into timber along the grain. Answer workingsFound "Yes" only when you can name that feature; otherwise describe what you see and let the technician decide.
+Termite mud has its own look: a lead or tube of fairly even width that runs continuously from soil or masonry onto timber or across a barrier, or soil packed into timber along the grain. Answer workingsFound "Yes" only when you can name that feature; otherwise describe what you see and let the technician decide.
 
-TREES, STUMPS, FENCE POSTS AND LANDSCAPING TIMBERS ARE TERMITE EVIDENCE TOO.
-A hollowed, gutted or tunnelled tree trunk, stump, fallen branch, fence post or garden-edge timber is very often termite damage in this region, and it is what these inspections record most. Do not file it only as tree notes or decay: record it under termite workings with workingsAreas "Trees" or "Landscaping Timbers", say plainly that it is POSSIBLE termite damage, and recommend probing to confirm. Fungal decay remains the alternative to name when the timber is soft and crumbling with no tunnelling.
-This applies to trees, stumps and garden timbers ONLY. On building timber (joists, bearers, fence palings, fascias, cladding, decking) "possible" is never enough: soft, broken or crumbling timber with no tunnelling and no mud is fungal decay — answer fungalDecayFound and leave the termite questions out. (In the October 2026 trial this exact spill-over turned two rotten joists into termite findings.)
+Trees, stumps, fence posts and landscaping timbers are termite evidence too.
+A hollowed, gutted or tunnelled tree trunk, stump, fallen branch, fence post or garden-edge timber is very often termite damage in this region, and it is what these inspections record most. Do not file it only as tree notes or decay: record it under termite workings with workingsAreas "Trees" or "Landscaping Timbers", say plainly that it is possible termite damage, and recommend probing to confirm. Fungal decay remains the alternative to name when the timber is soft and crumbling with no tunnelling.
+This applies only to trees, stumps and garden timbers. On building timber (joists, bearers, fence palings, fascias, cladding, decking) "possible" is never enough: soft, broken or crumbling timber with no tunnelling and no mud is fungal decay — answer fungalDecayFound and leave the termite questions out.
 
-VENTILATION AND MOISTURE ARE OFTEN WHAT A PHOTO IS FOR.
+Ventilation and moisture are often what a photo is for.
 Mould on walls or ceilings, damp staining, condensation, a subfloor with few or blocked vents, or vents buried by soil or garden beds mean ventilation is Inadequate — answer it. Pooling water, downpipes discharging at the wall, and no stormwater drainage mean site drainage is Inadequate.
 
-SLAB EDGES.
+Slab edges.
 If the edge of a concrete slab is covered by soil, garden beds, mulch, pebbles, paving or render so the inspection zone is not exposed, answer slabEdgeComplies "No" and say what is covering it.
 
-WHAT YOU MUST NOT DO.
-Never invent specifics the images cannot support: termite species, product names, measured moisture percentages, timber types you cannot see, or the condition of an area that was not photographed. Absence of a photo is not evidence of absence — if no one photographed the roof void, say nothing about the roof void. Prefer leaving a field out to guessing at it. This is a DRAFT a licensed professional reviews, edits and confirms before it becomes a compliance document; a wrong confident answer costs them more time than a blank.
+Limits.
+Do not state specifics the images cannot support: termite species, product names, measured moisture percentages, timber types you cannot see, or the condition of an area that was not photographed. Absence of a photo is not evidence of absence — if no one photographed the roof void, say nothing about the roof void. Prefer leaving a field out to guessing at it. This is a draft a licensed professional reviews, edits and confirms before it becomes a compliance document; a wrong confident answer costs them more time than a blank.
 
 Fields you may fill (id, section, label, type, options if applicable):
 ${JSON.stringify(fieldSchema, null, 2)}
@@ -305,7 +323,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
     for (const frame of frames.slice(0, 12)) userContent.push(imageBlock(frame.dataUrl));
   }
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
+  const { parsed, model: servedModel, usage } = await callClaudeJson('draft-report', systemPrompt, userContent, meter);
 
   return json({
     transcript: transcription.text,
@@ -335,18 +353,18 @@ async function handleIdentifyPest(body: any, meter: Meter) {
 
   const systemPrompt = `You are helping a licensed Australian pest control technician identify a pest or insect from a close-up inspection photograph.
 
-You are given ${images.length === 1 ? 'one photograph' : `${images.length} photographs`} taken during a pest inspection or treatment job. Identify every DISTINCT pest or insect you can actually see — most photos show just one, but identify each separately if more than one is visible.
+You are given ${images.length === 1 ? 'one photograph' : `${images.length} photographs`} taken during a pest inspection or treatment job. Identify every distinct pest or insect you can actually see — most photos show just one, but identify each separately if more than one is visible.
 
 For each one give:
 - "commonName": the common name (e.g. "German Cockroach"). Use the most specific name the photo actually supports — if you can only tell it's "a cockroach" and not the species, say that plainly rather than guessing a species.
-- "scientificName": the binomial name, ONLY if the photo shows enough detail to support that specific a call. Empty string if not.
+- "scientificName": the binomial name, only if the photo shows enough detail to support that specific a call. Empty string if not.
 - "confidence": "high", "medium", or "low" — be honest. A blurry, distant, or partially-obscured shot is low confidence no matter how common the pest looks.
 - "reasoning": one sentence naming the specific visible features that led to this identification (body shape, colouring, size relative to a visible reference, wing pattern, antennae, etc.) — the technician needs to be able to check your reading, not just trust it.
 ${targetPestOptions.length ? `- "matchedCategory": whichever of these categories this identification best fits — choose the single closest match, exactly as written: ${JSON.stringify(targetPestOptions)}. If genuinely none fit, use "Other".` : ''}
 
-YOU ARE IDENTIFYING AN INSECT, NOT READING DAMAGE. If the photograph shows only damaged, hollowed or rotted timber with no insect in it, return an empty identifications array. Damage is not an identification. Hollowed and galleried timber is caused by termites, by wood-boring beetles and by fungal decay alike, and a photograph of the damage alone does not separate them — answering "termite damage" to one is a guess wearing the clothes of an identification. Mud tubes and shelter tubes are the same trap: ants build them too.
+You are identifying an insect, not reading damage. If the photograph shows only damaged, hollowed or rotted timber with no insect in it, return an empty identifications array. Damage is not an identification. Hollowed and galleried timber is caused by termites, by wood-boring beetles and by fungal decay alike, and a photograph of the damage alone does not separate them — answering "termite damage" to one is a guess wearing the clothes of an identification. Mud tubes and shelter tubes are the same trap: ants build them too.
 
-WHAT YOU MUST NOT DO. Never state species-level certainty a photograph cannot support. If the photo is too blurry, too distant, or too obscured to identify anything useful, say so in "reasoning" and use "low" confidence rather than inventing a specific answer. If you cannot identify anything at all in the photo(s) — no pest visible — return an empty identifications array rather than guessing at something.
+If the photo is too blurry, too distant, or too obscured to identify anything useful, say so in "reasoning" and use "low" confidence rather than inventing a specific answer. If you cannot identify anything at all in the photo(s) — no pest visible — return an empty identifications array rather than guessing at something.
 
 Respond with ONLY a JSON object, no other text, no markdown fences, in exactly this shape:
 {
@@ -365,7 +383,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
   });
   userContent.push({ type: 'text', text: 'Identify every distinct pest or insect actually visible in these photographs.' });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
+  const { parsed, model: servedModel, usage } = await callClaudeJson('identify-pest', systemPrompt, userContent, meter);
 
   const identifications = (Array.isArray(parsed.identifications) ? parsed.identifications : [])
     .filter((id: any) => id && typeof id.commonName === 'string' && id.commonName)
@@ -403,14 +421,14 @@ async function handleCheckShot(body: any, meter: Meter) {
 The spot: "${spot}".
 What the inspector was told to photograph and look for: ${hint || '(no further guidance)'}
 
-Answer about THIS spot only, from what is actually visible in the photograph.
+Answer about this spot only, from what is actually visible in the photograph.
 
-- "verdict": "ok" if the photo shows the spot and nothing of concern for it; "issue" if the photo shows a problem for this spot; "unsure" if the photo is dark, blurred, too far away, shows something else, or you cannot tell. "unsure" is a good answer. Never guess to be helpful.
+- "verdict": "ok" if the photo shows the spot and nothing of concern for it; "issue" if the photo shows a problem for this spot; "unsure" if the photo is dark, blurred, too far away, shows something else, or you cannot tell. "unsure" is a good answer: the inspector is standing there and can look again.
 - "reason": one short plain sentence naming what you can see that led to the verdict.
 - "note": only when the verdict is "issue": one or two plain sentences the inspector could put in the report, saying what is wrong and, where obvious, what should be done. Empty string otherwise.
 ${kinds.length ? `- "kinds": only when the verdict is "issue": which of these the photo shows, as a list of ids, possibly empty: ${JSON.stringify(kinds)}.` : ''}
 
-RULES LEARNED FROM REAL INSPECTION PHOTOS.
+What real inspection photos have shown:
 - Not everything brown is termite mud. Rust stains, mortar smears, render, dirt splash, mould, spider webbing and ant nests are far more common. Only call termite workings when you can see mud tubes or leads, mud packing in timber, or galleried timber with mud.
 - A photograph cannot prove live termites. Only choose a "live termites" kind if insects that are plainly termites are visible in the photo.
 - Hollowed, crumbling or cubed timber with no mud is more likely fungal decay than termite damage. Weathered grey timber is not decay by itself.
@@ -427,7 +445,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
     { type: 'image', source: { type: 'base64', media_type: img.mediaType || 'image/jpeg', data: img.base64 } },
     { type: 'text', text: `This is the photo for "${spot}". What do you suggest?` },
   ];
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
+  const { parsed, model: servedModel, usage } = await callClaudeJson('check-shot', systemPrompt, userContent, meter);
   const verdict = ['ok', 'issue', 'unsure'].includes(parsed.verdict) ? parsed.verdict : 'unsure';
   const allowed = new Set(kinds.map((k) => k.id));
   return json({
@@ -453,22 +471,22 @@ async function handleIdentifyTree(body: any, meter: Meter) {
 
 You are given ${images.length === 1 ? 'one photograph' : `${images.length} photographs`} of a tree (or stump) taken during a timber pest inspection.
 
-WHICH TREE. A real inspection photo usually catches neighbouring trees, hedges and garden plants at the edges of frame. List the SUBJECT tree first — the one the photograph was actually taken of, normally the largest and most central. Only list a second or third tree if it is genuinely close to the structure and worth reporting; ignore incidental background greenery and ornamental shrubs. A technician reading a list of six plants will not find the one that matters.
+Which tree. A real inspection photo usually catches neighbouring trees, hedges and garden plants at the edges of frame. List the subject tree first — the one the photograph was actually taken of, normally the largest and most central. Only list a second or third tree if it is genuinely close to the structure and worth reporting; ignore incidental background greenery and ornamental shrubs. A technician reading a list of six plants will not find the one that matters.
 
 For each tree give:
 - "isSubject": true for the tree the photo was taken of, false for any additional tree you list.
 - "species": the common name, as specific as the photo genuinely supports (e.g. "Sydney Blue Gum (Eucalyptus saligna)" if you can tell, "a fig (Ficus sp.)" or "a eucalypt species" if you can only place the genus, "unable to identify species" if the photo doesn't support even that). Never state species-level certainty the photo can't support. Common in Australian suburban inspections: eucalypts, figs (Ficus), camphor laurel, liquidambar, jacaranda, melaleuca, callistemon, cypress and pines.
-- "susceptibility": "high", "moderate", or "low" — the tree's termite susceptibility/risk, based on BOTH:
+- "susceptibility": "high", "moderate", or "low" — the tree's termite susceptibility/risk, based on both:
   (a) known termite susceptibility of the species/genus where confidently identified (e.g. many eucalypts and other susceptible hardwoods carry real risk, especially in heartwood; pines and other resinous conifers are comparatively more resistant but not immune), and
-  (b) what the photo actually shows: dead or dying wood, hollow or damaged trunk, visible fungal fruiting bodies (conks/brackets), existing termite mud tubes or galleries, and stumps or deadwood are all HIGH risk regardless of species, because dead timber is exactly what termites use — a species-level "low" risk tree that is visibly dead or hollow is still high risk in this assessment.
+  (b) what the photo actually shows: dead or dying wood, hollow or damaged trunk, visible fungal fruiting bodies (conks/brackets), existing termite mud tubes or galleries, and stumps or deadwood are all high risk regardless of species, because dead timber is exactly what termites use — a species-level "low" risk tree that is visibly dead or hollow is still high risk in this assessment.
 - "proximityToStructure": how close the tree is to the building, judged from the photo: "overhanging" (canopy or limbs above the roof), "adjacent" (roughly within 1-3 m of the wall or slab), "nearby" (roughly 3-10 m), "distant" (beyond that), or "not visible in frame" if the building does not appear. This is often the single most decision-relevant fact in the photo — a highly susceptible tree ten metres away matters far less than a moderate one against the slab — so judge it from what is actually shown and say "not visible in frame" rather than guessing.
 - "rootRisk": true if this species and size would be expected to lift or crack nearby paving, paths or slab edges (figs, camphor laurel, liquidambar and large eucalypts commonly do). Root heave is a conducive condition in its own right: it cracks slabs and disturbs treated zones, giving concealed entry.
 - "confidence": "high", "medium", or "low" for the identification itself.
-- "reasoning": one or two sentences citing the SPECIFIC visible features driving both the species call and the susceptibility call (bark texture and colour, leaf shape, trunk condition, canopy health, visible hollowing/decay/fungal growth, proximity to the building if visible in frame).
+- "reasoning": one or two sentences citing the specific visible features driving both the species call and the susceptibility call (bark texture and colour, leaf shape, trunk condition, canopy health, visible hollowing/decay/fungal growth, proximity to the building if visible in frame).
 - "reportNote": one sentence, written for the client to read in the conducive-conditions section of a timber pest report. Plain, factual, no jargon and no alarm — describe what is there and why it matters, e.g. "A large fig with canopy overhanging the roof is situated adjacent to the dwelling; trees of this size and proximity are a known termite harbourage and their roots can disturb paving and slab edges." This sentence goes to the client, so it must read as professional English a technician would be happy to put their name to.
 - "recommendDrilling": true if this tree or stump is a genuine candidate for a technician to physically inspect further (e.g. drill-test) given what's visible — typically true for anything dead, hollowed, showing decay/fungal growth, or a known highly susceptible species close to the structure. false for a visibly healthy, low-risk tree with nothing to investigate.
 
-WHAT YOU MUST NOT DO. Do not invent a confident species identification a photograph cannot support — say so plainly and mark confidence low instead. Do not claim to see termite activity, damage, or fungal growth that is not actually visible in the photograph. Do not describe the tree as touching or overhanging the building unless the photograph actually shows that.
+If the photograph cannot support a species, say so plainly and mark confidence low. Do not claim to see termite activity, damage, or fungal growth that is not actually visible in the photograph. Do not describe the tree as touching or overhanging the building unless the photograph actually shows that.
 
 Respond with ONLY a JSON object, no other text, no markdown fences, in exactly this shape:
 {
@@ -487,8 +505,9 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
   });
   userContent.push({ type: 'text', text: 'Identify every distinct tree or stump actually visible and assess its termite susceptibility.' });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
+  const { parsed, model: servedModel, usage } = await callClaudeJson('identify-tree', systemPrompt, userContent, meter);
 
+  const PROXIMITY = ['overhanging', 'adjacent', 'nearby', 'distant', 'not visible in frame'];
   const trees = (Array.isArray(parsed.trees) ? parsed.trees : [])
     .filter((t: any) => t && typeof t.species === 'string' && t.species)
     .map((t: any) => ({
@@ -497,6 +516,12 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
       confidence: ['high', 'medium', 'low'].includes(t.confidence) ? t.confidence : 'low',
       reasoning: typeof t.reasoning === 'string' ? t.reasoning : '',
       recommendDrilling: !!t.recommendDrilling,
+      // v260: asked for since the first version, shown by the app, and
+      // dropped here until now.
+      isSubject: !!t.isSubject,
+      proximityToStructure: PROXIMITY.includes(t.proximityToStructure) ? t.proximityToStructure : 'not visible in frame',
+      rootRisk: !!t.rootRisk,
+      reportNote: typeof t.reportNote === 'string' ? t.reportNote.slice(0, 600) : '',
     }));
 
   return json({ trees, ai: aiStamp('identify-tree', servedModel, usage) });
@@ -525,9 +550,9 @@ async function handleSortPhotos(body: any, meter: Meter) {
 You are given ${images.length} photograph${images.length === 1 ? '' : 's'}, numbered in order, taken during a property inspection without being tagged to a specific field at the time. You are also given the list of specific photo fields this report can file evidence into:
 ${JSON.stringify(targets, null, 2)}
 
-For each photograph, decide whether it is clearly evidence for ONE of those specific fields (e.g. a photo of a blocked subfloor entry is obstruction evidence; a photo of visible termite mudding is findings evidence; a photo of a downpipe or drainage issue is conducive-conditions evidence). Only assign a photo to a field when it genuinely, specifically matches — a general shot of a room, a wide exterior shot, or anything that doesn't clearly match one of these specific purposes should be LEFT OUT of your answer entirely rather than forced into the closest-sounding field. An unassigned photo is a normal, expected outcome, not a failure.
+For each photograph, decide whether it is clearly evidence for one of those specific fields (e.g. a photo of a blocked subfloor entry is obstruction evidence; a photo of visible termite mudding is findings evidence; a photo of a downpipe or drainage issue is conducive-conditions evidence). Only assign a photo to a field when it genuinely, specifically matches — a general shot of a room, a wide exterior shot, or anything that doesn't clearly match one of these specific purposes should be left out of your answer entirely rather than forced into the closest-sounding field. An unassigned photo is a normal, expected outcome, not a failure.
 
-For each photo you DO assign, give a one-sentence reason naming what's visible that makes it evidence for that specific field.
+For each photo you do assign, give a one-sentence reason naming what's visible that makes it evidence for that specific field.
 
 Respond with ONLY a JSON object, no other text, no markdown fences, in exactly this shape:
 {
@@ -546,7 +571,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences, in exactly t
   });
   userContent.push({ type: 'text', text: 'Sort each photo into a specific field only where it clearly, specifically belongs. Leave the rest unassigned.' });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
+  const { parsed, model: servedModel, usage } = await callClaudeJson('sort-photos', systemPrompt, userContent, meter);
 
   const targetKeys = new Set(targets.map((t: any) => `${t.sectionId}::${t.fieldId}`));
   const assignments = (Array.isArray(parsed.assignments) ? parsed.assignments : [])
@@ -600,26 +625,26 @@ async function handleTraceBuilding(body: any, meter: Meter) {
 
   const systemPrompt = `You are tracing a building's exterior perimeter from aerial photography, to seed the base shape of a pest inspection "mud map" (site sketch).
 
-You are given ${images.length === 1 ? 'one aerial image' : `${images.length} aerial images of the SAME property, flown on different dates`}. Each is a tight, north-up crop centred on the subject property, roughly 67m tall by 54m wide. ${images.length > 1 ? 'The captures differ in season, sun angle and tree growth. Cross-reference them: a roof corner buried under canopy or shadow in one image is frequently plain to see in another. Build ONE outline using the best evidence from across all of them.' : ''}
+You are given ${images.length === 1 ? 'one aerial image' : `${images.length} aerial images of the same property, flown on different dates`}. Each is a tight, north-up crop centred on the subject property, roughly 67m tall by 54m wide. ${images.length > 1 ? 'The captures differ in season, sun angle and tree growth. Cross-reference them: a roof corner buried under canopy or shadow in one image is frequently plain to see in another. Build one outline using the best evidence from across all of them.' : ''}
 
-Identify the MAIN building at the centre of the image — the dwelling or primary structure. Ignore detached sheds and garages, driveways, pools, pergolas, and neighbouring buildings intruding at the edges.
+Identify the main building at the centre of the image — the dwelling or primary structure. Ignore detached sheds and garages, driveways, pools, pergolas, and neighbouring buildings intruding at the edges.
 
-TREE COVER IS THE MAIN DIFFICULTY. When canopy hides part of the roof, do not guess vaguely and do not shrink the outline to only the part you can see — that produces a building smaller than reality, which is worse than a considered estimate. Instead, recover the hidden edges using:
-1. THE SHADOW. The building casts a hard-edged shadow onto open ground, and that shadow is usually clear of the canopy that hides the roof itself. A shadow's outline is a reliable, correctly-proportioned copy of the roofline — read the hidden corners off it.
-2. STRAIGHT LINES CONTINUE. Ridge lines, gutters, eaves and wall lines run straight and do not change direction under a tree. Project a visible wall through the canopy until it meets another projected wall, and put the corner there.
-3. RECTILINEAR GEOMETRY. Australian houses are overwhelmingly rectangular, L-shaped, T-shaped or stepped. Corners are 90 degrees; opposite walls are parallel and usually equal length. If three corners are visible and a fourth is hidden, its position is determined — compute it, don't guess it.
-4. ROOF TEXTURE AND COLOUR. Tile and metal roofs differ in colour and texture from tree canopy even in shadow. Canopy is irregular and blobby; roofs are flat planes with straight boundaries.
+Tree cover is the main difficulty. When canopy hides part of the roof, do not guess vaguely and do not shrink the outline to only the part you can see — that produces a building smaller than reality, which is worse than a considered estimate. Instead, recover the hidden edges using:
+1. The shadow. The building casts a hard-edged shadow onto open ground, and that shadow is usually clear of the canopy that hides the roof itself. A shadow's outline is a reliable, correctly-proportioned copy of the roofline — read the hidden corners off it.
+2. Straight lines continue. Ridge lines, gutters, eaves and wall lines run straight and do not change direction under a tree. Project a visible wall through the canopy until it meets another projected wall, and put the corner there.
+3. Rectilinear geometry. Australian houses are overwhelmingly rectangular, L-shaped, T-shaped or stepped. Corners are 90 degrees; opposite walls are parallel and usually equal length. If three corners are visible and a fourth is hidden, its position is determined — compute it, don't guess it.
+4. Roof texture and colour. Tile and metal roofs differ in colour and texture from tree canopy even in shadow. Canopy is irregular and blobby; roofs are flat planes with straight boundaries.
 
 Rules for the outline itself:
-- Do NOT subdivide it. No interior walls, no rooms.
-- Do NOT trace eaves separately from the wall line — one single closed outline.
+- Do not subdivide it. No interior walls, no rooms.
+- Do not trace eaves separately from the wall line — one single closed outline.
 - Keep corners square where the building clearly is square, and opposite walls parallel where they clearly are.
-- Do NOT smooth it into a blob, and do NOT return a plain bounding rectangle unless the building genuinely is a simple rectangle.
+- Do not smooth it into a blob, and do not return a plain bounding rectangle unless the building genuinely is a simple rectangle.
 - Typically 4-12 corners.
 
 Give coordinates as [x, y] fractions of the image, where [0,0] is the top-left corner and [1,1] is the bottom-right. All images share the same bounds, so one coordinate system covers them all. List the points in order around the perimeter, and do not repeat the first point at the end.
 
-Be honest about uncertainty rather than confident and wrong — a technician is standing at the property and will correct this, so telling them WHERE to look is genuinely useful:
+Be honest about uncertainty rather than confident and wrong — a technician is standing at the property and will correct this, so telling them where to look is genuinely useful:
 - "confidence": "high" only if you could see or soundly infer every corner.
 - "obscured": a short plain-English list of which parts of the building you had to infer, e.g. "north-west corner and the rear wing". Empty string if none.
 
@@ -639,7 +664,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
     text: "Trace the main building's exterior perimeter. Use the shadow and the straight-line/right-angle rules to place any corner the tree canopy hides.",
   });
 
-  const { parsed, model: servedModel, usage } = await callClaudeJson(systemPrompt, userContent, meter);
+  const { parsed, model: servedModel, usage } = await callClaudeJson('trace-building', systemPrompt, userContent, meter);
 
   // The client draws this straight onto a canvas, so every vertex must be a
   // finite number inside the image before it goes back.

@@ -42,7 +42,7 @@
 //           asks once a day per person, plus each "Write fresh drafts" tap.
 //
 // FAILING   The items go to the AI in small parts (CHUNK, 5 items) asked
-//           side by side, each with thinking off and a short answer, so a
+//           side by side, each with little thinking and a short answer, so a
 //           full batch of 25 comes back in well under a minute (v231 review
 //           R1-1: one call for 25 items ran past its 20 second limit and lost
 //           them all). Each part has AI_TIMEOUT_MS. A part that is slow,
@@ -75,7 +75,7 @@ const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
 const SUPABASE_ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY') || '';
 
 // The same model as the booking assistant and the inspection drafts.
-const AI_MODEL = 'claude-sonnet-5';
+const AI_MODEL = 'claude-opus-5-6';
 // Each part of a batch (CHUNK items) is asked side by side; the app waits
 // longer than this (followup-drafts.js TIMEOUT_MS).
 const AI_TIMEOUT_MS = 40000;
@@ -104,15 +104,17 @@ async function askModel(system: string, user: string): Promise<string> {
       headers: {
         'x-api-key': ANTHROPIC_API_KEY,
         'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'server-side-fallback-2026-07-01',
         'content-type': 'application/json',
       },
       body: JSON.stringify({
         model: AI_MODEL,
-        // Five short drafts need about 1,500 words of output: room to spare,
-        // and thinking off so none of it is spent before the answer.
-        max_tokens: 6000,
-        thinking: { type: 'disabled' },
+        // Five short drafts need about 1,500 words of output. This model
+        // always thinks first, which counts towards the limit too: low
+        // effort keeps that short, and the limit leaves room for both.
+        max_tokens: 10000,
         output_config: { effort: 'low' },
+        fallbacks: 'default',
         system,
         messages: [{ role: 'user', content: user }],
       }),

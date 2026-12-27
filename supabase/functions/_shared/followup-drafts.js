@@ -146,7 +146,7 @@ Rules:
 - Tone: ${tone === 'professional' ? 'professional: courteous and businesslike ("Hello {first_name},")' : 'friendly: warm and relaxed but still professional ("Hi {first_name},")'}.
 - You do not know any names, addresses, prices, dates, numbers or links. Where a message needs one, write the placeholder exactly as listed for that kind, in curly brackets, and nothing else. Never invent a name, price, date, day of the week, phone number, web address, discount or offer.
 - Money is only ever {amount} or {quote_total}. A quote number is {quote_number}, an invoice number is {invoice_number}. A link is only ever {link}, and only when the item says has_link is true (always for review).
-- The text message must be under ${SMS_AI_MAX} characters. The email body under 500 characters. The subject under 80 characters.
+- Aim for a text message of about ${Math.round(SMS_AI_MAX * 0.7)} characters, an email body of about 350 and a subject of about 50. A text message over ${SMS_AI_MAX} characters is thrown away.
 - Do not write any "reply STOP", opt-out or unsubscribe line: the business adds its own.
 - Do not mention AI, Scope, or that the message was drafted.
 - Sign off with {sender} from {business}.
